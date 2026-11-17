@@ -1,0 +1,568 @@
+//! Ordinary bonded terms (`md.f90`: `bond`, `angle`, `urey_bradley`,
+//! `torsion`, `improper`, `improper2`, `pot_energy_bonds`), QGPU `c783d270`.
+//!
+//! Each routine repeats Q's arithmetic operation for operation: the same
+//! association, f32 parameters promoted where Q promotes them (torsion and
+//! improper libraries are default `REAL`; `rmult*fk` is an f32 product),
+//! f32 literals (`1.e-12`, `-1.e12`, `acos(±1.0)`), and Q's loop order
+//! (torsions and impropers run backwards). Energies and gradients therefore
+//! match Q bit for bit on the reference fixtures.
+//!
+//! Q selects the improper form by force-field type, not by `imp_type`:
+//! GROMOS uses harmonic impropers, AMBER periodic `improper2`, and CHARMM
+//! harmonic impropers plus Urey–Bradley terms.
+//!
+//! [`BondedTerms::new`] prepares the term lists as qdyn does before
+//! dynamics: the unit conversions of `md.f90::topology`, the removal of
+//! terms redefined in the FEP file (`get_fep`), and `shrink_topology`, whose
+//! swap-with-last removal sets the summation order.
+
+use crate::fep::{Fep, PI_F32};
+use crate::topology::{Dihedral, Topology};
+use std::ops::Range;
+
+pub const FF_GROMOS: i32 = 1;
+pub const FF_AMBER: i32 = 2;
+pub const FF_CHARMM: i32 = 3;
+
+/// Q's `md` module `pi` (`4.0*atan(1.0)` in default `REAL`).
+fn pi() -> f64 {
+    f64::from(PI_F32)
+}
+
+fn deg2rad() -> f64 {
+    pi() / 180.0
+}
+
+const SMALL: f32 = 1.0e-12;
+const LARGE: f32 = 1.0e12;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BondTerm {
+    pub i: usize,
+    pub j: usize,
+    pub cod: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AngleTerm {
+    pub i: usize,
+    pub j: usize,
+    pub k: usize,
+    pub cod: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DihedralTerm {
+    pub i: usize,
+    pub j: usize,
+    pub k: usize,
+    pub l: usize,
+    pub cod: i32,
+}
+
+/// Torsion parameters after `topology`: `deltor` in radians and `paths`
+/// inverted, both still default `REAL`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TorsionParams {
+    pub fk: f32,
+    pub rmult: f32,
+    pub deltor: f32,
+    pub paths: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImproperParams {
+    pub fk: f32,
+    pub imp0: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AngleParams {
+    pub fk: f64,
+    /// Radians.
+    pub ang0: f64,
+    pub ureyfk: f64,
+    pub ureyr0: f64,
+}
+
+/// Bonded term lists and parameters, ready for evaluation. Atom indices are
+/// 0-based; solute terms come first (`*_solute` counts).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BondedTerms {
+    pub ff_type: i32,
+    pub bonds: Vec<BondTerm>,
+    pub nbonds_solute: usize,
+    pub bond_params: Vec<(f64, f64)>,
+    pub angles: Vec<AngleTerm>,
+    pub nangles_solute: usize,
+    pub angle_params: Vec<AngleParams>,
+    pub torsions: Vec<DihedralTerm>,
+    pub ntors_solute: usize,
+    pub torsion_params: Vec<TorsionParams>,
+    pub impropers: Vec<DihedralTerm>,
+    pub nimps_solute: usize,
+    pub improper_params: Vec<ImproperParams>,
+}
+
+/// `shrink_topology`'s removal: swap with the last solute term, then the
+/// last term, keeping solute terms first.
+fn shrink<T: Copy>(list: &mut Vec<T>, solute: &mut usize, remove: impl Fn(&T) -> bool) {
+    let mut i = 0;
+    let mut n = list.len();
+    while i < n {
+        if remove(&list[i]) {
+            if i < *solute {
+                list[i] = list[*solute - 1];
+                list[*solute - 1] = list[n - 1];
+                *solute -= 1;
+            } else {
+                list[i] = list[n - 1];
+            }
+            n -= 1;
+            continue;
+        }
+        i += 1;
+    }
+    list.truncate(n);
+}
+
+fn dihedrals(list: &[Dihedral]) -> Vec<DihedralTerm> {
+    list.iter()
+        .map(|t| DihedralTerm {
+            i: t.i as usize - 1,
+            j: t.j as usize - 1,
+            k: t.k as usize - 1,
+            l: t.l as usize - 1,
+            cod: t.cod,
+        })
+        .collect()
+}
+
+impl BondedTerms {
+    /// Prepare the bonded terms of `top` as qdyn does. `fep` removes terms
+    /// redefined as Q terms. `exclude_bonded` with the topology's excluded
+    /// atoms drops torsions and impropers whose four atoms are all excluded.
+    pub fn new(top: &Topology, fep: Option<&Fep>, exclude_bonded: bool) -> BondedTerms {
+        let d2r = deg2rad();
+        let mut bonds: Vec<BondTerm> = top
+            .bonds
+            .iter()
+            .map(|b| BondTerm {
+                i: b.i as usize - 1,
+                j: b.j as usize - 1,
+                cod: b.cod,
+            })
+            .collect();
+        let mut angles: Vec<AngleTerm> = top
+            .angles
+            .iter()
+            .map(|a| AngleTerm {
+                i: a.i as usize - 1,
+                j: a.j as usize - 1,
+                k: a.k as usize - 1,
+                cod: a.cod,
+            })
+            .collect();
+        let mut torsions = dihedrals(&top.torsions);
+        let mut impropers = dihedrals(&top.impropers);
+
+        if let Some(f) = fep {
+            let q = |a: i32| a as usize - 1;
+            for b in &mut bonds {
+                for t in &f.bonds {
+                    let (i, j) = (q(t.atoms[0]), q(t.atoms[1]));
+                    if (b.i == i && b.j == j) || (b.i == j && b.j == i) {
+                        b.cod = 0;
+                    }
+                }
+            }
+            for a in &mut angles {
+                for t in &f.angles {
+                    let (i, j, k) = (q(t.atoms[0]), q(t.atoms[1]), q(t.atoms[2]));
+                    if (a.i == i && a.j == j && a.k == k) || (a.i == k && a.j == j && a.k == i) {
+                        a.cod = 0;
+                    }
+                }
+            }
+            for d in &mut torsions {
+                for t in &f.torsions {
+                    let (i, j, k, l) = (q(t.atoms[0]), q(t.atoms[1]), q(t.atoms[2]), q(t.atoms[3]));
+                    let same = (d.i == i && d.j == j && d.k == k && d.l == l)
+                        || (d.i == l && d.j == k && d.k == j && d.l == i);
+                    if same && d.cod != 0 {
+                        d.cod = 0;
+                    }
+                }
+            }
+            for d in &mut impropers {
+                for t in &f.impropers {
+                    let (i, j, k, l) = (q(t.atoms[0]), q(t.atoms[1]), q(t.atoms[2]), q(t.atoms[3]));
+                    let same = if top.ff_type == FF_CHARMM {
+                        (d.i == i || d.i == l || d.l == i || d.l == l)
+                            && (d.j == i || d.j == j || d.j == k || d.j == l)
+                            && (d.k == i || d.k == j || d.k == k || d.k == l)
+                    } else {
+                        (d.j == j && d.k == k) || (d.j == k && d.k == j)
+                    };
+                    if same && d.cod != 0 {
+                        d.cod = 0;
+                    }
+                }
+            }
+        }
+
+        let excl: &[bool] = match &top.boundary {
+            crate::topology::Boundary::Sphere { excl, .. } => excl,
+            crate::topology::Boundary::Periodic { .. } => &[],
+        };
+        let all_excluded = |t: &DihedralTerm| {
+            exclude_bonded
+                && [t.i, t.j, t.k, t.l]
+                    .iter()
+                    .all(|&a| excl.get(a).copied().unwrap_or(false))
+        };
+        let mut nbonds_solute = top.nbonds_solute as usize;
+        let mut nangles_solute = top.nangles_solute as usize;
+        let mut ntors_solute = top.ntors_solute as usize;
+        let mut nimps_solute = top.nimps_solute as usize;
+        shrink(&mut bonds, &mut nbonds_solute, |b| b.cod <= 0);
+        shrink(&mut angles, &mut nangles_solute, |a| a.cod == 0);
+        shrink(&mut torsions, &mut ntors_solute, |t| {
+            all_excluded(t) || t.cod == 0
+        });
+        shrink(&mut impropers, &mut nimps_solute, |t| {
+            all_excluded(t) || t.cod == 0
+        });
+
+        BondedTerms {
+            ff_type: top.ff_type,
+            bonds,
+            nbonds_solute,
+            bond_params: top.bond_types.iter().map(|b| (b.fk, b.bnd0)).collect(),
+            angles,
+            nangles_solute,
+            angle_params: top
+                .angle_types
+                .iter()
+                .map(|a| AngleParams {
+                    fk: a.fk,
+                    ang0: d2r * a.ang0,
+                    ureyfk: a.ureyfk,
+                    ureyr0: a.ureyr0,
+                })
+                .collect(),
+            torsions,
+            ntors_solute,
+            torsion_params: top
+                .torsion_types
+                .iter()
+                .map(|t| TorsionParams {
+                    fk: t.fk,
+                    rmult: t.rmult,
+                    deltor: (d2r * f64::from(t.deltor)) as f32,
+                    paths: 1.0f32 / t.paths,
+                })
+                .collect(),
+            impropers,
+            nimps_solute,
+            improper_params: top
+                .improper_types
+                .iter()
+                .map(|t| ImproperParams {
+                    fk: t.fk,
+                    imp0: (d2r * f64::from(t.imp0)) as f32,
+                })
+                .collect(),
+        }
+    }
+
+    /// `bond(istart, iend)` over `range` (0-based, half-open).
+    pub fn bond(&self, range: Range<usize>, x: &[f64], d: &mut [f64]) -> f64 {
+        let mut e = 0.0;
+        for b in &self.bonds[range] {
+            let (fk, bnd0) = self.bond_params[b.cod as usize - 1];
+            let (i3, j3) = (3 * b.i, 3 * b.j);
+            let r = [x[j3] - x[i3], x[j3 + 1] - x[i3 + 1], x[j3 + 2] - x[i3 + 2]];
+            let len = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
+            let db = len - bnd0;
+            e += 0.5 * fk * (db * db);
+            let dv = fk * db / len;
+            for c in 0..3 {
+                d[j3 + c] += r[c] * dv;
+            }
+            for c in 0..3 {
+                d[i3 + c] -= r[c] * dv;
+            }
+        }
+        e
+    }
+
+    /// `angle(istart, iend)` over `range`.
+    pub fn angle(&self, range: Range<usize>, x: &[f64], d: &mut [f64]) -> f64 {
+        let mut e = 0.0;
+        for a in &self.angles[range] {
+            let p = self.angle_params[a.cod as usize - 1];
+            let (i3, j3, k3) = (3 * a.i, 3 * a.j, 3 * a.k);
+            let rji = [x[i3] - x[j3], x[i3 + 1] - x[j3 + 1], x[i3 + 2] - x[j3 + 2]];
+            let rjk = [x[k3] - x[j3], x[k3 + 1] - x[j3 + 1], x[k3 + 2] - x[j3 + 2]];
+            let bji2inv = 1.0 / (rji[0] * rji[0] + rji[1] * rji[1] + rji[2] * rji[2]);
+            let bjk2inv = 1.0 / (rjk[0] * rjk[0] + rjk[1] * rjk[1] + rjk[2] * rjk[2]);
+            let bjiinv = bji2inv.sqrt();
+            let bjkinv = bjk2inv.sqrt();
+            let mut scp = rji[0] * rjk[0] + rji[1] * rjk[1] + rji[2] * rjk[2];
+            scp = scp * bjiinv * bjkinv;
+            scp = scp.clamp(-1.0, 1.0);
+            let angv = scp.acos();
+            let da = angv - p.ang0;
+            e += 0.5 * p.fk * (da * da);
+            let dv = p.fk * da;
+            let s = angv.sin();
+            let f1 = if s.abs() < f64::from(SMALL) {
+                -f64::from(LARGE)
+            } else {
+                -1.0 / s
+            };
+            let mut di = [0.0; 3];
+            let mut dk = [0.0; 3];
+            for c in 0..3 {
+                di[c] = f1 * (rjk[c] * bjiinv * bjkinv - scp * rji[c] * bji2inv);
+            }
+            for c in 0..3 {
+                dk[c] = f1 * (rji[c] * bjiinv * bjkinv - scp * rjk[c] * bjk2inv);
+            }
+            for c in 0..3 {
+                d[i3 + c] += dv * di[c];
+            }
+            for c in 0..3 {
+                d[k3 + c] += dv * dk[c];
+            }
+            for c in 0..3 {
+                d[j3 + c] -= dv * (di[c] + dk[c]);
+            }
+        }
+        e
+    }
+
+    /// `urey_bradley(istart, iend)` over `range` (CHARMM only).
+    pub fn urey_bradley(&self, range: Range<usize>, x: &[f64], d: &mut [f64]) -> f64 {
+        let mut e = 0.0;
+        for a in &self.angles[range] {
+            let p = self.angle_params[a.cod as usize - 1];
+            if p.ureyfk > 0.0 {
+                let (i3, k3) = (3 * a.i, 3 * a.k);
+                let r = [x[k3] - x[i3], x[k3 + 1] - x[i3 + 1], x[k3 + 2] - x[i3 + 2]];
+                let dik = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
+                let ru = dik - p.ureyr0;
+                e += p.ureyfk * (ru * ru);
+                let du = 2.0 * p.ureyfk * ru / dik;
+                for c in 0..3 {
+                    d[k3 + c] += du * r[c];
+                }
+                for c in 0..3 {
+                    d[i3 + c] -= du * r[c];
+                }
+            }
+        }
+        e
+    }
+
+    /// `torsion(istart, iend)` over `range` (evaluated last to first).
+    pub fn torsion(&self, range: Range<usize>, x: &[f64], d: &mut [f64]) -> f64 {
+        let mut e = 0.0;
+        for t in self.torsions[range].iter().rev() {
+            let p = self.torsion_params[t.cod as usize - 1];
+            let g = Geometry::new(t, x, true);
+            let (rmult, fk, deltor, paths) = (
+                f64::from(p.rmult),
+                f64::from(p.fk),
+                f64::from(p.deltor),
+                f64::from(p.paths),
+            );
+            let arg = rmult * g.phi - deltor;
+            e += fk * (1.0 + arg.cos()) * paths;
+            let dv = -(f64::from(p.rmult * p.fk) * arg.sin() * paths);
+            g.apply(t, dv, d, true);
+        }
+        e
+    }
+
+    /// `improper` (harmonic) or `improper2` (periodic) over `range`, chosen
+    /// by force-field type as in `pot_energy_bonds`.
+    pub fn improper(&self, range: Range<usize>, x: &[f64], d: &mut [f64]) -> f64 {
+        let periodic = self.ff_type == FF_AMBER;
+        let mut e = 0.0;
+        for t in self.impropers[range].iter().rev() {
+            let p = self.improper_params[t.cod as usize - 1];
+            let g = Geometry::new(t, x, false);
+            let (fk, imp0) = (f64::from(p.fk), f64::from(p.imp0));
+            let dv = if periodic {
+                let arg = 2.0 * g.phi - imp0;
+                e += fk * (1.0 + arg.cos());
+                -(f64::from(2.0 * p.fk) * arg.sin())
+            } else {
+                let mut arg = g.phi - imp0;
+                let two_pi = 2.0 * pi();
+                arg -= two_pi * (arg / two_pi).round();
+                let dv = fk * arg;
+                e += 0.5 * dv * arg;
+                dv
+            };
+            g.apply(t, dv, d, false);
+        }
+        e
+    }
+
+    /// `pot_energy_bonds` for solute (`solvent = false`) or solvent terms:
+    /// `(bond, angle [+ Urey–Bradley], torsion, improper)`.
+    pub fn energies(&self, solvent: bool, x: &[f64], d: &mut [f64]) -> [f64; 4] {
+        let pick = |n_solute: usize, n: usize| if solvent { n_solute..n } else { 0..n_solute };
+        let b = self.bond(pick(self.nbonds_solute, self.bonds.len()), x, d);
+        let ar = pick(self.nangles_solute, self.angles.len());
+        let mut a = self.angle(ar.clone(), x, d);
+        if self.ff_type == FF_CHARMM {
+            a += self.urey_bradley(ar, x, d);
+        }
+        let t = self.torsion(pick(self.ntors_solute, self.torsions.len()), x, d);
+        let i = self.improper(pick(self.nimps_solute, self.impropers.len()), x, d);
+        [b, a, t, i]
+    }
+}
+
+/// Shared dihedral geometry of `torsion`, `improper` and `improper2`.
+struct Geometry {
+    rji: [f64; 3],
+    rjk: [f64; 3],
+    rkl: [f64; 3],
+    rnj: [f64; 3],
+    rnk: [f64; 3],
+    bjinv: f64,
+    bkinv: f64,
+    bj2inv: f64,
+    bk2inv: f64,
+    scp: f64,
+    phi: f64,
+}
+
+impl Geometry {
+    /// `torsion_form` selects the torsion routine's special cases (f32
+    /// `acos(±1.0)` when clamping).
+    fn new(t: &DihedralTerm, x: &[f64], torsion_form: bool) -> Geometry {
+        let at = |a: usize, c: usize| x[3 * a + c];
+        let rji = [
+            at(t.i, 0) - at(t.j, 0),
+            at(t.i, 1) - at(t.j, 1),
+            at(t.i, 2) - at(t.j, 2),
+        ];
+        let rjk = [
+            at(t.k, 0) - at(t.j, 0),
+            at(t.k, 1) - at(t.j, 1),
+            at(t.k, 2) - at(t.j, 2),
+        ];
+        let rkl = [
+            at(t.l, 0) - at(t.k, 0),
+            at(t.l, 1) - at(t.k, 1),
+            at(t.l, 2) - at(t.k, 2),
+        ];
+        let rnj = [
+            rji[1] * rjk[2] - rji[2] * rjk[1],
+            rji[2] * rjk[0] - rji[0] * rjk[2],
+            rji[0] * rjk[1] - rji[1] * rjk[0],
+        ];
+        let rnk = [
+            -(rjk[1] * rkl[2]) + rjk[2] * rkl[1],
+            -(rjk[2] * rkl[0]) + rjk[0] * rkl[2],
+            -(rjk[0] * rkl[1]) + rjk[1] * rkl[0],
+        ];
+        let bj2inv = 1.0 / (rnj[0] * rnj[0] + rnj[1] * rnj[1] + rnj[2] * rnj[2]);
+        let bk2inv = 1.0 / (rnk[0] * rnk[0] + rnk[1] * rnk[1] + rnk[2] * rnk[2]);
+        let bjinv = bj2inv.sqrt();
+        let bkinv = bk2inv.sqrt();
+        let mut scp = (rnj[0] * rnk[0] + rnj[1] * rnk[1] + rnj[2] * rnk[2]) * (bjinv * bkinv);
+        let mut phi;
+        if scp > 1.0 {
+            scp = 1.0;
+            phi = if torsion_form {
+                f64::from(1.0f32.acos())
+            } else {
+                1.0f64.acos()
+            };
+        } else if scp < -1.0 {
+            scp = -1.0;
+            phi = if torsion_form {
+                f64::from((-1.0f32).acos())
+            } else {
+                (-1.0f64).acos()
+            };
+        } else {
+            phi = scp.acos();
+        }
+        let sign = rjk[0] * (rnj[1] * rnk[2] - rnj[2] * rnk[1])
+            + rjk[1] * (rnj[2] * rnk[0] - rnj[0] * rnk[2])
+            + rjk[2] * (rnj[0] * rnk[1] - rnj[1] * rnk[0]);
+        if sign < 0.0 {
+            phi = -phi;
+        }
+        Geometry {
+            rji,
+            rjk,
+            rkl,
+            rnj,
+            rnk,
+            bjinv,
+            bkinv,
+            bj2inv,
+            bk2inv,
+            scp,
+            phi,
+        }
+    }
+
+    /// Add `dv * dphi/dx` to the gradient. `torsion_form` uses the torsion
+    /// routine's grouping `rnk*(bjinv*bkinv)`; the improper routines use
+    /// `rnk*bjinv*bkinv`.
+    fn apply(&self, t: &DihedralTerm, dv: f64, d: &mut [f64], torsion_form: bool) {
+        let (rji, rjk, rkl, rnj, rnk) = (self.rji, self.rjk, self.rkl, self.rnj, self.rnk);
+        let (bjinv, bkinv, bj2inv, bk2inv, scp) =
+            (self.bjinv, self.bkinv, self.bj2inv, self.bk2inv, self.scp);
+        let s = self.phi.sin();
+        let s = if s.abs() < f64::from(SMALL) {
+            f64::from(SMALL)
+        } else {
+            s
+        };
+        let f1 = -1.0 / s;
+        let mut di = [0.0; 3];
+        let mut dl = [0.0; 3];
+        for c in 0..3 {
+            if torsion_form {
+                di[c] = f1 * (rnk[c] * (bjinv * bkinv) - scp * rnj[c] * bj2inv);
+                dl[c] = f1 * (rnj[c] * (bjinv * bkinv) - scp * rnk[c] * bk2inv);
+            } else {
+                di[c] = f1 * (rnk[c] * bjinv * bkinv - scp * rnj[c] * bj2inv);
+                dl[c] = f1 * (rnj[c] * bjinv * bkinv - scp * rnk[c] * bk2inv);
+            }
+        }
+        let rki = [rji[0] - rjk[0], rji[1] - rjk[1], rji[2] - rjk[2]];
+        let rlj = [-rjk[0] - rkl[0], -rjk[1] - rkl[1], -rjk[2] - rkl[2]];
+        let dp = [
+            rjk[1] * di[2] - rjk[2] * di[1],
+            rjk[2] * di[0] - rjk[0] * di[2],
+            rjk[0] * di[1] - rjk[1] * di[0],
+            rki[1] * di[2] - rki[2] * di[1] + rkl[1] * dl[2] - rkl[2] * dl[1],
+            rki[2] * di[0] - rki[0] * di[2] + rkl[2] * dl[0] - rkl[0] * dl[2],
+            rki[0] * di[1] - rki[1] * di[0] + rkl[0] * dl[1] - rkl[1] * dl[0],
+            rlj[1] * dl[2] - rlj[2] * dl[1] - rji[1] * di[2] + rji[2] * di[1],
+            rlj[2] * dl[0] - rlj[0] * dl[2] - rji[2] * di[0] + rji[0] * di[2],
+            rlj[0] * dl[1] - rlj[1] * dl[0] - rji[0] * di[1] + rji[1] * di[0],
+            rjk[1] * dl[2] - rjk[2] * dl[1],
+            rjk[2] * dl[0] - rjk[0] * dl[2],
+            rjk[0] * dl[1] - rjk[1] * dl[0],
+        ];
+        for (n, atom) in [t.i, t.j, t.k, t.l].into_iter().enumerate() {
+            for c in 0..3 {
+                d[3 * atom + c] += dv * dp[3 * n + c];
+            }
+        }
+    }
+}

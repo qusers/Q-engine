@@ -37,6 +37,7 @@ python3 scripts/reference/qdyn_reference.py $Q relaxed    # relaxed runs (~16 mi
 python3 scripts/reference/reader_corpus.py $Q             # reader oracle (~1 min, ~160 MB)
 python3 scripts/reference/input_corpus.py $Q              # qdyn input oracle (~2 min)
 python3 scripts/reference/restart_corpus.py                # restart files (after the runs above)
+python3 scripts/reference/bonded_cases.py $Q              # GROMOS/CHARMM bonded fixtures
 python3 scripts/reference/verify_fixtures.py
 ```
 
