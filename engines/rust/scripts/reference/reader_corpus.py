@@ -7,7 +7,13 @@ unique file (named by git blob id):
 
   reference/system/readers/top/<blob>.top    the input, verbatim
   reference/system/readers/top/<blob>.dump   Q's canonical dump
+  reference/system/readers/fep/<blob>.fep    FEP inputs, verbatim
+  reference/system/readers/fep/<fep>__<top>.dump   Q's dump for a pairing
   reference/system/readers/index.json        source paths, blobs, status
+
+Each tracked FEP file is paired with every topology in its directory, or
+with test/data/topology/thrombin.top when there is none (QligFEP templates).
+Synthetic FEP cases come from fep_synthetic.py.
 
 Usage: python3 scripts/reference/reader_corpus.py /absolute/path/to/Q
 """
@@ -25,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[2]
 REVISION = "c783d27062f47e256edf3b82ba8d842290e5240e"
 BUILD = ROOT / "build/readers"
 OUT = ROOT / "reference/system/readers"
-SOURCES = ["sizes", "misc", "topo"]
+SOURCES = ["sizes", "misc", "nrgy", "prmfile", "index", "topo", "qatom"]
 FLAGS = ["-O2", "-fno-fast-math", "-ffp-contract=off", "-std=legacy", "-fallow-argument-mismatch",
          "-ffree-line-length-none", "-cpp"]
 
@@ -125,11 +131,40 @@ def main():
         status[f"synthetic_{name}"] = state
         entries.append({"path": f"synthetic:{name} (from {BASE_TOPOLOGY})", "blob": f"synthetic_{name}",
                         "status": state})
+    sys.path.insert(0, str(ROOT / "scripts/reference"))
+    import fep_synthetic
+    blob_of = {path: blob for path, blob in tracked(q, ".top")}
+    blob_of[fep_synthetic.PBC] = "synthetic_pbc"
+    fep_dir = OUT / "fep"
+    fep_dir.mkdir(parents=True, exist_ok=True)
+    pairs = []
+    for path, blob in tracked(q, ".fep"):
+        directory = path.rsplit("/", 1)[0] if "/" in path else ""
+        tops = [p for p in blob_of if p.rsplit("/", 1)[0] == directory and not p.startswith("synthetic")]
+        for top in tops or [fep_synthetic.THROMBIN]:
+            pairs.append((path, blob, top, git(q, "cat-file", "blob", blob, text=False)))
+    for name, top, text in fep_synthetic.cases():
+        pairs.append((f"synthetic:{name}", f"synthetic_{name}", top, text.encode()))
+    fep_entries, fep_status = [], {}
+    for path, blob, top, data in pairs:
+        key = (blob, blob_of[top])
+        if key not in fep_status:
+            (fep_dir / f"{blob}.fep").write_bytes(data)
+            dump = fep_dir / f"{blob}__{blob_of[top]}.dump"
+            run = subprocess.run([str(executable), "fep", str(top_dir / f"{blob_of[top]}.top"),
+                                  str(fep_dir / f"{blob}.fep"), str(dump)], capture_output=True, timeout=600)
+            if run.returncode != 0 or not dump.exists() or not dump.read_text():
+                dump.write_text("status abort\n")
+            fep_status[key] = dump.read_text().split("\n", 1)[0].split()[1]
+        fep_entries.append({"path": path, "fep": blob, "topology": top, "top": blob_of[top],
+                            "status": fep_status[key]})
     index = {"q_revision": REVISION, "compiler": compiler, "flags": FLAGS,
-             "driver": "scripts/reference/reader_dump.f90", "topologies": entries}
+             "driver": "scripts/reference/reader_dump.f90", "topologies": entries, "feps": fep_entries}
     (OUT / "index.json").write_text(json.dumps(index, indent=1) + "\n")
     counts = {s: sum(1 for v in status.values() if v == s) for s in sorted(set(status.values()))}
     print(f"{len(entries)} topology paths, {len(status)} unique: {counts}")
+    counts = {s: sum(1 for v in fep_status.values() if v == s) for s in sorted(set(fep_status.values()))}
+    print(f"{len(fep_entries)} FEP pairings, {len(fep_status)} unique: {counts}")
 
 
 if __name__ == "__main__":

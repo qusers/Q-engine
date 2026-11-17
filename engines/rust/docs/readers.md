@@ -49,6 +49,30 @@ places together, with the topology charges copied into `qcrg` first, as
 redefined bonded terms, special exclusions, `sqrt` of arithmetic epsilon) is
 setup logic and is validated with the force field, not here.
 
+**Result (2026-11-17): met.** The corpus has 640 unique tracked FEP files
+in 676 pairings, plus 28 synthetic cases (`scripts/reference/fep_synthetic.py`)
+that cover:
+- every remaining section, Morse and harmonic bonds, Urey–Bradley terms and
+  all couplings;
+- EVB off-diagonals, the legacy format (with and without excluded pairs) and
+  the switch atom for a periodic topology;
+- the three offset keys, residue and name selection, keyword-file quirks
+  and CRLF;
+- maximum-potential soft-core for both LJ rules;
+- 13 rejections.
+
+Of 692 unique pairings, Q accepts 676 and rustFEP's dumps match all of them
+byte for byte, including the soft-core lookup tables. Q rejects 16 (three of
+them are QligFEP templates without atom types for every Q atom), and
+rustFEP rejects the same 16. Run `cargo test --release --test fep_oracle`.
+Q evaluates `x**6` as `(x*x*x)**2`; the test fails for `x2*x2*x2`.
+
+Deliberate differences: where Q would go on with undefined values (gaps in
+type libraries, unassigned Q atoms or rows, out-of-range indices, Q atom 0),
+rustFEP rejects the file. Recorded Q behaviour that rustFEP keeps: an
+unknown `offset_name` gives offset 0, and `prm_open_section(s, file)` does
+not reload a file it last opened.
+
 ## 3c. qdyn input (keyword and legacy `old_initialize` formats)
 
 To be written before 3c starts.

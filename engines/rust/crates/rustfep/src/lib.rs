@@ -3,7 +3,9 @@
 //! The numerical reference is Q (QGPU `c783d270`, `src/q6`). See
 //! `docs/goal.md` for the acceptance contract.
 
+pub mod fep;
 pub mod fortran;
+pub mod prmfile;
 pub mod reference;
 pub mod topology;
 
