@@ -1,0 +1,309 @@
+//! Solute–solute nonbonded pairs (`md.f90`: `nbpplist`, `nbpplis2`,
+//! `nonbond_pp`, `nonbon2_pp`; simulation sphere without LRF), QGPU
+//! `c783d270`.
+//!
+//! The pair list is built by charge group, as Q does:
+//! - groups are paired by a parity rule, so each pair appears once;
+//! - the cut-off applies to the switching atoms (`nbpplist`), or to any
+//!   atom pair of the two groups (`nbpplis2`, when the topology disables
+//!   switching atoms);
+//! - Q atoms and excluded pairs are skipped, and so (in `nbpplist` only)
+//!   are pairs with zero charge product and zero LJ parameters;
+//! - 1-4 pairs get LJ code 3.
+//!
+//! The kernels repeat Q's arithmetic: charges are default `REAL` scaled in
+//! place by `sqrt(coulomb_constant)` (`prep_sim`), and `crg(i)*crg(j)` is
+//! an f32 product. Pairs are processed two at a time with the gradient
+//! updates interleaved as in Q, and the energies accumulate in Q's order
+//! (which differs between the geometric and arithmetic kernels).
+
+use crate::topology::{Boundary, MAX_NBR_RANGE, Topology};
+
+/// LJ code of a pair: 1 normal, 2 type-2 pair (`[lj2]`), 3 1-4 pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pair {
+    pub i: usize,
+    pub j: usize,
+    pub ljcod: u8,
+}
+
+/// Static data for solute–solute pairs after qdyn's preparation.
+#[derive(Debug, Clone)]
+pub struct SolutePairs {
+    /// Charges scaled by `sqrt(coulomb_constant)`, default `REAL`.
+    pub crg: Vec<f32>,
+    /// 0-based atom type of each atom.
+    pub iac: Vec<usize>,
+    /// Per type: `avdw[code-1]`, `bvdw[code-1]` (arithmetic: `bvdw` is
+    /// `sqrt(|ε|)`, as `md.f90::topology` sets it).
+    pub avdw: Vec<[f64; 3]>,
+    pub bvdw: Vec<[f64; 3]>,
+    /// `ljcod[ti][tj]`: 1 or 2.
+    pub ljcod: Vec<Vec<u8>>,
+    pub el14_scale: f64,
+    pub geometric: bool,
+    pub switch_atoms: bool,
+    pub nat_solute: usize,
+    /// Charge groups: switching atom and member atoms (0-based).
+    pub groups: Vec<(usize, Vec<usize>)>,
+    pub ncgp_solute: usize,
+    pub excl: Vec<bool>,
+    /// Q atoms are excluded from these lists.
+    pub is_q: Vec<bool>,
+    list14: Vec<[bool; MAX_NBR_RANGE]>,
+    listex: Vec<[bool; MAX_NBR_RANGE]>,
+    list14long: Vec<(usize, usize)>,
+    listexlong: Vec<(usize, usize)>,
+}
+
+impl SolutePairs {
+    /// `q_atoms` are 0-based topology atoms of the FEP file (empty without
+    /// one).
+    pub fn new(top: &Topology, q_atoms: &[usize]) -> SolutePairs {
+        let geometric = top.ivdw_rule == 1;
+        let scale = top.coulomb_constant.sqrt();
+        let ntypes = top.atom_types.len();
+        let mut ljcod = vec![vec![1u8; ntypes]; ntypes];
+        for &(i, j) in &top.lj2 {
+            let (i, j) = (i as usize - 1, j as usize - 1);
+            ljcod[i][j] = 2;
+            ljcod[j][i] = 2;
+        }
+        let excl = match &top.boundary {
+            Boundary::Sphere { excl, .. } => excl.clone(),
+            Boundary::Periodic { .. } => vec![false; top.nat_pro],
+        };
+        let mut is_q = vec![false; top.nat_pro];
+        for &a in q_atoms {
+            is_q[a] = true;
+        }
+        SolutePairs {
+            crg: top
+                .crg
+                .iter()
+                .map(|&c| (f64::from(c) * scale) as f32)
+                .collect(),
+            iac: top.iac.iter().map(|&t| t as usize - 1).collect(),
+            avdw: top.atom_types.iter().map(|t| t.avdw).collect(),
+            bvdw: top
+                .atom_types
+                .iter()
+                .map(|t| {
+                    if geometric {
+                        t.bvdw
+                    } else {
+                        t.bvdw.map(|b| b.abs().sqrt())
+                    }
+                })
+                .collect(),
+            ljcod,
+            el14_scale: top.el14_scale,
+            geometric,
+            switch_atoms: top.iuse_switch_atom == 1,
+            nat_solute: top.nat_solute,
+            groups: top
+                .charge_groups
+                .iter()
+                .map(|g| {
+                    let members = (g.first..=g.last)
+                        .map(|k| top.cgpatom[k as usize - 1] as usize - 1)
+                        .collect();
+                    (g.iswitch as usize - 1, members)
+                })
+                .collect(),
+            ncgp_solute: top.ncgp_solute as usize,
+            excl,
+            is_q,
+            list14: top.list14.clone(),
+            listex: top.listex.clone(),
+            list14long: top
+                .list14long
+                .iter()
+                .map(|&(a, b)| (a as usize - 1, b as usize - 1))
+                .collect(),
+            listexlong: top
+                .listexlong
+                .iter()
+                .map(|&(a, b)| (a as usize - 1, b as usize - 1))
+                .collect(),
+        }
+    }
+
+    /// Q's neighbour bit lists for 0-based atoms `i != j`.
+    fn neighbour(
+        &self,
+        bits: &[[bool; MAX_NBR_RANGE]],
+        long: &[(usize, usize)],
+        i: usize,
+        j: usize,
+    ) -> bool {
+        let (lo, hi) = (i.min(j), i.max(j));
+        if hi - lo <= MAX_NBR_RANGE {
+            bits[lo][hi - lo - 1]
+        } else {
+            long.iter()
+                .any(|&(a, b)| (a == i && b == j) || (a == j && b == i))
+        }
+    }
+
+    fn excluded(&self, i: usize, j: usize) -> bool {
+        self.neighbour(&self.listex, &self.listexlong, i, j)
+    }
+
+    fn one_four(&self, i: usize, j: usize) -> bool {
+        self.neighbour(&self.list14, &self.list14long, i, j)
+    }
+
+    /// `nbpplist` / `nbpplis2` with cut-off `rcpp` at positions `x`.
+    pub fn list(&self, x: &[f64], rcpp: f64) -> Vec<Pair> {
+        let rcut2 = rcpp * rcpp;
+        let d2 = |a: usize, b: usize| {
+            let (a3, b3) = (3 * a, 3 * b);
+            let (dx, dy, dz) = (x[a3] - x[b3], x[a3 + 1] - x[b3 + 1], x[a3 + 2] - x[b3 + 2]);
+            dx * dx + dy * dy + dz * dz
+        };
+        let mut pairs = Vec::new();
+        for ig in 0..self.ncgp_solute {
+            let (si, ref mi) = self.groups[ig];
+            if self.excl[si] {
+                continue;
+            }
+            for jg in 0..self.ncgp_solute {
+                // Q's 1-based parity rule (the parity of ig+jg is unchanged).
+                let (g1, g2) = (ig + 1, jg + 1);
+                if (g1 > g2 && (g1 + g2) % 2 == 0) || (g1 < g2 && (g1 + g2) % 2 == 1) {
+                    continue;
+                }
+                let (sj, ref mj) = self.groups[jg];
+                if self.excl[sj] {
+                    continue;
+                }
+                // nbpplist skips when `r2 > rcut2` (a NaN distance is kept);
+                // nbpplis2 accepts when `r2 <= rcut2` (a NaN distance is not).
+                let inside = if self.switch_atoms {
+                    let r2 = d2(si, sj);
+                    r2 <= rcut2 || r2.is_nan()
+                } else {
+                    mi.iter().any(|&a| mj.iter().any(|&b| d2(a, b) <= rcut2))
+                };
+                if !inside {
+                    continue;
+                }
+                for &i in mi {
+                    if self.is_q[i] {
+                        continue;
+                    }
+                    for &j in mj {
+                        if ig == jg && i >= j {
+                            continue;
+                        }
+                        if self.is_q[j] {
+                            continue;
+                        }
+                        let code = self.ljcod[self.iac[i]][self.iac[j]];
+                        if self.switch_atoms {
+                            let c = (code - 1) as usize;
+                            let (ti, tj) = (self.iac[i], self.iac[j]);
+                            if self.crg[i] * self.crg[j] == 0.0
+                                && self.avdw[ti][c] * self.avdw[tj][c] == 0.0
+                                && self.bvdw[ti][c] * self.bvdw[tj][c] == 0.0
+                            {
+                                continue;
+                            }
+                        }
+                        if self.excluded(i, j) {
+                            continue;
+                        }
+                        let ljcod = if self.one_four(i, j) { 3 } else { code };
+                        pairs.push(Pair { i, j, ljcod });
+                    }
+                }
+            }
+        }
+        pairs
+    }
+
+    /// One pair's terms: `(dx, Vel, V_a, V_b, dv)` in Q's arithmetic.
+    #[inline]
+    fn pair(&self, p: &Pair, x: &[f64]) -> ([f64; 3], f64, f64, f64, f64) {
+        let (i3, j3) = (3 * p.i, 3 * p.j);
+        let dx = [x[j3] - x[i3], x[j3 + 1] - x[i3 + 1], x[j3 + 2] - x[i3 + 2]];
+        let r2 = 1.0 / (dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2]);
+        let r = r2.sqrt();
+        let r6 = r2 * r2 * r2;
+        let mut vel = f64::from(self.crg[p.i] * self.crg[p.j]) * r;
+        if p.ljcod == 3 {
+            vel *= self.el14_scale;
+        }
+        let c = (p.ljcod - 1) as usize;
+        let (ti, tj) = (self.iac[p.i], self.iac[p.j]);
+        let (va, vb) = if self.geometric {
+            (
+                r6 * r6 * self.avdw[ti][c] * self.avdw[tj][c],
+                r6 * self.bvdw[ti][c] * self.bvdw[tj][c],
+            )
+        } else {
+            let mut a = self.avdw[ti][c] + self.avdw[tj][c];
+            let b = self.bvdw[ti][c] * self.bvdw[tj][c];
+            a *= a;
+            a = a * a * a;
+            (b * a * a * r6 * r6, 2.0 * b * a * r6)
+        };
+        let dv = r2 * (-vel - 12.0 * va + 6.0 * vb);
+        (dx, vel, va, vb, dv)
+    }
+
+    /// Per gradient component: the sum of absolute pair contributions and
+    /// their number (for error bounds such as policy A).
+    pub fn gradient_magnitudes(&self, pairs: &[Pair], x: &[f64]) -> (Vec<f64>, Vec<usize>) {
+        let mut sum = vec![0.0; x.len()];
+        let mut count = vec![0; x.len()];
+        for p in pairs {
+            let (dx, _, _, _, dv) = self.pair(p, x);
+            for c in 0..3 {
+                for a in [p.i, p.j] {
+                    sum[3 * a + c] += (dv * dx[c]).abs();
+                    count[3 * a + c] += 1;
+                }
+            }
+        }
+        (sum, count)
+    }
+
+    /// `nonbond_pp` / `nonbon2_pp`: returns `(el, vdw)` and adds the
+    /// gradient to `d`.
+    pub fn energy(&self, pairs: &[Pair], x: &[f64], d: &mut [f64]) -> (f64, f64) {
+        let (mut el, mut vdw) = (0.0, 0.0);
+        let (twos, rest) = pairs.as_chunks::<2>();
+        for [pa, pb] in twos {
+            let (dxa, vela, vaa, vba, dva) = self.pair(pa, x);
+            let (dxb, velb, vab, vbb, dvb) = self.pair(pb, x);
+            for c in 0..3 {
+                d[3 * pa.i + c] -= dva * dxa[c];
+                d[3 * pb.i + c] -= dvb * dxb[c];
+            }
+            for c in 0..3 {
+                d[3 * pa.j + c] += dva * dxa[c];
+                d[3 * pb.j + c] += dvb * dxb[c];
+            }
+            el = el + vela + velb;
+            vdw = if self.geometric {
+                vdw + vaa + vab - vba - vbb
+            } else {
+                vdw + vaa - vba + vab - vbb
+            };
+        }
+        if let [pa] = rest {
+            let (dxa, vela, vaa, vba, dva) = self.pair(pa, x);
+            for c in 0..3 {
+                d[3 * pa.i + c] -= dva * dxa[c];
+            }
+            for c in 0..3 {
+                d[3 * pa.j + c] += dva * dxa[c];
+            }
+            el += vela;
+            vdw = vdw + vaa - vba;
+        }
+        (el, vdw)
+    }
+}
