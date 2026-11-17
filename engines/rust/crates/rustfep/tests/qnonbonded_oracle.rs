@@ -43,48 +43,76 @@ fn check_all(name: &str, ours: &[f64], q: &[f64]) {
 
 #[test]
 fn q_pairs_match_q_bit_for_bit() {
-    let families = [
-        ("benzene_qq_identical", "benzene_geometric"),
-        ("benzene_fep_geometric_synthetic", "benzene_geometric"),
-        (
-            "benzene_fep_arithmetic_synthetic",
-            "benzene_arithmetic_synthetic",
-        ),
-        ("benzene_softcore_geometric_synthetic", "benzene_geometric"),
-        ("benzene_bonded_geometric_synthetic", "benzene_geometric"),
-        (
-            "benzene_bonded_arithmetic_synthetic",
-            "benzene_arithmetic_synthetic",
-        ),
-        ("na_qp_identical", "na_benzene_geometric"),
-        ("na_fep_geometric_synthetic", "na_benzene_geometric"),
-        (
-            "na_fep_arithmetic_synthetic",
-            "na_benzene_arithmetic_synthetic",
-        ),
-        (
-            "na_softcore_arithmetic_synthetic",
-            "na_benzene_arithmetic_synthetic",
-        ),
-        (
-            "na_maxpot_arithmetic_synthetic",
-            "na_benzene_arithmetic_synthetic",
-        ),
-        ("dualtop_bundled", "dualtop_vacuum"),
-    ];
+    let frames = check_families(
+        "fep",
+        &[
+            ("benzene_qq_identical", "benzene_geometric"),
+            ("benzene_fep_geometric_synthetic", "benzene_geometric"),
+            (
+                "benzene_fep_arithmetic_synthetic",
+                "benzene_arithmetic_synthetic",
+            ),
+            ("benzene_softcore_geometric_synthetic", "benzene_geometric"),
+            ("benzene_bonded_geometric_synthetic", "benzene_geometric"),
+            (
+                "benzene_bonded_arithmetic_synthetic",
+                "benzene_arithmetic_synthetic",
+            ),
+            ("na_qp_identical", "na_benzene_geometric"),
+            ("na_fep_geometric_synthetic", "na_benzene_geometric"),
+            (
+                "na_fep_arithmetic_synthetic",
+                "na_benzene_arithmetic_synthetic",
+            ),
+            (
+                "na_softcore_arithmetic_synthetic",
+                "na_benzene_arithmetic_synthetic",
+            ),
+            (
+                "na_maxpot_arithmetic_synthetic",
+                "na_benzene_arithmetic_synthetic",
+            ),
+            ("dualtop_bundled", "dualtop_vacuum"),
+        ],
+    );
+    println!("{frames} frames");
+}
+
+/// Criterion T3.3: per-state exclusions, soft pairs, el_scale, library
+/// charges (fixtures from scripts/reference/qpair_cases.py).
+#[test]
+fn q_pair_extras_match_q_bit_for_bit() {
+    let frames = check_families(
+        "qpairs",
+        &[
+            ("benzene_extras_geometric", "benzene_geometric"),
+            ("benzene_extras_arithmetic", "benzene_arithmetic_synthetic"),
+            ("benzene_libcharges_geometric", "benzene_geometric"),
+            (
+                "benzene_libcharges_arithmetic",
+                "benzene_arithmetic_synthetic",
+            ),
+            ("na_exclusions_geometric", "na_benzene_geometric"),
+        ],
+    );
+    assert_eq!(frames, 5 * 3 * 101);
+}
+
+fn check_families(dir: &str, families: &[(&str, &str)]) -> usize {
     let mut frames = 0;
-    for (name, base) in families {
+    for &(name, base) in families {
         let top = topology::read(&fixture(&format!("{base}.top"))).unwrap();
         let f = fep::load(
-            &std::fs::read_to_string(fixture(&format!("fep/{name}.fep"))).unwrap(),
+            &std::fs::read_to_string(fixture(&format!("{dir}/{name}.fep"))).unwrap(),
             &top,
         )
         .unwrap();
         let q_atoms: Vec<usize> = f.iqseq.iter().map(|&a| a as usize - 1).collect();
-        let sp = SolutePairs::new(&top, &q_atoms);
+        let mut sp = SolutePairs::new(&top, &q_atoms);
+        sp.apply_special_exclusions(&f).unwrap();
         let qp = QPairs::new(&top, &f, &sp);
         for label in ["a", "b", "mid"] {
-            let data = load(&format!("fep/{name}_{label}.json"));
+            let data = load(&format!("{dir}/{name}_{label}.json"));
             let all = data["frames"].as_array().unwrap();
             let x0 = floats(&all[0]["x"]);
             // rcq (99 Å) exceeds the exclusion radius: Q builds this list once.
@@ -161,7 +189,7 @@ fn q_pairs_match_q_bit_for_bit() {
             }
         }
     }
-    println!("{frames} frames");
+    frames
 }
 
 #[test]

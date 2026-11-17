@@ -129,6 +129,42 @@ impl SolutePairs {
         }
     }
 
+    /// `get_fep`'s special exclusions: a FEP `[excluded_pairs]` entry
+    /// involving an ordinary atom must be on in all states or none. If on, it
+    /// is added to the ordinary exclusion lists. Pairs of two Q atoms act
+    /// through the Q connectivity instead.
+    pub fn apply_special_exclusions(&mut self, fep: &crate::fep::Fep) -> Result<(), String> {
+        for (k, (i, j, flags)) in fep.excluded_pairs.iter().enumerate() {
+            let (i, j) = (*i as usize, *j as usize);
+            if i < 1 || j < 1 || i > self.is_q.len() || j > self.is_q.len() {
+                return Err(format!(
+                    "special exclusion pair {} ({i} {j}) is invalid",
+                    k + 1
+                ));
+            }
+            let (i, j) = (i - 1, j - 1);
+            if self.is_q[i] && self.is_q[j] {
+                continue;
+            }
+            if !flags.iter().any(|&f| f) {
+                continue;
+            }
+            if !flags.iter().all(|&f| f) {
+                return Err(format!(
+                    "non-Q-atom special exclusion pair {} must be on in all or no states",
+                    k + 1
+                ));
+            }
+            let (lo, hi) = (i.min(j), i.max(j));
+            if hi - lo <= MAX_NBR_RANGE {
+                self.listex[lo][hi - lo - 1] = true;
+            } else {
+                self.listexlong.push((i, j));
+            }
+        }
+        Ok(())
+    }
+
     /// Q's neighbour bit lists for 0-based atoms `i != j`.
     fn neighbour(
         &self,
