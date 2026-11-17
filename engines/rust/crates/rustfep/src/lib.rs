@@ -8,6 +8,7 @@ pub mod fortran;
 pub mod input;
 pub mod prmfile;
 pub mod reference;
+pub mod restart;
 pub mod topology;
 
 /// The Q source revision this implementation reproduces.

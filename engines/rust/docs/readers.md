@@ -108,3 +108,19 @@ Findings:
 - `shell_default = 0.85` is a default-`REAL` literal, so `rexcl_i`
   defaults to `f32(0.85)`.
 - Only the first line of `[lambdas]` is read.
+
+## Restart files (T1.3 in overnight-plan.md)
+
+**Result (2026-11-17): met.** `scripts/reference/restart_corpus.py` collects
+106 unique restart files written by the reference qdyn: vacuum, FEP and
+solvated runs, thrombin with its polarisation record, and a new
+periodic-box benzene run. `crates/rustfep/src/restart.rs` reads every file
+and rewrites it byte for byte, and the atom-count check rejects a mismatched
+topology. For the periodic file, the positions and velocities rustFEP reads
+equal, bit for bit, the step-0 state of a Q run that restarts from it
+(`cargo test --release --test restart_oracle`).
+
+Recorded behaviour:
+- the polarisation record is used only when its shell count matches;
+- periodic runs need every cut-off below half the box (Q stops with "Q-atom
+  cut-off radii too large" otherwise).
