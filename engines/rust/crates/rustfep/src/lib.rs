@@ -10,6 +10,7 @@ pub mod input;
 pub mod nonbonded;
 pub mod prmfile;
 pub mod qbonded;
+pub mod qnonbonded;
 pub mod reference;
 pub mod restart;
 pub mod topology;

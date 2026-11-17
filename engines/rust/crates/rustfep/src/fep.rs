@@ -755,12 +755,14 @@ fn load_new(text: &str, prm: &mut PrmFile, top: &Topology) -> R<Fep> {
             .into_iter()
             .map(|r| r.ok_or_else(|| FepError("missing softcore line".into())))
             .collect::<R<_>>()?;
+        let top_lj: Vec<_> = top.atom_types.iter().map(|t| (t.avdw, t.bvdw)).collect();
         fill_sc_lookup(
             &mut sc_lookup,
             &alpha,
             &qiac,
             &atom_types,
             top,
+            &top_lj,
             softcore_use_max_potential,
             nstates,
         );
@@ -826,12 +828,16 @@ fn pow6(x: f64) -> f64 {
 
 /// The soft-core lookup table of `qatom_load_fep` (binary64, Q's order of
 /// operations).
+// Mirrors Q's loop over all inputs of the soft-core table; grouping them in a
+// struct would only rename them.
+#[allow(clippy::too_many_arguments)]
 fn fill_sc_lookup(
     sc: &mut [f64],
     alpha: &[Vec<f64>],
     qiac: &[Vec<i32>],
     types: &[QAtomType],
     top: &Topology,
+    top_lj: &[([f64; 3], [f64; 3])],
     max_potential: bool,
     nstates: usize,
 ) {
@@ -848,7 +854,7 @@ fn fill_sc_lookup(
             for j in 0..natyps {
                 sc[at(i, j, s)] = if max_potential {
                     let (aq, bq) = (q(i, s).avdw[0], q(i, s).bvdw[0]);
-                    let (aj, bj) = (top.atom_types[j].avdw[0], top.atom_types[j].bvdw[0]);
+                    let (aj, bj) = (top_lj[j].0[0], top_lj[j].1[0]);
                     if a_i != 0.0 {
                         if geometric {
                             (-(bq * bj) + (bq * bq * bj * bj + 4.0 * a_i * aq * aj).sqrt())
@@ -1154,6 +1160,36 @@ fn join<T>(items: &[T], f: impl Fn(&T) -> String) -> String {
 }
 
 impl Fep {
+    /// The soft-core table as qdyn holds it. qdyn reads the FEP file after
+    /// `md.f90::topology`, which for the arithmetic rule has already
+    /// replaced each topology `bvdw` by `sqrt(|bvdw|)`; the
+    /// maximum-potential terms against topology atom types use those
+    /// values. ([`load`] reproduces the file reader alone.)
+    pub fn qdyn_sc_lookup(&self, top: &Topology) -> Vec<f64> {
+        match &self.alpha_max {
+            Some(alpha) if self.softcore_use_max_potential && top.ivdw_rule != 1 => {
+                let top_lj: Vec<_> = top
+                    .atom_types
+                    .iter()
+                    .map(|t| (t.avdw, t.bvdw.map(|b| b.abs().sqrt())))
+                    .collect();
+                let mut sc = vec![0.0; self.sc_lookup.len()];
+                fill_sc_lookup(
+                    &mut sc,
+                    alpha,
+                    &self.qiac,
+                    &self.atom_types,
+                    top,
+                    &top_lj,
+                    true,
+                    self.nstates,
+                );
+                sc
+            }
+            _ => self.sc_lookup.clone(),
+        }
+    }
+
     /// Canonical dump, identical in form to `reader_dump.f90 fep`.
     pub fn canonical_dump(&self, natyps: usize) -> String {
         let mut o = String::new();
