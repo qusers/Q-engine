@@ -1,0 +1,9 @@
+//! Q-equivalent free energy perturbation (FEP) molecular dynamics.
+//!
+//! The numerical reference is Q (QGPU `c783d270`, `src/q6`). See
+//! `docs/goal.md` for the acceptance contract.
+
+pub mod reference;
+
+/// The Q source revision this implementation reproduces.
+pub const Q_REVISION: &str = "c783d27062f47e256edf3b82ba8d842290e5240e";

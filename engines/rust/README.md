@@ -4,7 +4,7 @@ A Rust implementation of Q's free energy perturbation (FEP) molecular
 dynamics. It is validated against the reference Q (QGPU `c783d270`) and aims
 for Q-level speed on macOS, including a Metal GPU path.
 
-**Status:** the Q reference pipeline is in place; no Rust code yet. The
+**Status:** Cargo workspace and Q reference pipeline in place; physics not yet implemented. The
 acceptance contract is [docs/goal.md](docs/goal.md); the current state and
 next action are in [docs/startup-handoff.md](docs/startup-handoff.md).
 
@@ -16,9 +16,15 @@ long-running goals that refer to `docs/goal.md`.
 
 ## Setup and verification
 
-Rust: to be added in increment 0 (a pinned toolchain in
-`rust-toolchain.toml`, then `cargo fmt --check`, `cargo clippy` and
-`cargo test`).
+Rust is pinned in `rust-toolchain.toml` and managed by Homebrew's keg-only
+`rustup` (`brew install rustup`), so put it on PATH first:
+
+```sh
+export PATH=/opt/homebrew/opt/rustup/bin:$PATH
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace     # needs the regenerated fixtures below
+```
 
 Q reference fixtures (needs GNU Fortran, Python 3 with NumPy, and the Q
 checkout; provenance in [reference/PROVENANCE.md](reference/PROVENANCE.md)):
@@ -30,6 +36,10 @@ python3 scripts/reference/qdyn_reference.py $Q thrombin   # solvated thrombin (~
 python3 scripts/reference/qdyn_reference.py $Q relaxed    # relaxed runs (~16 min; run twice on a fresh tree)
 python3 scripts/reference/verify_fixtures.py
 ```
+
+## License
+
+GPL-3.0, as Q (see [LICENSE](LICENSE), copied from Q `c783d270`).
 
 ## Related
 
