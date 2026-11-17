@@ -73,6 +73,38 @@ rustFEP rejects the file. Recorded Q behaviour that rustFEP keeps: an
 unknown `offset_name` gives offset 0, and `prm_open_section(s, file)` does
 not reload a file it last opened.
 
-## 3c. qdyn input (keyword and legacy `old_initialize` formats)
+## 3c. qdyn input (T1.2 in overnight-plan.md)
 
-To be written before 3c starts.
+The criterion is in [overnight-plan.md](overnight-plan.md) (T1.2), written
+before evaluation. The oracle is `reference/q6/rustfep-input.patch`, applied
+after bendFEP's unchanged patch. It fills every variable `initialize` may set
+with a sentinel, runs `initialize` unchanged, then dumps the state and stops.
+`scripts/reference/input_corpus.py` builds the corpus:
+- all 1,209 tracked `*.inp` files;
+- instantiated copies of the QligFEP templates;
+- 46 synthetic cases (`input_synthetic.py`).
+
+**Result (2026-11-17): met with two documented deviations.** Of 2,385 unique
+inputs, Q accepts 1,243. rustFEP's dump matches 1,241 of them byte for byte,
+and rustFEP rejects all 1,142 that Q rejects. Run
+`cargo test --release --test input_oracle`; the test fails if a dump is
+altered.
+
+Deviations: two instantiated templates contain the placeholder line
+`WATER_RESTRAINT` in `[sequence_restraints]`. Q keeps an uninitialised
+restraint (observed as zeros; a later restraint on atom 0 would read outside
+Q's arrays), and rustFEP rejects the file. The test names this case
+explicitly.
+
+Findings:
+- **Legacy positional inputs cannot be read by the reference qdyn.**
+  `initialize` closes the keyword file before `old_initialize` reads its
+  first line through it, so every legacy input stops with "Wrong input
+  format" (verified with the reference build). rustFEP rejects them the
+  same way. This is a question for the user in the handoff.
+- QligFEP inputs write `polarisation`/`polarisation_force`, but Q only reads
+  `polarization`, so these keys are silently ignored and the defaults apply
+  (on; force set later from the radius). rustFEP behaves identically.
+- `shell_default = 0.85` is a default-`REAL` literal, so `rexcl_i`
+  defaults to `f32(0.85)`.
+- Only the first line of `[lambdas]` is read.

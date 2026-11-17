@@ -31,6 +31,16 @@ tracked in Q at `c783d270`, plus synthetic variants of
 (about 20 MB). Its hashes are in [fixtures.sha256](fixtures.sha256) as well;
 two regenerations were byte-identical.
 
+## qdyn input oracle
+
+`reference/q6/rustfep-input.patch` is rustFEP's own patch. It is applied
+after bendFEP's `qdyn.patch`, which stays unchanged, into `build/qdyn-input`.
+It adds `rustfep_input_sentinels` and `rustfep_input_dump` to `md.f90`, and
+two calls around `initialize()` in `qdyn.f90`. Both routines do nothing
+unless `RUSTFEP_INPUT_DUMP` is set. `scripts/reference/input_corpus.py`
+writes `reference/system/inputs/` (about 20 MB), which is hash-checked and
+regenerates byte for byte.
+
 ## Fixtures
 
 Fixtures (about 83 MB) are regenerated, not committed; `reference/system/` is

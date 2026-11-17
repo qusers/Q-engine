@@ -5,6 +5,7 @@
 
 pub mod fep;
 pub mod fortran;
+pub mod input;
 pub mod prmfile;
 pub mod reference;
 pub mod topology;

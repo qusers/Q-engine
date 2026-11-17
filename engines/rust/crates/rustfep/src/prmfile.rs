@@ -312,6 +312,37 @@ pub fn split(text: &str, len: usize) -> Option<(String, String)> {
     ))
 }
 
+/// Q's `splitone`: first word, then the rest of the line up to `!`, `#`
+/// or `*` (used by `prm_get_line_by_key`).
+pub fn splitone(text: &str, len: usize) -> Option<(String, String)> {
+    let line = fixed(text, len);
+    let at = |k: usize| line[k - 1];
+    let ws = |k: usize| WS.contains(&at(k));
+    let find = |from: usize, pred: &dyn Fn(usize) -> bool| {
+        (from..=len).find(|&k| pred(k)).unwrap_or(len + 1)
+    };
+    let i = find(1, &|k| !ws(k));
+    if i >= len {
+        return None;
+    }
+    let key_start = i;
+    let i = find(key_start, &|k| ws(k));
+    if i >= len {
+        return None;
+    }
+    let key_end = i - 1;
+    let i = find(key_end + 2, &|k| !ws(k));
+    if i >= len {
+        return None;
+    }
+    let value_start = i;
+    let i = find(value_start, &|k| matches!(at(k), '!' | '#' | '*'));
+    Some((
+        line[key_start - 1..key_end].iter().collect(),
+        line[value_start - 1..i - 1].iter().collect(),
+    ))
+}
+
 /// First list-directed default-kind integer of a string, if readable.
 pub fn first_int(s: &str) -> Option<i64> {
     let v = crate::fortran::Records::single(s).list_exact(1).ok()?;
