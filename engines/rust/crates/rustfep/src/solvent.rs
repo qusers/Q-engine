@@ -1,0 +1,343 @@
+//! Solute–solvent, solvent–solvent and Q–solvent pairs for three-site
+//! water, arithmetic rule (`md.f90`: `nbpwlist`, `nbpwlis2`, `nbwwlist`,
+//! `nbqwlist`, `nonbon2_pw`, `nonbon2_ww`, `nonbon2_qw`; simulation sphere
+//! without LRF), QGPU `c783d270`.
+//!
+//! The lists follow Q:
+//! - **Solute–solvent.** Groups are tested against each water's oxygen,
+//!   using the switching atom (`nbpwlist`) or any group atom (`nbpwlis2`).
+//!   `nbpwlist` drops pairs with zero charge product and zero LJ.
+//! - **Solvent–solvent.** Water oxygens are paired by the parity rule; each
+//!   water's partners are followed by a 0 terminator.
+//! - **Q–solvent.** Waters whose oxygen is within `rcq` of the sphere centre.
+//!
+//! The Q–water kernel uses Q's water charges `crg_ow`
+//! and `crg_hw = −crg_ow/2` (from the first solvent atom before scaling,
+//! each scaled in default `REAL`), and only LJ codes 1 and 2 of the water
+//! types. Arithmetic, accumulation and gradient order repeat Q's.
+
+use crate::nonbonded::{Pair, SolutePairs};
+use crate::qnonbonded::QPairs;
+use crate::topology::Topology;
+
+/// Water data shared by the kernels.
+#[derive(Debug, Clone)]
+pub struct Solvent {
+    pub nat_solute: usize,
+    pub nwat: usize,
+    /// Q's `crg_ow`, `crg_hw` (scaled, default `REAL`).
+    pub crg_ow: f32,
+    pub crg_hw: f32,
+}
+
+impl Solvent {
+    pub fn new(top: &Topology) -> Solvent {
+        let ns = top.nat_solute;
+        let nwat = (top.nat_pro - ns) / 3;
+        let scale = top.coulomb_constant.sqrt();
+        let (ow, hw) = if nwat > 0 {
+            (top.crg[ns], -top.crg[ns] / 2.0)
+        } else {
+            (0.0, 0.0)
+        };
+        Solvent {
+            nat_solute: ns,
+            nwat,
+            crg_ow: (f64::from(ow) * scale) as f32,
+            crg_hw: (f64::from(hw) * scale) as f32,
+        }
+    }
+
+    fn d2(x: &[f64], a: usize, b: usize) -> f64 {
+        let (a3, b3) = (3 * a, 3 * b);
+        let (dx, dy, dz) = (x[a3] - x[b3], x[a3 + 1] - x[b3 + 1], x[a3 + 2] - x[b3 + 2]);
+        dx * dx + dy * dy + dz * dz
+    }
+
+    /// `nbpwlist` / `nbpwlis2`.
+    pub fn pw_list(&self, sp: &SolutePairs, x: &[f64], rcpw: f64) -> Vec<Pair> {
+        let rcut2 = rcpw * rcpw;
+        let mut out = Vec::new();
+        for (s, members) in &sp.groups[..sp.ncgp_solute] {
+            if sp.excl[*s] {
+                continue;
+            }
+            for w in 0..self.nwat {
+                let o = self.nat_solute + 3 * w;
+                if sp.excl[o] {
+                    continue;
+                }
+                let inside = if sp.switch_atoms {
+                    let r2 = Self::d2(x, *s, o);
+                    r2 <= rcut2 || r2.is_nan()
+                } else {
+                    members.iter().any(|&a| Self::d2(x, a, o) <= rcut2)
+                };
+                if !inside {
+                    continue;
+                }
+                for &i in members {
+                    if sp.is_q[i] {
+                        continue;
+                    }
+                    for j in o..o + 3 {
+                        let code = sp.ljcod[sp.iac[i]][sp.iac[j]];
+                        if sp.switch_atoms {
+                            let c = (code - 1) as usize;
+                            let (ti, tj) = (sp.iac[i], sp.iac[j]);
+                            if sp.crg[i] * sp.crg[j] == 0.0
+                                && sp.avdw[ti][c] * sp.avdw[tj][c] == 0.0
+                                && sp.bvdw[ti][c] * sp.bvdw[tj][c] == 0.0
+                            {
+                                continue;
+                            }
+                        }
+                        out.push(Pair { i, j, ljcod: code });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// `nbwwlist`: partner oxygens per water, each list ended by `None`.
+    pub fn ww_list(&self, sp: &SolutePairs, x: &[f64], rcww: f64) -> Vec<Option<usize>> {
+        let rcut2 = rcww * rcww;
+        let mut out = Vec::new();
+        for iw in 0..self.nwat {
+            let ia = self.nat_solute + 3 * iw;
+            if !sp.excl[ia] {
+                for jw in 0..self.nwat {
+                    let ja = self.nat_solute + 3 * jw;
+                    if sp.excl[ja] {
+                        continue;
+                    }
+                    let (a, b) = (iw + 1, jw + 1);
+                    if (a > b && (a + b) % 2 == 0) || (a < b && (a + b) % 2 == 1) || a == b {
+                        continue;
+                    }
+                    if Self::d2(x, ia, ja) <= rcut2 {
+                        out.push(Some(ja));
+                    }
+                }
+            }
+            out.push(None);
+        }
+        out
+    }
+
+    /// `nbqwlist`: water oxygens within `rcq` of the sphere centre.
+    pub fn qw_list(
+        &self,
+        sp: &SolutePairs,
+        x: &[f64],
+        xpcent: [f64; 3],
+        rcq: f64,
+        nqat: usize,
+    ) -> Vec<usize> {
+        if nqat == 0 {
+            return Vec::new();
+        }
+        let rcut2 = rcq * rcq;
+        (0..self.nwat)
+            .map(|w| self.nat_solute + 3 * w)
+            .filter(|&o| {
+                if sp.excl[o] {
+                    return false;
+                }
+                let (dx, dy, dz) = (
+                    x[3 * o] - xpcent[0],
+                    x[3 * o + 1] - xpcent[1],
+                    x[3 * o + 2] - xpcent[2],
+                );
+                dx * dx + dy * dy + dz * dz <= rcut2
+            })
+            .collect()
+    }
+
+    /// One arithmetic-rule pair (`nonbon2_pw`/`nonbon2_ww` body). The energy
+    /// accumulators are passed separately to keep Q's addition order.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn pair2(
+        sp: &SolutePairs,
+        i: usize,
+        j: usize,
+        code: u8,
+        x: &[f64],
+        d: &mut [f64],
+        el: &mut f64,
+        vdw: &mut f64,
+    ) {
+        let c = (code - 1) as usize;
+        let (ti, tj) = (sp.iac[i], sp.iac[j]);
+        let mut a = sp.avdw[ti][c] + sp.avdw[tj][c];
+        let b = sp.bvdw[ti][c] * sp.bvdw[tj][c];
+        a *= a;
+        a = a * a * a;
+        let (i3, j3) = (3 * i, 3 * j);
+        let dx = [x[j3] - x[i3], x[j3 + 1] - x[i3 + 1], x[j3 + 2] - x[i3 + 2]];
+        let r2 = 1.0 / (dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2]);
+        let r = r2.sqrt();
+        let r6 = r2 * r2 * r2;
+        let r12 = r6 * r6;
+        let vel = f64::from(sp.crg[i] * sp.crg[j]) * r;
+        let va = b * a * a * r12;
+        let vb = 2.0 * b * a * r6;
+        let dv = r2 * (-vel - 12.0 * va + 6.0 * vb);
+        for k in 0..3 {
+            d[i3 + k] -= dv * dx[k];
+        }
+        for k in 0..3 {
+            d[j3 + k] += dv * dx[k];
+        }
+        *el += vel;
+        *vdw = *vdw + va - vb;
+    }
+
+    /// `nonbon2_pw`: returns `(el, vdw)`.
+    pub fn pw_energy(
+        &self,
+        sp: &SolutePairs,
+        list: &[Pair],
+        x: &[f64],
+        d: &mut [f64],
+    ) -> (f64, f64) {
+        let (mut el, mut vdw) = (0.0, 0.0);
+        for p in list {
+            Self::pair2(sp, p.i, p.j, p.ljcod, x, d, &mut el, &mut vdw);
+        }
+        (el, vdw)
+    }
+
+    /// `nonbon2_ww`: returns `(el, vdw)`.
+    pub fn ww_energy(
+        &self,
+        sp: &SolutePairs,
+        list: &[Option<usize>],
+        x: &[f64],
+        d: &mut [f64],
+    ) -> (f64, f64) {
+        let (mut el, mut vdw) = (0.0, 0.0);
+        let mut start = 0;
+        for iw in 0..self.nwat {
+            let mut ip = start;
+            for ia in 0..3 {
+                let i = self.nat_solute + 3 * iw + ia;
+                ip = start;
+                while let Some(o) = list[ip] {
+                    for j in o..o + 3 {
+                        let code = sp.ljcod[sp.iac[i]][sp.iac[j]];
+                        Self::pair2(sp, i, j, code, x, d, &mut el, &mut vdw);
+                    }
+                    ip += 1;
+                }
+            }
+            start = ip + 1;
+        }
+        (el, vdw)
+    }
+
+    /// `nonbon2_qw`: per-state `(el, vdw)` (Q's `EQ%qw`).
+    pub fn qw_energy(
+        &self,
+        sp: &SolutePairs,
+        qp: &QPairs,
+        list: &[usize],
+        lambdas: &[f64],
+        x: &[f64],
+        d: &mut [f64],
+    ) -> Vec<(f64, f64)> {
+        let mut eq = vec![(0.0, 0.0); lambdas.len()];
+        let ns = self.nat_solute;
+        let (tow, thw) = (sp.iac[ns], sp.iac[ns + 1]);
+        for &j in list {
+            for (iq, &i) in qp.iqseq.iter().enumerate() {
+                let at = |a: usize, k: usize| x[3 * a + k];
+                let dv3 = |w: usize| {
+                    [
+                        at(w, 0) - at(i, 0),
+                        at(w, 1) - at(i, 1),
+                        at(w, 2) - at(i, 2),
+                    ]
+                };
+                let (do_, dh1, dh2) = (dv3(j), dv3(j + 1), dv3(j + 2));
+                let inv = |v: [f64; 3]| 1.0 / (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+                let (r2o, r2h1, r2h2) = (inv(do_), inv(dh1), inv(dh2));
+                let ro = r2o.sqrt();
+                let r6o_hc = r2o * r2o * r2o;
+                let rh1 = r2h1.sqrt();
+                let r6h1_hc = r2h1 * r2h1 * r2h1;
+                let rh2 = r2h2.sqrt();
+                let r6h2_hc = r2h2 * r2h2 * r2h2;
+                let ti = sp.iac[i];
+                let (lo, lh) = (
+                    sp.ljcod[tow][ti] as usize - 1,
+                    sp.ljcod[thw][ti] as usize - 1,
+                );
+                let (ao, bo, ah, bh) = (
+                    sp.avdw[tow][lo],
+                    sp.bvdw[tow][lo],
+                    sp.avdw[thw][lh],
+                    sp.bvdw[thw][lh],
+                );
+                let lj = |a: f64, b: f64, r6: f64| {
+                    let mut a = a;
+                    a *= a;
+                    a = a * a * a;
+                    (b * a * a * r6 * r6, 2.0 * b * a * r6)
+                };
+                let (mut r6o, mut r6h1, mut r6h2) = (r6o_hc, r6h1_hc, r6h2_hc);
+                let mut terms = [(0.0, 0.0); 3];
+                if !qp.qvdw_flag {
+                    terms = [
+                        lj(sp.avdw[ti][lo] + ao, sp.bvdw[ti][lo] * bo, r6o),
+                        lj(sp.avdw[ti][lh] + ah, sp.bvdw[ti][lh] * bh, r6h1),
+                        lj(sp.avdw[ti][lh] + ah, sp.bvdw[ti][lh] * bh, r6h2),
+                    ];
+                }
+                let (mut dvo, mut dvh1, mut dvh2) = (0.0, 0.0, 0.0);
+                for (s, &lambda) in lambdas.iter().enumerate() {
+                    if qp.qvdw_flag {
+                        let sc = |col: usize| {
+                            qp.sc_lookup[(iq * (qp.natyps + qp.iqseq.len()) + col) * qp.nstates + s]
+                        };
+                        r6o = 1.0 / (1.0 / r6o_hc + sc(tow));
+                        r6h1 = 1.0 / (1.0 / r6h1_hc + sc(thw));
+                        r6h2 = 1.0 / (1.0 / r6h2_hc + sc(thw));
+                        let qt = qp.qiac[iq][s];
+                        let (qa, qb) = (qp.qavdw[qt][0], qp.qbvdw[qt][0]);
+                        terms = [
+                            lj(qa + ao, qb * bo, r6o),
+                            lj(qa + ah, qb * bh, r6h1),
+                            lj(qa + ah, qb * bh, r6h2),
+                        ];
+                    }
+                    let q = qp.qcrg[iq][s];
+                    let velo = f64::from(self.crg_ow * q) * ro;
+                    let velh1 = f64::from(self.crg_hw * q) * rh1;
+                    let velh2 = f64::from(self.crg_hw * q) * rh2;
+                    let [(vao, vbo), (vah1, vbh1), (vah2, vbh2)] = terms;
+                    dvo += r2o * (-velo - (12.0 * vao - 6.0 * vbo) * r6o / r6o_hc) * lambda;
+                    dvh1 += r2h1 * (-velh1 - (12.0 * vah1 - 6.0 * vbh1) * r6h1 / r6h1_hc) * lambda;
+                    dvh2 += r2h2 * (-velh2 - (12.0 * vah2 - 6.0 * vbh2) * r6h2 / r6h2_hc) * lambda;
+                    eq[s].0 = eq[s].0 + velo + velh1 + velh2;
+                    eq[s].1 = eq[s].1 + vao + vah1 + vah2 - vbo - vbh1 - vbh2;
+                }
+                for k in 0..3 {
+                    d[3 * i + k] = d[3 * i + k] - dvo * do_[k] - dvh1 * dh1[k] - dvh2 * dh2[k];
+                }
+                for k in 0..3 {
+                    d[3 * j + k] += dvo * do_[k];
+                }
+                for k in 0..3 {
+                    d[3 * j + 3 + k] += dvh1 * dh1[k];
+                }
+                for k in 0..3 {
+                    d[3 * j + 6 + k] += dvh2 * dh2[k];
+                }
+            }
+        }
+        eq
+    }
+}

@@ -13,6 +13,7 @@ pub mod qbonded;
 pub mod qnonbonded;
 pub mod reference;
 pub mod restart;
+pub mod solvent;
 pub mod topology;
 
 /// The Q source revision this implementation reproduces.
