@@ -21,6 +21,16 @@
   `-O2 -fno-fast-math -ffp-contract=off -std=legacy
   -fallow-argument-mismatch -ffree-line-length-none -cpp`, in `build/qdyn`.
 
+## Reader oracle
+
+`scripts/reference/reader_corpus.py` (rustFEP's own, not from bendFEP)
+compiles `scripts/reference/reader_dump.f90` against Q's unmodified `topo.f90`
+from the same `git archive`, using the same flags. It dumps every topology
+tracked in Q at `c783d270`, plus synthetic variants of
+`test/data/topology/benzene-vacuum.top`, into `reference/system/readers/`
+(about 20 MB). Its hashes are in [fixtures.sha256](fixtures.sha256) as well;
+two regenerations were byte-identical.
+
 ## Fixtures
 
 Fixtures (about 83 MB) are regenerated, not committed; `reference/system/` is
@@ -28,7 +38,7 @@ ignored by git. [fixtures.sha256](fixtures.sha256) records bendFEP's frozen
 fixture hashes, and a regeneration must match them
 (`scripts/reference/verify_fixtures.py`).
 
-Regeneration on 2026-11-17 (macOS 26.7, arm64) matched all 170 files.
+Regeneration on 2026-11-17 (macOS 26.7, arm64) matched all 170 bendFEP files.
 Notes:
 
 - `manifest.json` records the compiler string and `platform.platform()`; a

@@ -23,6 +23,24 @@ repository at `c783d270`, plus the fixture topologies and FEP files in
 2. For every topology Q rejects, rustFEP returns an error.
 3. The test runs in `cargo test` when the regenerated dumps are present.
 
+**Result (2026-11-17): met.** The corpus has 66 unique tracked topologies
+(Q versions 5.06, 5.7 and 6.01; both LJ rules) and 12 synthetic variants:
+periodic box, a version-4.50 shell radius, a 3-atom solvent, CRLF, tabs,
+commas, `D` exponents, repeat counts, missing optional counts, a skipped
+malformed count line, and four rejections. All 74 accepted dumps match
+byte for byte, and all 4 rejections are rejected
+(`cargo test --test topology_oracle`). The test fails if a dump is
+altered.
+
+Recorded behaviour and deliberate differences (`topology.rs`, module
+doc):
+- gfortran ends records at CRLF as well as LF.
+- Q skips the atom-code count line unread.
+- Q accepts a read error in the atom-type-name records as an early,
+  successful end of file; rustFEP rejects such a file.
+- rustFEP rejects list-directed null values and records that Q would leave
+  partly undefined (short bond or angle library lines).
+
 ## 3b. FEP file (`qatom_load_atoms` + `qatom_load_fep`, new and legacy formats)
 
 The same criteria apply for each (topology, FEP file) pair that Q's corpus
