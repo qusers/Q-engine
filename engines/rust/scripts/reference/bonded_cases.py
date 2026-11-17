@@ -7,6 +7,9 @@ impropers). These synthetic variants of test/data/topology/benzene-vacuum.top
   benzene_gromos   FF_TYPE 1: harmonic impropers
   benzene_charmm   FF_TYPE 3: harmonic impropers plus Urey–Bradley terms
                    (parameters added to both angle types)
+  benzene_morse    FEP case (T2.2): bendFEP's two-state bonded change on
+                   all-Q benzene with Q bond type 2 made a Morse bond, run at
+                   the three weight vectors of qdyn_reference.LAMBDAS
 
 Each runs the reference qdyn (bendFEP patch, built by qdyn_reference.py) for
 qdyn_reference.RUN and writes reference/system/bonded/<case>.{top,json} in the
@@ -56,6 +59,20 @@ def main():
                   "urey_bradley": UREY if urey else None, "input": inp, "run": qr.RUN, **dump}
         (OUT / f"{name}.json").write_text(json.dumps(record, indent=1) + "\n")
         print(f"{name}: {len(dump['frames'])} frames")
+    # Two-state Morse (type 2) and harmonic (type 1) Q bonds.
+    case = qr.CASES["benzene_geometric"]
+    fep = qr.bonded_fep_text("geometric", base).replace("2 600.0 1.12", "2 90.0 1.9 1.12")
+    assert "2 90.0 1.9 1.12" in fep
+    (OUT / "benzene_morse.fep").write_text(fep)
+    for label, lambdas in qr.LAMBDAS.items():
+        text, inp, dump = qr.run_case(executable, q, f"benzene_morse_{label}", case, qr.RUN_FEP, fep, lambdas)
+        for frame in dump["frames"][1:]:
+            for key in ["dnb", "dbond", "dangle", "dtorsion", "dimproper", "dqq", "dqp"]:
+                del frame[key]
+        record = {"case": f"benzene_morse_{label}", "q_revision": qr.REVISION, "synthetic": True,
+                  "base": "benzene_geometric", "input": inp, "run": qr.RUN_FEP, "lambdas": lambdas, **dump}
+        (OUT / f"benzene_morse_{label}.json").write_text(json.dumps(record, indent=1) + "\n")
+        print(f"benzene_morse_{label}: {len(dump['frames'])} frames")
 
 
 if __name__ == "__main__":

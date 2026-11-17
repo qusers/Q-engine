@@ -8,6 +8,7 @@ pub mod fep;
 pub mod fortran;
 pub mod input;
 pub mod prmfile;
+pub mod qbonded;
 pub mod reference;
 pub mod restart;
 pub mod topology;
