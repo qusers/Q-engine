@@ -66,14 +66,7 @@ fn check(dir: &str, base_top: &str, name: &str) -> usize {
                     e[t]
                 );
             }
-            let has_q_bonded = !(q.bonds.is_empty()
-                && q.angles.is_empty()
-                && q.torsions.is_empty()
-                && q.impropers.is_empty());
-            // The residual check isolates the Q bonded gradient; it is only
-            // meaningful where Q bonded terms exist (for na_fep_* Q's total and
-            // dumped nonbonded parts disagree by O(1): examined in T3).
-            if k == 0 && has_q_bonded {
+            if k == 0 {
                 // Q's total gradient minus its other dumped parts is the
                 // λ-weighted Q bonded gradient.
                 let total = floats(&frame["d"]);
@@ -83,14 +76,14 @@ fn check(dir: &str, base_top: &str, name: &str) -> usize {
                     .collect();
                 for (s, state) in frame["eq"].as_array().unwrap().iter().enumerate() {
                     let lambda = state["lambda"].as_f64().unwrap();
-                    for key in ["dqq", "dqp"] {
-                        parts.push(
-                            floats(&frame[key][s]["gradient"])
-                                .iter()
-                                .map(|v| v * lambda)
-                                .collect(),
-                        );
-                    }
+                    // DNB (pot_energy_nonbonds) already contains the Q-ordinary
+                    // terms; only the Q-Q part is separate.
+                    parts.push(
+                        floats(&frame["dqq"][s]["gradient"])
+                            .iter()
+                            .map(|v| v * lambda)
+                            .collect(),
+                    );
                 }
                 for c in 0..n {
                     let residual = parts.iter().fold(total[c], |r, p| r - p[c]);
