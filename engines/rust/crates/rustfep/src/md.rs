@@ -391,7 +391,9 @@ impl System {
         };
         (e.pp_el, e.pp_vdw) = self.sp.energy(&self.pairs, x, &mut d);
         if self.sp.geometric {
-            (e.pw_el, e.pw_vdw) = self.sv.pw_energy_geometric(&self.sp, &self.pw, x, &mut d);
+            (e.pw_el, e.pw_vdw) = self
+                .sv
+                .pw_energy_geometric(&self.sp, &self.pw, None, x, &mut d);
             if let Some((qp, _)) = &self.q {
                 qp.qp_energy(&self.sp, &self.qp_list, &self.lambdas, x, &mut d, &mut e.q);
             }

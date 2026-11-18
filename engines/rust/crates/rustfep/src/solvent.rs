@@ -27,6 +27,7 @@
 //! types. Arithmetic, accumulation and gradient order repeat Q's.
 
 use crate::nonbonded::{Pair, SolutePairs};
+use crate::pbc::PbcBox;
 use crate::qnonbonded::QPairs;
 use crate::topology::Topology;
 
@@ -66,8 +67,26 @@ impl Solvent {
 
     /// `nbpwlist` / `nbpwlis2`.
     pub fn pw_list(&self, sp: &SolutePairs, x: &[f64], rcpw: f64) -> Vec<Pair> {
+        self.pw_list_pbc(sp, x, rcpw, None).0
+    }
+
+    /// `nbpwlist`/`nbpwlis2` or their `_box` forms, with the reference
+    /// pair of each charge group and water (switching atom and oxygen, or
+    /// the first group atom within the cut-off and the oxygen).
+    pub fn pw_list_pbc(
+        &self,
+        sp: &SolutePairs,
+        x: &[f64],
+        rcpw: f64,
+        pbc: Option<&PbcBox>,
+    ) -> (Vec<Pair>, Vec<(usize, usize)>) {
         let rcut2 = rcpw * rcpw;
         let mut out = Vec::new();
+        let mut cgps = Vec::new();
+        let dist2 = |a: usize, b: usize| match pbc {
+            Some(b0) => b0.d2(x, a, b),
+            None => Self::d2(x, a, b),
+        };
         for (s, members) in &sp.groups[..sp.ncgp_solute] {
             if sp.excl[*s] {
                 continue;
@@ -77,15 +96,17 @@ impl Solvent {
                 if sp.excl[o] {
                     continue;
                 }
-                let inside = if sp.switch_atoms {
-                    let r2 = Self::d2(x, *s, o);
-                    r2 <= rcut2 || r2.is_nan()
+                let reference = if sp.switch_atoms {
+                    let r2 = dist2(*s, o);
+                    (r2 <= rcut2 || r2.is_nan()).then_some(*s)
                 } else {
-                    members.iter().any(|&a| Self::d2(x, a, o) <= rcut2)
+                    members.iter().copied().find(|&a| dist2(a, o) <= rcut2)
                 };
-                if !inside {
+                let Some(reference) = reference else {
                     continue;
-                }
+                };
+                cgps.push((reference, o));
+                let cgp = cgps.len() - 1;
                 for &i in members {
                     if sp.is_q[i] {
                         continue;
@@ -106,13 +127,13 @@ impl Solvent {
                             i,
                             j,
                             ljcod: code,
-                            cgp: 0,
+                            cgp,
                         });
                     }
                 }
             }
         }
-        out
+        (out, cgps)
     }
 
     /// `nbwwlist`: partner oxygens per water, each list ended by `None`.
@@ -179,6 +200,7 @@ impl Solvent {
         i: usize,
         j: usize,
         code: u8,
+        shift: [f64; 3],
         x: &[f64],
         d: &mut [f64],
         el: &mut f64,
@@ -191,7 +213,11 @@ impl Solvent {
         a *= a;
         a = a * a * a;
         let (i3, j3) = (3 * i, 3 * j);
-        let dx = [x[j3] - x[i3], x[j3 + 1] - x[i3 + 1], x[j3 + 2] - x[i3 + 2]];
+        let dx = [
+            x[j3] - x[i3] - shift[0],
+            x[j3 + 1] - x[i3 + 1] - shift[1],
+            x[j3 + 2] - x[i3 + 2] - shift[2],
+        ];
         let r2 = 1.0 / (dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2]);
         let r = r2.sqrt();
         let r6 = r2 * r2 * r2;
@@ -218,9 +244,22 @@ impl Solvent {
         x: &[f64],
         d: &mut [f64],
     ) -> (f64, f64) {
+        self.pw_energy_shifted(sp, list, None, x, d)
+    }
+
+    /// `nonbon2_pw`, or with group shifts `nonbon2_pw_box`.
+    pub fn pw_energy_shifted(
+        &self,
+        sp: &SolutePairs,
+        list: &[Pair],
+        shifts: Option<&[[f64; 3]]>,
+        x: &[f64],
+        d: &mut [f64],
+    ) -> (f64, f64) {
         let (mut el, mut vdw) = (0.0, 0.0);
         for p in list {
-            Self::pair2(sp, p.i, p.j, p.ljcod, x, d, &mut el, &mut vdw);
+            let s = shifts.map_or([0.0; 3], |sh| sh[p.cgp]);
+            Self::pair2(sp, p.i, p.j, p.ljcod, s, x, d, &mut el, &mut vdw);
         }
         (el, vdw)
     }
@@ -243,7 +282,7 @@ impl Solvent {
                 while let Some(o) = list[ip] {
                     for j in o..o + 3 {
                         let code = sp.ljcod[sp.iac[i]][sp.iac[j]];
-                        Self::pair2(sp, i, j, code, x, d, &mut el, &mut vdw);
+                        Self::pair2(sp, i, j, code, [0.0; 3], x, d, &mut el, &mut vdw);
                     }
                     ip += 1;
                 }
@@ -361,6 +400,7 @@ impl Solvent {
         &self,
         sp: &SolutePairs,
         list: &[Pair],
+        shifts: Option<&[[f64; 3]]>,
         x: &[f64],
         d: &mut [f64],
     ) -> (f64, f64) {
@@ -370,11 +410,15 @@ impl Solvent {
             let (ti, tj, c) = (sp.iac[i], sp.iac[j], (p.ljcod - 1) as usize);
             let alj = sp.avdw[ti][c] * sp.avdw[tj][c];
             let blj = sp.bvdw[ti][c] * sp.bvdw[tj][c];
-            let dx = [
+            let mut dx = [
                 x[3 * j] - x[3 * i],
                 x[3 * j + 1] - x[3 * i + 1],
                 x[3 * j + 2] - x[3 * i + 2],
             ];
+            if let Some(sh) = shifts {
+                let s = sh[p.cgp];
+                dx = [dx[0] - s[0], dx[1] - s[1], dx[2] - s[2]];
+            }
             let mut r2 = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
             r2 = 1.0 / r2;
             let r = r2.sqrt();

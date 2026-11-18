@@ -133,7 +133,7 @@ fn static_terms(case: &str) {
         // Solute-water and water-water terms alone.
         let e = &frame["energies"];
         let mut dpw = vec![0.0; n];
-        let (el, vdw) = sv.pw_energy_geometric(&sp, &pw, x, &mut dpw);
+        let (el, vdw) = sv.pw_energy_geometric(&sp, &pw, None, x, &mut dpw);
         check_value(&format!("{tag} pw_el"), el, &e["pw_el"]);
         check_value(&format!("{tag} pw_vdw"), vdw, &e["pw_vdw"]);
         check(&format!("{tag} DPW"), &dpw, dpw_q);
