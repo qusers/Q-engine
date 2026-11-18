@@ -26,6 +26,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace     # needs the regenerated fixtures below
 cargo test --release --test dynamics_oracle -- --ignored   # solvated thrombin dynamics (~2 min)
 cargo test --release --test energy_file_oracle            # 35 FEP windows, energy files vs Q
+cargo test --release --test trajectory_oracle -- --include-ignored  # DCD trajectories vs Q
 ```
 
 Q reference fixtures (needs GNU Fortran, Python 3 with NumPy, and the Q
@@ -41,6 +42,7 @@ python3 scripts/reference/input_corpus.py $Q              # qdyn input oracle (~
 python3 scripts/reference/restart_corpus.py                # restart files (after the runs above)
 python3 scripts/reference/bonded_cases.py $Q              # GROMOS/CHARMM bonded fixtures
 python3 scripts/reference/qpair_cases.py $Q               # Q pair extras fixtures
+python3 scripts/reference/trajectory_cases.py $Q          # trajectory fixtures (~30 s)
 python3 scripts/reference/verify_fixtures.py
 ```
 

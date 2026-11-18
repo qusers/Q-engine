@@ -21,6 +21,7 @@ pub mod restraints;
 pub mod shake;
 pub mod solvent;
 pub mod topology;
+pub mod trajectory;
 
 /// The Q source revision this implementation reproduces.
 pub const Q_REVISION: &str = "c783d27062f47e256edf3b82ba8d842290e5240e";
