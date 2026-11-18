@@ -18,10 +18,17 @@
 //!
 //! Energy frames carry the EVB off-diagonal elements (`offdiag`).
 //!
-//! Periodic boxes: restart files carry the box (read and written).
+//! Periodic boxes: restart files carry the box (read and written); as in
+//! Q, a restart box or `control_box` changes the box lengths but not
+//! `inv_boxl`, which stays the topology's until a volume move. With
+//! `constant_pressure`, `MC_volume` runs after the update of every step
+//! with `mod(istep, volume_change) == 0`, `istep > 0`, before the outputs;
+//! that step's energy frame holds the Q-state energies of the kept
+//! `new_potential`, with `total` and the Q bonded terms from `pot_energy`.
+//! `control_box` with put-back is refused (Q main's qdyn crashes on it).
 //!
-//! Not covered: Q's own text log (`write_out`); constant pressure and
-//! `control_box` (refused until T7.5c).
+//! Not covered: Q's own text log (`write_out`), including its volume-move
+//! report.
 
 use crate::energy_file::{put_ene, q_state_energies};
 use crate::fep;
@@ -43,6 +50,8 @@ pub struct Summary {
     pub trajectory_frames: usize,
     pub trajectory_atoms: usize,
     pub final_tfree: f64,
+    /// `MC_volume` attempts, in order.
+    pub volume_moves: Vec<crate::md::VolumeMove>,
 }
 
 fn err(context: &str, e: impl std::fmt::Display) -> String {
@@ -83,9 +92,6 @@ fn write_restart(path: &Path, sys: &System, x: &[f64], v: &[f64]) -> Result<(), 
 
 pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Summary, String> {
     let logerr = |e: std::io::Error| err("log", e);
-    if inp.periodic && (inp.constant_pressure || inp.control_box) {
-        return Err("constant pressure and control_box are not supported yet (T7.5c)".into());
-    }
     let path = |name: &str| -> PathBuf { dir.join(name) };
     let mut top: Topology = topology::read(&path(&inp.top_file))
         .map_err(|e| err(&format!("topology {}", inp.top_file), e))?;
@@ -119,8 +125,8 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
         let r =
             Restart::read(&read(&path(name))?, natom, inp.periodic).map_err(|e| err(name, e.0))?;
         // prep_coord: a periodic restart file carries the box.
-        if let (Some(b), Some((len, center))) = (sys.pbc.as_mut(), r.periodic_box) {
-            *b = crate::pbc::PbcBox::new(len, center);
+        if let Some((len, center)) = r.periodic_box {
+            sys.restart_box(len, center);
         }
         if polarisation_state(&sys) {
             let n = sys.restraints.shells.len();
@@ -134,6 +140,10 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
     } else {
         (top.xtop.clone(), vec![0.0; 3 * natom])
     };
+    // prep_sim
+    if let (true, true, Some(len)) = (inp.periodic, inp.control_box, inp.new_boxl) {
+        sys.control_box(len)?;
+    }
     qgpu_log::startup(log, &sys).map_err(logerr)?;
     if inp.iseed > 0 {
         v = sys.startup(&mut x, inp.iseed, inp.tmaxw)?.0;
@@ -172,10 +182,19 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
     qgpu_log::temperature(log, &sys, &v, &t).map_err(logerr)?;
     let start = std::time::Instant::now();
     for istep in 0..nsteps {
-        let (e, temps) = sys.step(istep, &mut x, &mut v)?;
+        let (mut e, temps) = sys.step(istep, &mut x, &mut v)?;
         t = temps;
         qgpu_log::temperature(log, &sys, &v, &t).map_err(logerr)?;
-        let eq = q_state_energies(&e, &sys.lambdas);
+        let mut eq = q_state_energies(&e, &sys.lambdas);
+        if sys.volume_step(istep) {
+            let stale = eq;
+            summary.volume_moves.push(sys.mc_volume(&mut x, &mut e)?);
+            eq = q_state_energies(&e, &sys.lambdas);
+            for (now, then) in eq.iter_mut().zip(&stale) {
+                now.total = then.total;
+                now.q = then.q;
+            }
+        }
         if qgpu_log::wants_block(istep, inp.iout_cycle) {
             let block = if istep == 0 {
                 Block::Initial
