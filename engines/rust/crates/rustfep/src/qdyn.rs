@@ -1,5 +1,5 @@
 //! The qdyn driver (`qdyn.f90` main program and `md_run`'s output),
-//! QGPU `c783d270`: one MD run from a Q input file.
+//! Q main `ebb00769`: one MD run from a Q input file.
 //!
 //! Order as in qdyn: read the input, topology (with `implicit_rstr_from_file`
 //! coordinates replacing `xtop` before the shell and restraints are set up),
@@ -157,7 +157,8 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
     };
 
     let nsteps = inp.nsteps.max(0) as usize;
-    let mut t = sys.temperature(&v);
+    sys.begin_md_run(&mut v);
+    let mut t = sys.temperature(&mut v);
     qgpu_log::temperature(log, &sys, &v, &t).map_err(logerr)?;
     let start = std::time::Instant::now();
     for istep in 0..nsteps {

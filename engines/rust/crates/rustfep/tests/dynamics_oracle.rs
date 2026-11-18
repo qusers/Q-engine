@@ -28,7 +28,7 @@ fn run(top_path: &str, json: &str, fep_path: Option<&str>) -> (usize, f64, f64) 
     let frames = data["frames"].as_array().unwrap();
     let mut x = floats(&frames[0]["x"]);
     let mut v = floats(&frames[0]["v"]);
-    sys.temperature(&v);
+    sys.temperature(&mut v);
     let (mut worst_x, mut worst_e) = (0.0f64, 0.0f64);
     for (k, frame) in frames.iter().enumerate() {
         let step = frame["step"].as_u64().unwrap() as usize;
@@ -167,7 +167,7 @@ fn thrombin_trajectories_track_q() {
         let mut sys = System::new(&top, Some(&f), &inp);
         let mut x = all[..n].to_vec();
         let mut v = all[n..2 * n].to_vec();
-        sys.temperature(&v);
+        sys.temperature(&mut v);
         let (mut worst_x, mut worst_e) = (0.0f64, 0.0f64);
         for step in 0..gated {
             let (e, t) = sys.step(step, &mut x, &mut v).unwrap();

@@ -1,4 +1,4 @@
-//! qdyn input files (`md.f90::initialize`, QGPU `c783d270`).
+//! qdyn input files (`md.f90::initialize`, Q main `ebb00769`).
 //!
 //! The reader follows `initialize` statement by statement on top of
 //! [`crate::prmfile`], so an input means the same to rustFEP as to Q. Kept
@@ -105,6 +105,9 @@ pub struct QdynInput {
     pub temp0: f64,
     pub tau_t: f64,
     pub separate_scaling: bool,
+    /// Q main's `excluded_thermostat` (lower case): `separate` (default),
+    /// `none`, `frozen` or `legacy`.
+    pub excluded_thermostat: String,
     pub iseed: i32,
     pub tmaxw: f64,
     pub shake_solvent: bool,
@@ -282,6 +285,17 @@ pub fn parse(text: &str) -> R<QdynInput> {
         return err("tau_t must be >= stepsize");
     }
     q.separate_scaling = flag(&mut prm, "separate_scaling", false, false)?;
+    // character(len=16), lower-cased (`locase`).
+    q.excluded_thermostat = prm
+        .string_by_key("excluded_thermostat", 16)
+        .unwrap_or_else(|| "separate".into())
+        .to_ascii_lowercase();
+    if !matches!(
+        q.excluded_thermostat.as_str(),
+        "separate" | "none" | "frozen" | "legacy"
+    ) {
+        return err("excluded_thermostat must be separate, none, frozen or legacy");
+    }
     q.iseed = prm.integer_by_key("random_seed").map_or(1, |v| v as i32);
     match prm.real8_by_key("initial_temperature") {
         Some(t) => q.tmaxw = t,
@@ -591,6 +605,7 @@ impl QdynInput {
         let _ = writeln!(w, "separate_scaling {}", tf(self.separate_scaling));
         let _ = writeln!(w, "iseed {}", self.iseed);
         let _ = writeln!(w, "Tmaxw {}", h(Some(self.tmaxw)));
+        let _ = writeln!(w, "excluded_thermostat |{}|", self.excluded_thermostat);
         let _ = writeln!(w, "shake_solvent {}", tf(self.shake_solvent));
         let _ = writeln!(w, "shake_solute {}", tf(self.shake_solute));
         let _ = writeln!(w, "shake_hydrogens {}", tf(self.shake_hydrogens));

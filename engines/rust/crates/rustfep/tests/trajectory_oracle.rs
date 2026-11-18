@@ -31,7 +31,7 @@ fn run(top_path: &str, fep_path: Option<&str>, case: &str) -> (Vec<u8>, usize) {
     let mut trj = Trajectory::create(Vec::new(), &header, mask).unwrap();
     let mut x = top.xtop.clone();
     let (mut v, _) = sys.startup(&mut x, inp.iseed, inp.tmaxw).unwrap();
-    sys.temperature(&v);
+    sys.temperature(&mut v);
     let (nsteps, interval) = (inp.nsteps as usize, inp.itrj_cycle as usize);
     for istep in 0..nsteps {
         sys.step(istep, &mut x, &mut v).unwrap();

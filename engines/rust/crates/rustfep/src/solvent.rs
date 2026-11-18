@@ -1,7 +1,7 @@
 //! Solute–solvent, solvent–solvent and Q–solvent pairs for three-site
 //! water, arithmetic rule (`md.f90`: `nbpwlist`, `nbpwlis2`, `nbwwlist`,
 //! `nbqwlist`, `nonbon2_pw`, `nonbon2_ww`, `nonbon2_qw`; simulation sphere
-//! without LRF), QGPU `c783d270`.
+//! without LRF), Q main `ebb00769`.
 //!
 //! The lists follow Q:
 //! - **Solute–solvent.** Groups are tested against each water's oxygen,

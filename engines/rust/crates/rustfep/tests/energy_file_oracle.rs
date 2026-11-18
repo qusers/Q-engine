@@ -38,7 +38,7 @@ fn run_window(top: &topology::Topology, f: &fep::Fep, text: &str) -> Vec<u8> {
     let mut sys = System::new(top, Some(f), &inp);
     let mut x = top.xtop.clone();
     let (mut v, _) = sys.startup(&mut x, inp.iseed, inp.tmaxw).unwrap();
-    sys.temperature(&v);
+    sys.temperature(&mut v);
     let cycle = inp.iene_cycle as usize;
     let mut out = Vec::new();
     for istep in 0..inp.nsteps as usize {

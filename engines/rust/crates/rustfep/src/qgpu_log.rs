@@ -1,4 +1,5 @@
-//! The run log in QGPU's format (QGPU `src/core` at Q `c783d270`:
+//! The run log in QGPU's format (QGPU `src/core` at Q `7ba77fd5`,
+//! `feature/qgpu_support_python_api`:
 //! `StdOutput`, `CpuTemperature::calc`, `WaterBoundaryForce`,
 //! `Handler::run`), filled with rustFEP's Q-exact values.
 //!
@@ -19,7 +20,10 @@
 //! are not bit-compatible with qdyn's (its fresh starts round the Maxwell
 //! velocities to six decimals). Input semantics are Q's too: when the
 //! `[intervals]` `output` key is missing, Q's default (10) applies where
-//! QGPU would use 5. QGPU's LRF pair-count diagnostic
+//! QGPU would use 5. Hot atoms follow Q main, which zeroes a hot atom's
+//! velocity (one warning; QGPU warns every step), and excluded atoms follow
+//! Q main's `excluded_thermostat` (QGPU always behaves as `legacy`). QGPU's
+//! LRF pair-count diagnostic
 //! (`[Non Bonded Force] there are ... exact atom pairs`) is not printed.
 
 use crate::energy_file::QStateEnergies;
@@ -57,23 +61,21 @@ pub fn startup(out: &mut impl Write, sys: &System) -> io::Result<()> {
     Ok(())
 }
 
-/// One temperature evaluation: QGPU's hot-atom warnings (per-atom kinetic
-/// energy above 1000 times the equipartition average) and its `Tscale`
-/// line.
+/// One temperature evaluation: QGPU's hot-atom warnings (for the atoms
+/// Q's `temperature` found hot, before it zeroed them; QGPU's wording and
+/// 0-based index) and its `Tscale` line.
 pub fn temperature(
     out: &mut impl Write,
     sys: &System,
-    v: &[f64],
+    _v: &[f64],
     t: &Temperatures,
 ) -> io::Result<()> {
-    let boltz = QGPU_BOLTZ;
-    let ekinmax = 1000.0 * sys.shake.ndegf as f64 * boltz * sys.temp0 / 2.0 / sys.natom as f64;
-    for i in 0..sys.natom {
-        let v2 = v[3 * i] * v[3 * i] + v[3 * i + 1] * v[3 * i + 1] + v[3 * i + 2] * v[3 * i + 2];
-        let ener = 0.5 * sys.mass[i] * v2;
-        if ener > ekinmax {
-            writeln!(out, ">>> WARNING: hot atom {i}: {}", f(ener / boltz / 3.0))?;
-        }
+    for &(i, ener) in &sys.hot_atoms {
+        writeln!(
+            out,
+            ">>> WARNING: hot atom {i}: {}",
+            f(ener / QGPU_BOLTZ / 3.0)
+        )?;
     }
     writeln!(
         out,

@@ -1,4 +1,4 @@
-//! Input restraints (`md.f90::p_restrain`; sphere), QGPU `c783d270`:
+//! Input restraints (`md.f90::p_restrain`; sphere), Q main `ebb00769`:
 //! sequence (to topology positions, geometric centre or mass centre), atom,
 //! distance (flat-bottomed), angle and wall restraints.
 //!

@@ -1,4 +1,4 @@
-//! Q FEP files (`qatom.f90`, QGPU `c783d270`), new and legacy formats.
+//! Q FEP files (`qatom.f90`, Q main `ebb00769`), new and legacy formats.
 //!
 //! [`load`] reproduces qdyn's loading sequence in `md.f90::get_fep` up to
 //! and including `qatom_load_fep`. Its steps are:

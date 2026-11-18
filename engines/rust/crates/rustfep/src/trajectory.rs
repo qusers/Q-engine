@@ -1,5 +1,5 @@
 //! Q's coordinate trajectory (`trj.f90`) and atom masks (`mask.f90`),
-//! QGPU `c783d270`.
+//! Q main `ebb00769`.
 //!
 //! **Masks** (`mask_add`): each `[trajectory_atoms]` row (at most 80
 //! characters) is split at blanks and tabs. Keywords (upcased) set filters:

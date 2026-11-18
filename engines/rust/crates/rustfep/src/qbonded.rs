@@ -1,5 +1,5 @@
 //! Two-state Q bonded terms (`md.f90`: `qbond`, `qangle`, `qurey_bradley`,
-//! `qtorsion`, `qimproper`), QGPU `c783d270`.
+//! `qtorsion`, `qimproper`), Q main `ebb00769`.
 //!
 //! For each state Q evaluates the terms with that state's parameter code
 //! (0 = absent). It accumulates the unweighted state energy and adds the

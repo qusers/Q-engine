@@ -1,5 +1,5 @@
-//! SHAKE (`md.f90`: `init_shake`, `shake`, `initial_shaking`), QGPU
-//! `c783d270`.
+//! SHAKE (`md.f90`: `init_shake`, `shake`, `initial_shaking`), Q main
+//! `ebb00769`.
 //!
 //! Constraints are collected per molecule in topology bond order, as in
 //! `init_shake`:
@@ -197,6 +197,11 @@ impl Shake {
             loop {
                 for (ic, c) in m.iter().enumerate() {
                     if ready[ic] {
+                        continue;
+                    }
+                    // Q main: both atoms frozen (excluded_thermostat frozen).
+                    if self.winv[c.i] + self.winv[c.j] == 0.0 {
+                        ready[ic] = true;
                         continue;
                     }
                     let (i3, j3) = (3 * c.i, 3 * c.j);

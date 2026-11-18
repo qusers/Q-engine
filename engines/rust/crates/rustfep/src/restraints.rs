@@ -1,6 +1,6 @@
 //! Simulation-sphere restraints (`md.f90`: `make_shell`, `make_shell2`,
 //! `fix_shell`, `wat_sphere`, `wat_shells`, `restrain_solvent`, `watpol`,
-//! `temperature`'s Tfree), QGPU `c783d270`.
+//! `temperature`'s Tfree), Q main `ebb00769`.
 //!
 //! Q's precision conventions are kept:
 //! - `boltz`, `rho_wat`, `wpolr_layer` and `drout` are default `REAL`;

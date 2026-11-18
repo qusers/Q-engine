@@ -1,4 +1,4 @@
-//! Q's energy file (`nrgy.f90`: `put_ene`, `get_ene`), QGPU `c783d270`.
+//! Q's energy file (`nrgy.f90`: `put_ene`, `get_ene`), Q main `ebb00769`.
 //!
 //! The file is gfortran unformatted sequential: every record is framed by
 //! its length as a little-endian `int32`. Each frame has one record per

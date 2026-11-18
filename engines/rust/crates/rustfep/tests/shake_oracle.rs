@@ -4,6 +4,7 @@
 
 #![allow(clippy::needless_range_loop)]
 
+use rustfep::md::System;
 use rustfep::nonbonded::SolutePairs;
 use rustfep::reference::fixture;
 use rustfep::shake::{Shake, ShakeFlags};
@@ -68,49 +69,18 @@ fn thrombin_shake_kernel_matches_q() {
         .collect();
     let n = 3 * top.nat_pro;
     let frames = meta["frames"].as_array().unwrap();
-    let mass: Vec<f64> = top
-        .iac
-        .iter()
-        .map(|&t| top.atom_types[t as usize - 1].mass)
-        .collect();
-    let boltz = f64::from(0.001986f32);
+    // Q's update (Berendsen factors from the frame's velocities, excluded
+    // atoms on their own bath, hot atoms zeroed) through rustFEP's System.
+    let mut sys = System::new(&top, Some(&f), &inp);
     let mut worst: f64 = 0.0;
     for k in 0..frames.len() - 1 {
         let b = &all[k * 3 * n..(k + 1) * 3 * n];
         let (x0, v0, d) = (&b[..n], &b[n..2 * n], &b[2 * n..3 * n]);
-        // temperature() after the previous step (single scaling).
-        let mut ek = (0.0, 0.0);
-        for i in 0..top.nat_pro {
-            if sp.excl[i] {
-                continue;
-            }
-            let e = 0.5
-                * mass[i]
-                * (v0[3 * i] * v0[3 * i]
-                    + v0[3 * i + 1] * v0[3 * i + 1]
-                    + v0[3 * i + 2] * v0[3 * i + 2]);
-            if i < top.nat_solute {
-                ek.0 += e
-            } else {
-                ek.1 += e
-            }
-        }
-        let tfree = 2.0 * (ek.1 + ek.0) / boltz / f64::from(sh.ndegfree as f32);
-        let tscale = (1.0 + inp.dt / inp.tau_t * (inp.temp0 / tfree - 1.0)).sqrt();
         let mut x = x0.to_vec();
         let mut v = v0.to_vec();
-        for i in 0..top.nat_pro {
-            let w = f64::from(sh.winv[i]);
-            for c in 3 * i..3 * i + 3 {
-                v[c] = (v[c] - d[c] * w * inp.dt) * tscale;
-                x[c] += v[c] * inp.dt;
-            }
-        }
+        sys.temperature(&mut v);
         // Frame k records the SHAKE call of step k (the one producing frame k+1).
-        let iters = sh.shake(x0, &mut x).unwrap();
-        for c in 0..n {
-            v[c] = (x[c] - x0[c]) / inp.dt;
-        }
+        let (iters, _) = sys.integrate(&mut x, &mut v, d).unwrap();
         let next = &all[(k + 1) * 3 * n..(k + 2) * 3 * n];
         assert_eq!(
             iters as u64,

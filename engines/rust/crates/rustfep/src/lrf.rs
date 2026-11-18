@@ -1,6 +1,6 @@
 //! Local reaction field (`md.f90`: `cgp_centers`, the field parts of
 //! `nbpplist_lrf`/`nbpplis2_lrf`, `nbpwlist_lrf`/`nbpwlis2_lrf`,
-//! `nbwwlist_lrf`, and `lrf_taylor`; simulation sphere), QGPU `c783d270`.
+//! `nbwwlist_lrf`, and `lrf_taylor`; simulation sphere), Q main `ebb00769`.
 //!
 //! At each pair-list build Q resets every charge group's Taylor
 //! coefficients (`phi0`, `phi1(3)`, `phi2(9)`, `phi3(27)`) and its centre

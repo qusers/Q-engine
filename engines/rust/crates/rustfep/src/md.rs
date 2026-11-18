@@ -1,5 +1,5 @@
 //! Force assembly and leap-frog dynamics (`md.f90`: `pot_energy`,
-//! `md_run`, `temperature`), QGPU `c783d270`, for simulation-sphere
+//! `md_run`, `temperature`), Q main `ebb00769`, for simulation-sphere
 //! systems.
 //!
 //! `pot_energy` order, which fixes the gradient's summation order:
@@ -15,6 +15,13 @@
 //! leap-frog update is `v = (v − d·winv·dt)·Tscale`, `x += v·dt`, then
 //! SHAKE with `v = (x − x_old)/dt`, and `temperature` gives Tfree and the
 //! next Tscale. The radial restraint uses the last Tfree.
+//!
+//! Q main (since `c783d270`): `temperature` zeroes the velocity of any atom
+//! whose kinetic energy exceeds `Ekinmax` (and takes it back out of the
+//! sums), and excluded atoms follow `[MD] excluded_thermostat`: `separate`
+//! (default, own Berendsen bath over `Ndegf − Ndegfree`), `none`, `frozen`
+//! (zero inverse mass and velocity; SHAKE skips frozen pairs) or `legacy`
+//! (the free-atom factor, as before).
 //!
 //! Not yet covered: the geometric-rule water kernels (SPC, three-atom) and
 //! periodic boxes.
@@ -137,6 +144,8 @@ pub struct Temperatures {
     pub kinetic: f64,
     /// Kinetic energy of the non-excluded atoms.
     pub kinetic_free: f64,
+    /// Q main's `Texcl` (0 without excluded degrees of freedom).
+    pub texcl: f64,
     pub tscale_solute: f64,
     pub tscale_solvent: f64,
 }
@@ -177,6 +186,37 @@ pub struct System {
     lrf: Option<Lrf>,
     qlists_built: bool,
     tscale: (f64, f64),
+    /// Q main's `excluded_thermostat`.
+    pub excluded_thermostat: ExcludedThermostat,
+    /// `Tscale_excl`: Berendsen factor of the excluded atoms.
+    tscale_excl: f64,
+    nexats: usize,
+    /// Atoms the last `temperature` call found hot: (index, kinetic energy).
+    pub hot_atoms: Vec<(usize, f64)>,
+}
+
+/// Q main's `[MD] excluded_thermostat` (sphere boundary only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExcludedThermostat {
+    /// Own Berendsen bath (default).
+    Separate,
+    /// Not velocity-scaled.
+    None,
+    /// Fixed: zero inverse mass and zero velocity.
+    Frozen,
+    /// Scaled with the free-atom factor (Q before `b746b594`).
+    Legacy,
+}
+
+impl ExcludedThermostat {
+    pub fn parse(s: &str) -> ExcludedThermostat {
+        match s {
+            "none" => ExcludedThermostat::None,
+            "frozen" => ExcludedThermostat::Frozen,
+            "legacy" => ExcludedThermostat::Legacy,
+            _ => ExcludedThermostat::Separate,
+        }
+    }
 }
 
 impl System {
@@ -241,7 +281,22 @@ impl System {
             "geometric-rule water kernels are not implemented yet (T4.1b)"
         );
         let detail_temps = shake.ndegfree_solvent * shake.ndegfree_solute != 0;
+        let excluded_thermostat = ExcludedThermostat::parse(&inp.excluded_thermostat);
+        let mut shake = shake;
+        if excluded_thermostat == ExcludedThermostat::Frozen {
+            // prep_sim: frozen excluded atoms get zero inverse mass.
+            for (w, &e) in shake.winv.iter_mut().zip(&sp.excl) {
+                if e {
+                    *w = 0.0;
+                }
+            }
+        }
+        let nexats = sp.excl.iter().filter(|&&e| e).count();
         System {
+            excluded_thermostat,
+            tscale_excl: 1.0,
+            nexats,
+            hot_atoms: Vec::new(),
             natom: top.nat_pro,
             nat_solute: top.nat_solute,
             bonded,
@@ -367,26 +422,80 @@ impl System {
         (e, d)
     }
 
+    /// Start of `md_run` (Q main): with `excluded_thermostat frozen` the
+    /// excluded atoms' velocities are zeroed before the first temperature.
+    pub fn begin_md_run(&self, v: &mut [f64]) {
+        if self.excluded_thermostat == ExcludedThermostat::Frozen {
+            for i in 0..self.natom {
+                if self.sp.excl[i] {
+                    v[3 * i..3 * i + 3].fill(0.0);
+                }
+            }
+        }
+    }
+
     /// `temperature`: Tfree and the Berendsen factors.
-    pub fn temperature(&mut self, v: &[f64]) -> Temperatures {
-        let ekin = |i: usize| {
-            0.5 * self.mass[i]
+    /// `Ekinmax` as `md_run` sets it before the first `temperature` call:
+    /// `1000.0*Ndegf*boltz*Temp0/2.0/real(natom)` (default `REAL` up to
+    /// `Temp0`).
+    pub fn ekinmax(&self) -> f64 {
+        let a = 1000.0f32 * self.shake.ndegf as f32 * BOLTZ;
+        f64::from(a) * self.temp0 / 2.0 / f64::from(self.natom as f32)
+    }
+
+    /// `temperature` (Q main): kinetic energies, Tfree and the Berendsen
+    /// factors. An atom whose kinetic energy exceeds `Ekinmax` has its
+    /// velocity zeroed and its energy taken back out of the sums (recorded
+    /// in `hot_atoms` for the log).
+    pub fn temperature(&mut self, v: &mut [f64]) -> Temperatures {
+        let ekinmax = self.ekinmax();
+        let mass = &self.mass;
+        let ekin = |v: &[f64], i: usize| {
+            0.5 * mass[i]
                 * (v[3 * i] * v[3 * i] + v[3 * i + 1] * v[3 * i + 1] + v[3 * i + 2] * v[3 * i + 2])
         };
+        self.hot_atoms.clear();
         let (mut solute, mut solvent, mut total) = (0.0, 0.0, 0.0);
+        let (mut excl_solute, mut excl_solvent) = (0.0, 0.0);
         for i in 0..self.nat_solute {
-            let k = ekin(i);
+            let k = ekin(v, i);
             total += k;
-            if !self.sp.excl[i] {
+            let free = !self.sp.excl[i];
+            if free {
                 solute += k;
+            } else {
+                excl_solute += k;
+            }
+            if k > ekinmax {
+                v[3 * i..3 * i + 3].fill(0.0);
+                self.hot_atoms.push((i, k));
+                total -= k;
+                if free {
+                    solute -= k;
+                } else {
+                    excl_solute -= k;
+                }
             }
         }
         let mut total_w = 0.0;
         for i in self.nat_solute..self.natom {
-            let k = ekin(i);
+            let k = ekin(v, i);
             total_w += k;
-            if !self.sp.excl[i] {
+            let free = !self.sp.excl[i];
+            if free {
                 solvent += k;
+            } else {
+                excl_solvent += k;
+            }
+            if k > ekinmax {
+                v[3 * i..3 * i + 3].fill(0.0);
+                self.hot_atoms.push((i, k));
+                total_w -= k;
+                if free {
+                    solvent -= k;
+                } else {
+                    excl_solvent -= k;
+                }
             }
         }
         let b = f64::from(BOLTZ);
@@ -420,6 +529,16 @@ impl System {
         }
         self.tscale = (tsu, tsw);
         self.last_tfree = tfree;
+        // Q main: excluded atoms (solute and solvent) as one group with its
+        // own bath over Ndegf - Ndegfree degrees of freedom.
+        let mut texcl = 0.0;
+        self.tscale_excl = 1.0;
+        if sh.ndegf > sh.ndegfree {
+            texcl = 2.0 * (excl_solute + excl_solvent) / b / real(sh.ndegf - sh.ndegfree);
+            if self.excluded_thermostat == ExcludedThermostat::Separate && texcl > 0.0 {
+                self.tscale_excl = (1.0 + ratio * (self.temp0 / texcl - 1.0)).sqrt();
+            }
+        }
         Temperatures {
             temp,
             tfree,
@@ -427,6 +546,7 @@ impl System {
             tfree_solvent: tfw,
             kinetic,
             kinetic_free: solvent + solute,
+            texcl,
             tscale_solute: tsu,
             tscale_solvent: tsw,
         }
@@ -448,24 +568,48 @@ impl System {
             self.make_pair_lists(x);
         }
         let (e, d) = self.pot_energy(istep, x);
+        let (_, t) = self.integrate(x, v, &d)?;
+        Ok((e, t))
+    }
+
+    /// The update half of an `md_run` step from the gradient `d`: leap-frog
+    /// with the Berendsen factors of the last `temperature` call (excluded
+    /// atoms per `excluded_thermostat`), SHAKE with `v = (x − x_old)/dt`,
+    /// then `temperature`. Returns SHAKE's iteration total and the
+    /// temperatures.
+    pub fn integrate(
+        &mut self,
+        x: &mut [f64],
+        v: &mut [f64],
+        d: &[f64],
+    ) -> Result<(usize, Temperatures), String> {
         let (tsu, tsw) = self.tscale;
         let xx = x.to_vec();
+        // Q main: excluded atoms use their own factor unless legacy.
+        let split_excl = self.nexats > 0 && self.excluded_thermostat != ExcludedThermostat::Legacy;
         for i in 0..self.natom {
             let w = f64::from(self.shake.winv[i]);
-            let ts = if i < self.nat_solute { tsu } else { tsw };
+            let ts = if split_excl && self.sp.excl[i] {
+                self.tscale_excl
+            } else if i < self.nat_solute {
+                tsu
+            } else {
+                tsw
+            };
             for k in 3 * i..3 * i + 3 {
                 v[k] = (v[k] - d[k] * w * self.dt) * ts;
                 x[k] += v[k] * self.dt;
             }
         }
+        let mut iterations = 0;
         if self.shake.constraints() > 0 {
-            self.shake.shake(&xx, x)?;
+            iterations = self.shake.shake(&xx, x)?;
             for k in 0..x.len() {
                 v[k] = (x[k] - xx[k]) / self.dt;
             }
         }
         let t = self.temperature(v);
-        Ok((e, t))
+        Ok((iterations, t))
     }
 }
 

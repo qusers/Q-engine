@@ -1,4 +1,4 @@
-//! qfep (`qfep.f90`, QGPU `c783d270`): free energies from Q energy files.
+//! qfep (`qfep.f90`, Q main `ebb00769`): free energies from Q energy files.
 //!
 //! Reads qfep's interactive input (standard input in batch use) and writes
 //! its report: Part 0 averages, Zwanzig forward/reverse (Part 1), the

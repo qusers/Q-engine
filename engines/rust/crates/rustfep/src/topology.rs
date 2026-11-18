@@ -1,4 +1,4 @@
-//! Q topology files (`topo.f90::topo_read`, QGPU `c783d270`).
+//! Q topology files (`topo.f90::topo_read`, Q main `ebb00769`).
 //!
 //! The reader follows Q statement by statement, so a file means the same to
 //! both programs, including Q's quirks:

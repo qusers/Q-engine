@@ -1,6 +1,6 @@
 //! Solute–solute nonbonded pairs (`md.f90`: `nbpplist`, `nbpplis2`,
-//! `nonbond_pp`, `nonbon2_pp`; simulation sphere without LRF), QGPU
-//! `c783d270`.
+//! `nonbond_pp`, `nonbon2_pp`; simulation sphere without LRF), Q main
+//! `ebb00769`.
 //!
 //! The pair list is built by charge group, as Q does:
 //! - groups are paired by a parity rule, so each pair appears once;

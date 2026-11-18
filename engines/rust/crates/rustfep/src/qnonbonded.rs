@@ -1,7 +1,7 @@
 //! Q–Q and Q–ordinary nonbonded pairs (`md.f90`: `make_qconn`,
 //! `nbqqlist`, `nbqplist`, `nonbond_qq`, `nonbon2_qq`, their
 //! library-charge variants, `nonbond_qp`, `nonbond_qp_qvdw`,
-//! `nonbon2_qp`; simulation sphere), QGPU `c783d270`.
+//! `nonbon2_qp`; simulation sphere), Q main `ebb00769`.
 //!
 //! Q-specific behaviour reproduced exactly:
 //! - **Connectivity.** `qconn` holds the bond distance (1 = self, up to 4)

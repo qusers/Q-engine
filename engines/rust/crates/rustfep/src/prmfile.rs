@@ -1,4 +1,4 @@
-//! Q's keyword/section file reader (`prmfile.f90`, QGPU `c783d270`).
+//! Q's keyword/section file reader (`prmfile.f90`, Q main `ebb00769`).
 //!
 //! FEP files and qdyn inputs are read through this module. It keeps Q's
 //! exact behaviour, which differs from a generic INI parser:

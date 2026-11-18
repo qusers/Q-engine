@@ -1,5 +1,5 @@
 //! Ordinary bonded terms (`md.f90`: `bond`, `angle`, `urey_bradley`,
-//! `torsion`, `improper`, `improper2`, `pot_energy_bonds`), QGPU `c783d270`.
+//! `torsion`, `improper`, `improper2`, `pot_energy_bonds`), Q main `ebb00769`.
 //!
 //! Each routine repeats Q's arithmetic operation for operation: the same
 //! association, f32 parameters promoted where Q promotes them (torsion and
