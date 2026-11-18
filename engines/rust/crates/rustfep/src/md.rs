@@ -222,6 +222,8 @@ pub struct System {
     pub npt: Option<Npt>,
     /// Q main's `min_bonded_only` (phase 1 of the minimisation).
     min_bonded_only: bool,
+    /// Threaded kernels (`par`): accumulation orders and buffers.
+    par: ParState,
     /// Q main's non-equilibrium switching (`[lambda_scaling]`), with the
     /// last call's λ step and dU/dλ and the accumulated work.
     pub neq: Option<Neq>,
@@ -271,6 +273,15 @@ pub fn sigmoid_rescale(u: f32, l: f64) -> f32 {
     let s0 = (1.0 / (1.0 + l.exp())) as f32;
     let s1 = (1.0 / (1.0 + (-l).exp())) as f32;
     (s - s0) / (s1 - s0)
+}
+
+/// State of the threaded kernels: whether threads are used, the
+/// accumulation order of each list (rebuilt with the lists) and buffers.
+#[derive(Debug, Default)]
+struct ParState {
+    on: bool,
+    pp: Option<crate::nonbonded::PairScatter>,
+    buf: std::cell::RefCell<crate::nonbonded::PairBuffers>,
 }
 
 /// Q main's `[MD] minimize` settings.
@@ -476,6 +487,10 @@ impl System {
             hot_atoms: Vec::new(),
             randm: None,
             min_bonded_only: false,
+            par: ParState {
+                on: crate::par::threads() > 1,
+                ..ParState::default()
+            },
             neq: inp.lambda_scaling.as_ref().map(|l| Neq {
                 sigmoidal: l.sigmoidal(),
                 l_sigmoid: l.l_sigmoid,
@@ -532,6 +547,7 @@ impl System {
     pub fn make_pair_lists(&mut self, x: &[f64]) {
         if let Some(b) = self.pbc {
             (self.pairs, self.pp_refs) = self.sp.list_pbc(x, self.rcpp, Some(&b));
+            self.par.pp = self.par.on.then(|| self.sp.scatter(&self.pairs));
             (self.pw, self.pw_refs) = self.sv.pw_list_pbc(&self.sp, x, self.rcpw, Some(&b));
             self.ww = self.sv.ww_list_pbc(&self.sp, x, self.rcww, Some(&b));
             if let Some((qp, _)) = &self.q {
@@ -555,6 +571,7 @@ impl System {
             return;
         }
         self.pairs = self.sp.list(x, self.rcpp);
+        self.par.pp = self.par.on.then(|| self.sp.scatter(&self.pairs));
         self.pw = self.sv.pw_list(&self.sp, x, self.rcpw);
         self.ww = self.sv.ww_list(&self.sp, x, self.rcww);
         if let Some(rc) = self.rc_lrf {
@@ -607,7 +624,12 @@ impl System {
             None => (None, None, None),
         };
         let qbox = self.pbc.as_ref().map(|b| (b, self.pbc_opts.qswitch));
-        (e.pp_el, e.pp_vdw) = self.sp.energy_shifted(&self.pairs, pp_sh.as_deref(), x, d);
+        (e.pp_el, e.pp_vdw) = if let (Some(sc), None) = (&self.par.pp, &pp_sh) {
+            self.sp
+                .energy_par(&self.pairs, sc, &mut self.par.buf.borrow_mut(), x, d)
+        } else {
+            self.sp.energy_shifted(&self.pairs, pp_sh.as_deref(), x, d)
+        };
         if self.sp.geometric {
             (e.pw_el, e.pw_vdw) =
                 self.sv
@@ -1234,6 +1256,7 @@ impl System {
         // only the LRF fields, so the rebuilt lists stay in use.
         if let Some(rc) = self.rc_lrf {
             (self.pairs, self.pp_refs) = self.sp.list_pbc(x, self.rcpp, Some(&b));
+            self.par.pp = self.par.on.then(|| self.sp.scatter(&self.pairs));
             (self.pw, self.pw_refs) = self.sv.pw_list_pbc(&self.sp, x, self.rcpw, Some(&b));
             self.ww = self.sv.ww_list_pbc(&self.sp, x, self.rcww, Some(&b));
             self.lrf = Some(Lrf::build_pbc(

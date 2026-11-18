@@ -56,6 +56,73 @@ impl Pair {
     }
 }
 
+/// Reusable buffers of the threaded pair kernels: per pair the gradient
+/// increment `dv·dx` and the energy terms `(Vel, V_a, V_b)`.
+#[derive(Debug, Clone, Default)]
+pub struct PairBuffers {
+    pub dv: crate::par::Scalars,
+    pub e: Vec<[f64; 3]>,
+}
+
+/// Flag in [`Entry::pair`]: the row's atom is the pair's `i` atom.
+const I_SIDE: u32 = 1 << 31;
+
+/// One gradient update of an atom's row: the partner atom and the pair
+/// index (with [`I_SIDE`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Entry {
+    pub other: u32,
+    pub pair: u32,
+}
+
+/// Accumulation order of a pair list: per-atom rows of [`Entry`] in Q's
+/// order.
+#[derive(Debug, Clone, Default)]
+pub struct PairScatter {
+    pub rows: crate::par::Scatter,
+    pub entries: Vec<Entry>,
+    /// Per pair, the row positions of its `i` and `j` updates.
+    pub at: Vec<[u32; 2]>,
+}
+
+impl PairScatter {
+    /// Adds to each atom's gradient, in row order, `−dv·dx` (its pair's `i`
+    /// side; Q's `d = d − dv·dx`, the same IEEE operation) or `+dv·dx`,
+    /// with `dx = x_j − x_i`. Rows run in parallel.
+    pub fn apply(&self, dv: &crate::par::Scalars, x: &[f64], d: &mut [f64]) {
+        use rayon::prelude::*;
+        const BLOCK: usize = 64;
+        let start = self.rows.start();
+        let natom = start.len() - 1;
+        d[..3 * natom]
+            .par_chunks_mut(3 * BLOCK)
+            .enumerate()
+            .for_each(|(b, chunk)| {
+                for (k, dout) in chunk.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                    let a = b * BLOCK + k;
+                    let xa = [x[3 * a], x[3 * a + 1], x[3 * a + 2]];
+                    // The running sum stays in registers (one store per atom).
+                    let mut da = [dout[0], dout[1], dout[2]];
+                    // Q's `i` side is `d − v·(x_o − x_a)` and its `j` side
+                    // `d + v·(x_a − x_o)`. Since `x_a − x_o` is exactly
+                    // `−(x_o − x_a)` and `d − p` is by definition `d + (−p)`,
+                    // both are `d + v·(x_a − x_o)` bit for bit (only a NaN's
+                    // sign could differ), so the loop has no branch.
+                    let rows = start[a] as usize..start[a + 1] as usize;
+                    for (k, e) in rows.clone().zip(&self.entries[rows]) {
+                        let v = dv.get(k);
+                        let o = e.other as usize;
+                        let xo: &[f64; 3] = x[3 * o..3 * o + 3].try_into().unwrap();
+                        da[0] += v * (xa[0] - xo[0]);
+                        da[1] += v * (xa[1] - xo[1]);
+                        da[2] += v * (xa[2] - xo[2]);
+                    }
+                    dout.copy_from_slice(&da);
+                }
+            });
+    }
+}
+
 /// Static data for solute–solute pairs after qdyn's preparation.
 #[derive(Debug, Clone)]
 pub struct SolutePairs {
@@ -443,6 +510,127 @@ impl SolutePairs {
             (false, None) => self.energy_at::<false, false>(pairs, &[], x, d),
             (false, Some(sh)) => self.energy_at::<false, true>(pairs, sh, x, d),
         }
+    }
+
+    /// Accumulation order of [`Self::energy_shifted`]: per block of two
+    /// pairs, the two `i` atoms lose their increments, then the two `j`
+    /// atoms gain them. Each row entry names the partner atom and the pair
+    /// (its `i` side flagged).
+    pub fn scatter(&self, pairs: &[Pair]) -> PairScatter {
+        let mut atoms = Vec::with_capacity(2 * pairs.len());
+        let mut entries = Vec::with_capacity(2 * pairs.len());
+        let n2 = pairs.len() / 2 * 2;
+        let mut push = |k: usize, i_side: bool| {
+            let p = &pairs[k];
+            if i_side {
+                atoms.push(p.ai);
+                entries.push(Entry {
+                    other: p.aj,
+                    pair: k as u32 | I_SIDE,
+                });
+            } else {
+                atoms.push(p.aj);
+                entries.push(Entry {
+                    other: p.ai,
+                    pair: k as u32,
+                });
+            }
+        };
+        for k in (0..n2).step_by(2) {
+            push(k, true);
+            push(k + 1, true);
+            push(k, false);
+            push(k + 1, false);
+        }
+        if n2 < pairs.len() {
+            push(n2, true);
+            push(n2, false);
+        }
+        let rows = crate::par::Scatter::new(self.iac.len(), &atoms);
+        let mut ordered = vec![Entry::default(); entries.len()];
+        let mut at = vec![[0u32; 2]; pairs.len()];
+        for (k, e) in entries.into_iter().enumerate() {
+            let pos = rows.pos[k];
+            ordered[pos as usize] = e;
+            let side = usize::from(e.pair & I_SIDE == 0);
+            at[(e.pair & !I_SIDE) as usize][side] = pos;
+        }
+        PairScatter {
+            rows,
+            entries: ordered,
+            at,
+        }
+    }
+
+    /// [`Self::energy_shifted`] without a box shift on the thread pool,
+    /// bit-identical to the serial loop: the pair terms in parallel, then
+    /// every atom's gradient in Q's order (each increment `dv·dx` formed
+    /// again from the stored `dv`, the same product) with atoms in
+    /// parallel, while the energies are summed in Q's order.
+    pub fn energy_par(
+        &self,
+        pairs: &[Pair],
+        scatter: &PairScatter,
+        buf: &mut PairBuffers,
+        x: &[f64],
+        d: &mut [f64],
+    ) -> (f64, f64) {
+        if self.geometric {
+            self.par_at::<true>(pairs, scatter, buf, x, d)
+        } else {
+            self.par_at::<false>(pairs, scatter, buf, x, d)
+        }
+    }
+
+    fn par_at<const GEOMETRIC: bool>(
+        &self,
+        pairs: &[Pair],
+        scatter: &PairScatter,
+        buf: &mut PairBuffers,
+        x: &[f64],
+        d: &mut [f64],
+    ) -> (f64, f64) {
+        use rayon::prelude::*;
+        let n = pairs.len();
+        buf.e.resize(n, [0.0; 3]);
+        buf.dv.resize(2 * n);
+        let dvs = &buf.dv;
+        const CHUNK: usize = 2048;
+        buf.e[..n]
+            .par_chunks_mut(CHUNK)
+            .enumerate()
+            .for_each(|(c, ec)| {
+                for (k, slot) in ec.iter_mut().enumerate() {
+                    let ip = c * CHUNK + k;
+                    let (_, vel, va, vb, dv) = self.pair_at::<GEOMETRIC, false>(&pairs[ip], x, &[]);
+                    *slot = [vel, va, vb];
+                    let [pi, pj] = scatter.at[ip];
+                    dvs.set(pi as usize, dv);
+                    dvs.set(pj as usize, dv);
+                }
+            });
+        let e = &buf.e[..n];
+        let ((el, vdw), ()) = rayon::join(
+            || {
+                let (mut el, mut vdw) = (0.0, 0.0);
+                let (twos, rest) = e.as_chunks::<2>();
+                for [a, b] in twos {
+                    el = el + a[0] + b[0];
+                    vdw = if GEOMETRIC {
+                        vdw + a[1] + b[1] - a[2] - b[2]
+                    } else {
+                        vdw + a[1] - a[2] + b[1] - b[2]
+                    };
+                }
+                if let [a] = rest {
+                    el += a[0];
+                    vdw = vdw + a[1] - a[2];
+                }
+                (el, vdw)
+            },
+            || scatter.apply(dvs, x, d),
+        );
+        (el, vdw)
     }
 
     fn energy_at<const GEOMETRIC: bool, const SHIFT: bool>(
