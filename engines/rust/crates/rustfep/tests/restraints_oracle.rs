@@ -117,3 +117,93 @@ fn thrombin_sphere_restraints_match_q() {
         assert_eq!(bad, 0, "frame {k} DWATPOL");
     }
 }
+
+/// Criterion T6.1: sequence and distance restraints (p_restrain) on thrombin.
+#[test]
+fn thrombin_input_restraints_match_q() {
+    use rustfep::prestrain::InputRestraints;
+    let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+    let mid: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture("solvated/thrombin_mid.json")).unwrap(),
+    )
+    .unwrap();
+    let inp = input::parse(mid["input"].as_str().unwrap()).unwrap();
+    assert!(!inp.sequence_restraints.is_empty() && !inp.distance_restraints.is_empty());
+    let r = InputRestraints::new(&top, &inp).unwrap();
+    let meta: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture("solvated/thrombin_restraints.json")).unwrap(),
+    )
+    .unwrap();
+    let rst = binary("solvated/thrombin_restraints.f64");
+    let xs = binary("solvated/thrombin_mid.f64");
+    let (n, ns) = (3 * top.nat_pro, 3 * top.nat_solute);
+    let per_x = n + 5 * ns + 4 * n;
+    for (k, frame) in mid["frames"].as_array().unwrap().iter().enumerate() {
+        let x = &xs[k * per_x..k * per_x + n];
+        let mut d = vec![0.0; n];
+        let e = r.energy(&inp.lambdas, x, &mut d);
+        let qe = &frame["energies"];
+        // pot_energy adds Σ λ·EQ%restraint to E%restraint%protein.
+        let protein = inp
+            .lambdas
+            .iter()
+            .zip(&e.states)
+            .fold(e.protein, |acc, (l, s)| acc + s * l);
+        let want = qe["r_protein"].as_f64().unwrap();
+        assert!(same(protein, want), "frame {k} protein {protein} vs {want}");
+        for (s, st) in frame["eq"].as_array().unwrap().iter().enumerate() {
+            assert!(
+                same(e.states[s], st["restraint"].as_f64().unwrap()),
+                "frame {k} state {s} restraint {} vs {}",
+                e.states[s],
+                st["restraint"]
+            );
+        }
+        // Q's p_restrain gradient is derived (total minus every dumped part).
+        // Its rounding noise is measured by the fixture on unrestrained atoms,
+        // where the true value is 0: `residual_max_unrestrained`. Require the
+        // difference to stay within twice that noise floor.
+        let q = &rst[k * 6 * n + 5 * n..k * 6 * n + 6 * n];
+        let noise = meta["frames"][k]["residual_max_unrestrained"]
+            .as_f64()
+            .unwrap();
+        let worst = (0..n).map(|c| (d[c] - q[c]).abs()).fold(0.0, f64::max);
+        let exact = (0..n).filter(|&c| same(d[c], q[c])).count();
+        println!("frame {k}: {exact}/{n} identical, worst diff {worst:e}, Q noise floor {noise:e}");
+        assert!(
+            worst <= 2.0 * noise,
+            "frame {k} restraint gradient {worst:e} > 2 x {noise:e}"
+        );
+        // FD check of rustFEP's own gradient on restrained atoms (sequence
+        // restraints mode 0 and distance restraints are conservative).
+        let mut worst_fd: f64 = 0.0;
+        for a in (0..top.nat_pro)
+            .filter(|a| d[3 * a] != 0.0)
+            .step_by(97)
+            .take(25)
+        {
+            for c in 0..3 {
+                let kk = 3 * a + c;
+                let at = |s: f64| {
+                    let mut y = x.to_vec();
+                    y[kk] += s * 1e-4;
+                    let mut g = vec![0.0; n];
+                    let e = r.energy(&inp.lambdas, &y, &mut g);
+                    inp.lambdas
+                        .iter()
+                        .zip(&e.states)
+                        .fold(e.protein, |acc, (l, s)| acc + s * l)
+                };
+                let fd = (at(-2.0) - 8.0 * at(-1.0) + 8.0 * at(1.0) - at(2.0)) / 12e-4;
+                let tol = 1e-6 + 1e-6 * d[kk].abs();
+                assert!(
+                    (fd - d[kk]).abs() <= tol,
+                    "frame {k} FD atom {a}: {fd:e} vs {:e}",
+                    d[kk]
+                );
+                worst_fd = worst_fd.max((fd - d[kk]).abs() / tol);
+            }
+        }
+        println!("frame {k}: worst FD error / tolerance {worst_fd:.3}");
+    }
+}

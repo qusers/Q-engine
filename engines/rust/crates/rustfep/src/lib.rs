@@ -10,6 +10,7 @@ pub mod input;
 pub mod lrf;
 pub mod md;
 pub mod nonbonded;
+pub mod prestrain;
 pub mod prmfile;
 pub mod qbonded;
 pub mod qnonbonded;
