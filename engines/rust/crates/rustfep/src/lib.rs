@@ -8,6 +8,7 @@ pub mod fep;
 pub mod fortran;
 pub mod input;
 pub mod lrf;
+pub mod md;
 pub mod nonbonded;
 pub mod prmfile;
 pub mod qbonded;
