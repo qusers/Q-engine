@@ -284,9 +284,10 @@ impl QBonded {
             let (gamma, bond) = Self::coupling(&self.torsion_couplings, ip, false, m);
             let g = Dihedral::new(&t.atoms, x);
             let arg = p.rmult * g.phi - p.deltor;
-            let pe = p.fk * (1.0 + arg.cos());
+            let (sin, cos) = crate::bonded::sin_cos(arg);
+            let pe = p.fk * (1.0 + cos);
             e += pe * gamma;
-            let dv = -(p.rmult * p.fk * arg.sin() * gamma * lambda);
+            let dv = -(p.rmult * p.fk * sin * gamma * lambda);
             g.apply(&t.atoms, dv, d);
             self.add_morse(bond, pe, d, m);
         }

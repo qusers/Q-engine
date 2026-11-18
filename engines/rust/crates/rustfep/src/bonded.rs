@@ -400,8 +400,9 @@ impl BondedTerms {
                 f64::from(p.paths),
             );
             let arg = rmult * g.phi - deltor;
-            e += fk * (1.0 + arg.cos()) * paths;
-            let dv = -(f64::from(p.rmult * p.fk) * arg.sin() * paths);
+            let (sin, cos) = sin_cos(arg);
+            e += fk * (1.0 + cos) * paths;
+            let dv = -(f64::from(p.rmult * p.fk) * sin * paths);
             g.apply(t, dv, d, true);
         }
         e
@@ -418,8 +419,9 @@ impl BondedTerms {
             let (fk, imp0) = (f64::from(p.fk), f64::from(p.imp0));
             let dv = if periodic {
                 let arg = 2.0 * g.phi - imp0;
-                e += fk * (1.0 + arg.cos());
-                -(f64::from(2.0 * p.fk) * arg.sin())
+                let (sin, cos) = sin_cos(arg);
+                e += fk * (1.0 + cos);
+                -(f64::from(2.0 * p.fk) * sin)
             } else {
                 let mut arg = g.phi - imp0;
                 let two_pi = 2.0 * pi();
@@ -585,4 +587,15 @@ impl Geometry {
             }
         }
     }
+}
+
+/// `(sin x, cos x)` as two separate libm calls, as Q's binary computes
+/// them. gfortran combines Q's `cos(arg)` and `sin(arg)` into `cexp(i·arg)`,
+/// which on macOS equals `sin` and `cos` exactly. LLVM may instead merge
+/// the pair into `__sincos_stret`, whose sine differs in the last bit for
+/// about 0.07% of arguments, and does so only at some inlined call sites.
+/// `black_box` on one argument keeps the calls separate.
+#[inline]
+pub(crate) fn sin_cos(x: f64) -> (f64, f64) {
+    (std::hint::black_box(x).sin(), x.cos())
 }
