@@ -27,6 +27,9 @@
 //! `new_potential`, with `total` and the Q bonded terms from `pot_energy`.
 //! `control_box` with put-back is refused (Q main's qdyn crashes on it).
 //!
+//! With `force_rms`, Q's `SUM` line (energies and RMS force) follows each
+//! energy block.
+//!
 //! With `[MD] minimize`, Q main's steepest descent runs after the first
 //! temperature and before the dynamics, and its log lines are printed.
 //!
@@ -91,6 +94,29 @@ fn write_restart(path: &Path, sys: &System, x: &[f64], v: &[f64]) -> Result<(), 
     let pbc = sys.pbc.map(|b| (b.len, b.center));
     std::fs::write(path, restart::write(x, v, t.as_deref(), pbc))
         .map_err(|e| err(&format!("cannot write {}", path.display()), e))
+}
+
+/// Q's `write_out` SUM line with `force_rms` (`(A,T17,3F10.2,10X,F10.2)`):
+/// total, potential and kinetic energy and the RMS force.
+fn sum_line(
+    log: &mut impl Write,
+    e: &crate::md::Energies,
+    sys: &System,
+    t: &crate::md::Temperatures,
+    grms: f64,
+) -> std::io::Result<()> {
+    use crate::fortran::f_edit;
+    let potential = e.totals(&sys.lambdas).potential;
+    writeln!(
+        log,
+        "{:<16}{}{}{}{:10}{}",
+        "SUM",
+        f_edit(10, 2, potential + t.kinetic),
+        f_edit(10, 2, potential),
+        f_edit(10, 2, t.kinetic),
+        "",
+        f_edit(10, 2, grms)
+    )
 }
 
 /// Q main's NEQ line in `write_out` (at output steps and after the run).
@@ -243,6 +269,9 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
             };
             qgpu_log::energies(log, block, &e, &eq, &sys.lambdas, &sys, &t).map_err(logerr)?;
             work_line(log, istep, &sys).map_err(logerr)?;
+            if inp.force_rms {
+                sum_line(log, &e, &sys, &t, sys.last_grms).map_err(logerr)?;
+            }
         }
         if let Some(trj) = &mut trj
             && istep.is_multiple_of(inp.itrj_cycle as usize)
@@ -276,10 +305,13 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
     }
     qgpu_log::md_loop(log, start.elapsed().as_secs_f64() * 1000.0, nsteps).map_err(logerr)?;
     sys.make_pair_lists(&x);
-    let (e, _) = sys.pot_energy(nsteps, &x);
+    let (e, d) = sys.pot_energy(nsteps, &x);
     let eq = q_state_energies(&e, &sys.lambdas);
     qgpu_log::energies(log, Block::Final, &e, &eq, &sys.lambdas, &sys, &t).map_err(logerr)?;
     work_line(log, nsteps, &sys).map_err(logerr)?;
+    if inp.force_rms {
+        sum_line(log, &e, &sys, &t, crate::md::grms(&d)).map_err(logerr)?;
+    }
     write_restart(&xfin, &sys, &x, &v)?;
     summary.steps = nsteps;
     summary.final_tfree = t.tfree;

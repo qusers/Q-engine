@@ -12,10 +12,11 @@ use rustfep::{fep, input, qdyn, restart, topology};
 use serde_json::Value;
 use std::path::Path;
 
-const CASES: [&str; 3] = [
+const CASES: [&str; 4] = [
     "thrombin_exclude_bonded",
     "na_water_shake_constraints",
     "na_water_implicit_rstr",
+    "na_water_force_rms",
 ];
 
 /// T8.5: non-equilibrium switching.
@@ -344,10 +345,20 @@ fn driver(case: &str) {
     let mut log = Vec::new();
     qdyn::run(&text, &dir, &mut log).unwrap();
     if let Some(want) = meta["driver_work_lines"].as_array() {
-        let log = String::from_utf8(log).unwrap();
+        let log = String::from_utf8(log.clone()).unwrap();
         let ours: Vec<&str> = log.lines().filter(|l| l.starts_with("At step ")).collect();
         let want: Vec<&str> = want.iter().map(|l| l.as_str().unwrap()).collect();
         assert_eq!(ours, want, "{case}: work lines");
+    }
+    if let Some(want) = meta["driver_sum_lines"].as_array() {
+        let log = String::from_utf8(log.clone()).unwrap();
+        let ours: Vec<&str> = log.lines().filter(|l| l.starts_with("SUM ")).collect();
+        let want: Vec<&str> = want.iter().map(|l| l.as_str().unwrap()).collect();
+        assert_eq!(ours, want, "{case}: SUM lines (RMS force)");
+        println!(
+            "{case}: {} SUM lines with the RMS force equal Q's",
+            ours.len()
+        );
     }
     for (ours, want) in [("run.en", "driver.en"), ("final.re", "driver.re")] {
         let a = std::fs::read(dir.join(ours)).unwrap();

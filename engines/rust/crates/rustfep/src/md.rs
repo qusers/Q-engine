@@ -228,6 +228,17 @@ pub struct System {
     pub dlambda: f64,
     pub du_dlambda: f64,
     pub work: f64,
+    /// RMS of the last step's gradient (`force_rms`).
+    pub last_grms: f64,
+}
+
+/// Q's `force_rms` value: `sqrt(dot_product(d, d)/(3*natom))`.
+pub fn grms(d: &[f64]) -> f64 {
+    let mut dot = 0.0;
+    for g in d {
+        dot += g * g;
+    }
+    (dot / d.len() as f64).sqrt()
 }
 
 /// Q main's `[lambda_scaling]` schedule (two states).
@@ -473,6 +484,7 @@ impl System {
             dlambda: 0.0,
             du_dlambda: 0.0,
             work: 0.0,
+            last_grms: 0.0,
             npt: (inp.periodic && inp.constant_pressure).then(|| Npt {
                 max_vol_displ: inp.max_vol_displ.unwrap_or(0.0),
                 pressure_seed: inp.pressure_seed.unwrap_or(3781),
@@ -894,6 +906,7 @@ impl System {
             self.work += self.du_dlambda * self.dlambda;
         }
         e.offd = self.offdiag(x);
+        self.last_grms = grms(&d);
         let (_, t) = self.integrate(x, v, &d)?;
         Ok((e, t))
     }
