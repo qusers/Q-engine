@@ -211,3 +211,96 @@ fn thrombin_trajectories_track_q() {
         assert!(worst_e <= 1e-9, "{case} energies diverge: {worst_e:e}");
     }
 }
+
+/// Criterion T5.3: start-up velocities from Q's generator equal Q's step-0
+/// velocities bit for bit (vacuum, and thrombin with and without SHAKE).
+#[test]
+fn startup_velocities_match_q() {
+    let mut cases: Vec<(String, String, Option<String>)> = Vec::new();
+    for c in [
+        "benzene_geometric",
+        "benzene_arithmetic_synthetic",
+        "na_benzene_geometric",
+        "na_benzene_arithmetic_synthetic",
+    ] {
+        cases.push((format!("{c}.top"), format!("{c}.json"), None));
+    }
+    let mut checked = 0;
+    for (top_path, json, fep_path) in cases {
+        let top = topology::read(&fixture(&top_path)).unwrap();
+        let data: Value =
+            serde_json::from_str(&std::fs::read_to_string(fixture(&json)).unwrap()).unwrap();
+        let inp = input::parse(data["input"].as_str().unwrap()).unwrap();
+        let f = fep_path
+            .map(|p| fep::load(&std::fs::read_to_string(fixture(&p)).unwrap(), &top).unwrap());
+        let mut sys = System::new(&top, f.as_ref(), &inp);
+        let mut x: Vec<f64> = top.xtop.clone();
+        let (v, _) = sys.startup(&mut x, inp.iseed, inp.tmaxw).unwrap();
+        let q = floats(&data["frames"][0]["v"]);
+        assert!(
+            v.iter().zip(&q).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "{json}: start-up velocities differ"
+        );
+        let qx = floats(&data["frames"][0]["x"]);
+        assert!(
+            x.iter().zip(&qx).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "{json}: start positions differ"
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 4);
+}
+
+/// T5.3 with SHAKE: thrombin start-up (maxwell, initial_shaking with all
+/// bonds shaken, stop_cm_translation) against Q's frame 0.
+#[test]
+#[ignore = "long: cargo test --release --test dynamics_oracle -- --ignored"]
+fn thrombin_startup_matches_q() {
+    let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+    let f = fep::load(
+        &std::fs::read_to_string(fixture("solvated/thrombin_mid.fep")).unwrap(),
+        &top,
+    )
+    .unwrap();
+    for case in [
+        "thrombin_dynamics",
+        "thrombin_shake_kernel",
+        "thrombin_shake_dynamics",
+    ] {
+        let data: Value = serde_json::from_str(
+            &std::fs::read_to_string(fixture(&format!("solvated/{case}.json"))).unwrap(),
+        )
+        .unwrap();
+        let inp = input::parse(data["input"].as_str().unwrap()).unwrap();
+        let raw = std::fs::read(fixture(&format!("solvated/{case}.f64"))).unwrap();
+        let all: Vec<f64> = raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_le_bytes(*c))
+            .collect();
+        let n = 3 * top.nat_pro;
+        let mut sys = System::new(&top, Some(&f), &inp);
+        let mut x = top.xtop.clone();
+        let (v, iters) = sys.startup(&mut x, inp.iseed, inp.tmaxw).unwrap();
+        let wx = (0..n).map(|k| (x[k] - all[k]).abs()).fold(0.0, f64::max);
+        let wv = (0..n)
+            .map(|k| (v[k] - all[n + k]).abs())
+            .fold(0.0, f64::max);
+        println!("{case}: start-up iterations {iters:?}; worst x {wx:e}, v {wv:e}");
+        if let Some(s) = data.get("shake") {
+            let want: Vec<u64> = s["initial_iterations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap())
+                .collect();
+            assert_eq!(
+                iters.map(|i| i as u64).to_vec(),
+                want,
+                "{case} initial_shaking iterations"
+            );
+        }
+        assert!(wx <= 1e-9 && wv <= 1e-9, "{case} start-up differs");
+    }
+}

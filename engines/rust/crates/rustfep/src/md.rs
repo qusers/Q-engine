@@ -399,3 +399,94 @@ impl System {
         Ok((e, t))
     }
 }
+
+/// Q's `randm` linear congruential generator (state persists between
+/// calls, seeded on first use with `|seed| mod 1e8`).
+#[derive(Debug, Clone)]
+pub struct Randm {
+    irand: i64,
+}
+
+impl Randm {
+    pub fn new(seed: i32) -> Randm {
+        Randm {
+            irand: i64::from(seed).abs() % 100_000_000,
+        }
+    }
+
+    /// `randm`: the value is formed in default `REAL` and promoted.
+    pub fn uniform(&mut self) -> f64 {
+        const M: i64 = 100_000_000;
+        const M1: i64 = 10_000;
+        const MULT: i64 = 31_415_821;
+        let (irandh, irandl) = (self.irand / M1, self.irand % M1);
+        let (multh, multl) = (MULT / M1, MULT % M1);
+        let mut irand = ((irandh * multl + irandl * multh) % M1) * M1 + irandl * multl;
+        irand = (irand + 1) % M;
+        self.irand = irand;
+        let r = ((irand / 10) as f32) * 10.0f32 / (M as f32);
+        if r <= 0.0 || r > 1.0 {
+            0.0
+        } else {
+            f64::from(r)
+        }
+    }
+
+    /// `gauss`: sum of 12 uniforms.
+    pub fn gauss(&mut self, mean: f64, sd: f64) -> f64 {
+        let mut a = 0.0;
+        for _ in 0..12 {
+            a += self.uniform();
+        }
+        (a - 6.0) * sd + mean
+    }
+}
+
+impl System {
+    /// qdyn start-up with a random seed: `maxwell`, `initial_shaking` (with
+    /// constraints) and `stop_cm_translation`. Returns the velocities and
+    /// the iteration counts of the two `initial_shaking` SHAKE calls.
+    pub fn startup(
+        &mut self,
+        x: &mut [f64],
+        seed: i32,
+        tmaxw: f64,
+    ) -> Result<(Vec<f64>, [usize; 2]), String> {
+        let mut rng = Randm::new(seed);
+        let kt = f64::from(BOLTZ) * tmaxw;
+        let mut v = vec![0.0; x.len()];
+        for i in 0..self.natom {
+            let sd = (kt / self.mass[i]).sqrt();
+            for j in 0..3 {
+                v[3 * i + j] = rng.gauss(0.0, sd);
+            }
+        }
+        // qdyn always calls initial_shaking; without constraints SHAKE is a
+        // no-op but v = (x - (x - dt*v))/dt still rounds.
+        let mut iters = [0, 0];
+        let xx = x.to_vec();
+        iters[0] = self.shake.shake(&xx, x)?;
+        let mut xx: Vec<f64> = x.iter().zip(&v).map(|(a, b)| a - self.dt * b).collect();
+        iters[1] = self.shake.shake(x, &mut xx)?;
+        for k in 0..v.len() {
+            v[k] = (x[k] - xx[k]) / self.dt;
+        }
+        let mut total = 0.0;
+        let mut vcm = [0.0; 3];
+        for i in 0..self.natom {
+            total += self.mass[i];
+            for j in 0..3 {
+                vcm[j] += self.mass[i] * v[3 * i + j];
+            }
+        }
+        for c in &mut vcm {
+            *c /= total;
+        }
+        for i in 0..self.natom {
+            for j in 0..3 {
+                v[3 * i + j] -= vcm[j];
+            }
+        }
+        Ok((v, iters))
+    }
+}
