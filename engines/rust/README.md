@@ -29,7 +29,8 @@ cargo test --release --test energy_file_oracle            # 35 FEP windows, ener
 cargo test --release --test trajectory_oracle -- --include-ignored  # DCD trajectories vs Q
 cargo test --release --test qfep_oracle                   # qfep reports vs Q (byte for byte)
 cargo test --release --test qdyn_oracle -- --include-ignored  # qdyn driver + qdyn→qfep pipeline (~3 min)
-cargo run --release -p rustfep-cli -- qdyn run.inp           # qdyn drop-in (output files, not Q's log)
+cargo test --release --test qgpu_log_oracle -- --include-ignored  # QGPU-format log vs QGPU
+cargo run --release -p rustfep-cli -- qdyn run.inp           # qdyn drop-in (Q's files, QGPU-format log)
 cargo run --release -p rustfep-cli -- qfep < run.qfep.inp   # qfep drop-in
 ```
 
@@ -50,6 +51,7 @@ python3 scripts/reference/trajectory_cases.py $Q          # trajectory fixtures 
 python3 scripts/reference/format_cases.py                # gfortran F/I edit oracle
 python3 scripts/reference/qfep_cases.py $Q                # extra qfep cases (EVB, alpha)
 python3 scripts/reference/qdyn_cases.py $Q                # qdyn driver cases (~3 min)
+python3 scripts/reference/qgpu_cases.py $Q                # QGPU CPU build + reference logs (~1 min)
 python3 scripts/reference/verify_fixtures.py
 ```
 

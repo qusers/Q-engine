@@ -16,6 +16,7 @@ pub mod prmfile;
 pub mod qbonded;
 pub mod qdyn;
 pub mod qfep;
+pub mod qgpu_log;
 pub mod qnonbonded;
 pub mod reference;
 pub mod restart;

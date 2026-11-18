@@ -50,20 +50,12 @@ fn qdyn(path: Option<&String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let start = std::time::Instant::now();
-    match rustfep::qdyn::run(&text, std::path::Path::new(".")) {
-        Ok(s) => {
-            println!(
-                "rustfep qdyn: {} steps, {} energy frames, {} trajectory frames ({} atoms), final T_free {:.1} K, {:.1} s",
-                s.steps,
-                s.energy_frames,
-                s.trajectory_frames,
-                s.trajectory_atoms,
-                s.final_tfree,
-                start.elapsed().as_secs_f64()
-            );
-            ExitCode::SUCCESS
-        }
+    let stdout = std::io::stdout();
+    let mut log = std::io::BufWriter::new(stdout.lock());
+    let result = rustfep::qdyn::run(&text, std::path::Path::new("."), &mut log);
+    let _ = log.flush();
+    match result {
+        Ok(_) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("qdyn terminated abnormally: {e}");
             ExitCode::FAILURE

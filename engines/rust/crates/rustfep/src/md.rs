@@ -35,7 +35,8 @@ use crate::shake::{Shake, ShakeFlags};
 use crate::solvent::Solvent;
 use crate::topology::{Boundary, Topology};
 
-const BOLTZ: f32 = 0.001986;
+/// Q's `boltz` (default `REAL`).
+pub const BOLTZ: f32 = 0.001986;
 
 /// Energies of one force evaluation (Q's `E` and `EQ`).
 #[derive(Debug, Clone, Default)]
@@ -65,13 +66,77 @@ pub struct Energies {
     pub q_bonded: Vec<[f64; 4]>,
 }
 
+/// The λ-weighted totals `pot_energy` forms at its end (`E%q`, `E%qx`,
+/// `E%restraint`, `E%potential`), in Q's order.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Totals {
+    /// `E%q`: bond, angle, torsion, improper.
+    pub q: [f64; 4],
+    /// `E%qx`: electrostatic, van der Waals.
+    pub qx: (f64, f64),
+    /// `E%restraint%protein` including the λ-weighted state restraints.
+    pub protein: f64,
+    /// `E%restraint%total`.
+    pub restraint: f64,
+    /// `E%potential`.
+    pub potential: f64,
+}
+
+impl Energies {
+    /// The end of `pot_energy`: Q-state summary and total energy.
+    pub fn totals(&self, lambdas: &[f64]) -> Totals {
+        let mut t = Totals {
+            protein: self.restraints.protein,
+            ..Totals::default()
+        };
+        for (s, &l) in lambdas.iter().enumerate() {
+            let q = self.q_bonded.get(s).copied().unwrap_or([0.0; 4]);
+            let p = self.q.get(s).copied().unwrap_or_default();
+            let qw = self.qw.get(s).copied().unwrap_or((0.0, 0.0));
+            let qx = (p.qq_el + p.qp_el + qw.0, p.qq_vdw + p.qp_vdw + qw.1);
+            for k in 0..4 {
+                t.q[k] += q[k] * l;
+            }
+            t.qx.0 += qx.0 * l;
+            t.qx.1 += qx.1 * l;
+            t.protein += self.restraints.states.get(s).copied().unwrap_or(0.0) * l;
+        }
+        t.restraint = self.fix + self.shell + t.protein + self.radial + self.water_pol;
+        t.potential = self.bond
+            + self.w_bond
+            + self.angle
+            + self.w_angle
+            + self.torsion
+            + self.improper
+            + self.pp_el
+            + self.pp_vdw
+            + self.pw_el
+            + self.pw_vdw
+            + self.ww_el
+            + self.ww_vdw
+            + t.q[0]
+            + t.q[1]
+            + t.q[2]
+            + t.q[3]
+            + t.qx.0
+            + t.qx.1
+            + t.restraint
+            + self.lrf;
+        t
+    }
+}
+
 /// Temperatures from `temperature`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Temperatures {
+    /// Q's `Temp`: all atoms over `Ndegf`.
+    pub temp: f64,
     pub tfree: f64,
     pub tfree_solute: f64,
     pub tfree_solvent: f64,
     pub kinetic: f64,
+    /// Kinetic energy of the non-excluded atoms.
+    pub kinetic_free: f64,
     pub tscale_solute: f64,
     pub tscale_solvent: f64,
 }
@@ -328,6 +393,8 @@ impl System {
         let real = |n: i64| f64::from(n as f32);
         let sh = &self.shake;
         let tfree = 2.0 * (solvent + solute) / b / real(sh.ndegfree);
+        let kinetic = total + total_w;
+        let temp = 2.0 * kinetic / b / real(sh.ndegf);
         let (mut tfs, mut tfw) = (solute, solvent);
         if self.detail_temps {
             tfs = 2.0 * solute / b / real(sh.ndegfree_solute);
@@ -354,10 +421,12 @@ impl System {
         self.tscale = (tsu, tsw);
         self.last_tfree = tfree;
         Temperatures {
+            temp,
             tfree,
             tfree_solute: tfs,
             tfree_solvent: tfw,
-            kinetic: total + total_w,
+            kinetic,
+            kinetic_free: solvent + solute,
             tscale_solute: tsu,
             tscale_solvent: tsw,
         }

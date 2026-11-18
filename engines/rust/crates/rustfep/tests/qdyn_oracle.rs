@@ -28,7 +28,7 @@ fn case(name: &str, top: &str, fep: &str, restart_from: Option<&str>) {
         copy(&format!("qdyn/{r}/final.re"), &dir.join("restart.re"));
     }
     let text = std::fs::read_to_string(fixture(&format!("qdyn/{name}/run.inp"))).unwrap();
-    let summary = qdyn::run(&text, &dir).unwrap();
+    let summary = qdyn::run(&text, &dir, &mut std::io::sink()).unwrap();
     for f in ["run.en", "run.dcd", "final.re"] {
         let ours = std::fs::read(dir.join(f)).unwrap();
         let want = std::fs::read(fixture(&format!("qdyn/{name}/{f}"))).unwrap();
@@ -105,7 +105,7 @@ fn window_pipeline_reproduces_qfep() {
                 .collect();
             let text = format!("{head}[lambdas]\n{}\n", l.join(" "))
                 .replace("run.en", &format!("{name}_w{k}.en"));
-            qdyn::run(&text, &dir).unwrap();
+            qdyn::run(&text, &dir, &mut std::io::sink()).unwrap();
         }
         let input = std::fs::read_to_string(fixture(&format!("windows/{name}.qfep.inp"))).unwrap();
         let ours = qfep::run(&input, |f| std::fs::read(dir.join(f))).unwrap();

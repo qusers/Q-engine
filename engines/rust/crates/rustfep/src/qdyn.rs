@@ -14,13 +14,16 @@
 //! step `nsteps` (which may update `theta_corr`) and the final restart.
 //! File names are relative to the working directory, as in Q.
 //!
-//! Not covered: Q's text log (`write_out`, temperatures), periodic boxes
-//! (rejected), EVB off-diagonal output (energy frames carry none).
+//! The log goes to `log` in QGPU's format (`qgpu_log`), with Q's values.
+//!
+//! Not covered: Q's own text log (`write_out`), periodic boxes (rejected),
+//! EVB off-diagonal output (energy frames carry none).
 
 use crate::energy_file::{put_ene, q_state_energies};
 use crate::fep;
 use crate::input::{self, QdynInput};
 use crate::md::System;
+use crate::qgpu_log::{self, Block};
 use crate::restart::{self, Restart};
 use crate::topology::{self, Topology};
 use crate::trajectory::{Header, MaskAtoms, Trajectory, commit_mask};
@@ -52,10 +55,11 @@ fn create(path: &Path) -> Result<BufWriter<File>, String> {
         .map_err(|e| err(&format!("cannot create {}", path.display()), e))
 }
 
-/// Runs the qdyn input `text`; file names resolve against `dir`.
-pub fn run(text: &str, dir: &Path) -> Result<Summary, String> {
+/// Runs the qdyn input `text`; file names resolve against `dir`, and the
+/// run log is written to `log`.
+pub fn run(text: &str, dir: &Path, log: &mut impl Write) -> Result<Summary, String> {
     let inp = input::parse(text).map_err(|e| err("invalid input", e))?;
-    run_input(&inp, dir)
+    run_input(&inp, dir, log)
 }
 
 fn polarisation_state(sys: &System) -> bool {
@@ -72,7 +76,8 @@ fn write_restart(path: &Path, sys: &System, x: &[f64], v: &[f64]) -> Result<(), 
         .map_err(|e| err(&format!("cannot write {}", path.display()), e))
 }
 
-pub fn run_input(inp: &QdynInput, dir: &Path) -> Result<Summary, String> {
+pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Summary, String> {
+    let logerr = |e: std::io::Error| err("log", e);
     if inp.periodic {
         return Err("periodic boundary conditions are not supported yet".into());
     }
@@ -119,6 +124,7 @@ pub fn run_input(inp: &QdynInput, dir: &Path) -> Result<Summary, String> {
     } else {
         (top.xtop.clone(), vec![0.0; 3 * natom])
     };
+    qgpu_log::startup(log, &sys).map_err(logerr)?;
     if inp.iseed > 0 {
         v = sys.startup(&mut x, inp.iseed, inp.tmaxw)?.0;
     }
@@ -152,9 +158,21 @@ pub fn run_input(inp: &QdynInput, dir: &Path) -> Result<Summary, String> {
 
     let nsteps = inp.nsteps.max(0) as usize;
     let mut t = sys.temperature(&v);
+    qgpu_log::temperature(log, &sys, &v, &t).map_err(logerr)?;
+    let start = std::time::Instant::now();
     for istep in 0..nsteps {
         let (e, temps) = sys.step(istep, &mut x, &mut v)?;
         t = temps;
+        qgpu_log::temperature(log, &sys, &v, &t).map_err(logerr)?;
+        let eq = q_state_energies(&e, &sys.lambdas);
+        if qgpu_log::wants_block(istep, inp.iout_cycle) {
+            let block = if istep == 0 {
+                Block::Initial
+            } else {
+                Block::Step(istep)
+            };
+            qgpu_log::energies(log, block, &e, &eq, &sys.lambdas, &sys, &t).map_err(logerr)?;
+        }
         if let Some(trj) = &mut trj
             && istep.is_multiple_of(inp.itrj_cycle as usize)
             && istep > 0
@@ -166,8 +184,7 @@ pub fn run_input(inp: &QdynInput, dir: &Path) -> Result<Summary, String> {
             && istep.is_multiple_of(inp.iene_cycle as usize)
             && istep > 0
         {
-            put_ene(out, &q_state_energies(&e, &sys.lambdas), &[])
-                .map_err(|e| err("energy file", e))?;
+            put_ene(out, &eq, &[]).map_err(|e| err("energy file", e))?;
             summary.energy_frames += 1;
         }
         if istep.is_multiple_of(1000) {
@@ -186,8 +203,11 @@ pub fn run_input(inp: &QdynInput, dir: &Path) -> Result<Summary, String> {
     if let Some(mut out) = ene {
         out.flush().map_err(|e| err("energy file", e))?;
     }
+    qgpu_log::md_loop(log, start.elapsed().as_secs_f64() * 1000.0, nsteps).map_err(logerr)?;
     sys.make_pair_lists(&x);
-    sys.pot_energy(nsteps, &x);
+    let (e, _) = sys.pot_energy(nsteps, &x);
+    let eq = q_state_energies(&e, &sys.lambdas);
+    qgpu_log::energies(log, Block::Final, &e, &eq, &sys.lambdas, &sys, &t).map_err(logerr)?;
     write_restart(&xfin, &sys, &x, &v)?;
     summary.steps = nsteps;
     summary.final_tfree = t.tfree;
