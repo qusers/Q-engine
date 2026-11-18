@@ -23,11 +23,37 @@ use crate::topology::{Boundary, MAX_NBR_RANGE, Topology};
 /// LJ code of a pair: 1 normal, 2 type-2 pair (`[lj2]`), 3 1-4 pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pair {
-    pub i: usize,
-    pub j: usize,
+    /// 0-based atoms (u32 keeps the record at 16 bytes, as Q's `nb_type`
+    /// is compact; use [`Pair::i`] and [`Pair::j`]).
+    pub ai: u32,
+    pub aj: u32,
     pub ljcod: u8,
     /// Periodic box: index of the pair's charge-group pair (`cgp_pair`).
-    pub cgp: usize,
+    pub cgp: u32,
+}
+
+impl Pair {
+    #[inline(always)]
+    pub fn new(i: usize, j: usize, ljcod: u8, cgp: usize) -> Pair {
+        Pair {
+            ai: i as u32,
+            aj: j as u32,
+            ljcod,
+            cgp: cgp as u32,
+        }
+    }
+    #[inline(always)]
+    pub fn i(&self) -> usize {
+        self.ai as usize
+    }
+    #[inline(always)]
+    pub fn j(&self) -> usize {
+        self.aj as usize
+    }
+    #[inline(always)]
+    pub fn cgp(&self) -> usize {
+        self.cgp as usize
+    }
 }
 
 /// Static data for solute–solute pairs after qdyn's preparation.
@@ -314,7 +340,7 @@ impl SolutePairs {
                             continue;
                         }
                         let ljcod = if self.one_four(i, j) { 3 } else { code };
-                        pairs.push(Pair { i, j, ljcod, cgp });
+                        pairs.push(Pair::new(i, j, ljcod, cgp));
                     }
                 }
             }
@@ -348,22 +374,22 @@ impl SolutePairs {
         x: &[f64],
         shifts: &[[f64; 3]],
     ) -> ([f64; 3], f64, f64, f64, f64) {
-        let xi: &[f64; 3] = x[3 * p.i..3 * p.i + 3].try_into().unwrap();
-        let xj: &[f64; 3] = x[3 * p.j..3 * p.j + 3].try_into().unwrap();
+        let xi: &[f64; 3] = x[3 * p.i()..3 * p.i() + 3].try_into().unwrap();
+        let xj: &[f64; 3] = x[3 * p.j()..3 * p.j() + 3].try_into().unwrap();
         let mut dx = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
         if SHIFT {
-            let s = shifts[p.cgp];
+            let s = shifts[p.cgp()];
             dx = [dx[0] - s[0], dx[1] - s[1], dx[2] - s[2]];
         }
         let r2 = 1.0 / (dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2]);
         let r = r2.sqrt();
         let r6 = r2 * r2 * r2;
-        let mut vel = f64::from(self.crg[p.i] * self.crg[p.j]) * r;
+        let mut vel = f64::from(self.crg[p.i()] * self.crg[p.j()]) * r;
         if p.ljcod == 3 {
             vel *= self.el14_scale;
         }
         let c = (p.ljcod - 1) as usize;
-        let (ti, tj) = (self.iac[p.i], self.iac[p.j]);
+        let (ti, tj) = (self.iac[p.i()], self.iac[p.j()]);
         let (va, vb) = if GEOMETRIC {
             (
                 r6 * r6 * self.avdw[ti][c] * self.avdw[tj][c],
@@ -388,7 +414,7 @@ impl SolutePairs {
         for p in pairs {
             let (dx, _, _, _, dv) = self.pair(p, x, None);
             for c in 0..3 {
-                for a in [p.i, p.j] {
+                for a in [p.i(), p.j()] {
                     sum[3 * a + c] += (dv * dx[c]).abs();
                     count[3 * a + c] += 1;
                 }
@@ -432,12 +458,12 @@ impl SolutePairs {
             let (dxa, vela, vaa, vba, dva) = self.pair_at::<GEOMETRIC, SHIFT>(pa, x, shifts);
             let (dxb, velb, vab, vbb, dvb) = self.pair_at::<GEOMETRIC, SHIFT>(pb, x, shifts);
             for c in 0..3 {
-                d[3 * pa.i + c] -= dva * dxa[c];
-                d[3 * pb.i + c] -= dvb * dxb[c];
+                d[3 * pa.i() + c] -= dva * dxa[c];
+                d[3 * pb.i() + c] -= dvb * dxb[c];
             }
             for c in 0..3 {
-                d[3 * pa.j + c] += dva * dxa[c];
-                d[3 * pb.j + c] += dvb * dxb[c];
+                d[3 * pa.j() + c] += dva * dxa[c];
+                d[3 * pb.j() + c] += dvb * dxb[c];
             }
             el = el + vela + velb;
             vdw = if GEOMETRIC {
@@ -449,10 +475,10 @@ impl SolutePairs {
         if let [pa] = rest {
             let (dxa, vela, vaa, vba, dva) = self.pair_at::<GEOMETRIC, SHIFT>(pa, x, shifts);
             for c in 0..3 {
-                d[3 * pa.i + c] -= dva * dxa[c];
+                d[3 * pa.i() + c] -= dva * dxa[c];
             }
             for c in 0..3 {
-                d[3 * pa.j + c] += dva * dxa[c];
+                d[3 * pa.j() + c] += dva * dxa[c];
             }
             el += vela;
             vdw = vdw + vaa - vba;

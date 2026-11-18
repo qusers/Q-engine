@@ -123,12 +123,7 @@ impl Solvent {
                                 continue;
                             }
                         }
-                        out.push(Pair {
-                            i,
-                            j,
-                            ljcod: code,
-                            cgp,
-                        });
+                        out.push(Pair::new(i, j, code, cgp));
                     }
                 }
             }
@@ -299,14 +294,22 @@ impl Solvent {
             None => {
                 for p in list {
                     Self::pair2_at::<false>(
-                        sp, p.i, p.j, p.ljcod, [0.0; 3], x, d, &mut el, &mut vdw,
+                        sp,
+                        p.i(),
+                        p.j(),
+                        p.ljcod,
+                        [0.0; 3],
+                        x,
+                        d,
+                        &mut el,
+                        &mut vdw,
                     );
                 }
             }
             Some(sh) => {
                 for p in list {
-                    let s = sh[p.cgp];
-                    Self::pair2_at::<true>(sp, p.i, p.j, p.ljcod, s, x, d, &mut el, &mut vdw);
+                    let s = sh[p.cgp()];
+                    Self::pair2_at::<true>(sp, p.i(), p.j(), p.ljcod, s, x, d, &mut el, &mut vdw);
                 }
             }
         }
@@ -494,7 +497,7 @@ impl Solvent {
     ) -> (f64, f64) {
         let (mut el, mut vdw) = (0.0, 0.0);
         for p in list {
-            let (i, j) = (p.i, p.j);
+            let (i, j) = (p.i(), p.j());
             let (ti, tj, c) = (sp.iac[i], sp.iac[j], (p.ljcod - 1) as usize);
             let alj = sp.avdw[ti][c] * sp.avdw[tj][c];
             let blj = sp.bvdw[ti][c] * sp.bvdw[tj][c];
@@ -504,7 +507,7 @@ impl Solvent {
                 x[3 * j + 2] - x[3 * i + 2],
             ];
             if let Some(sh) = shifts {
-                let s = sh[p.cgp];
+                let s = sh[p.cgp()];
                 dx = [dx[0] - s[0], dx[1] - s[1], dx[2] - s[2]];
             }
             let mut r2 = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];

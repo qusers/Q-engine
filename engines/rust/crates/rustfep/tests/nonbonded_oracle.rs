@@ -59,7 +59,7 @@ fn vacuum_pairs_match_q_bit_for_bit() {
                     })
                     .collect();
                 let ours: Vec<(usize, usize, u8)> =
-                    pairs.iter().map(|p| (p.i, p.j, p.ljcod)).collect();
+                    pairs.iter().map(|p| (p.i(), p.j(), p.ljcod)).collect();
                 assert_eq!(ours, q, "{case}: pair list");
             }
             let mut d = vec![0.0; x.len()];
@@ -117,7 +117,7 @@ fn thrombin_pairs_match_q() {
     );
     let mut canon: Vec<(usize, usize, u8)> = pairs
         .iter()
-        .map(|p| (p.i.min(p.j) + 1, p.i.max(p.j) + 1, p.ljcod))
+        .map(|p| (p.i().min(p.j()) + 1, p.i().max(p.j()) + 1, p.ljcod))
         .collect();
     canon.sort();
     let mut h = Sha256::new();
@@ -204,7 +204,7 @@ fn finite_differences(
         let local: Vec<_> = pairs
             .iter()
             .copied()
-            .filter(|p| p.i == a || p.j == a)
+            .filter(|p| p.i() == a || p.j() == a)
             .collect();
         for c in 0..3 {
             let k = 3 * a + c;
