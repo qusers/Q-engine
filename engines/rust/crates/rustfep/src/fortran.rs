@@ -359,6 +359,50 @@ pub fn l1(field: &str) -> ReadResult<bool> {
     }
 }
 
+/// gfortran `Fw.d` output of a binary64 value (oracle:
+/// `reference/system/qfep/format_cases.txt`). Finite values are rounded
+/// correctly to `d` decimals (ties to even on the exact binary value), the
+/// sign of negative values (and of negative zero) is kept, the leading zero
+/// is dropped when it does not fit, and a field that is still too narrow is
+/// filled with `*`. Infinities print as `Infinity` (or `Inf` below 8
+/// characters, `-Infinity`/`-Inf` below 9) and NaN as `NaN`.
+pub fn f_edit(w: usize, d: usize, x: f64) -> String {
+    let body = if x.is_nan() {
+        "NaN".to_string()
+    } else if x.is_infinite() {
+        match (x > 0.0, w) {
+            (true, w) if w >= 8 => "Infinity".into(),
+            (true, _) => "Inf".into(),
+            (false, w) if w >= 9 => "-Infinity".into(),
+            (false, _) => "-Inf".into(),
+        }
+    } else {
+        let digits = format!("{:.*}", d, x.abs());
+        let sign = if x.is_sign_negative() { "-" } else { "" };
+        let full = format!("{sign}{digits}");
+        if full.len() > w && digits.starts_with("0.") {
+            format!("{sign}{}", &digits[1..])
+        } else {
+            full
+        }
+    };
+    if body.len() > w {
+        "*".repeat(w)
+    } else {
+        format!("{body:>w$}")
+    }
+}
+
+/// gfortran `Iw` output.
+pub fn i_edit(w: usize, k: i64) -> String {
+    let s = k.to_string();
+    if s.len() > w {
+        "*".repeat(w)
+    } else {
+        format!("{s:>w$}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

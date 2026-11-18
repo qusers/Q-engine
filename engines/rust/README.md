@@ -27,6 +27,8 @@ cargo test --workspace     # needs the regenerated fixtures below
 cargo test --release --test dynamics_oracle -- --ignored   # solvated thrombin dynamics (~2 min)
 cargo test --release --test energy_file_oracle            # 35 FEP windows, energy files vs Q
 cargo test --release --test trajectory_oracle -- --include-ignored  # DCD trajectories vs Q
+cargo test --release --test qfep_oracle                   # qfep reports vs Q (byte for byte)
+cargo run --release -p rustfep-cli -- qfep < run.qfep.inp   # qfep drop-in
 ```
 
 Q reference fixtures (needs GNU Fortran, Python 3 with NumPy, and the Q
@@ -43,6 +45,8 @@ python3 scripts/reference/restart_corpus.py                # restart files (afte
 python3 scripts/reference/bonded_cases.py $Q              # GROMOS/CHARMM bonded fixtures
 python3 scripts/reference/qpair_cases.py $Q               # Q pair extras fixtures
 python3 scripts/reference/trajectory_cases.py $Q          # trajectory fixtures (~30 s)
+python3 scripts/reference/format_cases.py                # gfortran F/I edit oracle
+python3 scripts/reference/qfep_cases.py $Q                # extra qfep cases (EVB, alpha)
 python3 scripts/reference/verify_fixtures.py
 ```
 
