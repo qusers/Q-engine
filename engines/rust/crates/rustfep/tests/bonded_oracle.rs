@@ -93,44 +93,6 @@ fn vacuum_bonded_terms_match_q_bit_for_bit() {
     assert_eq!(frames, 5 * 21);
 }
 
-/// Policy A (docs/overnight-plan.md): per gradient component,
-/// |ours - Q| <= (2n + 16)·ε·Σ|t_i| over the n contributing terms. Returns
-/// the number of components that are not bit-identical.
-fn policy_a_torsions(terms: &BondedTerms, x: &[f64], ours: &[f64], q: &[f64]) -> usize {
-    let n = x.len();
-    let mut sum = vec![0.0f64; n];
-    let mut count = vec![0usize; n];
-    let mut d = vec![0.0; n];
-    for (idx, t) in terms.torsions[..terms.ntors_solute].iter().enumerate() {
-        terms.torsion(idx..idx + 1, x, &mut d);
-        for a in [t.i, t.j, t.k, t.l] {
-            for c in 0..3 {
-                let k = 3 * a + c;
-                if d[k] != 0.0 {
-                    sum[k] += d[k].abs();
-                    count[k] += 1;
-                    d[k] = 0.0;
-                }
-            }
-        }
-    }
-    let mut inexact = 0;
-    for k in 0..q.len() {
-        if ours[k].to_bits() == q[k].to_bits() || (ours[k] == 0.0 && q[k] == 0.0) {
-            continue;
-        }
-        inexact += 1;
-        let bound = (2 * count[k] + 16) as f64 * f64::EPSILON * sum[k];
-        assert!(
-            (ours[k] - q[k]).abs() <= bound,
-            "torsion gradient [{k}] outside policy A: {} vs {} (bound {bound:e})",
-            ours[k],
-            q[k]
-        );
-    }
-    inexact
-}
-
 #[test]
 fn thrombin_bonded_terms_match_q_bit_for_bit() {
     let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
@@ -190,21 +152,9 @@ fn thrombin_bonded_terms_match_q_bit_for_bit() {
                 &[ours],
                 &[e[names[t]].as_f64().unwrap()],
             );
-            if names[t] == "torsion" {
-                // Torsion gradients: a few components per frame differ from Q
-                // by one ulp for an unidentified reason (docs/overnight-plan.md,
-                // T2.1 result); all must satisfy policy A.
-                let inexact = policy_a_torsions(&terms, x, &d[..ns], grads[t]);
-                assert!(
-                    inexact * 100 < ns,
-                    "too many inexact torsion components: {inexact}"
-                );
-                println!(
-                    "thrombin frame {k}: {inexact} of {ns} torsion gradient components differ by rounding"
-                );
-            } else {
-                bits_equal(&format!("thrombin d{}", names[t]), &d[..ns], grads[t]);
-            }
+            // All gradients are bit-identical (the torsion ulp differences once
+            // seen here came from LLVM's merged sincos; see `bonded::sin_cos`).
+            bits_equal(&format!("thrombin d{}", names[t]), &d[..ns], grads[t]);
             assert!(d[ns..].iter().all(|&v| v == 0.0));
         }
         // Solvent bonded terms: bond + angle (Q's DWBONDED).

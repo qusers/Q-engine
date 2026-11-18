@@ -575,6 +575,21 @@ impl System {
         }
     }
 
+    /// Gradient of the nonbonded part of `pot_energy` alone (Q's
+    /// `pot_energy_nonbonds`, accumulated in Q's order), with the current
+    /// lists.
+    pub fn nonbonded_gradient(&self, x: &[f64]) -> Vec<f64> {
+        let ns = self.lambdas.len();
+        let mut e = Energies {
+            q: vec![QEnergies::default(); ns],
+            qw: vec![(0.0, 0.0); ns],
+            ..Energies::default()
+        };
+        let mut d = vec![0.0; x.len()];
+        self.nonbonded_terms(x, &mut d, &mut e);
+        d
+    }
+
     /// The nonbonded part of `pot_energy` (and of `new_potential`): pair
     /// kernels in Q's order, then LRF.
     fn nonbonded_terms(&self, x: &[f64], d: &mut [f64], e: &mut Energies) {

@@ -126,6 +126,8 @@ fn thrombin_pairs_match_q() {
     }
     let digest: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(digest, meta["nbpp_sha256"].as_str().unwrap(), "pair digest");
+    let inp = rustfep::input::parse(meta["input"].as_str().unwrap()).unwrap();
+    let mut sys = rustfep::md::System::new(&top, Some(&f), &inp);
     for (k, frame) in meta["frames"].as_array().unwrap().iter().enumerate() {
         let b = &all[k * per..(k + 1) * per];
         let x = &b[..n];
@@ -170,8 +172,19 @@ fn thrombin_pairs_match_q() {
             );
             worst = worst.max((d[c] - q[c]).abs() / bound.max(f64::MIN_POSITIVE));
         }
+        // The differences above come from the fixture's derivation, not from
+        // rustFEP: forming the same `(DNB − DPW) − Σλ·DQP` from rustFEP's own
+        // nonbonded gradient (Q's accumulation order) and Q's dumped DPW and
+        // Q part reproduces Q's derived values bit for bit.
+        sys.make_pair_lists(x);
+        let dnb = sys.nonbonded_gradient(x);
+        let derived = (0..ns)
+            .filter(|&c| !q[c].is_nan())
+            .filter(|&c| !same((dnb[c] - pw[c]) - qpart[c], q[c]))
+            .count();
+        assert_eq!(derived, 0, "frame {k}: derived pp gradient differs");
         println!(
-            "thrombin frame {k}: {exact} of {ns} pp gradient components identical; worst error / policy-A bound {worst:.3e}"
+            "thrombin frame {k}: {exact} of {ns} pp gradient components identical; worst error / policy-A bound {worst:.3e}; same derivation from rustFEP's nonbonded gradient: bit-identical"
         );
     }
 }

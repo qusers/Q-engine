@@ -409,3 +409,70 @@ fn sphere_dynamics_match_q() {
         driver(case);
     }
 }
+
+/// Audit (2026-11-18): Q's own Tfree, Tfree_solute and Tfree_solvent
+/// (dumped at full precision every step) equal rustFEP's bit for bit over
+/// 31 thrombin steps with solvent SHAKE and separate scaling. Older thrombin
+/// fixtures compare against a Python `fsum` recomputation, which differs
+/// from Q's ordered sum by rounding.
+#[test]
+#[ignore = "long: cargo test --release --test sphere_oracle -- --ignored"]
+fn thrombin_temperatures_bit_identical() {
+    let c = load_tfree();
+    let (meta, top, fep, inp, xv) = (&c.0, &c.1, &c.2, &c.3, &c.4);
+    let n = 3 * top.nat_pro;
+    let temps = meta["temperatures"].as_array().unwrap();
+    let mut sys = System::new(top, Some(fep), inp);
+    let (mut x, mut v) = (xv[..n].to_vec(), xv[n..2 * n].to_vec());
+    sys.begin_md_run(&mut v);
+    let check = |k: usize, t: &rustfep::md::Temperatures| {
+        let q = &temps[k];
+        for (key, ours) in [
+            ("Tfree", t.tfree),
+            ("Tfree_solute", t.tfree_solute),
+            ("Tfree_solvent", t.tfree_solvent),
+        ] {
+            let want = q[key].as_f64().unwrap();
+            assert!(same(ours, want), "record {k} {key}: {ours:e} vs {want:e}");
+        }
+    };
+    let t = sys.temperature(&mut v);
+    check(0, &t);
+    let nsteps = inp.nsteps as usize;
+    for istep in 0..nsteps {
+        let (_, t) = sys.step(istep, &mut x, &mut v).unwrap();
+        check(istep + 1, &t);
+    }
+    println!(
+        "thrombin_tfree: {} temperature records bit-identical",
+        nsteps + 1
+    );
+}
+
+fn load_tfree() -> (
+    Value,
+    topology::Topology,
+    fep::Fep,
+    input::QdynInput,
+    Vec<f64>,
+) {
+    let meta: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture("sphere/thrombin_tfree.json")).unwrap(),
+    )
+    .unwrap();
+    let top = topology::read(&fixture("sphere/thrombin_tfree.top")).unwrap();
+    let fep = fep::load(
+        &std::fs::read_to_string(fixture("sphere/thrombin_tfree.fep")).unwrap(),
+        &top,
+    )
+    .unwrap();
+    let inp = input::parse(meta["input"].as_str().unwrap()).unwrap();
+    let raw = std::fs::read(fixture("sphere/thrombin_tfree.f64")).unwrap();
+    let xv = raw
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_le_bytes(*c))
+        .collect();
+    (meta, top, fep, inp, xv)
+}

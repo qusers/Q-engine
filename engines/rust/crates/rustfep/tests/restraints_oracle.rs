@@ -138,6 +138,12 @@ fn thrombin_input_restraints_match_q() {
     let xs = binary("solvated/thrombin_mid.f64");
     let (n, ns) = (3 * top.nat_pro, 3 * top.nat_solute);
     let per_x = n + 5 * ns + 4 * n;
+    let fep = rustfep::fep::load(
+        &std::fs::read_to_string(fixture("solvated/thrombin_mid.fep")).unwrap(),
+        &top,
+    )
+    .unwrap();
+    let mut sys = rustfep::md::System::new(&top, Some(&fep), &inp);
     for (k, frame) in mid["frames"].as_array().unwrap().iter().enumerate() {
         let x = &xs[k * per_x..k * per_x + n];
         let mut d = vec![0.0; n];
@@ -169,7 +175,21 @@ fn thrombin_input_restraints_match_q() {
             .unwrap();
         let worst = (0..n).map(|c| (d[c] - q[c]).abs()).fold(0.0, f64::max);
         let exact = (0..n).filter(|&c| same(d[c], q[c])).count();
-        println!("frame {k}: {exact}/{n} identical, worst diff {worst:e}, Q noise floor {noise:e}");
+        // The residual's rounding is the fixture's (a difference of ten
+        // dumped parts). Q's total gradient D is dumped directly: rustFEP's
+        // total pot_energy gradient, restraints included, equals it bit for
+        // bit.
+        let mut v = rst[k * 6 * n..k * 6 * n + n].to_vec();
+        sys.temperature(&mut v);
+        sys.make_pair_lists(x);
+        let step = frame["step"].as_u64().unwrap() as usize;
+        let (_, total) = sys.pot_energy(step, x);
+        let qd = &rst[k * 6 * n + n..k * 6 * n + 2 * n];
+        let bad_total = (0..n).filter(|&c| !same(total[c], qd[c])).count();
+        assert_eq!(bad_total, 0, "frame {k}: total gradient differs from Q's D");
+        println!(
+            "frame {k}: {exact}/{n} identical, worst diff {worst:e}, Q noise floor {noise:e}; total gradient bit-identical to Q's D"
+        );
         assert!(
             worst <= 2.0 * noise,
             "frame {k} restraint gradient {worst:e} > 2 x {noise:e}"

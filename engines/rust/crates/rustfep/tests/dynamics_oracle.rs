@@ -169,6 +169,7 @@ fn thrombin_trajectories_track_q() {
         let mut v = all[n..2 * n].to_vec();
         sys.temperature(&mut v);
         let (mut worst_x, mut worst_e) = (0.0f64, 0.0f64);
+        let mut inexact = std::collections::BTreeSet::new();
         for step in 0..gated {
             let (e, t) = sys.step(step, &mut x, &mut v).unwrap();
             let qe = &frames[step]["energies"];
@@ -190,9 +191,16 @@ fn thrombin_trajectories_track_q() {
                 ("r_water_pol", e.water_pol),
             ] {
                 let want = qe[key].as_f64().unwrap();
-                worst_e = worst_e.max((val - want).abs() / (1.0 + want.abs()));
+                let r = (val - want).abs() / (1.0 + want.abs());
+                if r > 0.0 {
+                    inexact.insert(key);
+                }
+                worst_e = worst_e.max(r);
             }
             let want_t = frames[step + 1]["Tfree"].as_f64().unwrap();
+            if t.tfree != want_t {
+                inexact.insert("Tfree");
+            }
             worst_e = worst_e.max((t.tfree - want_t).abs() / want_t);
             if (step + 1) % seg == 0 {
                 let c = (step + 1) / seg;
@@ -205,7 +213,7 @@ fn thrombin_trajectories_track_q() {
             }
         }
         println!(
-            "{case}: {gated} steps, worst x/v diff {worst_x:e}, worst energy/Tfree rel {worst_e:e}"
+            "{case}: {gated} steps, worst x/v diff {worst_x:e}, worst energy/Tfree rel {worst_e:e}; not bit-identical: {inexact:?}"
         );
         assert!(worst_x <= 1e-9, "{case} trajectory diverges: {worst_x:e}");
         assert!(worst_e <= 1e-9, "{case} energies diverge: {worst_e:e}");
