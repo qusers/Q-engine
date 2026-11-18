@@ -28,6 +28,8 @@ cargo test --release --test dynamics_oracle -- --ignored   # solvated thrombin d
 cargo test --release --test energy_file_oracle            # 35 FEP windows, energy files vs Q
 cargo test --release --test trajectory_oracle -- --include-ignored  # DCD trajectories vs Q
 cargo test --release --test qfep_oracle                   # qfep reports vs Q (byte for byte)
+cargo test --release --test qdyn_oracle -- --include-ignored  # qdyn driver + qdyn→qfep pipeline (~3 min)
+cargo run --release -p rustfep-cli -- qdyn run.inp           # qdyn drop-in (output files, not Q's log)
 cargo run --release -p rustfep-cli -- qfep < run.qfep.inp   # qfep drop-in
 ```
 
@@ -47,6 +49,7 @@ python3 scripts/reference/qpair_cases.py $Q               # Q pair extras fixtur
 python3 scripts/reference/trajectory_cases.py $Q          # trajectory fixtures (~30 s)
 python3 scripts/reference/format_cases.py                # gfortran F/I edit oracle
 python3 scripts/reference/qfep_cases.py $Q                # extra qfep cases (EVB, alpha)
+python3 scripts/reference/qdyn_cases.py $Q                # qdyn driver cases (~3 min)
 python3 scripts/reference/verify_fixtures.py
 ```
 

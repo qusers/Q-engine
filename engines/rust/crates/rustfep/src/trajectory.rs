@@ -329,6 +329,11 @@ impl<W: Write> Trajectory<W> {
         Ok(())
     }
 
+    /// Number of atoms per frame.
+    pub fn included(&self) -> usize {
+        self.mask.included
+    }
+
     pub fn into_inner(self) -> W {
         self.out
     }

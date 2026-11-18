@@ -14,6 +14,7 @@ pub mod nonbonded;
 pub mod prestrain;
 pub mod prmfile;
 pub mod qbonded;
+pub mod qdyn;
 pub mod qfep;
 pub mod qnonbonded;
 pub mod reference;

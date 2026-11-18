@@ -1,0 +1,195 @@
+//! The qdyn driver (`qdyn.f90` main program and `md_run`'s output),
+//! QGPU `c783d270`: one MD run from a Q input file.
+//!
+//! Order as in qdyn: read the input, topology (with `implicit_rstr_from_file`
+//! coordinates replacing `xtop` before the shell and restraints are set up),
+//! FEP file and restart file (`x`, `v`, and the polarisation `theta_corr`
+//! when the file has it for the same number of shells). With a positive
+//! seed, `maxwell`, `initial_shaking` and `stop_cm_translation` follow.
+//! Each step writes, as `md_run` does after the update: the trajectory
+//! frame (`mod(istep, trajectory) == 0`, `istep > 0`), the energy frame
+//! (`mod(istep, energy) == 0`, `istep > 0`) and a backup restart
+//! (`mod(istep, 1000) == 0`). After the loop: a final trajectory frame when
+//! `mod(nsteps, trajectory) == 0`, then `make_pair_lists`, `pot_energy` at
+//! step `nsteps` (which may update `theta_corr`) and the final restart.
+//! File names are relative to the working directory, as in Q.
+//!
+//! Not covered: Q's text log (`write_out`, temperatures), periodic boxes
+//! (rejected), EVB off-diagonal output (energy frames carry none).
+
+use crate::energy_file::{put_ene, q_state_energies};
+use crate::fep;
+use crate::input::{self, QdynInput};
+use crate::md::System;
+use crate::restart::{self, Restart};
+use crate::topology::{self, Topology};
+use crate::trajectory::{Header, MaskAtoms, Trajectory, commit_mask};
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+/// What a run produced (for the caller's report).
+#[derive(Debug, Clone, Default)]
+pub struct Summary {
+    pub steps: usize,
+    pub energy_frames: usize,
+    pub trajectory_frames: usize,
+    pub trajectory_atoms: usize,
+    pub final_tfree: f64,
+}
+
+fn err(context: &str, e: impl std::fmt::Display) -> String {
+    format!("{context}: {e}")
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|e| err(&format!("cannot read {}", path.display()), e))
+}
+
+fn create(path: &Path) -> Result<BufWriter<File>, String> {
+    File::create(path)
+        .map(BufWriter::new)
+        .map_err(|e| err(&format!("cannot create {}", path.display()), e))
+}
+
+/// Runs the qdyn input `text`; file names resolve against `dir`.
+pub fn run(text: &str, dir: &Path) -> Result<Summary, String> {
+    let inp = input::parse(text).map_err(|e| err("invalid input", e))?;
+    run_input(&inp, dir)
+}
+
+fn polarisation_state(sys: &System) -> bool {
+    sys.restraints.wpol_restr && sys.sv.nwat > 0
+}
+
+fn theta(sys: &System) -> Option<Vec<f32>> {
+    polarisation_state(sys).then(|| sys.restraints.shells.iter().map(|s| s.theta_corr).collect())
+}
+
+fn write_restart(path: &Path, sys: &System, x: &[f64], v: &[f64]) -> Result<(), String> {
+    let t = theta(sys);
+    std::fs::write(path, restart::write(x, v, t.as_deref(), None))
+        .map_err(|e| err(&format!("cannot write {}", path.display()), e))
+}
+
+pub fn run_input(inp: &QdynInput, dir: &Path) -> Result<Summary, String> {
+    if inp.periodic {
+        return Err("periodic boundary conditions are not supported yet".into());
+    }
+    let path = |name: &str| -> PathBuf { dir.join(name) };
+    let mut top: Topology = topology::read(&path(&inp.top_file))
+        .map_err(|e| err(&format!("topology {}", inp.top_file), e))?;
+    if inp.implicit_rstr_from_file {
+        let name = inp.exrstr_file.as_deref().unwrap_or_default();
+        let data = read(&path(name))?;
+        let recs = restart::records(&data).map_err(|e| err(name, e.0))?;
+        let first = recs.first().ok_or_else(|| format!("{name}: empty file"))?;
+        let n = 3 * top.nat_pro;
+        let vals: Vec<f64> = first
+            .get(4..4 + 8 * n)
+            .ok_or_else(|| format!("{name}: too few coordinates"))?
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_le_bytes(*c))
+            .collect();
+        top.xtop[..n].copy_from_slice(&vals);
+    }
+    let fep = if inp.fep_file.is_empty() {
+        None
+    } else {
+        let text = std::fs::read_to_string(path(&inp.fep_file))
+            .map_err(|e| err(&format!("cannot read {}", inp.fep_file), e))?;
+        Some(fep::load(&text, &top).map_err(|e| err(&format!("FEP file {}", inp.fep_file), e))?)
+    };
+    let mut sys = System::new(&top, fep.as_ref(), inp);
+    let natom = top.nat_pro;
+    let (mut x, mut v) = if inp.restart {
+        let name = inp.restart_file.as_deref().unwrap_or_default();
+        let r = Restart::read(&read(&path(name))?, natom, false).map_err(|e| err(name, e.0))?;
+        if polarisation_state(&sys) {
+            let n = sys.restraints.shells.len();
+            if let Some(t) = r.theta_corr(n).map_err(|e| err(name, e.0))? {
+                for (s, t) in sys.restraints.shells.iter_mut().zip(t) {
+                    s.theta_corr = t;
+                }
+            }
+        }
+        (r.x, r.v)
+    } else {
+        (top.xtop.clone(), vec![0.0; 3 * natom])
+    };
+    if inp.iseed > 0 {
+        v = sys.startup(&mut x, inp.iseed, inp.tmaxw)?.0;
+    }
+
+    let mut trj = if inp.itrj_cycle > 0 {
+        let atoms = MaskAtoms::new(&top, &sys.restraints.excl, &sys.restraints.shell);
+        let mask = commit_mask(&atoms, &inp.trajectory_mask);
+        let header = Header {
+            nsteps: inp.nsteps,
+            interval: inp.itrj_cycle,
+            ndegfree: sys.shake.ndegfree as i32,
+            topology: &inp.top_file,
+            rows: &inp.trajectory_mask,
+        };
+        let name = inp.trj_file.as_deref().unwrap_or_default();
+        let out = create(&path(name))?;
+        Some(Trajectory::create(out, &header, mask).map_err(|e| err(name, e))?)
+    } else {
+        None
+    };
+    let mut ene = if inp.iene_cycle > 0 {
+        Some(create(&path(inp.ene_file.as_deref().unwrap_or_default()))?)
+    } else {
+        None
+    };
+    let xfin = path(&inp.xfin_file);
+    let mut summary = Summary {
+        trajectory_atoms: trj.as_ref().map_or(0, |t| t.included()),
+        ..Summary::default()
+    };
+
+    let nsteps = inp.nsteps.max(0) as usize;
+    let mut t = sys.temperature(&v);
+    for istep in 0..nsteps {
+        let (e, temps) = sys.step(istep, &mut x, &mut v)?;
+        t = temps;
+        if let Some(trj) = &mut trj
+            && istep.is_multiple_of(inp.itrj_cycle as usize)
+            && istep > 0
+        {
+            trj.write(&x).map_err(|e| err("trajectory", e))?;
+            summary.trajectory_frames += 1;
+        }
+        if let Some(out) = &mut ene
+            && istep.is_multiple_of(inp.iene_cycle as usize)
+            && istep > 0
+        {
+            put_ene(out, &q_state_energies(&e, &sys.lambdas), &[])
+                .map_err(|e| err("energy file", e))?;
+            summary.energy_frames += 1;
+        }
+        if istep.is_multiple_of(1000) {
+            write_restart(&xfin, &sys, &x, &v)?;
+        }
+    }
+    if let Some(trj) = &mut trj
+        && nsteps.is_multiple_of(inp.itrj_cycle as usize)
+    {
+        trj.write(&x).map_err(|e| err("trajectory", e))?;
+        summary.trajectory_frames += 1;
+    }
+    if let Some(trj) = trj {
+        trj.into_inner().flush().map_err(|e| err("trajectory", e))?;
+    }
+    if let Some(mut out) = ene {
+        out.flush().map_err(|e| err("energy file", e))?;
+    }
+    sys.make_pair_lists(&x);
+    sys.pot_energy(nsteps, &x);
+    write_restart(&xfin, &sys, &x, &v)?;
+    summary.steps = nsteps;
+    summary.final_tfree = t.tfree;
+    Ok(summary)
+}
