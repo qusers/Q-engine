@@ -1,0 +1,180 @@
+"""End-to-end thrombin free energy, Q against rustFEP (T7.6; criterion in
+docs/overnight-plan.md, written before evaluation).
+
+Protocol: solvated thrombin (thrombin.top, FEPm_thrombin.fep as
+thrombin_mid.fep, its restraints) with the relaxed-run settings frozen in
+reference/system/solvated/thrombin_relaxed.json. Five sequential windows
+(lambda_1 = 1, 0.75, 0.5, 0.25, 0), 5,000 steps of 1 fs each, energy every
+10 steps. Window 1 starts from thrombin_relaxed.re with Maxwell velocities
+from the replica's seed; each later window restarts from the previous
+final.re. Every replica is analysed by Q's qfep (kT 0.592, 100 frames
+skipped).
+
+  python3 scripts/reference/thrombin_dg.py run [--jobs N]   # all replicas
+  python3 scripts/reference/thrombin_dg.py report           # criterion
+
+Runs live in build/t76/<engine>_<seed>/w<k>/; the summary is written to
+docs/results/thrombin_dg.json.
+"""
+import argparse
+import concurrent.futures as cf
+import json
+import math
+from pathlib import Path
+import platform
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts/reference"))
+from q_revision import REVISION  # noqa: E402
+
+SOLVATED = ROOT / "reference/system/solvated"
+WORK = ROOT / "build/t76"
+QDYN = ROOT / "build/qdyn/src/q6/qdyn"
+QFEP = ROOT / "build/qdyn/src/q6/qfep"
+RUSTFEP = ROOT / "target/release/rustfep"
+RESULT = ROOT / "docs/results/thrombin_dg.json"
+
+WINDOWS = [1.0, 0.75, 0.5, 0.25, 0.0]
+STEPS = 5000
+ENERGY = 10
+KT = 0.592
+SKIP = 100
+Q_SEEDS = list(range(1001, 1011))
+R_SEEDS = list(range(2001, 2007))
+IDENTITY_SEED = 1001
+REPLICAS = [("q", s) for s in Q_SEEDS] + [("rustfep", s) for s in R_SEEDS] + [("rustfep", IDENTITY_SEED)]
+
+
+def window_input(k, seed):
+    base = json.loads((SOLVATED / "thrombin_relaxed.json").read_text())["input"]
+    text = base.replace("steps                     5001", f"steps                     {STEPS}")
+    text = text.replace("energy                    0", f"energy                    {ENERGY}")
+    text = text.replace("final                     final.re", "final                     final.re\nenergy                    run.en")
+    l1 = WINDOWS[k]
+    text = text.replace("[lambdas]\n0.500 0.500", f"[lambdas]\n{l1:.3f} {1.0 - l1:.3f}")
+    if k == 0:
+        text = text.replace("temperature               298.0\n",
+                            f"temperature               298.0\nrandom_seed               {seed}\n"
+                            "initial_temperature       298.0\n", 1)
+    assert f"{l1:.3f} {1.0 - l1:.3f}" in text and f"energy                    {ENERGY}" in text
+    return text
+
+
+def run_replica(engine, seed):
+    root = WORK / f"{engine}_{seed}"
+    done = root / "done.json"
+    if done.exists():
+        return json.loads(done.read_text())
+    start = time.time()
+    for k in range(len(WINDOWS)):
+        d = root / f"w{k}"
+        d.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(SOLVATED / "thrombin.top", d / "system.top")
+        shutil.copyfile(SOLVATED / "thrombin_mid.fep", d / "system.fep")
+        src = SOLVATED / "thrombin_relaxed.re" if k == 0 else root / f"w{k - 1}" / "final.re"
+        shutil.copyfile(src, d / "restart.re")
+        (d / "run.inp").write_text(window_input(k, seed))
+        cmd = [str(QDYN), "run.inp"] if engine == "q" else [str(RUSTFEP), "qdyn", "run.inp"]
+        with open(d / "run.log", "w") as log:
+            r = subprocess.run(cmd, cwd=d, stdout=log, stderr=subprocess.STDOUT)
+        if r.returncode:
+            raise RuntimeError(f"{engine} seed {seed} window {k} failed (see {d / 'run.log'})")
+    info = {"engine": engine, "seed": seed, "seconds": time.time() - start}
+    done.write_text(json.dumps(info) + "\n")
+    return info
+
+
+def qfep(engine, seed):
+    root = WORK / f"{engine}_{seed}"
+    files = [f"w{k}/run.en" for k in range(len(WINDOWS))]
+    stdin = "\n".join([str(len(files)), "2 0", f"{KT} {SKIP}", "50", "10", "0.0", "0", "1 -1", *files]) + "\n"
+    out = subprocess.run([str(QFEP)], input=stdin, cwd=root, text=True, capture_output=True, check=True).stdout
+    (root / "qfep.inp").write_text(stdin)
+    (root / "qfep.out").write_text(out)
+    lines = out.splitlines()
+
+    def last_row(header, column):
+        i = next(n for n, line in enumerate(lines) if line.startswith(header))
+        rows = []
+        for line in lines[i + 2:]:
+            w = line.split()
+            if not w or line.startswith("#"):
+                break
+            rows.append(w)
+        assert len(rows) == len(WINDOWS), header
+        return float(rows[-1][column])
+
+    return {"zwanzig": last_row("# Part 1", 5), "ti": last_row("# Part 4", 2),
+            "os": last_row("# Part 5", 2), "bar": last_row("# Part 6", 2)}
+
+
+def run(jobs):
+    for exe in (QDYN, QFEP, RUSTFEP):
+        if not exe.exists():
+            raise SystemExit(f"missing {exe}: build the reference (README) and `cargo build --release`")
+    with cf.ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = {pool.submit(run_replica, e, s): (e, s) for e, s in REPLICAS}
+        for f in cf.as_completed(futures):
+            e, s = futures[f]
+            info = f.result()
+            print(f"{e} seed {s}: {info['seconds'] / 60:.1f} min", flush=True)
+
+
+def report():
+    rows = []
+    for engine, seed in REPLICAS:
+        rows.append({"engine": engine, "seed": seed, **qfep(engine, seed),
+                     "minutes": json.loads((WORK / f"{engine}_{seed}" / "done.json").read_text())["seconds"] / 60})
+    identity = []
+    for k in range(len(WINDOWS)):
+        for name in ("run.en", "final.re"):
+            a = (WORK / f"q_{IDENTITY_SEED}" / f"w{k}" / name).read_bytes()
+            b = (WORK / f"rustfep_{IDENTITY_SEED}" / f"w{k}" / name).read_bytes()
+            identity.append({"window": k, "file": name, "identical": a == b})
+    q = [r for r in rows if r["engine"] == "q"]
+    rs = [r for r in rows if r["engine"] == "rustfep" and r["seed"] in R_SEEDS]
+    stats = {}
+    for key in ("bar", "zwanzig", "ti", "os"):
+        qv, rv = [r[key] for r in q], [r[key] for r in rs]
+        mq, mr = statistics.mean(qv), statistics.mean(rv)
+        sq, sr = statistics.stdev(qv), statistics.stdev(rv)
+        bound = 3 * math.sqrt(sq ** 2 / len(qv) + sr ** 2 / len(rv))
+        stats[key] = {"q_mean": mq, "q_sd": sq, "q_min": min(qv), "q_max": max(qv), "rustfep_mean": mr,
+                      "rustfep_sd": sr, "difference": mr - mq, "bound": bound,
+                      "mean_ok": abs(mr - mq) <= bound, "sd_ratio": sr / sq if sq else math.inf,
+                      "sd_ok": (1 / 3) <= (sr / sq if sq else math.inf) <= 3}
+    determinism = all(i["identical"] for i in identity)
+    statistics_ok = all(stats[k]["mean_ok"] and stats[k]["sd_ok"] for k in ("bar", "zwanzig"))
+    summary = {"criterion": "T7.6 (docs/overnight-plan.md)", "q_revision": REVISION, "platform": platform.platform(),
+               "windows": WINDOWS, "steps_per_window": STEPS, "energy_interval": ENERGY, "kT": KT, "skip": SKIP,
+               "replicas": rows, "identity_seed": IDENTITY_SEED, "identity": identity, "statistics": stats,
+               "determinism_ok": determinism, "statistics_ok": statistics_ok, "met": determinism and statistics_ok}
+    RESULT.parent.mkdir(parents=True, exist_ok=True)
+    RESULT.write_text(json.dumps(summary, indent=1) + "\n")
+    for r in rows:
+        print(f"{r['engine']:8s} {r['seed']}: BAR {r['bar']:8.3f}  Zwanzig {r['zwanzig']:8.3f}  "
+              f"TI {r['ti']:8.3f}  OS {r['os']:8.3f}  ({r['minutes']:.1f} min)")
+    for key, s in stats.items():
+        print(f"{key:8s} Q {s['q_mean']:.3f} ± {s['q_sd']:.3f}  rustFEP {s['rustfep_mean']:.3f} ± {s['rustfep_sd']:.3f}"
+              f"  |diff| {abs(s['difference']):.3f} <= {s['bound']:.3f}: {s['mean_ok']}  sd ratio {s['sd_ratio']:.2f}")
+    print(f"determinism (seed {IDENTITY_SEED}): {determinism}; statistics: {statistics_ok}; met: {summary['met']}")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("command", choices=["run", "report"])
+    parser.add_argument("--jobs", type=int, default=8)
+    a = parser.parse_args()
+    if a.command == "run":
+        run(a.jobs)
+    else:
+        report()
+
+
+if __name__ == "__main__":
+    main()
