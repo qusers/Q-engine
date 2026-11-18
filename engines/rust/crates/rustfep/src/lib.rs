@@ -4,6 +4,7 @@
 //! `docs/goal.md` for the acceptance contract.
 
 pub mod bonded;
+pub mod energy_file;
 pub mod fep;
 pub mod fortran;
 pub mod input;
