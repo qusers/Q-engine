@@ -131,7 +131,7 @@ fn static_terms(case: &str, rc: f64) {
         check_value(&format!("{tag} pw_vdw"), vdw, &e["pw_vdw"]);
         check(&format!("{tag} DPW"), &dpw, dpw_q);
         let mut dww = vec![0.0; n];
-        let (el, vdw) = sv.ww_energy_geometric(&sp, &ww, three_atom, x, &mut dww);
+        let (el, vdw) = sv.ww_energy_geometric(&sp, &ww, three_atom, None, x, &mut dww);
         check_value(&format!("{tag} ww_el"), el, &e["ww_el"]);
         check_value(&format!("{tag} ww_vdw"), vdw, &e["ww_vdw"]);
         check(&format!("{tag} DWW"), &dww, dww_q);

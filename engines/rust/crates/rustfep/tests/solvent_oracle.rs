@@ -155,7 +155,7 @@ fn thrombin_q_water_terms_match_q() {
             .map(|s| s["lambda"].as_f64().unwrap())
             .collect();
         let mut d = vec![0.0; n];
-        let eq = sv.qw_energy(&sp, &qp, &qw, &lambdas, x, &mut d);
+        let eq = sv.qw_energy(&sp, &qp, &qw, None, &lambdas, x, &mut d);
         for (s, st) in states.iter().enumerate() {
             let (el, vdw) = (
                 st["qw_el"].as_f64().unwrap(),

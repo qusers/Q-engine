@@ -402,13 +402,14 @@ impl System {
                 let three_atom = self.solvent_type == 1;
                 (e.ww_el, e.ww_vdw) = self
                     .sv
-                    .ww_energy_geometric(&self.sp, &self.ww, three_atom, x, &mut d);
+                    .ww_energy_geometric(&self.sp, &self.ww, three_atom, None, x, &mut d);
                 if let Some((qp, _)) = &self.q {
                     e.qw = self.sv.qw_energy_geometric(
                         &self.sp,
                         qp,
                         &self.qw_list,
                         three_atom,
+                        None,
                         &self.lambdas,
                         x,
                         &mut d,
@@ -422,9 +423,15 @@ impl System {
             if self.sv.nwat > 0 {
                 (e.pw_el, e.pw_vdw) = self.sv.pw_energy(&self.sp, &self.pw, x, &mut d);
                 if let Some((qp, _)) = &self.q {
-                    e.qw = self
-                        .sv
-                        .qw_energy(&self.sp, qp, &self.qw_list, &self.lambdas, x, &mut d);
+                    e.qw = self.sv.qw_energy(
+                        &self.sp,
+                        qp,
+                        &self.qw_list,
+                        None,
+                        &self.lambdas,
+                        x,
+                        &mut d,
+                    );
                 }
                 (e.ww_el, e.ww_vdw) = self.sv.ww_energy(&self.sp, &self.ww, x, &mut d);
             }

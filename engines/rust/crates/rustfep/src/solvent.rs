@@ -138,6 +138,17 @@ impl Solvent {
 
     /// `nbwwlist`: partner oxygens per water, each list ended by `None`.
     pub fn ww_list(&self, sp: &SolutePairs, x: &[f64], rcww: f64) -> Vec<Option<usize>> {
+        self.ww_list_pbc(sp, x, rcww, None)
+    }
+
+    /// `nbwwlist`, or `nbwwlist_box` (minimum-image O–O distance).
+    pub fn ww_list_pbc(
+        &self,
+        sp: &SolutePairs,
+        x: &[f64],
+        rcww: f64,
+        pbc: Option<&PbcBox>,
+    ) -> Vec<Option<usize>> {
         let rcut2 = rcww * rcww;
         let mut out = Vec::new();
         for iw in 0..self.nwat {
@@ -152,7 +163,11 @@ impl Solvent {
                     if (a > b && (a + b) % 2 == 0) || (a < b && (a + b) % 2 == 1) || a == b {
                         continue;
                     }
-                    if Self::d2(x, ia, ja) <= rcut2 {
+                    let r2 = match pbc {
+                        Some(b0) => b0.d2(x, ia, ja),
+                        None => Self::d2(x, ia, ja),
+                    };
+                    if r2 <= rcut2 {
                         out.push(Some(ja));
                     }
                 }
@@ -188,6 +203,26 @@ impl Solvent {
                 );
                 dx * dx + dy * dy + dz * dz <= rcut2
             })
+            .collect()
+    }
+
+    /// `nbqwlist_box`: water oxygens within `rcq` of the Q switching atom
+    /// (minimum image), rebuilt at every list update.
+    pub fn qw_list_box(
+        &self,
+        x: &[f64],
+        pbc: &PbcBox,
+        qswitch: usize,
+        rcq: f64,
+        nqat: usize,
+    ) -> Vec<usize> {
+        if nqat == 0 {
+            return Vec::new();
+        }
+        let rcut2 = rcq * rcq;
+        (0..self.nwat)
+            .map(|w| self.nat_solute + 3 * w)
+            .filter(|&o| pbc.d2(x, o, qswitch) <= rcut2)
             .collect()
     }
 
@@ -272,6 +307,19 @@ impl Solvent {
         x: &[f64],
         d: &mut [f64],
     ) -> (f64, f64) {
+        self.ww_energy_pbc(sp, list, None, x, d)
+    }
+
+    /// `nonbon2_ww`, or `nonbon2_ww_box`: each partner atom is shifted by
+    /// its own image of `x_j − x_O(iw)`.
+    pub fn ww_energy_pbc(
+        &self,
+        sp: &SolutePairs,
+        list: &[Option<usize>],
+        pbc: Option<&PbcBox>,
+        x: &[f64],
+        d: &mut [f64],
+    ) -> (f64, f64) {
         let (mut el, mut vdw) = (0.0, 0.0);
         let mut start = 0;
         for iw in 0..self.nwat {
@@ -282,7 +330,15 @@ impl Solvent {
                 while let Some(o) = list[ip] {
                     for j in o..o + 3 {
                         let code = sp.ljcod[sp.iac[i]][sp.iac[j]];
-                        Self::pair2(sp, i, j, code, [0.0; 3], x, d, &mut el, &mut vdw);
+                        let s = pbc.map_or([0.0; 3], |b0| {
+                            let ow = self.nat_solute + 3 * iw;
+                            b0.shift([
+                                x[3 * j] - x[3 * ow],
+                                x[3 * j + 1] - x[3 * ow + 1],
+                                x[3 * j + 2] - x[3 * ow + 2],
+                            ])
+                        });
+                        Self::pair2(sp, i, j, code, s, x, d, &mut el, &mut vdw);
                     }
                     ip += 1;
                 }
@@ -292,12 +348,24 @@ impl Solvent {
         (el, vdw)
     }
 
-    /// `nonbon2_qw`: per-state `(el, vdw)` (Q's `EQ%qw`).
+    /// Box shift of a water whose oxygen is `o`: image of `x_O − x_qswitch`.
+    fn q_shift(qbox: Option<(&PbcBox, usize)>, x: &[f64], o: usize) -> [f64; 3] {
+        qbox.map_or([0.0; 3], |(b0, qs)| {
+            b0.shift([
+                x[3 * o] - x[3 * qs],
+                x[3 * o + 1] - x[3 * qs + 1],
+                x[3 * o + 2] - x[3 * qs + 2],
+            ])
+        })
+    }
+
+    /// `nonbon2_qw` (or `nonbon2_qw_box` with `qbox`): per-state `(el, vdw)`.
     pub fn qw_energy(
         &self,
         sp: &SolutePairs,
         qp: &QPairs,
         list: &[usize],
+        qbox: Option<(&PbcBox, usize)>,
         lambdas: &[f64],
         x: &[f64],
         d: &mut [f64],
@@ -306,13 +374,14 @@ impl Solvent {
         let ns = self.nat_solute;
         let (tow, thw) = (sp.iac[ns], sp.iac[ns + 1]);
         for &j in list {
+            let shift = Self::q_shift(qbox, x, j);
             for (iq, &i) in qp.iqseq.iter().enumerate() {
                 let at = |a: usize, k: usize| x[3 * a + k];
                 let dv3 = |w: usize| {
                     [
-                        at(w, 0) - at(i, 0),
-                        at(w, 1) - at(i, 1),
-                        at(w, 2) - at(i, 2),
+                        at(w, 0) - at(i, 0) - shift[0],
+                        at(w, 1) - at(i, 1) - shift[1],
+                        at(w, 2) - at(i, 2) - shift[2],
                     ]
                 };
                 let (do_, dh1, dh2) = (dv3(j), dv3(j + 1), dv3(j + 2));
@@ -448,6 +517,7 @@ impl Solvent {
     fn ww_atom(
         i: usize,
         o: usize,
+        shift: [f64; 3],
         qi: f32,
         q: [f32; 3],
         lj: [Option<(f64, f64)>; 3],
@@ -461,9 +531,9 @@ impl Solvent {
         for b in 0..3 {
             let j = o + b;
             dx[b] = [
-                x[3 * j] - x[3 * i],
-                x[3 * j + 1] - x[3 * i + 1],
-                x[3 * j + 2] - x[3 * i + 2],
+                x[3 * j] - x[3 * i] - shift[0],
+                x[3 * j + 1] - x[3 * i + 1] - shift[1],
+                x[3 * j + 2] - x[3 * i + 2] - shift[2],
             ];
             let s = dx[b][0] * dx[b][0] + dx[b][1] * dx[b][1] + dx[b][2] * dx[b][2];
             r[b] = (1.0 / s).sqrt();
@@ -507,6 +577,7 @@ impl Solvent {
         sp: &SolutePairs,
         list: &[Option<usize>],
         three_atom: bool,
+        pbc: Option<&PbcBox>,
         x: &[f64],
         d: &mut [f64],
     ) -> (f64, f64) {
@@ -534,9 +605,18 @@ impl Solvent {
         for iw in 0..self.nwat {
             let mut ip = start;
             while let Some(o) = list[ip] {
+                // Box: one shift per water pair, from the atom-1 (O–O) vector.
+                let oi = ns + 3 * iw;
+                let shift = pbc.map_or([0.0; 3], |b0| {
+                    b0.shift([
+                        x[3 * o] - x[3 * oi],
+                        x[3 * o + 1] - x[3 * oi + 1],
+                        x[3 * o + 2] - x[3 * oi + 2],
+                    ])
+                });
                 for a in 0..3 {
                     let i = ns + 3 * iw + a;
-                    Self::ww_atom(i, o, q[a], q, lj[a], x, d, &mut el, &mut vdw);
+                    Self::ww_atom(i, o, shift, q[a], q, lj[a], x, d, &mut el, &mut vdw);
                 }
                 ip += 1;
             }
@@ -554,6 +634,7 @@ impl Solvent {
         qp: &QPairs,
         list: &[usize],
         three_atom: bool,
+        qbox: Option<(&PbcBox, usize)>,
         lambdas: &[f64],
         x: &[f64],
         d: &mut [f64],
@@ -569,11 +650,12 @@ impl Solvent {
             [self.crg_ow, self.crg_hw, self.crg_hw]
         };
         for &j in list {
+            let shift = Self::q_shift(qbox, x, j);
             for (iq, &i) in qp.iqseq.iter().enumerate() {
                 let mut dx = [[0.0; 3]; 3];
                 for b in 0..3 {
                     for k in 0..3 {
-                        dx[b][k] = x[3 * (j + b) + k] - x[3 * i + k];
+                        dx[b][k] = x[3 * (j + b) + k] - x[3 * i + k] - shift[k];
                     }
                 }
                 let sum = |v: [f64; 3]| v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
