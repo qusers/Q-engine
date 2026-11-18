@@ -16,6 +16,12 @@ come from bendFEP's qdyn.patch (frames: x, v, d, dpw, dww).
       minimisation before MD (every minimisation pot_energy call is dumped
       at step 0); Q's minimisation log lines are kept (minimize_log)
 
+  na_water_neq_*  T8.5: [lambda_scaling] switching of the Na+ discharge
+      (default sigmoidal from state 1, sigmoidal L 4 from state 2, linear),
+      run with build/qdyn-neq (qdyn.patch + rustfep-neq.patch, which prints
+      bit-exact RUSTFEP_NEQ/RUSTFEP_NEQW records per pot_energy call and
+      step); Q's work lines ("At step ...") of the driver log are kept
+
 Each case also has a driver run (energy every 5 steps). Writes
 reference/system/sphere/<case>.{json,f64,top,fep} and
 <case>_driver.{inp,en,re} (plus extra input files).
@@ -61,6 +67,50 @@ def displaced_restraint_file(path, top):
     q_restart.write(path, x, [[0.0, 0.0, 0.0] for _ in x])
 
 
+NEQ_PATCHES = [ROOT / "reference/q6/qdyn.patch", ROOT / "reference/q6/rustfep-neq.patch"]
+NEQ_BUILD = ROOT / "build/qdyn-neq"
+
+
+def build_patched(q, directory, patches):
+    """qdyn from the reference revision with `patches`, in its own directory."""
+    import io
+    import os
+    import platform
+    import subprocess
+    import tarfile
+    directory.mkdir(parents=True, exist_ok=True)
+    archive = qr.git(q, "archive", qr.REVISION, "src/q6", text=False)
+    with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
+        bundle.extractall(directory, filter="data")
+    for patch in patches:
+        subprocess.run(["patch", "-p1", "-s", "-i", str(patch)], cwd=directory, check=True)
+    compiler = shutil.which(os.environ.get("FC", "gfortran"))
+    src = directory / "src/q6"
+    for name in qr.SOURCES:
+        subprocess.run([compiler, *qr.FLAGS, "-c", f"{name}.f90"], cwd=src, check=True, capture_output=True)
+    link = []
+    if platform.system() == "Darwin":
+        sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
+        link = ["-isysroot", sdk, "-L" + str(Path(sdk) / "usr/lib")]
+    subprocess.run([compiler, *qr.FLAGS, *[f"{n}.o" for n in qr.SOURCES], *link, "-o", "qdyn"],
+                   cwd=src, check=True, capture_output=True)
+    return src / "qdyn"
+
+
+def neq_records(name):
+    """RUSTFEP_NEQ (per pot_energy: step, lambda 1, lambda 2, dlambda,
+    dU/dlambda) and RUSTFEP_NEQW (per step: work) bit patterns."""
+    calls, work = [], []
+    for line in (qr.BUILD / "runs" / name / "qdyn.log").read_text().splitlines():
+        w = line.split()
+        if line.startswith("RUSTFEP_NEQW"):
+            work.append({"step": int(w[1]), "work": w[2].lower()})
+        elif line.startswith("RUSTFEP_NEQ"):
+            calls.append({"step": int(w[1]), "lambda": [w[2].lower(), w[3].lower()], "dlambda": w[4].lower(),
+                          "du_dlambda": w[5].lower()})
+    return {"calls": calls, "work": work}
+
+
 def minimize(steps, tolerance, step):
     return [("[MD]\n", f"[MD]\nminimize                  on\nmax_minimize_steps        {steps}\n"
                         f"minimize_tolerance        {tolerance}\nminimize_step_size        {step}\n")]
@@ -100,6 +150,19 @@ def cases(top_na):
             "top": na, "fep": qr.na_fep_text("geometric"), "run": dict(NA_RUN, steps=21, non_bond=5),
             "stride": 10, "driver": 30, "md": minimize(8, 0.36, 0.002),
         },
+        "na_water_neq_sigmoidal": {
+            "top": na, "fep": qr.na_fep_text("geometric"), "run": NA_RUN, "stride": 10, "driver": 50,
+            "lambdas": (1.0, 0.0), "restraints": "[lambda_scaling]\n", "neq": True,
+        },
+        "na_water_neq_sigmoid_l4": {
+            "top": na, "fep": qr.na_fep_text("geometric"), "run": NA_RUN, "stride": 10, "driver": 50,
+            "lambdas": (0.0, 1.0), "restraints": "[lambda_scaling]\nscaling_parameter sigmoidal\nL_sigmoid 4\n",
+            "neq": True,
+        },
+        "na_water_neq_linear": {
+            "top": na, "fep": qr.na_fep_text("geometric"), "run": NA_RUN, "stride": 10, "driver": 50,
+            "lambdas": (1.0, 0.0), "restraints": "[lambda_scaling]\nscaling_parameter linear\n", "neq": True,
+        },
         "thrombin_minimize": {
             "case": qr.THROMBIN, "fep": thrombin_fep, "run": THROMBIN_RUN, "stride": 10, "driver": 20,
             "md": minimize(5, 0.0001, 0.001),
@@ -110,6 +173,7 @@ def cases(top_na):
 def main():
     q = Path(sys.argv[1]).resolve()
     executable, _ = qr.build(q)
+    neq_executable = build_patched(q, NEQ_BUILD, NEQ_PATCHES)
     import q_topology
     OUT.mkdir(parents=True, exist_ok=True)
     top_na = q_topology.read(qr.BUILD / "test/data/topology" / NA_TOP)
@@ -132,11 +196,13 @@ def main():
                 (qr.BUILD / "runs" / run_name).mkdir(parents=True, exist_ok=True)
                 make(qr.BUILD / "runs" / run_name / fname)
         qr.MD_INPUT = md
+        exe = neq_executable if spec.get("neq") else executable
+        lambdas = spec.get("lambdas", LAMBDAS)
         try:
-            text, inp, dump = qr.run_case(executable, q, name, case, spec["run"], spec["fep"], LAMBDAS,
+            text, inp, dump = qr.run_case(exe, q, name, case, spec["run"], spec["fep"], lambdas,
                                           dump_env={"BENDFEP_DUMP_STRIDE": str(spec["stride"])})
-            _, dinp, _ = qr.run_case(executable, q, f"{name}_driver", case,
-                                     dict(spec["run"], steps=spec["driver"], energy=5), spec["fep"], LAMBDAS,
+            _, dinp, _ = qr.run_case(exe, q, f"{name}_driver", case,
+                                     dict(spec["run"], steps=spec["driver"], energy=5), spec["fep"], lambdas,
                                      dump=False)
         finally:
             qr.MD_INPUT = original
@@ -158,7 +224,7 @@ def main():
             extra.setdefault("files", []).append(fname)
         record = {"case": name, "q_revision": qr.REVISION, "synthetic": True, "topology": f"{name}.top",
                   "topology_sha256": qr.sha(text.encode()), "fep": f"{name}.fep", "input": inp,
-                  "run": {k: v for k, v in spec["run"].items()}, "lambdas": LAMBDAS, "natom": dump["natom"],
+                  "run": {k: v for k, v in spec["run"].items()}, "lambdas": lambdas, "natom": dump["natom"],
                   "nat_solute": dump["nat_solute"], "dump_stride": spec["stride"],
                   "layout": "per frame: x, v, d, dpw, dww [natom][3]", "frames": frames, **extra}
         log = (qr.BUILD / "runs" / name / "qdyn.log").read_text().splitlines()
@@ -166,6 +232,12 @@ def main():
             first = next(i for i, line in enumerate(log) if line.startswith("Two-phase steepest descent"))
             final = next(i for i, line in enumerate(log) if line.startswith("Phase 2 final total energy"))
             record["minimize_log"] = log[first:final + 1]
+        if spec.get("neq"):
+            record["patches"] = [str(p.relative_to(ROOT)) for p in NEQ_PATCHES]
+            record["neq"] = neq_records(name)
+            record["driver_neq"] = neq_records(f"{name}_driver")
+            dlog = (qr.BUILD / "runs" / f"{name}_driver" / "qdyn.log").read_text().splitlines()
+            record["driver_work_lines"] = [line for line in dlog if line.startswith("At step ")]
         (OUT / f"{name}.json").write_text(json.dumps(record, indent=1) + "\n")
         (OUT / f"{name}_driver.inp").write_text(dinp)
         run_dir = qr.BUILD / "runs" / f"{name}_driver"

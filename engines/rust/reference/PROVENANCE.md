@@ -63,6 +63,16 @@ else changes. `scripts/reference/pbc_cases.py` builds it and runs the
 T7.5c cases (constant pressure, `control_box`, restart box) with it,
 storing the records in each case's JSON (`mc_volume`, `driver_mc_volume`).
 
+## NEQ oracle (T8.5)
+
+`reference/q6/rustfep-neq.patch` (rustFEP's own) is applied after bendFEP's
+unchanged `qdyn.patch` into `build/qdyn-neq`. It adds two `write`s: in
+`pot_energy`'s NEQ block a `RUSTFEP_NEQ` line (step, the switched λ of both
+states, dλ, dU/dλ) and in `md_run` after the work update a `RUSTFEP_NEQW`
+line (step, accumulated work), as `z16.16` bit patterns. Nothing else
+changes. `scripts/reference/sphere_cases.py` stores them in the NEQ cases'
+JSON (`neq`, `driver_neq`).
+
 ## Fixtures
 
 Fixtures (about 83 MB) are regenerated, not committed; `reference/system/` is
