@@ -341,12 +341,49 @@ impl QPairs {
         d: &mut [f64],
         eq: &mut [QEnergies],
     ) {
+        // Kernel variant (rule and Q-atom LJ) and box shift fixed per call.
+        const GEO_LIB: u8 = 0;
+        const GEO_Q: u8 = 1;
+        const ARITH: u8 = 2;
+        let variant = if sp.geometric && !self.qvdw_flag {
+            GEO_LIB
+        } else if sp.geometric {
+            GEO_Q
+        } else {
+            ARITH
+        };
+        match (variant, shifts) {
+            (GEO_LIB, None) => self.qp_at::<GEO_LIB, false>(sp, list, &[], lambdas, x, d, eq),
+            (GEO_LIB, Some(sh)) => self.qp_at::<GEO_LIB, true>(sp, list, sh, lambdas, x, d, eq),
+            (GEO_Q, None) => self.qp_at::<GEO_Q, false>(sp, list, &[], lambdas, x, d, eq),
+            (GEO_Q, Some(sh)) => self.qp_at::<GEO_Q, true>(sp, list, sh, lambdas, x, d, eq),
+            (_, None) => self.qp_at::<ARITH, false>(sp, list, &[], lambdas, x, d, eq),
+            (_, Some(sh)) => self.qp_at::<ARITH, true>(sp, list, sh, lambdas, x, d, eq),
+        }
+    }
+
+    /// [`Self::qp_energy`] for one kernel variant (0: geometric with
+    /// library LJ, 1: geometric with Q-atom LJ, 2: arithmetic) and box
+    /// shift (none in a sphere; `v − 0.0 == v`, so the result is the same).
+    #[allow(clippy::too_many_arguments)]
+    fn qp_at<const VARIANT: u8, const SHIFT: bool>(
+        &self,
+        sp: &SolutePairs,
+        list: &[QPPair],
+        shifts: &[[f64; 3]],
+        lambdas: &[f64],
+        x: &[f64],
+        d: &mut [f64],
+        eq: &mut [QEnergies],
+    ) {
         for p in list {
             let i = self.iqseq[p.iq];
             let (i3, j3) = (3 * i, 3 * p.j);
-            let mut dx = [x[j3] - x[i3], x[j3 + 1] - x[i3 + 1], x[j3 + 2] - x[i3 + 2]];
-            if let Some(sh) = shifts {
-                let s = sh[p.cgp];
+            let xi: &[f64; 3] = x[i3..i3 + 3].try_into().unwrap();
+            let xj: &[f64; 3] = x[j3..j3 + 3].try_into().unwrap();
+            let mut dx = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
+            if SHIFT {
+                let s = shifts[p.cgp];
                 dx = [dx[0] - s[0], dx[1] - s[1], dx[2] - s[2]];
             }
             let rr = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
@@ -356,7 +393,7 @@ impl QPairs {
             for s in 0..self.nstates {
                 let qcj = self.qcrg[p.iq][s] * sp.crg[p.j];
                 let (vel, va, vb, dv);
-                if sp.geometric && !self.qvdw_flag {
+                if VARIANT == 0 {
                     let r2 = 1.0 / rr;
                     let r6 = r2 * r2 * r2;
                     let r = r2.sqrt();
@@ -371,7 +408,7 @@ impl QPairs {
                     va = a * r6 * r6;
                     vb = b * r6;
                     dv = r2 * (-vel - 12.0 * va + 6.0 * vb) * lambdas[s];
-                } else if sp.geometric {
+                } else if VARIANT == 1 {
                     let r6 = rr * rr * rr;
                     let r2 = 1.0 / rr;
                     let r = r2.sqrt();
