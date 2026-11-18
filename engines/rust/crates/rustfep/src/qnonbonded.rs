@@ -244,7 +244,7 @@ impl QPairs {
         self.qconn[(s * self.nat_solute + a) * self.iqseq.len() + q]
     }
 
-    fn sc(&self, q: usize, column: usize, s: usize) -> f64 {
+    pub(crate) fn sc(&self, q: usize, column: usize, s: usize) -> f64 {
         let width = self.natyps + self.iqseq.len();
         self.sc_lookup[(q * width + column) * self.nstates + s]
     }

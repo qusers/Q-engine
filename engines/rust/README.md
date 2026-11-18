@@ -26,6 +26,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace     # needs the regenerated fixtures below
 cargo test --release --test dynamics_oracle -- --ignored   # solvated thrombin dynamics (~2 min)
 cargo test --release --test energy_file_oracle            # 35 FEP windows, energy files vs Q
+cargo test --release --test geometric_solvent_oracle -- --include-ignored  # geometric water, SPC and 3-atom
 cargo test --release --test trajectory_oracle -- --include-ignored  # DCD trajectories vs Q
 cargo test --release --test qfep_oracle                   # qfep reports vs Q (byte for byte)
 cargo test --release --test qdyn_oracle -- --include-ignored  # qdyn driver + qdyn→qfep pipeline (~3 min)
@@ -52,6 +53,7 @@ python3 scripts/reference/format_cases.py                # gfortran F/I edit ora
 python3 scripts/reference/qfep_cases.py $Q                # extra qfep cases (EVB, alpha)
 python3 scripts/reference/qdyn_cases.py $Q                # qdyn driver cases (~3 min)
 python3 scripts/reference/qgpu_cases.py $Q                # QGPU CPU build + reference logs (~1 min)
+python3 scripts/reference/solvent_cases.py $Q             # geometric water fixtures (~30 s)
 python3 scripts/reference/verify_fixtures.py
 ```
 

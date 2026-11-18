@@ -214,6 +214,17 @@ fn load_atoms(prm: &mut PrmFile, top: &Topology) -> R<(usize, i32, bool, bool, V
             .logical_by_key("softcore_use_max_potential")
             .unwrap_or(None)
             .unwrap_or(false);
+        // Q main's softcore_method: STANDARD, BEUTLER_COUL, GAPSYS (upcased);
+        // anything else fails qatom_load_atoms. Only STANDARD is ported.
+        if let Some(word) = prm.string_by_key("softcore_method", 80) {
+            match word.trim().to_ascii_uppercase().as_str() {
+                "STANDARD" => {}
+                m @ ("BEUTLER_COUL" | "GAPSYS") => {
+                    return err(format!("softcore_method {m} is not implemented yet"));
+                }
+                m => return err(format!("Unknown softcore_method: {m}")),
+            }
+        }
         // `prm_get_integer_by_key` without a default sets its result to 0 on
         // failure, so an unknown offset_name leaves the offset at 0.
         if let Some(o) = prm.integer_by_key("offset") {

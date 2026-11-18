@@ -1,7 +1,17 @@
 //! Solute–solvent, solvent–solvent and Q–solvent pairs for three-site
-//! water, arithmetic rule (`md.f90`: `nbpwlist`, `nbpwlis2`, `nbwwlist`,
-//! `nbqwlist`, `nonbon2_pw`, `nonbon2_ww`, `nonbon2_qw`; simulation sphere
-//! without LRF), Q main `ebb00769`.
+//! water (`md.f90`: `nbpwlist`, `nbpwlis2`, `nbwwlist`, `nbqwlist`;
+//! arithmetic rule `nonbon2_pw`, `nonbon2_ww`, `nonbon2_qw`; geometric rule
+//! `nonbond_pw`, `nonbond_ww_spc` and `nonbond_qw_spc` for SPC-type water,
+//! `nonbond_3atomsolvent` and `nonbond_qw_3atom` for three-atom solvent;
+//! simulation sphere), Q main `ebb00769`.
+//!
+//! Geometric kernels: the SPC ones give only the oxygen LJ (`A_OO`, `aO`)
+//! and use `crg_ow`/`crg_hw`; the three-atom ones use every atom's LJ and
+//! charge (`A_ab` symmetric). Distances repeat each kernel's form: the
+//! water–water kernels and the SPC Q–hydrogen terms take `r = sqrt(1/r²)`
+//! then `r² = r·r`, the others `1/r²` then `sqrt`. Q–water uses the
+//! standard soft-core path only (Q main's Gapsys and Beutler methods are
+//! refused by the FEP reader until ported).
 //!
 //! The lists follow Q:
 //! - **Solute–solvent.** Groups are tested against each water's oxygen,
@@ -335,6 +345,259 @@ impl Solvent {
                 }
                 for k in 0..3 {
                     d[3 * j + 6 + k] += dvh2 * dh2[k];
+                }
+            }
+        }
+        eq
+    }
+
+    /// `nonbond_pw` (geometric rule): returns `(el, vdw)`.
+    pub fn pw_energy_geometric(
+        &self,
+        sp: &SolutePairs,
+        list: &[Pair],
+        x: &[f64],
+        d: &mut [f64],
+    ) -> (f64, f64) {
+        let (mut el, mut vdw) = (0.0, 0.0);
+        for p in list {
+            let (i, j) = (p.i, p.j);
+            let (ti, tj, c) = (sp.iac[i], sp.iac[j], (p.ljcod - 1) as usize);
+            let alj = sp.avdw[ti][c] * sp.avdw[tj][c];
+            let blj = sp.bvdw[ti][c] * sp.bvdw[tj][c];
+            let dx = [
+                x[3 * j] - x[3 * i],
+                x[3 * j + 1] - x[3 * i + 1],
+                x[3 * j + 2] - x[3 * i + 2],
+            ];
+            let mut r2 = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
+            r2 = 1.0 / r2;
+            let r = r2.sqrt();
+            let r6 = r2 * r2 * r2;
+            let r12 = r6 * r6;
+            let vel = f64::from(sp.crg[i] * sp.crg[j]) * r;
+            let va = alj * r12;
+            let vb = blj * r6;
+            let dv = r2 * (-vel - 12.0 * va + 6.0 * vb);
+            for k in 0..3 {
+                d[3 * i + k] -= dv * dx[k];
+            }
+            for k in 0..3 {
+                d[3 * j + k] += dv * dx[k];
+            }
+            el += vel;
+            vdw = vdw + va - vb;
+        }
+        (el, vdw)
+    }
+
+    /// One atom of water `iw` against the three atoms of the water whose
+    /// first atom is `o`, as `nonbond_ww_spc`/`nonbond_3atomsolvent` write
+    /// it: distances as `sqrt(1/r²)`, `r2 = r·r`; `lj[b]` gives `(A, B)` or
+    /// `None` (Coulomb only, SPC hydrogens).
+    #[allow(clippy::too_many_arguments)]
+    fn ww_atom(
+        i: usize,
+        o: usize,
+        qi: f32,
+        q: [f32; 3],
+        lj: [Option<(f64, f64)>; 3],
+        x: &[f64],
+        d: &mut [f64],
+        el: &mut f64,
+        vdw: &mut f64,
+    ) {
+        let mut dx = [[0.0; 3]; 3];
+        let mut r = [0.0; 3];
+        for b in 0..3 {
+            let j = o + b;
+            dx[b] = [
+                x[3 * j] - x[3 * i],
+                x[3 * j + 1] - x[3 * i + 1],
+                x[3 * j + 2] - x[3 * i + 2],
+            ];
+            let s = dx[b][0] * dx[b][0] + dx[b][1] * dx[b][1] + dx[b][2] * dx[b][2];
+            r[b] = (1.0 / s).sqrt();
+        }
+        for b in 0..3 {
+            let j = o + b;
+            let r2 = r[b] * r[b];
+            let vel = f64::from(qi * q[b]) * r[b];
+            let dv = match lj[b] {
+                Some((a, bb)) => {
+                    let va = a * (r2 * r2 * r2) * (r2 * r2 * r2);
+                    let vb = bb * (r2 * r2 * r2);
+                    *vdw = *vdw + va - vb;
+                    *el += vel;
+                    r2 * (-vel - 12.0 * va + 6.0 * vb)
+                }
+                None => {
+                    *el += vel;
+                    r2 * (-vel)
+                }
+            };
+            for k in 0..3 {
+                d[3 * i + k] -= dv * dx[b][k];
+                d[3 * j + k] += dv * dx[b][k];
+            }
+        }
+    }
+
+    fn lj_pair(sp: &SolutePairs, ta: usize, tb: usize) -> (f64, f64) {
+        let c = (sp.ljcod[ta][tb] - 1) as usize;
+        (
+            sp.avdw[ta][c] * sp.avdw[tb][c],
+            sp.bvdw[ta][c] * sp.bvdw[tb][c],
+        )
+    }
+
+    /// `nonbond_ww_spc` (`three_atom` false) or `nonbond_3atomsolvent`
+    /// (true): returns `(el, vdw)`.
+    pub fn ww_energy_geometric(
+        &self,
+        sp: &SolutePairs,
+        list: &[Option<usize>],
+        three_atom: bool,
+        x: &[f64],
+        d: &mut [f64],
+    ) -> (f64, f64) {
+        let ns = self.nat_solute;
+        let t = [sp.iac[ns], sp.iac[ns + 1], sp.iac[ns + 2]];
+        let q = if three_atom {
+            [sp.crg[ns], sp.crg[ns + 1], sp.crg[ns + 2]]
+        } else {
+            [self.crg_ow, self.crg_hw, self.crg_hw]
+        };
+        let mut lj = [[None; 3]; 3];
+        for a in 0..3 {
+            for b in 0..3 {
+                if three_atom {
+                    // A_ab is symmetric: Q uses A_12 for (2, 1) etc.
+                    let (lo, hi) = (a.min(b), a.max(b));
+                    lj[a][b] = Some(Self::lj_pair(sp, t[lo], t[hi]));
+                } else if a == 0 && b == 0 {
+                    lj[0][0] = Some(Self::lj_pair(sp, t[0], t[0]));
+                }
+            }
+        }
+        let (mut el, mut vdw) = (0.0, 0.0);
+        let mut start = 0;
+        for iw in 0..self.nwat {
+            let mut ip = start;
+            while let Some(o) = list[ip] {
+                for a in 0..3 {
+                    let i = ns + 3 * iw + a;
+                    Self::ww_atom(i, o, q[a], q, lj[a], x, d, &mut el, &mut vdw);
+                }
+                ip += 1;
+            }
+            start = ip + 1;
+        }
+        (el, vdw)
+    }
+
+    /// `nonbond_qw_spc` (`three_atom` false) or `nonbond_qw_3atom` (true),
+    /// standard soft-core path: per-state `(el, vdw)` (Q's `EQ%qw`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qw_energy_geometric(
+        &self,
+        sp: &SolutePairs,
+        qp: &QPairs,
+        list: &[usize],
+        three_atom: bool,
+        lambdas: &[f64],
+        x: &[f64],
+        d: &mut [f64],
+    ) -> Vec<(f64, f64)> {
+        let mut eq = vec![(0.0, 0.0); lambdas.len()];
+        let ns = self.nat_solute;
+        let t = [sp.iac[ns], sp.iac[ns + 1], sp.iac[ns + 2]];
+        // SPC: only the oxygen carries LJ (aO, bO); three-atom: a1..a3.
+        let nlj = if three_atom { 3 } else { 1 };
+        let q = if three_atom {
+            [sp.crg[ns], sp.crg[ns + 1], sp.crg[ns + 2]]
+        } else {
+            [self.crg_ow, self.crg_hw, self.crg_hw]
+        };
+        for &j in list {
+            for (iq, &i) in qp.iqseq.iter().enumerate() {
+                let mut dx = [[0.0; 3]; 3];
+                for b in 0..3 {
+                    for k in 0..3 {
+                        dx[b][k] = x[3 * (j + b) + k] - x[3 * i + k];
+                    }
+                }
+                let sum = |v: [f64; 3]| v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+                // Distances in each kernel's own form.
+                let mut r = [0.0; 3];
+                let mut r2 = [0.0; 3];
+                let mut r6_hc = [0.0; 3];
+                for b in 0..3 {
+                    if b < nlj {
+                        let s2 = sum(dx[b]);
+                        r6_hc[b] = s2 * s2 * s2;
+                        r2[b] = 1.0 / s2;
+                        r[b] = r2[b].sqrt();
+                    } else {
+                        r[b] = (1.0 / sum(dx[b])).sqrt();
+                        r2[b] = r[b] * r[b];
+                    }
+                }
+                let ti = sp.iac[i];
+                let mut lcode = [0usize; 3];
+                for b in 0..nlj {
+                    lcode[b] = (sp.ljcod[t[b]][ti] - 1) as usize;
+                }
+                let mut va = [0.0; 3];
+                let mut vb = [0.0; 3];
+                if !qp.qvdw_flag {
+                    for b in 0..nlj {
+                        let r6 = 1.0 / r6_hc[b];
+                        let c = lcode[b];
+                        va[b] = sp.avdw[ti][c] * sp.avdw[t[b]][c] * r6 * r6;
+                        vb[b] = sp.bvdw[ti][c] * sp.bvdw[t[b]][c] * r6;
+                    }
+                }
+                let mut dv = [0.0; 3];
+                for (s, &lambda) in lambdas.iter().enumerate() {
+                    let mut r6_sc = r6_hc;
+                    if qp.qvdw_flag {
+                        let qt = qp.qiac[iq][s];
+                        for b in 0..nlj {
+                            let c = lcode[b];
+                            r6_sc[b] = r6_hc[b] + qp.sc(iq, t[b], s);
+                            va[b] = qp.qavdw[qt][0] * sp.avdw[t[b]][c] / (r6_sc[b] * r6_sc[b]);
+                            vb[b] = qp.qbvdw[qt][0] * sp.bvdw[t[b]][c] / r6_sc[b];
+                        }
+                    }
+                    let qs = qp.qcrg[iq][s];
+                    let mut vel = [0.0; 3];
+                    for b in 0..3 {
+                        vel[b] = f64::from(q[b] * qs) * r[b];
+                        if b < nlj {
+                            dv[b] += r2[b]
+                                * (-vel[b]
+                                    - ((12.0 * va[b] - 6.0 * vb[b]) * (r6_hc[b] / r6_sc[b])))
+                                * lambda;
+                        } else {
+                            dv[b] -= r2[b] * vel[b] * lambda;
+                        }
+                    }
+                    eq[s].0 = eq[s].0 + vel[0] + vel[1] + vel[2];
+                    eq[s].1 = if three_atom {
+                        eq[s].1 + va[0] - vb[0] + va[1] - vb[1] + va[2] - vb[2]
+                    } else {
+                        eq[s].1 + va[0] - vb[0]
+                    };
+                }
+                for k in 0..3 {
+                    d[3 * i + k] =
+                        d[3 * i + k] - dv[0] * dx[0][k] - dv[1] * dx[1][k] - dv[2] * dx[2][k];
+                }
+                for b in 0..3 {
+                    for k in 0..3 {
+                        d[3 * (j + b) + k] += dv[b] * dx[b][k];
+                    }
                 }
             }
         }

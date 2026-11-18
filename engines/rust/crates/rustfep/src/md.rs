@@ -4,8 +4,10 @@
 //!
 //! `pot_energy` order, which fixes the gradient's summation order:
 //! 1. **Nonbonded.** Geometric rule: solute pairs, solute–water,
-//!    Q–ordinary. Arithmetic rule: solute pairs, Q–ordinary, solute–water,
-//!    Q–water, water–water. Then LRF.
+//!    Q–ordinary, then (with water) water–water and Q–water, SPC or
+//!    three-atom kernels by the topology's `solvent_type`. Arithmetic rule:
+//!    solute pairs, Q–ordinary, solute–water, Q–water, water–water. Then
+//!    LRF.
 //! 2. **Bonded:** solute and solvent per type (Urey–Bradley for CHARMM).
 //! 3. **Restraints:** fix/shell, input restraints, then (with water) the
 //!    radial restraint and water polarisation.
@@ -23,8 +25,8 @@
 //! (zero inverse mass and velocity; SHAKE skips frozen pairs) or `legacy`
 //! (the free-atom factor, as before).
 //!
-//! Not yet covered: the geometric-rule water kernels (SPC, three-atom) and
-//! periodic boxes.
+//! Not yet covered: periodic boxes, and `solvent_type 2` (refused, as Q
+//! does).
 
 // Index loops mirror Q's atom loops over parallel arrays.
 #![allow(clippy::needless_range_loop)]
@@ -188,6 +190,8 @@ pub struct System {
     tscale: (f64, f64),
     /// Q main's `excluded_thermostat`.
     pub excluded_thermostat: ExcludedThermostat,
+    /// Topology `solvent_type` (0 SPC-type, 1 three-atom).
+    pub solvent_type: i32,
     /// `Tscale_excl`: Berendsen factor of the excluded atoms.
     tscale_excl: f64,
     nexats: usize,
@@ -276,9 +280,10 @@ impl System {
             Boundary::Periodic { .. } => panic!("periodic boxes are not supported yet"),
         };
         let sv = Solvent::new(top);
+        // prep_sim: Q dies on mixed or non-3-atomic solvent.
         assert!(
-            top.ivdw_rule == 2 || sv.nwat == 0,
-            "geometric-rule water kernels are not implemented yet (T4.1b)"
+            sv.nwat == 0 || top.solvent_type != 2,
+            "Topology contains mixed or non-3-atomic solvent. This feature is not implemented yet."
         );
         let detail_temps = shake.ndegfree_solvent * shake.ndegfree_solute != 0;
         let excluded_thermostat = ExcludedThermostat::parse(&inp.excluded_thermostat);
@@ -293,6 +298,7 @@ impl System {
         }
         let nexats = sp.excl.iter().filter(|&&e| e).count();
         System {
+            solvent_type: top.solvent_type,
             excluded_thermostat,
             tscale_excl: 1.0,
             nexats,
@@ -369,9 +375,27 @@ impl System {
         };
         (e.pp_el, e.pp_vdw) = self.sp.energy(&self.pairs, x, &mut d);
         if self.sp.geometric {
-            (e.pw_el, e.pw_vdw) = self.sv.pw_energy(&self.sp, &self.pw, x, &mut d);
+            (e.pw_el, e.pw_vdw) = self.sv.pw_energy_geometric(&self.sp, &self.pw, x, &mut d);
             if let Some((qp, _)) = &self.q {
                 qp.qp_energy(&self.sp, &self.qp_list, &self.lambdas, x, &mut d, &mut e.q);
+            }
+            if self.sv.nwat > 0 {
+                // nonbond_ww_spc + nonbond_qw_spc, or the three-atom kernels.
+                let three_atom = self.solvent_type == 1;
+                (e.ww_el, e.ww_vdw) = self
+                    .sv
+                    .ww_energy_geometric(&self.sp, &self.ww, three_atom, x, &mut d);
+                if let Some((qp, _)) = &self.q {
+                    e.qw = self.sv.qw_energy_geometric(
+                        &self.sp,
+                        qp,
+                        &self.qw_list,
+                        three_atom,
+                        &self.lambdas,
+                        x,
+                        &mut d,
+                    );
+                }
             }
         } else {
             if let Some((qp, _)) = &self.q {
