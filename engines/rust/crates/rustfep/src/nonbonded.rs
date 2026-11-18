@@ -17,6 +17,7 @@
 //! updates interleaved as in Q, and the energies accumulate in Q's order
 //! (which differs between the geometric and arithmetic kernels).
 
+use crate::pbc::PbcBox;
 use crate::topology::{Boundary, MAX_NBR_RANGE, Topology};
 
 /// LJ code of a pair: 1 normal, 2 type-2 pair (`[lj2]`), 3 1-4 pair.
@@ -25,6 +26,8 @@ pub struct Pair {
     pub i: usize,
     pub j: usize,
     pub ljcod: u8,
+    /// Periodic box: index of the pair's charge-group pair (`cgp_pair`).
+    pub cgp: usize,
 }
 
 /// Static data for solute–solute pairs after qdyn's preparation.
@@ -192,13 +195,30 @@ impl SolutePairs {
 
     /// `nbpplist` / `nbpplis2` with cut-off `rcpp` at positions `x`.
     pub fn list(&self, x: &[f64], rcpp: f64) -> Vec<Pair> {
+        self.list_pbc(x, rcpp, None).0
+    }
+
+    /// `nbpplist`/`nbpplis2`, or in a periodic box `nbpplist_box`/
+    /// `nbpplis2_box`: minimum-image distances, and per charge-group pair
+    /// the two reference atoms (`nbpp_cgp`: the switching atoms, or the
+    /// first atom pair within the cut-off) that the kernel's shift uses.
+    pub fn list_pbc(
+        &self,
+        x: &[f64],
+        rcpp: f64,
+        pbc: Option<&PbcBox>,
+    ) -> (Vec<Pair>, Vec<(usize, usize)>) {
         let rcut2 = rcpp * rcpp;
         let d2 = |a: usize, b: usize| {
+            if let Some(b0) = pbc {
+                return b0.d2(x, a, b);
+            }
             let (a3, b3) = (3 * a, 3 * b);
             let (dx, dy, dz) = (x[a3] - x[b3], x[a3 + 1] - x[b3 + 1], x[a3 + 2] - x[b3 + 2]);
             dx * dx + dy * dy + dz * dz
         };
         let mut pairs = Vec::new();
+        let mut cgps = Vec::new();
         for ig in 0..self.ncgp_solute {
             let (si, ref mi) = self.groups[ig];
             if self.excl[si] {
@@ -216,15 +236,18 @@ impl SolutePairs {
                 }
                 // nbpplist skips when `r2 > rcut2` (a NaN distance is kept);
                 // nbpplis2 accepts when `r2 <= rcut2` (a NaN distance is not).
-                let inside = if self.switch_atoms {
+                let reference = if self.switch_atoms {
                     let r2 = d2(si, sj);
-                    r2 <= rcut2 || r2.is_nan()
+                    (r2 <= rcut2 || r2.is_nan()).then_some((si, sj))
                 } else {
-                    mi.iter().any(|&a| mj.iter().any(|&b| d2(a, b) <= rcut2))
+                    mi.iter()
+                        .find_map(|&a| mj.iter().find(|&&b| d2(a, b) <= rcut2).map(|&b| (a, b)))
                 };
-                if !inside {
+                let Some(reference) = reference else {
                     continue;
-                }
+                };
+                cgps.push(reference);
+                let cgp = cgps.len() - 1;
                 for &i in mi {
                     if self.is_q[i] {
                         continue;
@@ -251,19 +274,28 @@ impl SolutePairs {
                             continue;
                         }
                         let ljcod = if self.one_four(i, j) { 3 } else { code };
-                        pairs.push(Pair { i, j, ljcod });
+                        pairs.push(Pair { i, j, ljcod, cgp });
                     }
                 }
             }
         }
-        pairs
+        (pairs, cgps)
     }
 
     /// One pair's terms: `(dx, Vel, V_a, V_b, dv)` in Q's arithmetic.
     #[inline]
-    fn pair(&self, p: &Pair, x: &[f64]) -> ([f64; 3], f64, f64, f64, f64) {
+    fn pair(
+        &self,
+        p: &Pair,
+        x: &[f64],
+        shifts: Option<&[[f64; 3]]>,
+    ) -> ([f64; 3], f64, f64, f64, f64) {
         let (i3, j3) = (3 * p.i, 3 * p.j);
-        let dx = [x[j3] - x[i3], x[j3 + 1] - x[i3 + 1], x[j3 + 2] - x[i3 + 2]];
+        let mut dx = [x[j3] - x[i3], x[j3 + 1] - x[i3 + 1], x[j3 + 2] - x[i3 + 2]];
+        if let Some(sh) = shifts {
+            let s = sh[p.cgp];
+            dx = [dx[0] - s[0], dx[1] - s[1], dx[2] - s[2]];
+        }
         let r2 = 1.0 / (dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2]);
         let r = r2.sqrt();
         let r6 = r2 * r2 * r2;
@@ -295,7 +327,7 @@ impl SolutePairs {
         let mut sum = vec![0.0; x.len()];
         let mut count = vec![0; x.len()];
         for p in pairs {
-            let (dx, _, _, _, dv) = self.pair(p, x);
+            let (dx, _, _, _, dv) = self.pair(p, x, None);
             for c in 0..3 {
                 for a in [p.i, p.j] {
                     sum[3 * a + c] += (dv * dx[c]).abs();
@@ -309,11 +341,22 @@ impl SolutePairs {
     /// `nonbond_pp` / `nonbon2_pp`: returns `(el, vdw)` and adds the
     /// gradient to `d`.
     pub fn energy(&self, pairs: &[Pair], x: &[f64], d: &mut [f64]) -> (f64, f64) {
+        self.energy_shifted(pairs, None, x, d)
+    }
+
+    /// `nonbond_pp`/`nonbon2_pp`, or with group shifts their `_box` forms.
+    pub fn energy_shifted(
+        &self,
+        pairs: &[Pair],
+        shifts: Option<&[[f64; 3]]>,
+        x: &[f64],
+        d: &mut [f64],
+    ) -> (f64, f64) {
         let (mut el, mut vdw) = (0.0, 0.0);
         let (twos, rest) = pairs.as_chunks::<2>();
         for [pa, pb] in twos {
-            let (dxa, vela, vaa, vba, dva) = self.pair(pa, x);
-            let (dxb, velb, vab, vbb, dvb) = self.pair(pb, x);
+            let (dxa, vela, vaa, vba, dva) = self.pair(pa, x, shifts);
+            let (dxb, velb, vab, vbb, dvb) = self.pair(pb, x, shifts);
             for c in 0..3 {
                 d[3 * pa.i + c] -= dva * dxa[c];
                 d[3 * pb.i + c] -= dvb * dxb[c];
@@ -330,7 +373,7 @@ impl SolutePairs {
             };
         }
         if let [pa] = rest {
-            let (dxa, vela, vaa, vba, dva) = self.pair(pa, x);
+            let (dxa, vela, vaa, vba, dva) = self.pair(pa, x, shifts);
             for c in 0..3 {
                 d[3 * pa.i + c] -= dva * dxa[c];
             }

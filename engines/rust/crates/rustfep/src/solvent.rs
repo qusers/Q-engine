@@ -102,7 +102,12 @@ impl Solvent {
                                 continue;
                             }
                         }
-                        out.push(Pair { i, j, ljcod: code });
+                        out.push(Pair {
+                            i,
+                            j,
+                            ljcod: code,
+                            cgp: 0,
+                        });
                     }
                 }
             }
