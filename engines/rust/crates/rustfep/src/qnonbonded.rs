@@ -553,7 +553,7 @@ impl QPairs {
                 dx = [dx[0] - s[0], dx[1] - s[1], dx[2] - s[2]];
             }
             let rr = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
-            for s in 0..self.nstates {
+            for (s, q) in eq.iter_mut().enumerate().take(self.nstates) {
                 let (dv, vel, va, vb) = self.qp_terms::<VARIANT>(sp, p, i, rr, s, lambdas);
                 for c in 0..3 {
                     d[i3 + c] -= dv * dx[c];
@@ -561,8 +561,8 @@ impl QPairs {
                 for c in 0..3 {
                     d[j3 + c] += dv * dx[c];
                 }
-                eq[s].qp_el += vel;
-                eq[s].qp_vdw = eq[s].qp_vdw + va - vb;
+                q.qp_el += vel;
+                q.qp_vdw = q.qp_vdw + va - vb;
             }
         }
     }

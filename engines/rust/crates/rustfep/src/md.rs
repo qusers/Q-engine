@@ -600,7 +600,12 @@ impl System {
             self.par.ww = Some((Solvent::sequential_rows(self.natom, &pairs), pairs));
         }
         if let Some(rc) = self.rc_lrf {
-            self.lrf = Some(Lrf::build(
+            let build = if self.par.on {
+                Lrf::build_par
+            } else {
+                Lrf::build
+            };
+            self.lrf = Some(build(
                 &self.sp, &self.sv, x, self.rcpp, self.rcpw, self.rcww, rc,
             ));
         }

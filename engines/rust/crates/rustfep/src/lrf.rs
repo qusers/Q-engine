@@ -96,6 +96,180 @@ impl Lrf {
         Self::build_pbc(sp, sv, x, rcpp, rcpw, rcww, rclrf, None)
     }
 
+    /// [`Lrf::build`] (sphere) on the thread pool, bit-identical: the three
+    /// list loops run as in Q but record, per target group, its source
+    /// groups in visiting order; then each group's expansion is formed by
+    /// one task, adding its sources' atoms in that order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_par(
+        sp: &SolutePairs,
+        sv: &Solvent,
+        x: &[f64],
+        rcpp: f64,
+        rcpw: f64,
+        rcww: f64,
+        rclrf: f64,
+    ) -> Lrf {
+        use rayon::prelude::*;
+        let excl = |a: usize| sp.excl[a];
+        let ng = sp.groups.len();
+        let mut group_of = vec![0; x.len() / 3];
+        let mut centre = vec![[0.0; 3]; ng];
+        for (g, (_, members)) in sp.groups.iter().enumerate() {
+            let mut c = [0.0; 3];
+            for &a in members {
+                group_of[a] = g;
+                for k in 0..3 {
+                    c[k] += x[3 * a + k];
+                }
+            }
+            let n = f64::from(members.len() as f32);
+            centre[g] = [c[0] / n, c[1] / n, c[2] / n];
+        }
+        let d2 = |a: usize, b: usize| {
+            let (dx, dy, dz) = (
+                x[3 * a] - x[3 * b],
+                x[3 * a + 1] - x[3 * b + 1],
+                x[3 * a + 2] - x[3 * b + 2],
+            );
+            dx * dx + dy * dy + dz * dz
+        };
+        let lrf2 = rclrf * rclrf;
+        // Sources: a solute group (its non-Q members) or a water (its first
+        // atom, flagged; all three atoms).
+        const WATER: u32 = 1 << 31;
+        // (target group, source) in Q's visiting order.
+        let mut jobs: Vec<(u32, u32)> = Vec::new();
+
+        let rc2 = rcpp * rcpp;
+        for ig in 0..sp.ncgp_solute {
+            let (si, ref mi) = sp.groups[ig];
+            if excl(si) {
+                continue;
+            }
+            for jg in 0..sp.ncgp_solute {
+                let (g1, g2) = (ig + 1, jg + 1);
+                if (g1 > g2 && (g1 + g2) % 2 == 0) || (g1 < g2 && (g1 + g2) % 2 == 1) {
+                    continue;
+                }
+                let (sj, ref mj) = sp.groups[jg];
+                if excl(sj) {
+                    continue;
+                }
+                let r2 = if sp.switch_atoms {
+                    d2(si, sj)
+                } else {
+                    let mut last = f64::NAN;
+                    'search: for &a in mi {
+                        for &b in mj {
+                            last = d2(a, b);
+                            if last <= rc2 {
+                                break 'search;
+                            }
+                        }
+                    }
+                    last
+                };
+                if r2 <= rc2 || r2 > lrf2 || r2.is_nan() {
+                    continue;
+                }
+                jobs.push((jg as u32, ig as u32));
+                jobs.push((ig as u32, jg as u32));
+            }
+        }
+        let rc2 = rcpw * rcpw;
+        for ig in 0..sp.ncgp_solute {
+            let (si, ref mi) = sp.groups[ig];
+            if excl(si) {
+                continue;
+            }
+            for w in 0..sv.nwat {
+                let o = sv.nat_solute + 3 * w;
+                if excl(o) {
+                    continue;
+                }
+                let r2 = if sp.switch_atoms {
+                    d2(si, o)
+                } else {
+                    let mut last = f64::NAN;
+                    for &a in mi {
+                        last = d2(a, o);
+                        if last <= rc2 {
+                            break;
+                        }
+                    }
+                    last
+                };
+                if r2 <= rc2 || r2 > lrf2 || r2.is_nan() {
+                    continue;
+                }
+                jobs.push((group_of[o] as u32, ig as u32));
+                jobs.push((ig as u32, o as u32 | WATER));
+            }
+        }
+        let rc2 = rcww * rcww;
+        for iw in 0..sv.nwat {
+            let is = sv.nat_solute + 3 * iw;
+            if excl(is) {
+                continue;
+            }
+            for jw in 0..sv.nwat {
+                let ja = sv.nat_solute + 3 * jw;
+                if excl(ja) {
+                    continue;
+                }
+                let (a, b) = (iw + 1, jw + 1);
+                if (a > b && (a + b) % 2 == 0) || (a < b && (a + b) % 2 == 1) || a == b {
+                    continue;
+                }
+                let r2 = d2(is, ja);
+                if r2 <= rc2 || r2 > lrf2 || r2.is_nan() {
+                    continue;
+                }
+                jobs.push((group_of[ja] as u32, is as u32 | WATER));
+                jobs.push((group_of[is] as u32, ja as u32 | WATER));
+            }
+        }
+        // Stable bucket by target.
+        let mut start = vec![0usize; ng + 1];
+        for &(t, _) in &jobs {
+            start[t as usize + 1] += 1;
+        }
+        for g in 0..ng {
+            start[g + 1] += start[g];
+        }
+        let mut fill = start.clone();
+        let mut sources = vec![0u32; jobs.len()];
+        for &(t, src) in &jobs {
+            sources[fill[t as usize]] = src;
+            fill[t as usize] += 1;
+        }
+        drop(jobs);
+        let mut phi = vec![[0.0; 40]; ng];
+        phi.par_iter_mut().enumerate().for_each(|(g, ph)| {
+            let c = centre[g];
+            for &src in &sources[start[g]..start[g + 1]] {
+                if src & WATER != 0 {
+                    let o = (src & !WATER) as usize;
+                    for j in o..o + 3 {
+                        add(ph, c, &x[3 * j..3 * j + 3], sp.crg[j], [0.0; 3]);
+                    }
+                } else {
+                    for &i in &sp.groups[src as usize].1 {
+                        if !sp.is_q[i] {
+                            add(ph, c, &x[3 * i..3 * i + 3], sp.crg[i], [0.0; 3]);
+                        }
+                    }
+                }
+            }
+        });
+        Lrf {
+            centre,
+            phi,
+            group_of,
+        }
+    }
+
     /// As [`Lrf::build`], or in a periodic box (`nb*_box_lrf`, switching
     /// atoms only): minimum-image distances, no excluded atoms, and each
     /// contribution shifted by the image of the source group's reference
