@@ -27,6 +27,9 @@
 //! `new_potential`, with `total` and the Q bonded terms from `pot_energy`.
 //! `control_box` with put-back is refused (Q main's qdyn crashes on it).
 //!
+//! With `[MD] minimize`, Q main's steepest descent runs after the first
+//! temperature and before the dynamics, and its log lines are printed.
+//!
 //! Not covered: Q's own text log (`write_out`), including its volume-move
 //! report.
 
@@ -92,10 +95,8 @@ fn write_restart(path: &Path, sys: &System, x: &[f64], v: &[f64]) -> Result<(), 
 
 pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Summary, String> {
     let logerr = |e: std::io::Error| err("log", e);
-    if inp.minimize || inp.lambda_scaling.is_some() {
-        return Err(
-            "energy minimisation and [lambda_scaling] are not supported yet (T8.4, T8.5)".into(),
-        );
+    if inp.lambda_scaling.is_some() {
+        return Err("[lambda_scaling] is not supported yet (T8.5)".into());
     }
     let path = |name: &str| -> PathBuf { dir.join(name) };
     let mut top: Topology = topology::read(&path(&inp.top_file))
@@ -185,6 +186,19 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
     sys.begin_md_run(&mut v);
     let mut t = sys.temperature(&mut v);
     qgpu_log::temperature(log, &sys, &v, &t).map_err(logerr)?;
+    if inp.minimize {
+        // Q main: steepest descent before the dynamics; Q's own log lines.
+        let m = crate::md::Minimize {
+            max_steps: inp.max_min_steps.unwrap_or(1000).max(0) as usize,
+            tolerance: inp.min_tol.unwrap_or(f64::from(0.1f32)),
+            step: inp.min_step.unwrap_or(f64::from(0.001f32)),
+        };
+        let mut lines = Vec::new();
+        sys.minimize(&mut x, &m, |_, _, _| {}, &mut lines);
+        for line in lines {
+            writeln!(log, "{line}").map_err(logerr)?;
+        }
+    }
     let start = std::time::Instant::now();
     for istep in 0..nsteps {
         let (mut e, temps) = sys.step(istep, &mut x, &mut v)?;

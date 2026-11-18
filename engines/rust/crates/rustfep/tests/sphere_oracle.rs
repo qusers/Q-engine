@@ -18,6 +18,14 @@ const CASES: [&str; 3] = [
     "na_water_implicit_rstr",
 ];
 
+/// T8.4: energy minimisation before MD.
+const MIN_CASES: [&str; 4] = [
+    "na_water_minimize",
+    "na_water_minimize_converge",
+    "na_water_minimize_phase1",
+    "thrombin_minimize",
+];
+
 fn same(a: f64, b: f64) -> bool {
     a.to_bits() == b.to_bits() || (a == 0.0 && b == 0.0)
 }
@@ -175,6 +183,75 @@ fn trajectory(case: &str) {
     assert!(worst <= 1e-9, "{case}: trajectory diverges: {worst:e}");
 }
 
+/// Every minimisation `pot_energy` call (Q dumps them all at step 0) has
+/// Q's positions, potential and raw gradient; the MD frames after it meet
+/// the trajectory criterion; the log lines equal Q's.
+fn minimization(case: &str) {
+    let c = load(case);
+    let frames = c.meta["frames"].as_array().unwrap();
+    let mut sys = System::new(&c.top, Some(&c.fep), &c.inp);
+    let mut x = block(&c, 0, 0).to_vec();
+    let mut v = block(&c, 0, 1).to_vec();
+    sys.begin_md_run(&mut v);
+    sys.temperature(&mut v);
+    let m = rustfep::md::Minimize {
+        max_steps: c.inp.max_min_steps.unwrap() as usize,
+        tolerance: c.inp.min_tol.unwrap(),
+        step: c.inp.min_step.unwrap(),
+    };
+    let lambdas = sys.lambdas.clone();
+    let mut k = 0;
+    let mut lines = Vec::new();
+    sys.minimize(
+        &mut x,
+        &m,
+        |xs, e, d| {
+            let f = &frames[k];
+            let tag = format!("{case} minimisation call {}", k + 1);
+            assert_eq!(f["step"].as_u64(), Some(0), "{tag}: step");
+            let (qx, qd) = (block(&c, k, 0), block(&c, k, 2));
+            assert!(
+                (0..c.n).all(|i| same(xs[i], qx[i])),
+                "{tag}: positions differ"
+            );
+            let want = f["energies"]["potential"].as_f64().unwrap();
+            let pot = e.totals(&lambdas).potential;
+            assert!(same(pot, want), "{tag}: potential {pot:e} vs {want:e}");
+            let bad = (0..c.n).filter(|&i| !same(d[i], qd[i])).count();
+            assert_eq!(bad, 0, "{tag}: {bad} gradient components differ");
+            k += 1;
+        },
+        &mut lines,
+    );
+    let q_lines: Vec<&str> = c.meta["minimize_log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap())
+        .collect();
+    assert_eq!(&lines[..q_lines.len()], &q_lines[..], "{case}: log lines");
+    // MD from the minimised coordinates: frames after the minimisation.
+    let md: Vec<usize> = (k..frames.len()).collect();
+    let last = frames[*md.last().unwrap()]["step"].as_u64().unwrap() as usize;
+    let mut worst: f64 = 0.0;
+    for istep in 0..last {
+        sys.step(istep, &mut x, &mut v).unwrap();
+        if let Some(&j) = md
+            .iter()
+            .find(|&&j| frames[j]["step"].as_u64().unwrap() as usize == istep + 1)
+        {
+            let (qx, qv) = (block(&c, j, 0), block(&c, j, 1));
+            for i in 0..c.n {
+                worst = worst.max((x[i] - qx[i]).abs()).max((v[i] - qv[i]).abs());
+            }
+        }
+    }
+    println!(
+        "{case}: {k} minimisation calls bit-identical, log equal; {last} MD steps, worst x/v {worst:e}"
+    );
+    assert!(worst <= 1e-9, "{case}: trajectory diverges: {worst:e}");
+}
+
 fn driver(case: &str) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("sphere_{case}"));
     std::fs::create_dir_all(&dir).unwrap();
@@ -212,6 +289,16 @@ fn driver(case: &str) {
 fn sphere_static_terms_match_q() {
     for case in CASES {
         static_terms(case);
+    }
+}
+
+// T8.4. About a minute in release mode (thrombin).
+#[test]
+#[ignore = "long: cargo test --release --test sphere_oracle -- --ignored"]
+fn sphere_minimization_matches_q() {
+    for case in MIN_CASES {
+        minimization(case);
+        driver(case);
     }
 }
 
