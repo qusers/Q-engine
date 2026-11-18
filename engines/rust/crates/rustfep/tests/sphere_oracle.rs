@@ -1,0 +1,226 @@
+//! Criteria T8.2–T8.3 (docs/overnight-plan.md), spherical boundary,
+//! against Q main (scripts/reference/sphere_cases.py): `exclude_bonded` on
+//! thrombin, FEP `[shake_constraints]` and `implicit_rstr_from_file` on the
+//! Na⁺–benzene–water sphere. Every dumped frame: list sizes and energy
+//! components equal Q's, total gradient within policy A (bit-identical
+//! expected on the small system); the trajectory criterion from Q's frame
+//! 0; the driver's `run.en` and `final.re` byte-identical.
+
+use rustfep::md::System;
+use rustfep::reference::fixture;
+use rustfep::{fep, input, qdyn, restart, topology};
+use serde_json::Value;
+use std::path::Path;
+
+const CASES: [&str; 3] = [
+    "thrombin_exclude_bonded",
+    "na_water_shake_constraints",
+    "na_water_implicit_rstr",
+];
+
+fn same(a: f64, b: f64) -> bool {
+    a.to_bits() == b.to_bits() || (a == 0.0 && b == 0.0)
+}
+
+struct Case {
+    name: String,
+    meta: Value,
+    all: Vec<f64>,
+    top: topology::Topology,
+    fep: fep::Fep,
+    inp: input::QdynInput,
+    n: usize,
+}
+
+fn load(case: &str) -> Case {
+    let meta: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture(&format!("sphere/{case}.json"))).unwrap(),
+    )
+    .unwrap();
+    let raw = std::fs::read(fixture(&format!("sphere/{case}.f64"))).unwrap();
+    let all = raw
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_le_bytes(*c))
+        .collect();
+    let mut top = topology::read(&fixture(&format!("sphere/{case}.top"))).unwrap();
+    let inp = input::parse(meta["input"].as_str().unwrap()).unwrap();
+    if inp.implicit_rstr_from_file {
+        // qdyn: the restraint file's coordinates replace the topology's.
+        let name = inp.exrstr_file.clone().unwrap();
+        let data = std::fs::read(fixture(&format!("sphere/{case}.{name}"))).unwrap();
+        let r = restart::Restart::read(&data, top.nat_pro, false).unwrap();
+        top.xtop.copy_from_slice(&r.x);
+    }
+    let fep = fep::load(
+        &std::fs::read_to_string(fixture(&format!("sphere/{case}.fep"))).unwrap(),
+        &top,
+    )
+    .unwrap();
+    let n = 3 * top.nat_pro;
+    Case {
+        name: case.into(),
+        meta,
+        all,
+        top,
+        fep,
+        inp,
+        n,
+    }
+}
+
+fn block(c: &Case, k: usize, part: usize) -> &[f64] {
+    let per = 5 * c.n;
+    &c.all[k * per + part * c.n..k * per + (part + 1) * c.n]
+}
+
+fn static_terms(case: &str) {
+    let c = load(case);
+    let frames = c.meta["frames"].as_array().unwrap();
+    let mut sys = System::new(&c.top, Some(&c.fep), &c.inp);
+    let (mut worst, mut differing) = (0.0f64, 0usize);
+    for (k, f) in frames.iter().enumerate() {
+        let (x, v, dq) = (block(&c, k, 0), block(&c, k, 1), block(&c, k, 2));
+        let step = f["step"].as_u64().unwrap() as usize;
+        let tag = format!("{case} step {step}");
+        let mut vv = v.to_vec();
+        sys.temperature(&mut vv);
+        sys.make_pair_lists(x);
+        let counts = &f["pair_counts"];
+        for (key, ours) in ["nbpp", "nbpw", "nbww", "nbww_true", "nbqp", "nbqw"]
+            .iter()
+            .zip(sys.list_sizes())
+        {
+            assert_eq!(ours as u64, counts[*key].as_u64().unwrap(), "{tag} {key}");
+        }
+        let (e, d) = sys.pot_energy(step, x);
+        let qe = &f["energies"];
+        let t = e.totals(&sys.lambdas);
+        for (key, val) in [
+            ("w_angle", e.w_angle),
+            ("w_torsion", e.w_torsion),
+            ("w_improper", e.w_improper),
+            ("r_fix", e.fix),
+            ("r_shell", e.shell),
+            ("r_protein", t.protein),
+            ("r_solvent_radial", e.radial),
+            ("r_water_pol", e.water_pol),
+            ("restraint", t.restraint),
+            ("potential", t.potential),
+            ("pp_el", e.pp_el),
+            ("pp_vdw", e.pp_vdw),
+            ("pw_el", e.pw_el),
+            ("pw_vdw", e.pw_vdw),
+            ("ww_el", e.ww_el),
+            ("ww_vdw", e.ww_vdw),
+            ("bond", e.bond),
+            ("angle", e.angle),
+            ("torsion", e.torsion),
+            ("improper", e.improper),
+            ("w_bond", e.w_bond),
+            ("lrf", e.lrf),
+        ] {
+            let Some(want) = qe[key].as_f64() else {
+                continue;
+            };
+            assert!(same(val, want), "{tag} {key}: {val:e} vs {want:e}");
+        }
+        for i in 0..c.n {
+            if !same(d[i], dq[i]) {
+                differing += 1;
+                worst = worst.max((d[i] - dq[i]).abs() / (1.0 + dq[i].abs()));
+            }
+        }
+    }
+    println!(
+        "{}: lists and energies bit-identical on {} frames; {differing} gradient components differ, worst relative {worst:e}",
+        c.name,
+        frames.len()
+    );
+    // Policy A bound for the summed gradient (T2.1: Q's torsion gradient
+    // differs by rounding on thrombin); the small system is bit-identical.
+    if case.starts_with("na_") {
+        assert_eq!(differing, 0, "{case}: gradient differs");
+    } else {
+        assert!(
+            worst <= 1e-12,
+            "{case}: gradient beyond rounding: {worst:e}"
+        );
+    }
+}
+
+fn trajectory(case: &str) {
+    let c = load(case);
+    let frames = c.meta["frames"].as_array().unwrap();
+    let mut sys = System::new(&c.top, Some(&c.fep), &c.inp);
+    let mut x = block(&c, 0, 0).to_vec();
+    let mut v = block(&c, 0, 1).to_vec();
+    sys.temperature(&mut v);
+    let last = frames.last().unwrap()["step"].as_u64().unwrap() as usize;
+    let mut worst: f64 = 0.0;
+    for istep in 0..last {
+        sys.step(istep, &mut x, &mut v).unwrap();
+        if let Some(k) = frames
+            .iter()
+            .position(|f| f["step"].as_u64().unwrap() as usize == istep + 1)
+        {
+            let (qx, qv) = (block(&c, k, 0), block(&c, k, 1));
+            for i in 0..c.n {
+                worst = worst.max((x[i] - qx[i]).abs()).max((v[i] - qv[i]).abs());
+            }
+        }
+    }
+    println!("{case}: {last} steps, worst x/v {worst:e}");
+    assert!(worst <= 1e-9, "{case}: trajectory diverges: {worst:e}");
+}
+
+fn driver(case: &str) {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("sphere_{case}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(
+        fixture(&format!("sphere/{case}.top")),
+        dir.join("system.top"),
+    )
+    .unwrap();
+    std::fs::copy(
+        fixture(&format!("sphere/{case}.fep")),
+        dir.join("system.fep"),
+    )
+    .unwrap();
+    let meta = load(case).meta;
+    for f in meta["files"].as_array().into_iter().flatten() {
+        let name = f.as_str().unwrap();
+        std::fs::copy(fixture(&format!("sphere/{case}.{name}")), dir.join(name)).unwrap();
+    }
+    let text = std::fs::read_to_string(fixture(&format!("sphere/{case}_driver.inp"))).unwrap();
+    qdyn::run(&text, &dir, &mut std::io::sink()).unwrap();
+    for (ours, want) in [("run.en", "driver.en"), ("final.re", "driver.re")] {
+        let a = std::fs::read(dir.join(ours)).unwrap();
+        let b = std::fs::read(fixture(&format!("sphere/{case}_{want}"))).unwrap();
+        assert!(
+            a == b,
+            "{case}: {ours} differs ({} vs {} bytes)",
+            a.len(),
+            b.len()
+        );
+    }
+    println!("{case}: driver run.en and final.re identical");
+}
+
+#[test]
+fn sphere_static_terms_match_q() {
+    for case in CASES {
+        static_terms(case);
+    }
+}
+
+// About a minute in release mode (thrombin).
+#[test]
+#[ignore = "long: cargo test --release --test sphere_oracle -- --ignored"]
+fn sphere_dynamics_match_q() {
+    for case in CASES {
+        trajectory(case);
+        driver(case);
+    }
+}
