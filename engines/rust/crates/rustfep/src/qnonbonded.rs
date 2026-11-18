@@ -249,7 +249,9 @@ impl QPairs {
         self.sc_lookup[(q * width + column) * self.nstates + s]
     }
 
-    /// `nbqplist` (sphere, switching atoms) with cut-off `rcq`.
+    /// `nbqplist` (sphere, switching atoms: the group's switching atom is
+    /// tested) or `nbqplis2` (without: any group atom within `rcq`), with
+    /// cut-off `rcq` around the solute centre.
     pub fn qp_list(&self, sp: &SolutePairs, x: &[f64], rcq: f64) -> Vec<QPPair> {
         let mut out = Vec::new();
         let nqat = self.iqseq.len();
@@ -261,14 +263,23 @@ impl QPairs {
             if sp.excl[*s] {
                 continue;
             }
-            let c = &x[3 * s..3 * s + 3];
-            let (dx, dy, dz) = (
-                c[0] - self.xpcent[0],
-                c[1] - self.xpcent[1],
-                c[2] - self.xpcent[2],
-            );
-            let r2 = dx * dx + dy * dy + dz * dz;
-            if r2 > rcut2 {
+            let r2 = |a: usize| {
+                let c = &x[3 * a..3 * a + 3];
+                let (dx, dy, dz) = (
+                    c[0] - self.xpcent[0],
+                    c[1] - self.xpcent[1],
+                    c[2] - self.xpcent[2],
+                );
+                dx * dx + dy * dy + dz * dz
+            };
+            let inside = if sp.switch_atoms {
+                // nbqplist: `if (r2 > rcut2) cycle` (NaN stays inside).
+                r2(*s) <= rcut2 || r2(*s).is_nan()
+            } else {
+                // nbqplis2: first group atom with r2 <= rcut2.
+                members.iter().any(|&a| r2(a) <= rcut2)
+            };
+            if !inside {
                 continue;
             }
             for &i in members {
