@@ -470,11 +470,11 @@ impl QPairs {
         Rows::new(natom, ns * list.len(), &serial)
     }
 
-    /// [`Self::qp_energy`] without a box shift on the thread pool,
-    /// bit-identical to the serial loop (`par`): the per-state energies are
-    /// summed in Q's order (pair by pair, state by state).
+    /// The gradient part of [`Self::qp_energy`] without a box shift on the
+    /// thread pool, bit-identical to the serial loop (`par`); the terms
+    /// stay in `buf.terms` for [`Self::qp_sum`].
     #[allow(clippy::too_many_arguments)]
-    pub fn qp_par(
+    pub fn qp_forces(
         &self,
         sp: &SolutePairs,
         list: &[QPPair],
@@ -483,19 +483,18 @@ impl QPairs {
         lambdas: &[f64],
         x: &[f64],
         d: &mut [f64],
-        eq: &mut [QEnergies],
     ) {
         if sp.geometric && !self.qvdw_flag {
-            self.qp_par_at::<0>(sp, list, rows, buf, lambdas, x, d, eq)
+            self.qp_forces_at::<0>(sp, list, rows, buf, lambdas, x, d)
         } else if sp.geometric {
-            self.qp_par_at::<1>(sp, list, rows, buf, lambdas, x, d, eq)
+            self.qp_forces_at::<1>(sp, list, rows, buf, lambdas, x, d)
         } else {
-            self.qp_par_at::<2>(sp, list, rows, buf, lambdas, x, d, eq)
+            self.qp_forces_at::<2>(sp, list, rows, buf, lambdas, x, d)
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn qp_par_at<const VARIANT: u8>(
+    fn qp_forces_at<const VARIANT: u8>(
         &self,
         sp: &SolutePairs,
         list: &[QPPair],
@@ -504,38 +503,29 @@ impl QPairs {
         lambdas: &[f64],
         x: &[f64],
         d: &mut [f64],
-        eq: &mut [QEnergies],
     ) {
         let ns = self.nstates;
-        let start: Vec<(f64, f64)> = eq.iter().map(|q| (q.qp_el, q.qp_vdw)).collect();
-        let sums = rows.run(
-            buf,
-            x,
-            d,
-            |u| {
-                let (k, s) = (u / ns, u % ns);
-                let p = &list[k];
-                let i = self.iqseq[p.iq];
-                let (i3, j3) = (3 * i, 3 * p.j);
-                let dx = [x[j3] - x[i3], x[j3 + 1] - x[i3 + 1], x[j3 + 2] - x[i3 + 2]];
-                let rr = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
-                let (dv, vel, va, vb) = self.qp_terms::<VARIANT>(sp, p, i, rr, s, lambdas);
-                (dv, [vel, va, vb])
-            },
-            |e| {
-                let mut acc = start;
-                for (u, t) in e.iter().enumerate() {
-                    let a = &mut acc[u % ns];
-                    a.0 += t[0];
-                    a.1 = a.1 + t[1] - t[2];
-                }
-                acc
-            },
-        );
-        for (q, (el, vdw)) in eq.iter_mut().zip(sums) {
-            q.qp_el = el;
-            q.qp_vdw = vdw;
+        rows.forces(buf, x, d, |u| {
+            let (k, s) = (u / ns, u % ns);
+            let p = &list[k];
+            let i = self.iqseq[p.iq];
+            let (i3, j3) = (3 * i, 3 * p.j);
+            let dx = [x[j3] - x[i3], x[j3 + 1] - x[i3 + 1], x[j3 + 2] - x[i3 + 2]];
+            let rr = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
+            let (dv, vel, va, vb) = self.qp_terms::<VARIANT>(sp, p, i, rr, s, lambdas);
+            (dv, [vel, va, vb])
+        });
+    }
+
+    /// `EQ(s)%qp%el` (`vdw` false) or `%vdw` (true) in Q's order, from
+    /// `start`, over the terms of [`Self::qp_forces`].
+    pub fn qp_sum(&self, terms: &[[f64; 3]], s: usize, vdw: bool, start: f64) -> f64 {
+        let ns = self.nstates;
+        let mut acc = start;
+        for t in terms.iter().skip(s).step_by(ns) {
+            acc = if vdw { acc + t[1] - t[2] } else { acc + t[0] };
         }
+        acc
     }
 
     /// [`Self::qp_energy`] for one kernel variant (0: geometric with

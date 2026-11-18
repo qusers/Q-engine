@@ -161,27 +161,18 @@ impl Rows {
             });
     }
 
-    /// Phases 1–3: `f` gives each unit's `dv` and energy terms; `energies`
-    /// replays Q's energy sums over the terms while the gradient rows are
-    /// applied.
-    pub fn run<E, R, F, G>(
-        &self,
-        buf: &mut Buffers<E>,
-        x: &[f64],
-        d: &mut [f64],
-        f: F,
-        energies: G,
-    ) -> R
+    /// Phases 1–2: `f` gives each unit's `dv` and energy terms; the
+    /// gradient rows are applied and the terms are left in `buf.terms` for
+    /// the kernel's energy replay (phase 3), which callers run later so the
+    /// replays of all kernels can proceed concurrently.
+    pub fn forces<E, F>(&self, buf: &mut Buffers<E>, x: &[f64], d: &mut [f64], f: F)
     where
         E: Send + Sync + Copy + Default,
-        R: Send,
         F: Fn(usize) -> (f64, E) + Sync,
-        G: FnOnce(&[E]) -> R + Send,
     {
         self.compute(&mut buf.terms, &mut buf.dv, f);
-        let n = self.at.len();
-        let (terms, dv) = (&buf.terms[..n], &buf.dv);
-        rayon::join(|| energies(terms), || self.apply(dv, x, d)).0
+        self.apply(&buf.dv, x, d);
+        buf.terms.truncate(self.at.len());
     }
 }
 

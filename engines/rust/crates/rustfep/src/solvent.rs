@@ -305,40 +305,46 @@ impl Solvent {
         Rows::new(natom, pairs.len(), &serial)
     }
 
-    /// `nonbon2_pw` or `nonbon2_ww` (arithmetic rule, no box) on the thread
-    /// pool over a pair list in Q's loop order, bit-identical to the serial
-    /// loops (`par`).
-    pub fn arithmetic_par(
+    /// The gradient part of `nonbon2_pw` or `nonbon2_ww` (arithmetic rule,
+    /// no box) on the thread pool over a pair list in Q's loop order,
+    /// bit-identical to the serial loops (`par`); the terms stay in
+    /// `buf.terms` for [`Self::arith_el`] and [`Self::arith_vdw`].
+    pub fn arithmetic_forces(
         sp: &SolutePairs,
         pairs: &[Pair],
         rows: &Rows,
         buf: &mut Buffers<[f64; 3]>,
         x: &[f64],
         d: &mut [f64],
-    ) -> (f64, f64) {
-        rows.run(
-            buf,
-            x,
-            d,
-            |k| {
-                let p = &pairs[k];
-                let (_, dv, vel, va, vb) =
-                    Self::pair2_terms::<false>(sp, p.i(), p.j(), p.ljcod, [0.0; 3], x);
-                (dv, [vel, va, vb])
-            },
-            |e| {
-                let (mut el, mut vdw) = (0.0, 0.0);
-                for t in e {
-                    el += t[0];
-                    vdw = vdw + t[1] - t[2];
-                }
-                (el, vdw)
-            },
-        )
+    ) {
+        rows.forces(buf, x, d, |k| {
+            let p = &pairs[k];
+            let (_, dv, vel, va, vb) =
+                Self::pair2_terms::<false>(sp, p.i(), p.j(), p.ljcod, [0.0; 3], x);
+            (dv, [vel, va, vb])
+        });
+    }
+
+    /// Electrostatic sum of those kernels in Q's order.
+    pub fn arith_el(terms: &[[f64; 3]]) -> f64 {
+        let mut el = 0.0;
+        for t in terms {
+            el += t[0];
+        }
+        el
+    }
+
+    /// Van der Waals sum of those kernels in Q's order.
+    pub fn arith_vdw(terms: &[[f64; 3]]) -> f64 {
+        let mut vdw = 0.0;
+        for t in terms {
+            vdw = vdw + t[1] - t[2];
+        }
+        vdw
     }
 
     /// The pairs of `nonbon2_ww` in its loop order (each water's three atoms
-    /// against the listed waters' three atoms), for [`Self::arithmetic_par`].
+    /// against the listed waters' three atoms), for [`Self::arithmetic_forces`].
     pub fn ww_pairs(&self, sp: &SolutePairs, list: &[Option<usize>]) -> Vec<Pair> {
         let mut out = Vec::new();
         let mut start = 0;

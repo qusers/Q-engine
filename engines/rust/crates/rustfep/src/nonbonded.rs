@@ -469,57 +469,59 @@ impl SolutePairs {
         Rows::new(self.iac.len(), pairs.len(), &serial)
     }
 
-    /// [`Self::energy_shifted`] without a box shift on the thread pool,
-    /// bit-identical to the serial loop (`par`).
-    pub fn energy_par(
+    /// The gradient part of [`Self::energy_shifted`] without a box shift
+    /// on the thread pool, bit-identical to the serial loop (`par`); the
+    /// terms `(Vel, V_a, V_b)` stay in `buf.terms` for [`Self::pp_el`] and
+    /// [`Self::pp_vdw`].
+    pub fn forces_par(
         &self,
         pairs: &[Pair],
         rows: &Rows,
         buf: &mut Buffers<[f64; 3]>,
         x: &[f64],
         d: &mut [f64],
-    ) -> (f64, f64) {
+    ) {
         if self.geometric {
-            self.par_at::<true>(pairs, rows, buf, x, d)
+            rows.forces(buf, x, d, |k| {
+                let (_, vel, va, vb, dv) = self.pair_at::<true, false>(&pairs[k], x, &[]);
+                (dv, [vel, va, vb])
+            });
         } else {
-            self.par_at::<false>(pairs, rows, buf, x, d)
+            rows.forces(buf, x, d, |k| {
+                let (_, vel, va, vb, dv) = self.pair_at::<false, false>(&pairs[k], x, &[]);
+                (dv, [vel, va, vb])
+            });
         }
     }
 
-    fn par_at<const GEOMETRIC: bool>(
-        &self,
-        pairs: &[Pair],
-        rows: &Rows,
-        buf: &mut Buffers<[f64; 3]>,
-        x: &[f64],
-        d: &mut [f64],
-    ) -> (f64, f64) {
-        rows.run(
-            buf,
-            x,
-            d,
-            |k| {
-                let (_, vel, va, vb, dv) = self.pair_at::<GEOMETRIC, false>(&pairs[k], x, &[]);
-                (dv, [vel, va, vb])
-            },
-            |e| {
-                let (mut el, mut vdw) = (0.0, 0.0);
-                let (twos, rest) = e.as_chunks::<2>();
-                for [a, b] in twos {
-                    el = el + a[0] + b[0];
-                    vdw = if GEOMETRIC {
-                        vdw + a[1] + b[1] - a[2] - b[2]
-                    } else {
-                        vdw + a[1] - a[2] + b[1] - b[2]
-                    };
-                }
-                if let [a] = rest {
-                    el += a[0];
-                    vdw = vdw + a[1] - a[2];
-                }
-                (el, vdw)
-            },
-        )
+    /// `E%pp%el` in Q's order (two pairs per step of the loop).
+    pub fn pp_el(terms: &[[f64; 3]]) -> f64 {
+        let mut el = 0.0;
+        let (twos, rest) = terms.as_chunks::<2>();
+        for [a, b] in twos {
+            el = el + a[0] + b[0];
+        }
+        if let [a] = rest {
+            el += a[0];
+        }
+        el
+    }
+
+    /// `E%pp%vdw` in Q's order (the two rules group the terms differently).
+    pub fn pp_vdw(&self, terms: &[[f64; 3]]) -> f64 {
+        let mut vdw = 0.0;
+        let (twos, rest) = terms.as_chunks::<2>();
+        for [a, b] in twos {
+            vdw = if self.geometric {
+                vdw + a[1] + b[1] - a[2] - b[2]
+            } else {
+                vdw + a[1] - a[2] + b[1] - b[2]
+            };
+        }
+        if let [a] = rest {
+            vdw = vdw + a[1] - a[2];
+        }
+        vdw
     }
 
     fn energy_at<const GEOMETRIC: bool, const SHIFT: bool>(

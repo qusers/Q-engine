@@ -275,6 +275,16 @@ pub fn sigmoid_rescale(u: f32, l: f64) -> f32 {
     (s - s0) / (s1 - s0)
 }
 
+/// Which threaded kernels left their energy sums for
+/// `System::deferred_energies`.
+#[derive(Debug, Default)]
+struct Deferred {
+    pp: bool,
+    pw: bool,
+    ww: bool,
+    qp: bool,
+}
+
 /// State of the threaded kernels: whether threads are used, the
 /// accumulation order of each list (rebuilt with the lists) and buffers.
 #[derive(Debug, Default)]
@@ -640,12 +650,16 @@ impl System {
             None => (None, None, None),
         };
         let qbox = self.pbc.as_ref().map(|b| (b, self.pbc_opts.qswitch));
-        (e.pp_el, e.pp_vdw) = if let (Some(sc), None) = (&self.par.pp, &pp_sh) {
+        // Threaded kernels apply their gradients here and leave their energy
+        // terms in their buffers; the sums are replayed at the end, together.
+        let mut deferred = Deferred::default();
+        if let (Some(sc), None) = (&self.par.pp, &pp_sh) {
             self.sp
-                .energy_par(&self.pairs, sc, &mut self.par.pp_buf.borrow_mut(), x, d)
+                .forces_par(&self.pairs, sc, &mut self.par.pp_buf.borrow_mut(), x, d);
+            deferred.pp = true;
         } else {
-            self.sp.energy_shifted(&self.pairs, pp_sh.as_deref(), x, d)
-        };
+            (e.pp_el, e.pp_vdw) = self.sp.energy_shifted(&self.pairs, pp_sh.as_deref(), x, d);
+        }
         if self.sp.geometric {
             (e.pw_el, e.pw_vdw) =
                 self.sv
@@ -653,16 +667,8 @@ impl System {
             if let Some((qp, _)) = &self.q {
                 if let (Some(rows), None) = (&self.par.qp, &qp_sh) {
                     let mut buf = self.par.qp_buf.borrow_mut();
-                    qp.qp_par(
-                        &self.sp,
-                        &self.qp_list,
-                        rows,
-                        &mut buf,
-                        &self.lambdas,
-                        x,
-                        d,
-                        &mut e.q,
-                    );
+                    qp.qp_forces(&self.sp, &self.qp_list, rows, &mut buf, &self.lambdas, x, d);
+                    deferred.qp = true;
                 } else {
                     qp.qp_energy(
                         &self.sp,
@@ -703,16 +709,8 @@ impl System {
             if let Some((qp, _)) = &self.q {
                 if let (Some(rows), None) = (&self.par.qp, &qp_sh) {
                     let mut buf = self.par.qp_buf.borrow_mut();
-                    qp.qp_par(
-                        &self.sp,
-                        &self.qp_list,
-                        rows,
-                        &mut buf,
-                        &self.lambdas,
-                        x,
-                        d,
-                        &mut e.q,
-                    );
+                    qp.qp_forces(&self.sp, &self.qp_list, rows, &mut buf, &self.lambdas, x, d);
+                    deferred.qp = true;
                 } else {
                     qp.qp_energy(
                         &self.sp,
@@ -728,7 +726,9 @@ impl System {
             if self.sv.nwat > 0 {
                 (e.pw_el, e.pw_vdw) = if let (Some(rows), None) = (&self.par.pw, &pw_sh) {
                     let mut buf = self.par.pw_buf.borrow_mut();
-                    Solvent::arithmetic_par(&self.sp, &self.pw, rows, &mut buf, x, d)
+                    Solvent::arithmetic_forces(&self.sp, &self.pw, rows, &mut buf, x, d);
+                    deferred.pw = true;
+                    (0.0, 0.0)
                 } else {
                     self.sv
                         .pw_energy_shifted(&self.sp, &self.pw, pw_sh.as_deref(), x, d)
@@ -741,7 +741,9 @@ impl System {
                 (e.ww_el, e.ww_vdw) = if let (Some((rows, pairs)), None) = (&self.par.ww, &self.pbc)
                 {
                     let mut buf = self.par.ww_buf.borrow_mut();
-                    Solvent::arithmetic_par(&self.sp, pairs, rows, &mut buf, x, d)
+                    Solvent::arithmetic_forces(&self.sp, pairs, rows, &mut buf, x, d);
+                    deferred.ww = true;
+                    (0.0, 0.0)
                 } else {
                     self.sv
                         .ww_energy_pbc(&self.sp, &self.ww, self.pbc.as_ref(), x, d)
@@ -750,6 +752,64 @@ impl System {
         }
         if let Some(lrf) = &self.lrf {
             e.lrf = lrf.energy(&self.sp, x, d);
+        }
+        self.deferred_energies(&deferred, e);
+    }
+
+    /// The energy sums of the threaded kernels, each replayed in Q's order;
+    /// the independent sums run concurrently.
+    fn deferred_energies(&self, deferred: &Deferred, e: &mut Energies) {
+        if !(deferred.pp || deferred.pw || deferred.ww || deferred.qp) {
+            return;
+        }
+        let pp = self.par.pp_buf.borrow();
+        let pw = self.par.pw_buf.borrow();
+        let ww = self.par.ww_buf.borrow();
+        let qpb = self.par.qp_buf.borrow();
+        let (pp, pw, ww, qpt) = (&pp.terms, &pw.terms, &ww.terms, &qpb.terms);
+        let ns = self.lambdas.len();
+        let mut qsum = vec![[0.0f64; 2]; ns];
+        let start: Vec<[f64; 2]> = e.q.iter().map(|q| [q.qp_el, q.qp_vdw]).collect();
+        let (mut pp_el, mut pp_vdw, mut pw_el, mut pw_vdw, mut ww_el, mut ww_vdw) =
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let (sp, q) = (&self.sp, self.q.as_ref().map(|(qp, _)| qp));
+        rayon::scope(|sc| {
+            if deferred.pp {
+                sc.spawn(|_| pp_el = SolutePairs::pp_el(pp));
+                let out = &mut pp_vdw;
+                sc.spawn(move |_| *out = sp.pp_vdw(pp));
+            }
+            if deferred.pw {
+                sc.spawn(|_| pw_el = Solvent::arith_el(pw));
+                sc.spawn(|_| pw_vdw = Solvent::arith_vdw(pw));
+            }
+            if deferred.ww {
+                sc.spawn(|_| ww_el = Solvent::arith_el(ww));
+                sc.spawn(|_| ww_vdw = Solvent::arith_vdw(ww));
+            }
+            if deferred.qp
+                && let Some(qp) = q
+            {
+                for (s, (slot, st)) in qsum.iter_mut().zip(&start).enumerate() {
+                    let [el, vdw] = slot;
+                    sc.spawn(move |_| *el = qp.qp_sum(qpt, s, false, st[0]));
+                    sc.spawn(move |_| *vdw = qp.qp_sum(qpt, s, true, st[1]));
+                }
+            }
+        });
+        if deferred.pp {
+            (e.pp_el, e.pp_vdw) = (pp_el, pp_vdw);
+        }
+        if deferred.pw {
+            (e.pw_el, e.pw_vdw) = (pw_el, pw_vdw);
+        }
+        if deferred.ww {
+            (e.ww_el, e.ww_vdw) = (ww_el, ww_vdw);
+        }
+        if deferred.qp {
+            for (q, [el, vdw]) in e.q.iter_mut().zip(qsum) {
+                (q.qp_el, q.qp_vdw) = (el, vdw);
+            }
         }
     }
 
