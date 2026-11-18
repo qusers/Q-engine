@@ -393,6 +393,56 @@ pub fn f_edit(w: usize, d: usize, x: f64) -> String {
     }
 }
 
+/// gfortran `ESw.d` (scientific: one non-zero digit before the point)
+/// and `Ew.d` (`0.d…` mantissa) output of a finite binary64 value, with a
+/// two-digit exponent (`E±dd`, or `±ddd` without the `E` beyond 99), the
+/// mantissa rounded correctly; a field too narrow is filled with `*`.
+/// Non-finite values print as in [`f_edit`].
+pub fn es_edit(w: usize, d: usize, x: f64) -> String {
+    exp_edit(w, d, x, true)
+}
+
+/// gfortran `Ew.d` output (see [`es_edit`]); the leading `0` is dropped
+/// when it does not fit.
+pub fn e_edit(w: usize, d: usize, x: f64) -> String {
+    exp_edit(w, d, x, false)
+}
+
+fn exp_edit(w: usize, d: usize, x: f64, scientific: bool) -> String {
+    if !x.is_finite() {
+        return f_edit(w, d, x);
+    }
+    let sign = if x.is_sign_negative() { "-" } else { "" };
+    let (mantissa, exp) = if x == 0.0 {
+        (format!("0.{}", "0".repeat(d)), 0i32)
+    } else if scientific {
+        // d digits after the point: d+1 significant digits.
+        let t = format!("{:.*e}", d, x.abs());
+        let (m, e) = t.split_once('e').unwrap();
+        (m.to_string(), e.parse::<i32>().unwrap())
+    } else {
+        // 0.ddd: d significant digits, exponent one higher.
+        let t = format!("{:.*e}", d.saturating_sub(1), x.abs());
+        let (m, e) = t.split_once('e').unwrap();
+        let digits: String = m.chars().filter(|c| c.is_ascii_digit()).collect();
+        (format!("0.{digits}"), e.parse::<i32>().unwrap() + 1)
+    };
+    let e = if exp.abs() <= 99 {
+        format!("E{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
+    } else {
+        format!("{}{:03}", if exp < 0 { '-' } else { '+' }, exp.abs())
+    };
+    let mut body = format!("{sign}{mantissa}{e}");
+    if body.len() > w && !scientific {
+        body = format!("{sign}{}{e}", &mantissa[1..]);
+    }
+    if body.len() > w {
+        "*".repeat(w)
+    } else {
+        format!("{body:>w$}")
+    }
+}
+
 /// gfortran `Iw` output.
 pub fn i_edit(w: usize, k: i64) -> String {
     let s = k.to_string();
@@ -439,6 +489,76 @@ mod tests {
         assert_eq!(int("+12").unwrap(), 12);
         assert!(int("2.1").is_err());
         assert!(int_kind("40000", 2).is_err());
+    }
+
+    #[test]
+    fn exponent_edits_match_gfortran() {
+        // gfortran 15 output of '(es8.1,"|",es14.4,"|",e24.16,"|",e10.3)'.
+        let cases: [(f64, &str); 12] = [
+            (
+                0.001,
+                " 1.0E-03|    1.0000E-03|  0.1000000000000000E-02| 0.100E-02",
+            ),
+            (
+                1.0e-3 * 0.999999,
+                " 1.0E-03|    1.0000E-03|  0.9999989999999999E-03| 0.100E-02",
+            ),
+            (
+                -1234.56789,
+                "-1.2E+03|   -1.2346E+03| -0.1234567890000000E+04|-0.123E+04",
+            ),
+            (
+                0.0,
+                " 0.0E+00|    0.0000E+00|  0.0000000000000000E+00| 0.000E+00",
+            ),
+            (
+                5.264924562069794e4,
+                " 5.3E+04|    5.2649E+04|  0.5264924562069794E+05| 0.526E+05",
+            ),
+            (
+                -3.3e-120,
+                "-3.3-120|   -3.3000-120| -0.3300000000000000-119|-0.330-119",
+            ),
+            (
+                9.99996,
+                " 1.0E+01|    1.0000E+01|  0.9999960000000000E+01| 0.100E+02",
+            ),
+            (
+                1.0 / 3.0,
+                " 3.3E-01|    3.3333E-01|  0.3333333333333333E+00| 0.333E+00",
+            ),
+            (
+                -2.5e-5,
+                "-2.5E-05|   -2.5000E-05| -0.2500000000000000E-04|-0.250E-04",
+            ),
+            (
+                123456789.0,
+                " 1.2E+08|    1.2346E+08|  0.1234567890000000E+09| 0.123E+09",
+            ),
+            (
+                0.05,
+                " 5.0E-02|    5.0000E-02|  0.5000000000000000E-01| 0.500E-01",
+            ),
+            (
+                7.5,
+                " 7.5E+00|    7.5000E+00|  0.7500000000000000E+01| 0.750E+01",
+            ),
+        ];
+        for (x, want) in cases {
+            let got = format!(
+                "{}|{}|{}|{}",
+                es_edit(8, 1, x),
+                es_edit(14, 4, x),
+                e_edit(24, 16, x),
+                e_edit(10, 3, x)
+            );
+            assert_eq!(got, want, "{x:e}");
+        }
+        // Exact ties round to even, as gfortran.
+        assert_eq!(es_edit(8, 1, 1.25), " 1.2E+00");
+        assert_eq!(es_edit(8, 1, 1.35), " 1.4E+00");
+        assert_eq!(e_edit(10, 1, 0.125), "   0.1E+00");
+        assert_eq!(e_edit(10, 2, -0.125), " -0.12E+00");
     }
 
     #[test]
