@@ -197,6 +197,10 @@ fn thrombin_trajectories_track_q() {
                 }
                 worst_e = worst_e.max(r);
             }
+            // These fixtures store Tfree as a Python `fsum` recomputation, which
+            // differs from Q's ordered sum by rounding (~3e-15 relative). Q's own
+            // Tfree is matched bit for bit in sphere_oracle's
+            // thrombin_temperatures_bit_identical.
             let want_t = frames[step + 1]["Tfree"].as_f64().unwrap();
             if t.tfree != want_t {
                 inexact.insert("Tfree");

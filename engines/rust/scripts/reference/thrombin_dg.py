@@ -48,6 +48,9 @@ Q_SEEDS = list(range(1001, 1011))
 R_SEEDS = list(range(2001, 2007))
 IDENTITY_SEED = 1001
 REPLICAS = [("q", s) for s in Q_SEEDS] + [("rustfep", s) for s in R_SEEDS] + [("rustfep", IDENTITY_SEED)]
+# Seed-swap audit (after T7.6): each engine on the other engine's seeds.
+CROSS = [("rustfep", s) for s in Q_SEEDS if s != IDENTITY_SEED] + [("q", s) for s in R_SEEDS]
+CROSS_RESULT = ROOT / "docs/results/thrombin_dg_cross.json"
 
 
 def window_input(k, seed):
@@ -114,12 +117,34 @@ def qfep(engine, seed):
             "os": last_row("# Part 5", 2), "bar": last_row("# Part 6", 2)}
 
 
-def run(jobs):
+def cross_report():
+    """For every seed run by both engines: are all five run.en and
+    final.re byte-identical, and the qfep results equal?"""
+    seeds = sorted(set(Q_SEEDS) | set(R_SEEDS))
+    rows = []
+    for seed in seeds:
+        files = []
+        for k in range(len(WINDOWS)):
+            for name in ("run.en", "final.re"):
+                a = (WORK / f"q_{seed}" / f"w{k}" / name).read_bytes()
+                b = (WORK / f"rustfep_{seed}" / f"w{k}" / name).read_bytes()
+                files.append(a == b)
+        q, r = qfep("q", seed), qfep("rustfep", seed)
+        rows.append({"seed": seed, "files_identical": sum(files), "files": len(files), "q": q, "rustfep": r,
+                     "qfep_equal": q == r})
+        print(f"seed {seed}: {sum(files)}/{len(files)} files identical; BAR Q {q['bar']:.3f} rustFEP {r['bar']:.3f}")
+    ok = all(r["files_identical"] == r["files"] for r in rows)
+    CROSS_RESULT.write_text(json.dumps({"q_revision": REVISION, "seeds": seeds, "rows": rows, "all_identical": ok},
+                                       indent=1) + "\n")
+    print(f"all {len(seeds)} seeds byte-identical across engines: {ok}")
+
+
+def run(jobs, replicas=REPLICAS):
     for exe in (QDYN, QFEP, RUSTFEP):
         if not exe.exists():
             raise SystemExit(f"missing {exe}: build the reference (README) and `cargo build --release`")
     with cf.ThreadPoolExecutor(max_workers=jobs) as pool:
-        futures = {pool.submit(run_replica, e, s): (e, s) for e, s in REPLICAS}
+        futures = {pool.submit(run_replica, e, s): (e, s) for e, s in replicas}
         for f in cf.as_completed(futures):
             e, s = futures[f]
             info = f.result()
@@ -168,11 +193,15 @@ def report():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["run", "report"])
+    parser.add_argument("command", choices=["run", "report", "cross", "cross-report"])
     parser.add_argument("--jobs", type=int, default=8)
     a = parser.parse_args()
     if a.command == "run":
         run(a.jobs)
+    elif a.command == "cross":
+        run(a.jobs, CROSS)
+    elif a.command == "cross-report":
+        cross_report()
     else:
         report()
 
