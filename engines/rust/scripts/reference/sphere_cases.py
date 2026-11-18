@@ -12,6 +12,9 @@ come from bendFEP's qdyn.patch (frames: x, v, d, dpw, dww).
   na_water_implicit_rstr  T8.3: the same system with benzene sequence
       restraints taken from a restraint file (implicit_rstr_from_file 1)
       whose benzene is displaced by 0.3 A from the topology coordinates
+  na_water_minimize*, thrombin_minimize  T8.4: Q main's two-phase
+      minimisation before MD (every minimisation pot_energy call is dumped
+      at step 0); Q's minimisation log lines are kept (minimize_log)
 
 Each case also has a driver run (energy every 5 steps). Writes
 reference/system/sphere/<case>.{json,f64,top,fep} and
@@ -58,6 +61,11 @@ def displaced_restraint_file(path, top):
     q_restart.write(path, x, [[0.0, 0.0, 0.0] for _ in x])
 
 
+def minimize(steps, tolerance, step):
+    return [("[MD]\n", f"[MD]\nminimize                  on\nmax_minimize_steps        {steps}\n"
+                        f"minimize_tolerance        {tolerance}\nminimize_step_size        {step}\n")]
+
+
 def cases(top_na):
     na = (qr.BUILD / "test/data/topology" / NA_TOP).read_text()
     thrombin_fep = (qr.BUILD / "test/data/inputs" / qr.THROMBIN_FEP).read_text()
@@ -75,6 +83,26 @@ def cases(top_na):
             "md": [("final                     final.re\n",
                     "final                     final.re\nrestraint                 rstr.re\n")],
             "files": {"rstr.re": lambda path: displaced_restraint_file(path, top_na)},
+        },
+        # T8.4: both phases run to max_minimize_steps (lists rebuilt in phase
+        # 2 at iteration 6), then MD; _converge: phase 1 converges at once and
+        # phase 2 after a few steps; _phase1: phase 1 converges after a few
+        # steps; thrombin: protein with excluded atoms, force capping.
+        "na_water_minimize": {
+            "top": na, "fep": qr.na_fep_text("geometric"), "run": dict(NA_RUN, steps=21, non_bond=5),
+            "stride": 10, "driver": 30, "md": minimize(8, 0.0001, 0.002),
+        },
+        "na_water_minimize_converge": {
+            "top": na, "fep": qr.na_fep_text("geometric"), "run": dict(NA_RUN, steps=21, non_bond=5),
+            "stride": 10, "driver": 30, "md": minimize(30, 8.2, 0.002),
+        },
+        "na_water_minimize_phase1": {
+            "top": na, "fep": qr.na_fep_text("geometric"), "run": dict(NA_RUN, steps=21, non_bond=5),
+            "stride": 10, "driver": 30, "md": minimize(8, 0.36, 0.002),
+        },
+        "thrombin_minimize": {
+            "case": qr.THROMBIN, "fep": thrombin_fep, "run": THROMBIN_RUN, "stride": 10, "driver": 20,
+            "md": minimize(5, 0.0001, 0.001),
         },
     }
 
@@ -133,6 +161,11 @@ def main():
                   "run": {k: v for k, v in spec["run"].items()}, "lambdas": LAMBDAS, "natom": dump["natom"],
                   "nat_solute": dump["nat_solute"], "dump_stride": spec["stride"],
                   "layout": "per frame: x, v, d, dpw, dww [natom][3]", "frames": frames, **extra}
+        log = (qr.BUILD / "runs" / name / "qdyn.log").read_text().splitlines()
+        if any(line.startswith("Two-phase steepest descent") for line in log):
+            first = next(i for i, line in enumerate(log) if line.startswith("Two-phase steepest descent"))
+            final = next(i for i, line in enumerate(log) if line.startswith("Phase 2 final total energy"))
+            record["minimize_log"] = log[first:final + 1]
         (OUT / f"{name}.json").write_text(json.dumps(record, indent=1) + "\n")
         (OUT / f"{name}_driver.inp").write_text(dinp)
         run_dir = qr.BUILD / "runs" / f"{name}_driver"
