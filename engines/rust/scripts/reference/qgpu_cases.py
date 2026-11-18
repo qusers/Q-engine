@@ -1,7 +1,7 @@
 """QGPU run logs as the oracle for rustFEP's log format (T7.8).
 
-Builds QGPU's CPU path (CpuHandler) from `git archive` of Q c783d270
-`src/core` without CUDA: scripts/reference/qgpu_cpu/ supplies a stand-in
+Builds QGPU's CPU path (CpuHandler) from `git archive` of the newest QGPU
+revision's `src/core` (REVISION below) without CUDA: scripts/reference/qgpu_cpu/ supplies a stand-in
 <cuda_runtime.h> (host memory for the device buffers QGPU allocates even on
 its CPU path), a CPU-only main (main.cu without the CUDA handler) and an
 aborting stub for the one GPU entry point the shared code references. No
@@ -13,7 +13,10 @@ Cases (inputs from reference/system/qdyn/, step counts shortened, energy
 blocks every step):
 
   vacuum_restart_log    20 steps from Q's vacuum_seed final.re
-  thrombin_restart_log  10 steps from Q's thrombin_seed final.re
+  thrombin_relaxed_log  10 steps from the relaxed thrombin restart
+                        (reference/system/solvated/thrombin_relaxed.re; no hot
+                        atoms, so Q's hot-atom zeroing, which QGPU lacks,
+                        does not apply)
   vacuum_seed_log       20 steps from the seed (QGPU rounds its start
                         velocities, so only the log layout is comparable)
   thrombin_seed_log     5 steps from the seed (layout only)
@@ -34,7 +37,8 @@ import tarfile
 import io
 
 ROOT = Path(__file__).resolve().parents[2]
-REVISION = "c783d27062f47e256edf3b82ba8d842290e5240e"
+# Newest QGPU (feature/qgpu_support_python_api, fetched 2026-11-18).
+REVISION = "7ba77fd56fb7a98eaab6178b19b25bf68a18cff0"
 BUILD = ROOT / "build/qgpu"
 SHIM = ROOT / "scripts/reference/qgpu_cpu"
 OUT = ROOT / "reference/system/qgpu"
@@ -43,7 +47,7 @@ FLAGS = ["-std=c++20", "-O2", "-ffp-contract=off"]
 
 CASES = {
     "vacuum_restart_log": ("vacuum", "vacuum_restart", "vacuum_seed", 20),
-    "thrombin_restart_log": ("thrombin", "thrombin_restart", "thrombin_seed", 10),
+    "thrombin_relaxed_log": ("thrombin", "thrombin_restart", "relaxed", 10),
     "vacuum_seed_log": ("vacuum", "vacuum_seed", None, 20),
     "thrombin_seed_log": ("thrombin", "thrombin_seed", None, 5),
 }
@@ -87,11 +91,17 @@ def main():
         top, fep = SYSTEMS[system]
         shutil.copyfile(REF / top, run / "system.top")
         shutil.copyfile(REF / fep, run / "system.fep")
-        if restart_from:
+        if restart_from == "relaxed":
+            shutil.copyfile(REF / "solvated/thrombin_relaxed.re", run / "restart.re")
+        elif restart_from:
             shutil.copyfile(REF / "qdyn" / restart_from / "final.re", run / "restart.re")
         text = (REF / "qdyn" / base / "run.inp").read_text()
         text = re.sub(r"(?m)^steps .*$", f"steps                     {steps}", text)
         text = re.sub(r"(?m)^output .*$", "output                    1", text)
+        if restart_from == "relaxed":
+            # QGPU (this revision) has neither Q main's excluded-atom bath nor
+            # its hot-atom zeroing; it ignores the key and behaves as legacy.
+            text = text.replace("[MD]\n", "[MD]\nexcluded_thermostat       legacy\n", 1)
         (run / "run.inp").write_text(text)
         log = subprocess.run([str(exe), "run.inp"], cwd=run, check=True, capture_output=True,
                              text=True, timeout=3600).stdout

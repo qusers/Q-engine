@@ -26,7 +26,7 @@ import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-REVISION = "c783d27062f47e256edf3b82ba8d842290e5240e"
+from q_revision import DATA_REVISION, REVISION  # noqa: E402
 BUILD = ROOT / "build/qdyn-input"
 OUT = ROOT / "reference/system/inputs"
 PATCHES = [ROOT / "reference/q6/qdyn.patch", ROOT / "reference/q6/rustfep-input.patch"]
@@ -81,11 +81,14 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     sys.path.insert(0, str(ROOT / "scripts/reference"))
     import input_synthetic
-    cases = []
-    for line in git(q, "ls-tree", "-r", REVISION).splitlines():
-        meta, path = line.split("\t", 1)
-        if path.endswith(".inp"):
-            cases.append((path, meta.split()[2], None))
+    cases = set()
+    # Tracked inputs at the reference revision and at DATA_REVISION (test data).
+    for rev in (REVISION, DATA_REVISION):
+        for line in git(q, "ls-tree", "-r", rev).splitlines():
+            meta, path = line.split("\t", 1)
+            if path.endswith(".inp"):
+                cases.add((path, meta.split()[2], None))
+    cases = sorted(cases)
     # Instantiated copies of placeholder templates (T_VAR, FEP_VAR, SEED_VAR).
     for path, blob, _ in list(cases):
         text = git(q, "cat-file", "blob", blob, text=False).decode("utf-8", "replace")

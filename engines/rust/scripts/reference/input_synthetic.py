@@ -127,6 +127,12 @@ def cases():
         "trajectory_mask": section(BASE, "trajectory_atoms", "") if "[trajectory_atoms]" in BASE
         else BASE + "\n[trajectory_atoms]\nnot excluded\n1 20\n",
         "trajectory_mask_overflow": BASE + "\n[trajectory_atoms]\n" + "".join(f"{k} {k}\n" for k in range(1, 25)),
+        # Q main's [MD] excluded_thermostat (separate default, none, frozen, legacy).
+        "excluded_thermostat_none": BASE.replace("[MD]", "[MD]\nexcluded_thermostat none"),
+        "excluded_thermostat_frozen_upper": BASE.replace("[MD]", "[MD]\nexcluded_thermostat FROZEN"),
+        "excluded_thermostat_legacy": BASE.replace("[MD]", "[MD]\nexcluded_thermostat Legacy"),
+        "excluded_thermostat_separate_long": BASE.replace("[MD]", "[MD]\nexcluded_thermostat separate_and_more_than_16"),
+        "reject_excluded_thermostat_bad": BASE.replace("[MD]", "[MD]\nexcluded_thermostat berendsen"),
         "case_quirks": BASE.replace("steps                     100", "STEPS 50\nsteps 100")
         .replace("[cut-offs]", "[CUT-OFFS]").replace("topology                  system.top", "TOPOLOGY system.top")
         .replace("shake_solvent             on", "shake_solvent ON"),

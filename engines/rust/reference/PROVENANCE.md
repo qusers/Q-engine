@@ -1,13 +1,23 @@
 # Reference pipeline provenance
 
-- **Q reference:** QGPU `c783d27062f47e256edf3b82ba8d842290e5240e`, exported
-  with `git archive` (`src/q6`, `test/data/topology`, `test/data/inputs`);
-  the Q checkout is never modified. Q's license: [q6/LICENSE](q6/LICENSE).
+- **Q reference (since 2026-11-18):** Q `main`
+  `ebb00769cc91e6c1cb1c9eccf4be4adb97ce743a` for `src/q6`; test data
+  (`test/data/topology`, `test/data/inputs`) from
+  `c783d27062f47e256edf3b82ba8d842290e5240e`, because `main` lacks part of it
+  (every file present in both is byte-identical). Both pinned in
+  `scripts/reference/q_revision.py`, exported with `git archive`; the Q
+  checkout is never modified. Q's license: [q6/LICENSE](q6/LICENSE).
+  Before 2026-11-18 the reference was `c783d270` (`feature/qgpu`) for both.
 - **Patch:** [q6/qdyn.patch](q6/qdyn.patch), sha256
-  `7e93bed6bf70b1121cfa67ee0bc9293e2a3672fa2541036d2bcc5867bdf47529`. It
-  types the no-op signal stub for modern gfortran and adds an opt-in
-  full-precision dump (environment variables `BENDFEP_DUMP*`; the names are
-  kept so the patch and fixtures stay byte-identical to bendFEP's).
+  `67f0414e05078a64584f5349fe2da3f11e28273f3aeb9b59a7668a8467eb6a24`: bendFEP's patch ported to `main`
+  (the dump call moved after `pot_energy`'s new NEQ block). It types the
+  no-op signal stub for modern gfortran and adds an opt-in full-precision
+  dump (environment variables `BENDFEP_DUMP*`).
+- **QGPU log oracle:** QGPU `src/core` at
+  `7ba77fd56fb7a98eaab6178b19b25bf68a18cff0`
+  (`feature/qgpu_support_python_api`), CPU path built without CUDA by
+  `scripts/reference/qgpu_cases.py` with the stand-ins in
+  `scripts/reference/qgpu_cpu/` (QGPU source unchanged).
 - **Imported from bendFEP `fad2408`:** the patch and license, and
   `scripts/reference/`: `qdyn_reference.py`, `q_topology.py`, `q_fep.py`,
   `q_lrf.py`, `q_restart.py`, `q_restraints.py`, `q_shake.py`,
@@ -26,7 +36,7 @@
 `scripts/reference/reader_corpus.py` (rustFEP's own, not from bendFEP)
 compiles `scripts/reference/reader_dump.f90` against Q's unmodified `topo.f90`
 from the same `git archive`, using the same flags. It dumps every topology
-tracked in Q at `c783d270`, plus synthetic variants of
+tracked in Q at the reference revision and the test-data revision, plus synthetic variants of
 `test/data/topology/benzene-vacuum.top`, into `reference/system/readers/`
 (about 20 MB). Its hashes are in [fixtures.sha256](fixtures.sha256) as well;
 two regenerations were byte-identical.

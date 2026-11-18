@@ -1,7 +1,7 @@
 # rustFEP
 
 A Rust implementation of Q's free energy perturbation (FEP) molecular
-dynamics. It is validated against the reference Q (QGPU `c783d270`) and aims
+dynamics. It is validated against the reference Q (the Fortran in Q `main`, `ebb00769`) and aims
 for Q-level speed on macOS, including a Metal GPU path.
 
 **Status:** Cargo workspace and Q reference pipeline in place; physics not yet implemented. The
@@ -61,6 +61,6 @@ GPL-3.0, as Q (see [LICENSE](LICENSE), copied from Q `c783d270`).
 
 ## Related
 
-- Q: `/Users/davidararipe/projects/Q` (reference revision `c783d270`).
+- Q: `/Users/davidararipe/projects/Q` (reference: `main` `ebb00769`; see `scripts/reference/q_revision.py`).
 - Prior art: `/Users/davidararipe/projects/tools/bendFEP`; see
   [docs/lessons-from-bendfep.md](docs/lessons-from-bendfep.md).

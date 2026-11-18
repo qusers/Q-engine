@@ -28,7 +28,7 @@ import sys
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[2]
-REVISION = "c783d27062f47e256edf3b82ba8d842290e5240e"
+from q_revision import DATA_REVISION, REVISION  # noqa: E402
 BUILD = ROOT / "build/readers"
 OUT = ROOT / "reference/system/readers"
 SOURCES = ["sizes", "misc", "nrgy", "prmfile", "index", "topo", "qatom"]
@@ -60,12 +60,14 @@ def build(q):
 
 
 def tracked(q, suffix):
-    """(path, blob) for every tracked file with the suffix at REVISION."""
-    rows = []
-    for line in git(q, "ls-tree", "-r", REVISION).splitlines():
-        meta, path = line.split("\t", 1)
-        if path.endswith(suffix):
-            rows.append((path, meta.split()[2]))
+    """(path, blob) for every tracked file with the suffix at REVISION or
+    DATA_REVISION (the test data Q main lacks), one row per distinct pair."""
+    rows = set()
+    for rev in (REVISION, DATA_REVISION):
+        for line in git(q, "ls-tree", "-r", rev).splitlines():
+            meta, path = line.split("\t", 1)
+            if path.endswith(suffix):
+                rows.add((path, meta.split()[2]))
     return sorted(rows)
 
 
@@ -119,7 +121,7 @@ def main():
                 dump.write_text("status abort\n")
             status[blob] = dump.read_text().split("\n", 1)[0].split()[1]
         entries.append({"path": path, "blob": blob, "status": status[blob]})
-    base = git(q, "show", f"{REVISION}:{BASE_TOPOLOGY}")
+    base = git(q, "show", f"{DATA_REVISION}:{BASE_TOPOLOGY}")
     for name, text in synthetic_topologies(base).items():
         top = top_dir / f"synthetic_{name}.top"
         top.write_bytes(text.encode())

@@ -27,7 +27,7 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parents[2]
 
-REVISION = "c783d27062f47e256edf3b82ba8d842290e5240e"
+from q_revision import DATA_REVISION, REVISION  # noqa: E402
 REFERENCE = ROOT / "reference/system"
 PATCH = ROOT / "reference/q6/qdyn.patch"
 BUILD = ROOT / "build/qdyn"
@@ -294,9 +294,11 @@ def git(q, *args, text=True):
 
 
 def export(q, directory):
-    archive = git(q, "archive", REVISION, "src/q6", "test/data/topology", "test/data/inputs", text=False)
-    with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
-        bundle.extractall(directory, filter="data")
+    # Fortran sources from the reference revision, test data from DATA_REVISION.
+    for rev, paths in ((REVISION, ["src/q6"]), (DATA_REVISION, ["test/data/topology", "test/data/inputs"])):
+        archive = git(q, "archive", rev, *paths, text=False)
+        with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
+            bundle.extractall(directory, filter="data")
 
 
 def build(q):
@@ -655,7 +657,7 @@ def thrombin(executable, q):
                "component_energies": {k: f[k]["energy"] for k in ["dnb", "dbond", "dangle", "dtorsion", "dimproper",
                                                                    "dpw", "dww", "dwbonded"]}} for f in dump["frames"]]
     record = {"case": "thrombin_mid", "q_revision": REVISION, "source_topology": "test/data/topology/thrombin.top",
-              "source_topology_blob": git(q, "rev-parse", f"{REVISION}:test/data/topology/thrombin.top").strip(),
+              "source_topology_blob": git(q, "rev-parse", f"{DATA_REVISION}:test/data/topology/thrombin.top").strip(),
               "topology_sha256": sha(text.encode()), "fep_sha256": sha(fep.encode()), "input": inp,
               "run": THROMBIN_RUN, "dump_stride": THROMBIN_STRIDE, "lambdas": lam,
               "natom": dump["natom"], "nat_solute": n, "rule": dump["rule"], "qatoms": qatoms,
@@ -870,7 +872,7 @@ def thrombin_dynamics(executable, q, name="thrombin_dynamics", steps=DYNAMICS_ST
             after = dump["frames"][index + 1]
             xs, vs, total, decision, shift = q_shake.step(top, x, v, f["d"], mols, winv, dt,
                                                           run["stepsize"] / run["tau"], run["temperature"],
-                                                          ndegfree, mass, split=split)
+                                                          ndegfree, mass, split=split, ndegf=cons["ndegf"])
             if split:
                 frames[-1]["Tfree_solute"], frames[-1]["Tfree_solvent"] = q_shake.split_tfree(top, v, split, mass)
             if total + empty != after["shake"]["last"]:
@@ -1082,7 +1084,12 @@ def thrombin_relaxed(executable, q):
     frozen = target / "thrombin_relaxed.re"
     reproduced = frozen.exists()
     if reproduced and frozen.read_bytes() != previous.read_bytes():
-        raise RuntimeError("The relaxation no longer reproduces the frozen restart file")
+        # Re-freezing is deliberate only (e.g. a new Q reference revision).
+        if os.environ.get("RUSTFEP_REFREEZE_RELAXED") != "1":
+            raise RuntimeError("The relaxation no longer reproduces the frozen restart file "
+                               "(set RUSTFEP_REFREEZE_RELAXED=1 to re-freeze it deliberately)")
+        print("thrombin_relaxed: re-freezing thrombin_relaxed.re from this Q revision")
+        reproduced = False
     frozen.write_bytes(previous.read_bytes())
     x0, v0, theta = q_restart.read(frozen)
     starts = BUILD / "runs/relaxed_starts"
@@ -1169,7 +1176,7 @@ def main():
         record = {
             "case": name + suffix, "q_revision": REVISION,
             "source_topology": "test/data/topology/" + case["topology"],
-            "source_topology_blob": git(q, "rev-parse", f"{REVISION}:test/data/topology/{case['topology']}").strip(),
+            "source_topology_blob": git(q, "rev-parse", f"{DATA_REVISION}:test/data/topology/{case['topology']}").strip(),
             "synthetic": case["variant"] is not None,
             "variant": case["variant"], "arithmetic_parameters": ARITHMETIC if case["variant"] else None,
             "topology_sha256": sha(text.encode()), "input": inp, "run": run,

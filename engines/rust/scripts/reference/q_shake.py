@@ -186,12 +186,42 @@ def split_tfree(top, v, split, masses):
             2.0 * math.fsum(ekin[n:][free[n:]]) / BOLTZ / float(f32(solvent)))
 
 
-def step(top, x, v, d, molecules, w, dt, rate, temp0, ndegfree, masses, split=None):
+def excl_tscale(top, v, ndegf, ndegfree, masses, rate, temp0):
+    """Q main's excluded-atom bath (`excluded_thermostat separate`, the
+    default): excluded atoms couple to their own temperature over
+    Ndegf - Ndegfree degrees of freedom; 1 when that temperature is 0."""
+    if not top.excluded or ndegf <= ndegfree:
+        return 1.0
+    v = np.asarray(v, dtype=np.float64)
+    ekin = 0.5 * masses * (v * v).sum(1)
+    idx = np.array(sorted(top.excluded), dtype=int) - 1
+    texcl = 2.0 * math.fsum(ekin[idx]) / BOLTZ / float(f32(ndegf - ndegfree))
+    return math.sqrt(1.0 + rate * (temp0 / texcl - 1.0)) if texcl > 0.0 else 1.0
+
+
+def ekinmax(ndegf, temp0, natom):
+    """md_run's Ekinmax = 1000.0*Ndegf*boltz*Temp0/2.0/real(natom), default
+    REAL up to Temp0."""
+    a = f32(f32(1000.0 * float(f32(ndegf))) * f32(0.001986))
+    return float(a) * temp0 / 2.0 / float(f32(natom))
+
+
+def zero_hot(v, masses, limit):
+    """Q main's temperature(): velocities of atoms above Ekinmax are zeroed."""
+    v = np.array(v, dtype=np.float64)
+    ekin = 0.5 * masses * (v * v).sum(1)
+    v[ekin > limit] = 0.0
+    return v
+
+
+def step(top, x, v, d, molecules, w, dt, rate, temp0, ndegfree, masses, split=None, ndegf=None,
+         excluded_thermostat="separate"):
     """One md_run update from Q's state at a force call (coordinates,
     half-step velocities entering the step, total gradient): Berendsen
     factor from the entering velocities, leap-frog, SHAKE, v = (x - xx)/dt.
     `rate` is dt/tau. With `split` (see split_tfree) Q's separate_scaling:
-    one factor for the solute, one for the solvent. Returns x, v, the
+    one factor for the solute, one for the solvent. Excluded atoms follow
+    Q main's `excluded_thermostat` (default separate; `ndegf` needed). Returns x, v, the
     iteration total, the decision margin and the largest coordinate change
     SHAKE made."""
     x, v, d = (np.asarray(a, dtype=np.float64) for a in (x, v, d))
@@ -202,13 +232,21 @@ def step(top, x, v, d, molecules, w, dt, rate, temp0, ndegfree, masses, split=No
     else:
         t = tfree(top, v, ndegfree, masses)
         tscale = math.sqrt(1.0 + rate * (temp0 / t - 1.0))
+    if excluded_thermostat in ("separate", "none") and top.excluded:
+        tscale = np.broadcast_to(np.asarray(tscale, dtype=np.float64), (top.natom, 1)).copy()
+        excl = np.array(sorted(top.excluded), dtype=int) - 1
+        tscale[excl] = (excl_tscale(top, v, ndegf, ndegfree, masses, rate, temp0)
+                        if excluded_thermostat == "separate" else 1.0)
     wi = np.array(w)[:, None]
     vn = (v - d * wi * dt) * tscale
     xn = x + vn * dt
     if not molecules:
         return xn, vn, 0, math.inf, 0.0
     xs, total, margin = shake(x, xn, molecules, w)
-    return xs, (xs - x) / dt, total, margin, float(np.abs(xs - xn).max())
+    vs = (xs - x) / dt
+    if ndegf is not None:
+        vs = zero_hot(vs, masses, ekinmax(ndegf, temp0, top.natom))
+    return xs, vs, total, margin, float(np.abs(xs - xn).max())
 
 
 def unconstrained(top, x, v, d, w, dt, rate, temp0, ndegfree, masses, split=None):
