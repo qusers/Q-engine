@@ -51,6 +51,18 @@ unless `RUSTFEP_INPUT_DUMP` is set. `scripts/reference/input_corpus.py`
 writes `reference/system/inputs/` (about 20 MB), which is hash-checked and
 regenerates byte for byte.
 
+## MC_volume oracle (T7.5c)
+
+`reference/q6/rustfep-mcvolume.patch` is rustFEP's own patch, applied after
+bendFEP's unchanged `qdyn.patch` into `build/qdyn-npt`. It adds one
+`write` to `MC_volume` (after the accept/reject decision): a
+`RUSTFEP_MCV` line on stdout with the step, the decision and the bit
+patterns (`z16.16` of `transfer(…, 1_8)`) of the old and tried box
+lengths, both `new_potential` values, ΔV, ΔW and the box centre. Nothing
+else changes. `scripts/reference/pbc_cases.py` builds it and runs the
+T7.5c cases (constant pressure, `control_box`, restart box) with it,
+storing the records in each case's JSON (`mc_volume`, `driver_mc_volume`).
+
 ## Fixtures
 
 Fixtures (about 83 MB) are regenerated, not committed; `reference/system/` is

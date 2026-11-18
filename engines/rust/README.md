@@ -61,7 +61,7 @@ python3 scripts/reference/solvent_cases.py $Q             # geometric water fixt
 python3 scripts/reference/restraint_cases.py $Q           # restraint and Born fixtures (~20 s)
 python3 scripts/reference/qatom_cases.py $Q               # Q-atom option fixtures (~20 s)
 python3 scripts/reference/evb_md_cases.py $Q              # EVB fixtures (~5 s)
-python3 scripts/reference/pbc_cases.py $Q                 # periodic-box fixtures via Q's qprep (~15 s)
+python3 scripts/reference/pbc_cases.py $Q                 # periodic-box fixtures via Q's qprep, NPT/control_box (~1 min)
 python3 scripts/reference/verify_fixtures.py
 ```
 

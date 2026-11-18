@@ -1,4 +1,4 @@
-"""Periodic-box fixture cases (T7.5a; not Q fixtures).
+"""Periodic-box fixture cases (T7.5a-c; not Q fixtures).
 
 Q main's own qprep (built from `git archive` of src/q6) solvates Q's test
 ligand (test/q6/test1/prep: lig.pdb, lig.lib, qoplsaa.lib/.prm) in a cubic
@@ -14,6 +14,21 @@ non_bond 5, solute and solvent put back in the box, 0.5 fs, no SHAKE, seed
   lig_box_arithmetic       synthetic rule-2 variant (sets by mass), library LJ
   lig_box_3atom            synthetic solvent_type 1 (water H LJ nonzero)
   lig_box_geometric_lrf    lig_box_geometric with LRF (rcLRF 12 A; T7.5b)
+
+T7.5c cases run with build/qdyn-npt (qdyn.patch + rustfep-mcvolume.patch,
+which prints a bit-exact RUSTFEP_MCV record per volume move):
+
+  lig_box_npt              geometric, constant pressure (max_volume_displ
+                           100, volume_change 5, after Maxwell)
+  lig_box_npt_lrf          the same with LRF
+  lig_box_npt_arithmetic   arithmetic variant at constant pressure
+  lig_box_npt_restart      from Q's lig_box_npt driver restart (randm seeded
+                           by pressure_seed)
+  lig_box_control          control_box 23.5 A, 12 A cut-offs, put-back off
+                           (Q crashes with put-back on); deliberately harsh:
+                           it exposes Q's stale inv_boxl
+  lig_box_restart_box      NVT from Q's geometric driver restart with the
+                           box set to 23.5 A (stale inv_boxl after prep_coord)
 
 Writes reference/system/pbc/<case>.{json,f64,top,fep} (frames: x, v, d,
 dpw, dww per dumped frame) and <case>_driver.{inp,en,re}.
@@ -50,6 +65,9 @@ q
 NQ = 10
 LAMBDAS = (0.5, 0.5)
 RUN = {"steps": 41, "stepsize": 0.5, "temperature": 300.0, "tau": 100.0, "seed": 112, "non_bond": 5}
+# Template fields that only the T7.5c cases set (kept out of the recorded run
+# so the NVT fixtures stay byte-identical).
+PBC_DEFAULTS = {"pbc": "constant_pressure         off", "volume": "", "put": "on", "rc": "10.0"}
 STRIDE = 10
 DRIVER = 50
 
@@ -66,21 +84,21 @@ shake_solute              {shake_solute}
 lrf                       {lrf}
 {separate}
 [cut-offs]
-solute_solvent            10.0
-solute_solute             10.0
-solvent_solvent           10.0
-q_atom                    10.0
+solute_solvent            {rc}
+solute_solute             {rc}
+solvent_solvent           {rc}
+q_atom                    {rc}
 lrf                       12.0
 
 [PBC]
 rigid_box_center          off
-constant_pressure         off
-put_solvent_back_in_box   on
-put_solute_back_in_box    on
+{pbc}
+put_solvent_back_in_box   {put}
+put_solute_back_in_box    {put}
 
 [intervals]
 output                    1
-non_bond                  {non_bond}
+non_bond                  {non_bond}{volume}
 energy                    {energy}
 trajectory                0
 
@@ -194,10 +212,79 @@ def fep_text(top, with_types):
     return "\n".join(lines) + "\n"
 
 
+NPT = """constant_pressure         on
+max_volume_displ          {displ}
+pressure_seed             {pseed}
+pressure                  1.0"""
+NPT_RUN = {"pbc": NPT.format(displ=100.0, pseed=4711), "volume": "\nvolume_change             5"}
+CONTROL = "constant_pressure         off\ncontrol_box               {0} {0} {0}"
+NPT_PATCHES = [ROOT / "reference/q6/qdyn.patch", ROOT / "reference/q6/rustfep-mcvolume.patch"]
+NPT_BUILD = ROOT / "build/qdyn-npt"
+
+
+def build_npt(q):
+    """qdyn with bendFEP's dump patch plus rustFEP's MC_volume record
+    (`RUSTFEP_MCV` lines on stdout), in its own build directory."""
+    import io
+    import tarfile
+    NPT_BUILD.mkdir(parents=True, exist_ok=True)
+    archive = qr.git(q, "archive", qr.REVISION, "src/q6", text=False)
+    with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
+        bundle.extractall(NPT_BUILD, filter="data")
+    for patch in NPT_PATCHES:
+        subprocess.run(["patch", "-p1", "-s", "-i", str(patch)], cwd=NPT_BUILD, check=True)
+    compiler = shutil.which(os.environ.get("FC", "gfortran"))
+    src = NPT_BUILD / "src/q6"
+    for name in qr.SOURCES:
+        subprocess.run([compiler, *qr.FLAGS, "-c", f"{name}.f90"], cwd=src, check=True, capture_output=True)
+    link = []
+    if platform.system() == "Darwin":
+        sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
+        link = ["-isysroot", sdk, "-L" + str(Path(sdk) / "usr/lib")]
+    subprocess.run([compiler, *qr.FLAGS, *[f"{n}.o" for n in qr.SOURCES], *link, "-o", "qdyn"],
+                   cwd=src, check=True, capture_output=True)
+    return src / "qdyn"
+
+
+def boxed_restart(source, target, length):
+    """Copy of a periodic Q restart file with the box lengths (third record,
+    three binary64) set to `length` (box centre kept)."""
+    data = Path(source).read_bytes()
+    pos, out, k = 0, bytearray(), 0
+    while pos < len(data):
+        (n,) = struct.unpack_from("<i", data, pos)
+        body = data[pos + 4:pos + 4 + n]
+        if k == 2:
+            assert n == 24
+            body = struct.pack("<3d", length, length, length)
+        out += struct.pack("<i", n) + body + struct.pack("<i", n)
+        pos, k = pos + n + 8, k + 1
+    assert k == 4
+    Path(target).write_bytes(bytes(out))
+
+
+def mc_records(name):
+    """Q's RUSTFEP_MCV lines of a run: step, decision and bit patterns."""
+    keys = ["old_box", "new_box", "old_potential", "new_potential", "delta_v", "delta_w", "box_center"]
+    out = []
+    for line in (qr.BUILD / "runs" / name / "qdyn.log").read_text().splitlines():
+        if not line.startswith("RUSTFEP_MCV"):
+            continue
+        w = line.split()
+        bits = w[3:]
+        assert len(bits) == 13, line
+        rec = {"step": int(w[1]), "accepted": w[2] == "T"}
+        groups = [bits[0:3], bits[3:6], bits[6], bits[7], bits[8], bits[9], bits[10:13]]
+        rec.update({k: [b.lower() for b in g] if isinstance(g, list) else g.lower() for k, g in zip(keys, groups)})
+        out.append(rec)
+    return out
+
+
 def main():
     q = Path(sys.argv[1]).resolve()
     qprep = build_qprep(q)
     executable = qr.BUILD / "src/q6/qdyn"
+    npt_executable = build_npt(q)
     import q_topology
     base = box_topology(q, qprep)
     OUT.mkdir(parents=True, exist_ok=True)
@@ -205,23 +292,49 @@ def main():
     tmp.write_text(base)
     top = q_topology.read(tmp)
     h_type = top.iac[top.nat_solute + 1]
+    lrf = {"lrf": "on"}
+    # name: (topology, FEP, run overrides, T7.5c case)
     cases = {
-        "lig_box_geometric": (base, fep_text(top, True)),
-        "lig_box_geometric_lis2": (switch_off(base), fep_text(top, True)),
-        "lig_box_arithmetic": (arithmetic_variant(base), fep_text(top, False)),
-        "lig_box_3atom": (three_atom_variant(base, h_type), fep_text(top, True)),
-        "lig_box_geometric_lrf": (base, fep_text(top, True)),
+        "lig_box_geometric": (base, fep_text(top, True), {}, False),
+        "lig_box_geometric_lis2": (switch_off(base), fep_text(top, True), {}, False),
+        "lig_box_arithmetic": (arithmetic_variant(base), fep_text(top, False), {}, False),
+        "lig_box_3atom": (three_atom_variant(base, h_type), fep_text(top, True), {}, False),
+        "lig_box_geometric_lrf": (base, fep_text(top, True), lrf, False),
+        # T7.5c: constant pressure (MC_volume every 5 steps) and control_box.
+        "lig_box_npt": (base, fep_text(top, True), NPT_RUN, True),
+        "lig_box_npt_lrf": (base, fep_text(top, True), dict(NPT_RUN, **lrf), True),
+        "lig_box_npt_arithmetic": (arithmetic_variant(base), fep_text(top, False), NPT_RUN, True),
+        "lig_box_npt_restart": (base, fep_text(top, True), NPT_RUN, True),
+        # Put-back off: Q main's prep_sim calls put_back_in_box before mass and
+        # mol_mass are allocated, and qdyn crashes (SIGSEGV) with it on.
+        # 23.5 A (from 24.817 A) with 12 A cut-offs: Q keeps the topology's
+        # inv_boxl, so pairs 11.75-12.4 A apart along an axis interact at
+        # d instead of 23.5 - d.
+        "lig_box_control": (base, fep_text(top, True),
+                            {"pbc": CONTROL.format(23.5), "put": "off", "rc": "12.0"}, True),
+        # NVT from Q's geometric driver restart with the box set to 23.5 A:
+        # prep_coord reads the box but keeps the topology's inv_boxl.
+        "lig_box_restart_box": (base, fep_text(top, True), {"put": "off", "rc": "12.0"}, True),
     }
     original = qr.MD_INPUT
-    for name, (text, fep) in cases.items():
+    for name, (text, fep, extra, t75c) in cases.items():
         (qr.BUILD / "test/data/topology" / f"{name}.top").write_text(text)
         case = {"topology": f"{name}.top", "variant": None}
-        run = dict(RUN, lrf="on") if name.endswith("_lrf") else RUN
+        run = dict(RUN, **extra)
+        if name == "lig_box_npt_restart":
+            # From Q's NPT driver restart: no Maxwell, so randm is seeded by
+            # pressure_seed at the first volume move.
+            run["restart"] = str(qr.BUILD / "runs/lig_box_npt_driver/final.re")
+        if name == "lig_box_restart_box":
+            run["restart"] = str(qr.BUILD / "runs/lig_box_restart_box.re")
+            boxed_restart(qr.BUILD / "runs/lig_box_geometric_driver/final.re", run["restart"], 23.5)
+        exe = npt_executable if t75c else executable
         qr.MD_INPUT = PBC_INPUT
         try:
-            used, inp, dump = qr.run_case(executable, q, name, case, run, fep, LAMBDAS,
+            used, inp, dump = qr.run_case(exe, q, name, case, dict(PBC_DEFAULTS, **run), fep, LAMBDAS,
                                           dump_env={"BENDFEP_DUMP_STRIDE": str(STRIDE)})
-            _, dinp, _ = qr.run_case(executable, q, f"{name}_driver", case, dict(run, steps=DRIVER, energy=5),
+            _, dinp, _ = qr.run_case(exe, q, f"{name}_driver", case,
+                                     dict(PBC_DEFAULTS, **dict(run, steps=DRIVER, energy=5)),
                                      fep, LAMBDAS, dump=False)
         finally:
             qr.MD_INPUT = original
@@ -236,17 +349,26 @@ def main():
         (OUT / f"{name}.top").write_text(text)
         (OUT / f"{name}.fep").write_text(fep)
         (OUT / f"{name}.f64").write_bytes(struct.pack(f"<{len(values)}d", *values))
+        if run.get("restart"):
+            shutil.copyfile(run["restart"], OUT / f"{name}.re")
+            run["restart"] = f"{name}.re"
         record = {"case": name, "q_revision": qr.REVISION, "synthetic": True, "topology": f"{name}.top",
                   "source": "qprep of test/q6/test1/prep (QPREP_INPUT)", "qprep_input": QPREP_INPUT,
                   "topology_sha256": qr.sha(text.encode()), "fep": f"{name}.fep", "input": inp, "run": run,
                   "lambdas": LAMBDAS, "natom": dump["natom"], "nat_solute": dump["nat_solute"],
                   "dump_stride": STRIDE, "layout": "per frame: x, v, d, dpw, dww [natom][3]", "frames": frames}
+        if t75c:
+            record["patches"] = [str(p.relative_to(ROOT)) for p in NPT_PATCHES]
+            record["mc_volume"] = mc_records(name)
+            record["driver_mc_volume"] = mc_records(f"{name}_driver")
         (OUT / f"{name}.json").write_text(json.dumps(record, indent=1) + "\n")
         (OUT / f"{name}_driver.inp").write_text(dinp)
         run_dir = qr.BUILD / "runs" / f"{name}_driver"
         shutil.copyfile(run_dir / "run.en", OUT / f"{name}_driver.en")
         shutil.copyfile(run_dir / "final.re", OUT / f"{name}_driver.re")
-        print(f"{name}: {len(frames)} frames; counts {frames[0]['pair_counts']}")
+        mc = record.get("driver_mc_volume", [])
+        print(f"{name}: {len(frames)} frames; counts {frames[0]['pair_counts']}; "
+              f"volume moves {sum(r['accepted'] for r in mc)}/{len(mc)} accepted")
 
 
 if __name__ == "__main__":
