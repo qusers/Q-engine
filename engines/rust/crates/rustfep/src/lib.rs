@@ -17,6 +17,7 @@ pub mod qnonbonded;
 pub mod reference;
 pub mod restart;
 pub mod restraints;
+pub mod shake;
 pub mod solvent;
 pub mod topology;
 
