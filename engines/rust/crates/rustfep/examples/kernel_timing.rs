@@ -42,7 +42,11 @@ fn main() {
     let t = Instant::now();
     for _ in 0..reps {
         d2.fill(0.0);
-        e2 = sp.energy_par(&pairs, &sc, &mut buf, &x, &mut d2);
+        sp.forces_par(&pairs, &sc, &mut buf, &x, &mut d2);
+        e2 = (
+            rustfep::nonbonded::SolutePairs::pp_el(&buf.terms),
+            sp.pp_vdw(&buf.terms),
+        );
     }
     println!(
         "threaded {:.2} ms",
