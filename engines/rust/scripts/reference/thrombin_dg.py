@@ -91,7 +91,8 @@ def run_replica(engine, seed):
 
 def qfep(engine, seed):
     root = WORK / f"{engine}_{seed}"
-    files = [f"w{k}/run.en" for k in range(len(WINDOWS))]
+    # Quoted: qfep reads names list-directed, where an unquoted '/' ends the record.
+    files = [f"'w{k}/run.en'" for k in range(len(WINDOWS))]
     stdin = "\n".join([str(len(files)), "2 0", f"{KT} {SKIP}", "50", "10", "0.0", "0", "1 -1", *files]) + "\n"
     out = subprocess.run([str(QFEP)], input=stdin, cwd=root, text=True, capture_output=True, check=True).stdout
     (root / "qfep.inp").write_text(stdin)
