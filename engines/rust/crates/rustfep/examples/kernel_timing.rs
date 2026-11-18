@@ -54,18 +54,4 @@ fn main() {
     );
     let same = d1.iter().zip(&d2).all(|(a, b)| a.to_bits() == b.to_bits()) && e1 == e2;
     println!("bit-identical: {same}");
-    let mut dvs = rustfep::par::Scalars::default();
-    dvs.resize(sc.len());
-    for k in 0..sc.len() {
-        dvs.set(k, 1e-3 * (k % 7) as f64);
-    }
-    let t = Instant::now();
-    for _ in 0..reps {
-        sc.apply(&dvs, &x, &mut d2);
-    }
-    println!(
-        "apply only {:.2} ms ({} entries)",
-        t.elapsed().as_secs_f64() * 1e3 / reps as f64,
-        sc.len()
-    );
 }

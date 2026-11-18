@@ -615,20 +615,15 @@ impl Solvent {
         let (nq, ns) = (qp.iqseq.len(), lambdas.len());
         let npairs = nq * list.len();
         buf.terms.resize(npairs * ns, [0.0; 9]);
-        buf.dv.resize(rows.len());
-        let dv = &buf.dv;
+        buf.dv.resize(3 * npairs, 0.0);
         buf.terms[..npairs * ns]
             .par_chunks_mut(ns)
+            .zip(buf.dv[..3 * npairs].par_chunks_mut(3))
             .enumerate()
             .with_min_len(512)
-            .for_each(|(pair, out)| {
+            .for_each(|(pair, (out, dv))| {
                 let (l, iq) = (pair / nq, pair % nq);
-                let v = self.qw_terms(sp, qp, list[l], iq, lambdas, x, out);
-                for (k, &vk) in v.iter().enumerate() {
-                    let [a, b] = rows.places(3 * pair + k);
-                    dv.set(a as usize, vk);
-                    dv.set(b as usize, vk);
-                }
+                dv.copy_from_slice(&self.qw_terms(sp, qp, list[l], iq, lambdas, x, out));
             });
         rows.apply(&buf.dv, x, d);
         buf.terms.truncate(npairs * ns);

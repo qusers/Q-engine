@@ -4,9 +4,8 @@
 //! threads. The pair kernels therefore split into phases:
 //!
 //! 1. **Terms** (parallel): every *unit* (one pair, or one pair in one FEP
-//!    state) yields its `dv` and energy terms independently. `dv` is written
-//!    to the unit's two places in the per-atom rows; each place is written
-//!    once, so the schedule does not matter.
+//!    state) yields its `dv` and energy terms independently into its own
+//!    slot, so the schedule does not matter.
 //! 2. **Accumulation** in Q's order: [`Rows`] lists, per atom, the updates
 //!    Q's serial loop makes to that atom's gradient, in that loop's order.
 //!    Atoms are split across threads; each atom's sum is formed by one
@@ -23,7 +22,6 @@
 
 use rayon::prelude::*;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// The number of worker threads: `RUSTFEP_THREADS` (default 1). The global
 /// pool is built on first use.
@@ -57,11 +55,12 @@ pub struct Update {
 /// Per-atom gradient updates in Q's serial order (compressed rows).
 #[derive(Debug, Clone, Default)]
 pub struct Rows {
-    /// Row `a` is `other[start[a]..start[a + 1]]`.
+    /// Row `a` is `other[start[a]..start[a + 1]]` (with `unit` alongside).
     start: Vec<u32>,
     other: Vec<u32>,
-    /// Per unit, the row positions of its updates (`[i side, j side]`).
-    at: Vec<[u32; 2]>,
+    unit: Vec<u32>,
+    /// Number of units.
+    nunits: usize,
     /// Atom boundaries of the parallel chunks of [`Rows::apply`], chosen
     /// for about equal numbers of updates (rows of Q atoms can be long).
     chunks: Vec<u32>,
@@ -81,17 +80,12 @@ impl Rows {
         }
         let mut fill = start.clone();
         let mut other = vec![0u32; serial.len()];
-        let mut at = vec![[u32::MAX; 2]; nunits];
+        let mut unit = vec![0u32; serial.len()];
         for u in serial {
             let k = fill[u.atom as usize];
             fill[u.atom as usize] += 1;
             other[k as usize] = u.other;
-            let slot = &mut at[u.unit as usize];
-            if slot[0] == u32::MAX {
-                slot[0] = k;
-            } else {
-                slot[1] = k;
-            }
+            unit[k as usize] = u.unit;
         }
         // About 256 chunks of equal update counts (whole rows each).
         let total = serial.len().max(1);
@@ -110,20 +104,15 @@ impl Rows {
         Rows {
             start,
             other,
-            at,
+            unit,
+            nunits,
             chunks,
         }
     }
 
-    /// Row places of unit `u`'s two updates.
-    #[inline(always)]
-    pub fn places(&self, u: usize) -> [u32; 2] {
-        self.at[u]
-    }
-
     /// Number of units.
     pub fn units(&self) -> usize {
-        self.at.len()
+        self.nunits
     }
 
     /// Number of updates.
@@ -135,36 +124,32 @@ impl Rows {
         self.other.is_empty()
     }
 
-    /// Phase 1: for every unit `u`, `(dv, e) = f(u)`; `e` goes to `terms[u]`
-    /// and `dv` to the unit's row places. Units run in parallel.
-    pub fn compute<E, F>(&self, terms: &mut Vec<E>, dv: &mut Scalars, f: F)
+    /// Phase 1: for every unit `u`, `(dv, e) = f(u)` into `dv[u]` and
+    /// `terms[u]`. Units run in parallel; each thread writes its own
+    /// contiguous slots (no shared cache lines).
+    pub fn compute<E, F>(&self, terms: &mut Vec<E>, dv: &mut Vec<f64>, f: F)
     where
         E: Send + Copy + Default,
         F: Fn(usize) -> (f64, E) + Sync,
     {
-        let n = self.at.len();
+        let n = self.nunits;
         terms.resize(n, E::default());
-        dv.resize(self.other.len());
-        let dv = &*dv;
+        dv.resize(n, 0.0);
         const CHUNK: usize = 2048;
         terms[..n]
             .par_chunks_mut(CHUNK)
+            .zip(dv[..n].par_chunks_mut(CHUNK))
             .enumerate()
-            .for_each(|(c, chunk)| {
-                for (k, slot) in chunk.iter_mut().enumerate() {
-                    let u = c * CHUNK + k;
-                    let (v, e) = f(u);
-                    *slot = e;
-                    let [pi, pj] = self.at[u];
-                    dv.set(pi as usize, v);
-                    dv.set(pj as usize, v);
+            .for_each(|(c, (tc, vc))| {
+                for (k, (t, v)) in tc.iter_mut().zip(vc.iter_mut()).enumerate() {
+                    (*v, *t) = f(c * CHUNK + k);
                 }
             });
     }
 
     /// Phase 2: adds `dv·(x_a − x_o)` to each atom's gradient in row order
     /// (see the module notes); rows run in parallel.
-    pub fn apply(&self, dv: &Scalars, x: &[f64], d: &mut [f64]) {
+    pub fn apply(&self, dv: &[f64], x: &[f64], d: &mut [f64]) {
         let start = &self.start;
         // Disjoint slices of `d`, one per chunk of whole rows.
         let mut parts = Vec::with_capacity(self.chunks.len());
@@ -184,8 +169,8 @@ impl Rows {
                 let xa = [x[3 * a], x[3 * a + 1], x[3 * a + 2]];
                 // The running sum stays in registers (one store per atom).
                 let mut da = *dout;
-                for (k, &o) in (lo..hi).zip(&self.other[lo..hi]) {
-                    let v = dv.get(k);
+                for (&o, &u) in self.other[lo..hi].iter().zip(&self.unit[lo..hi]) {
+                    let v = dv[u as usize];
                     let o = o as usize;
                     let xo: &[f64; 3] = x[3 * o..3 * o + 3].try_into().unwrap();
                     da[0] += v * (xa[0] - xo[0]);
@@ -208,7 +193,7 @@ impl Rows {
     {
         self.compute(&mut buf.terms, &mut buf.dv, f);
         self.apply(&buf.dv, x, d);
-        buf.terms.truncate(self.at.len());
+        buf.terms.truncate(self.nunits);
     }
 }
 
@@ -217,31 +202,5 @@ impl Rows {
 #[derive(Debug, Default)]
 pub struct Buffers<E> {
     pub terms: Vec<E>,
-    pub dv: Scalars,
-}
-
-/// A buffer of `f64` that parallel tasks write by position (each position
-/// once) without `unsafe` (relaxed atomic stores and loads are plain stores
-/// and loads; the pool's fork–join orders writes before reads).
-#[derive(Debug, Default)]
-pub struct Scalars {
-    cells: Vec<AtomicU64>,
-}
-
-impl Scalars {
-    pub fn resize(&mut self, n: usize) {
-        if self.cells.len() < n {
-            self.cells.resize_with(n, || AtomicU64::new(0));
-        }
-    }
-
-    #[inline(always)]
-    pub fn set(&self, k: usize, v: f64) {
-        self.cells[k].store(v.to_bits(), Relaxed);
-    }
-
-    #[inline(always)]
-    pub fn get(&self, k: usize) -> f64 {
-        f64::from_bits(self.cells[k].load(Relaxed))
-    }
+    pub dv: Vec<f64>,
 }
