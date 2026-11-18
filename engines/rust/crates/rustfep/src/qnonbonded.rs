@@ -23,6 +23,7 @@
 
 use crate::fep::Fep;
 use crate::nonbonded::SolutePairs;
+use crate::par::{Buffers, Rows, Update};
 use crate::pbc::PbcBox;
 use crate::topology::{Boundary, Topology};
 
@@ -362,6 +363,181 @@ impl QPairs {
         }
     }
 
+    /// One Q-ordinary pair in state `s` (`nonbond_qp`, `nonbond_qp_qvdw`
+    /// or `nonbon2_qp` body): `(dv, Vel, V_a, V_b)`, with `rr = |dx|²`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn qp_terms<const VARIANT: u8>(
+        &self,
+        sp: &SolutePairs,
+        p: &QPPair,
+        i: usize,
+        rr: f64,
+        s: usize,
+        lambdas: &[f64],
+    ) -> (f64, f64, f64, f64) {
+        let lj = (p.ljcod - 1) as usize;
+        let tj = sp.iac[p.j];
+        let el14 = p.ljcod == 3;
+        let qcj = self.qcrg[p.iq][s] * sp.crg[p.j];
+        let (vel, va, vb, dv);
+        if VARIANT == 0 {
+            let r2 = 1.0 / rr;
+            let r6 = r2 * r2 * r2;
+            let r = r2.sqrt();
+            let ti = sp.iac[i];
+            let a = sp.avdw[ti][lj] * sp.avdw[tj][lj];
+            let b = sp.bvdw[ti][lj] * sp.bvdw[tj][lj];
+            let mut v = f64::from(qcj) * r;
+            if el14 {
+                v *= sp.el14_scale;
+            }
+            vel = v;
+            va = a * r6 * r6;
+            vb = b * r6;
+            dv = r2 * (-vel - 12.0 * va + 6.0 * vb) * lambdas[s];
+        } else if VARIANT == 1 {
+            let r6 = rr * rr * rr;
+            let r2 = 1.0 / rr;
+            let r = r2.sqrt();
+            let qt = self.qiac[p.iq][s];
+            let ql = (p.qljcod - 1) as usize;
+            let a = self.qavdw[qt][ql] * sp.avdw[tj][lj];
+            let b = self.qbvdw[qt][ql] * sp.bvdw[tj][lj];
+            let mut v = f64::from(qcj) * r;
+            if el14 {
+                v *= sp.el14_scale;
+            }
+            vel = v;
+            let r6_sc = r6 + self.sc(p.iq, tj, s);
+            va = a / (r6_sc * r6_sc);
+            vb = b / r6_sc;
+            dv = r2 * (-vel - (12.0 * va - 6.0 * vb) * (r6 / r6_sc)) * lambdas[s];
+        } else {
+            let r6_hc = rr * rr * rr;
+            let r2 = 1.0 / rr;
+            let r = r2.sqrt();
+            let (mut a, mut b, r6);
+            if !self.qvdw_flag {
+                let ti = sp.iac[i];
+                a = sp.avdw[ti][lj];
+                b = sp.bvdw[ti][lj];
+                r6 = 1.0 / r6_hc;
+            } else {
+                let qt = self.qiac[p.iq][s];
+                let col = if p.ljcod == 2 { 0 } else { lj };
+                a = self.qavdw[qt][col];
+                b = self.qbvdw[qt][col];
+                r6 = 1.0 / (r6_hc + self.sc(p.iq, tj, s));
+            }
+            a += sp.avdw[tj][lj];
+            b *= sp.bvdw[tj][lj];
+            a *= a;
+            a = a * a * a;
+            let mut v = f64::from(qcj) * r;
+            if el14 {
+                v *= sp.el14_scale;
+            }
+            vel = v;
+            va = b * a * a * r6 * r6;
+            vb = 2.0 * b * a * r6;
+            dv = r2 * (-vel - (12.0 * va - 6.0 * vb) * r6 * r6_hc) * lambdas[s];
+        }
+        (dv, vel, va, vb)
+    }
+
+    /// Q's gradient update order in [`Self::qp_energy`]: per pair, per
+    /// state, the Q atom then the partner. Units are `pair · nstates + s`.
+    pub fn qp_rows(&self, natom: usize, list: &[QPPair]) -> Rows {
+        let ns = self.nstates;
+        let mut serial = Vec::with_capacity(2 * ns * list.len());
+        for (k, p) in list.iter().enumerate() {
+            let (i, j) = (self.iqseq[p.iq] as u32, p.j as u32);
+            for s in 0..ns {
+                let unit = (k * ns + s) as u32;
+                serial.push(Update {
+                    atom: i,
+                    other: j,
+                    unit,
+                });
+                serial.push(Update {
+                    atom: j,
+                    other: i,
+                    unit,
+                });
+            }
+        }
+        Rows::new(natom, ns * list.len(), &serial)
+    }
+
+    /// [`Self::qp_energy`] without a box shift on the thread pool,
+    /// bit-identical to the serial loop (`par`): the per-state energies are
+    /// summed in Q's order (pair by pair, state by state).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qp_par(
+        &self,
+        sp: &SolutePairs,
+        list: &[QPPair],
+        rows: &Rows,
+        buf: &mut Buffers<[f64; 3]>,
+        lambdas: &[f64],
+        x: &[f64],
+        d: &mut [f64],
+        eq: &mut [QEnergies],
+    ) {
+        if sp.geometric && !self.qvdw_flag {
+            self.qp_par_at::<0>(sp, list, rows, buf, lambdas, x, d, eq)
+        } else if sp.geometric {
+            self.qp_par_at::<1>(sp, list, rows, buf, lambdas, x, d, eq)
+        } else {
+            self.qp_par_at::<2>(sp, list, rows, buf, lambdas, x, d, eq)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qp_par_at<const VARIANT: u8>(
+        &self,
+        sp: &SolutePairs,
+        list: &[QPPair],
+        rows: &Rows,
+        buf: &mut Buffers<[f64; 3]>,
+        lambdas: &[f64],
+        x: &[f64],
+        d: &mut [f64],
+        eq: &mut [QEnergies],
+    ) {
+        let ns = self.nstates;
+        let start: Vec<(f64, f64)> = eq.iter().map(|q| (q.qp_el, q.qp_vdw)).collect();
+        let sums = rows.run(
+            buf,
+            x,
+            d,
+            |u| {
+                let (k, s) = (u / ns, u % ns);
+                let p = &list[k];
+                let i = self.iqseq[p.iq];
+                let (i3, j3) = (3 * i, 3 * p.j);
+                let dx = [x[j3] - x[i3], x[j3 + 1] - x[i3 + 1], x[j3 + 2] - x[i3 + 2]];
+                let rr = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
+                let (dv, vel, va, vb) = self.qp_terms::<VARIANT>(sp, p, i, rr, s, lambdas);
+                (dv, [vel, va, vb])
+            },
+            |e| {
+                let mut acc = start;
+                for (u, t) in e.iter().enumerate() {
+                    let a = &mut acc[u % ns];
+                    a.0 += t[0];
+                    a.1 = a.1 + t[1] - t[2];
+                }
+                acc
+            },
+        );
+        for (q, (el, vdw)) in eq.iter_mut().zip(sums) {
+            q.qp_el = el;
+            q.qp_vdw = vdw;
+        }
+    }
+
     /// [`Self::qp_energy`] for one kernel variant (0: geometric with
     /// library LJ, 1: geometric with Q-atom LJ, 2: arithmetic) and box
     /// shift (none in a sphere; `v − 0.0 == v`, so the result is the same).
@@ -387,74 +563,8 @@ impl QPairs {
                 dx = [dx[0] - s[0], dx[1] - s[1], dx[2] - s[2]];
             }
             let rr = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
-            let lj = (p.ljcod - 1) as usize;
-            let tj = sp.iac[p.j];
-            let el14 = p.ljcod == 3;
             for s in 0..self.nstates {
-                let qcj = self.qcrg[p.iq][s] * sp.crg[p.j];
-                let (vel, va, vb, dv);
-                if VARIANT == 0 {
-                    let r2 = 1.0 / rr;
-                    let r6 = r2 * r2 * r2;
-                    let r = r2.sqrt();
-                    let ti = sp.iac[i];
-                    let a = sp.avdw[ti][lj] * sp.avdw[tj][lj];
-                    let b = sp.bvdw[ti][lj] * sp.bvdw[tj][lj];
-                    let mut v = f64::from(qcj) * r;
-                    if el14 {
-                        v *= sp.el14_scale;
-                    }
-                    vel = v;
-                    va = a * r6 * r6;
-                    vb = b * r6;
-                    dv = r2 * (-vel - 12.0 * va + 6.0 * vb) * lambdas[s];
-                } else if VARIANT == 1 {
-                    let r6 = rr * rr * rr;
-                    let r2 = 1.0 / rr;
-                    let r = r2.sqrt();
-                    let qt = self.qiac[p.iq][s];
-                    let ql = (p.qljcod - 1) as usize;
-                    let a = self.qavdw[qt][ql] * sp.avdw[tj][lj];
-                    let b = self.qbvdw[qt][ql] * sp.bvdw[tj][lj];
-                    let mut v = f64::from(qcj) * r;
-                    if el14 {
-                        v *= sp.el14_scale;
-                    }
-                    vel = v;
-                    let r6_sc = r6 + self.sc(p.iq, tj, s);
-                    va = a / (r6_sc * r6_sc);
-                    vb = b / r6_sc;
-                    dv = r2 * (-vel - (12.0 * va - 6.0 * vb) * (r6 / r6_sc)) * lambdas[s];
-                } else {
-                    let r6_hc = rr * rr * rr;
-                    let r2 = 1.0 / rr;
-                    let r = r2.sqrt();
-                    let (mut a, mut b, r6);
-                    if !self.qvdw_flag {
-                        let ti = sp.iac[i];
-                        a = sp.avdw[ti][lj];
-                        b = sp.bvdw[ti][lj];
-                        r6 = 1.0 / r6_hc;
-                    } else {
-                        let qt = self.qiac[p.iq][s];
-                        let col = if p.ljcod == 2 { 0 } else { lj };
-                        a = self.qavdw[qt][col];
-                        b = self.qbvdw[qt][col];
-                        r6 = 1.0 / (r6_hc + self.sc(p.iq, tj, s));
-                    }
-                    a += sp.avdw[tj][lj];
-                    b *= sp.bvdw[tj][lj];
-                    a *= a;
-                    a = a * a * a;
-                    let mut v = f64::from(qcj) * r;
-                    if el14 {
-                        v *= sp.el14_scale;
-                    }
-                    vel = v;
-                    va = b * a * a * r6 * r6;
-                    vb = 2.0 * b * a * r6;
-                    dv = r2 * (-vel - (12.0 * va - 6.0 * vb) * r6 * r6_hc) * lambdas[s];
-                }
+                let (dv, vel, va, vb) = self.qp_terms::<VARIANT>(sp, p, i, rr, s, lambdas);
                 for c in 0..3 {
                     d[i3 + c] -= dv * dx[c];
                 }

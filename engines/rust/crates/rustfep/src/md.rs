@@ -286,6 +286,9 @@ struct ParState {
     /// water–water pairs in Q's loop order.
     pw: Option<crate::par::Rows>,
     ww: Option<(crate::par::Rows, Vec<Pair>)>,
+    /// Q–ordinary pairs (sphere).
+    qp: Option<crate::par::Rows>,
+    qp_buf: std::cell::RefCell<crate::par::Buffers<[f64; 3]>>,
     pw_buf: std::cell::RefCell<crate::par::Buffers<[f64; 3]>>,
     ww_buf: std::cell::RefCell<crate::par::Buffers<[f64; 3]>>,
 }
@@ -596,6 +599,7 @@ impl System {
             // exclusion radius.
             if !self.qlists_built || self.rcq <= self.rexcl_o {
                 self.qp_list = qp.qp_list(&self.sp, x, self.rcq);
+                self.par.qp = self.par.on.then(|| qp.qp_rows(self.natom, &self.qp_list));
                 self.qw_list = self
                     .sv
                     .qw_list(&self.sp, x, self.xpcent, self.rcq, qp.iqseq.len());
@@ -647,15 +651,29 @@ impl System {
                 self.sv
                     .pw_energy_geometric(&self.sp, &self.pw, pw_sh.as_deref(), x, d);
             if let Some((qp, _)) = &self.q {
-                qp.qp_energy(
-                    &self.sp,
-                    &self.qp_list,
-                    qp_sh.as_deref(),
-                    &self.lambdas,
-                    x,
-                    d,
-                    &mut e.q,
-                );
+                if let (Some(rows), None) = (&self.par.qp, &qp_sh) {
+                    let mut buf = self.par.qp_buf.borrow_mut();
+                    qp.qp_par(
+                        &self.sp,
+                        &self.qp_list,
+                        rows,
+                        &mut buf,
+                        &self.lambdas,
+                        x,
+                        d,
+                        &mut e.q,
+                    );
+                } else {
+                    qp.qp_energy(
+                        &self.sp,
+                        &self.qp_list,
+                        qp_sh.as_deref(),
+                        &self.lambdas,
+                        x,
+                        d,
+                        &mut e.q,
+                    );
+                }
             }
             if self.sv.nwat > 0 {
                 // nonbond_ww_spc + nonbond_qw_spc, or the three-atom kernels.
@@ -683,15 +701,29 @@ impl System {
             }
         } else {
             if let Some((qp, _)) = &self.q {
-                qp.qp_energy(
-                    &self.sp,
-                    &self.qp_list,
-                    qp_sh.as_deref(),
-                    &self.lambdas,
-                    x,
-                    d,
-                    &mut e.q,
-                );
+                if let (Some(rows), None) = (&self.par.qp, &qp_sh) {
+                    let mut buf = self.par.qp_buf.borrow_mut();
+                    qp.qp_par(
+                        &self.sp,
+                        &self.qp_list,
+                        rows,
+                        &mut buf,
+                        &self.lambdas,
+                        x,
+                        d,
+                        &mut e.q,
+                    );
+                } else {
+                    qp.qp_energy(
+                        &self.sp,
+                        &self.qp_list,
+                        qp_sh.as_deref(),
+                        &self.lambdas,
+                        x,
+                        d,
+                        &mut e.q,
+                    );
+                }
             }
             if self.sv.nwat > 0 {
                 (e.pw_el, e.pw_vdw) = if let (Some(rows), None) = (&self.par.pw, &pw_sh) {
