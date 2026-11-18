@@ -48,7 +48,7 @@ fn f(x: f64) -> String {
 
 /// Water-sphere set-up lines (`build_water_sphere`, `build_wshells`).
 pub fn startup(out: &mut impl Write, sys: &System) -> io::Result<()> {
-    if sys.sv.nwat == 0 {
+    if sys.sv.nwat == 0 || sys.pbc.is_some() {
         return Ok(());
     }
     let r = &sys.restraints;

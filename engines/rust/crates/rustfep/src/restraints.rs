@@ -196,6 +196,32 @@ impl SphereRestraints {
         }
     }
 
+    /// A periodic box has none of the sphere restraints (Q skips
+    /// `fix_shell`, `restrain_solvent` and `watpol` with `use_PBC`): no
+    /// excluded or shell atoms and no polarisation shells.
+    pub fn periodic(top: &Topology) -> SphereRestraints {
+        let ns = top.nat_solute;
+        SphereRestraints {
+            nat_solute: ns,
+            nwat: (top.nat_pro - ns) / 3,
+            excl: vec![false; top.nat_pro],
+            shell: vec![false; top.nat_pro],
+            xtop: top.xtop.clone(),
+            mass: Vec::new(),
+            fk_pshell: 0.0,
+            xwcent: [0.0; 3],
+            rwat: 0.0,
+            fk_wsphere: 0.0,
+            dwmz: 0.0,
+            awmz: 0.0,
+            fkwpol: 0.0,
+            wpol_restr: false,
+            solvent_switch: Vec::new(),
+            shells: Vec::new(),
+            ndegfree: 3 * top.nat_pro as i64,
+        }
+    }
+
     /// `temperature`'s Tfree from velocities `v` (no SHAKE).
     pub fn tfree(&self, v: &[f64]) -> f64 {
         let ekin = |i: usize| {

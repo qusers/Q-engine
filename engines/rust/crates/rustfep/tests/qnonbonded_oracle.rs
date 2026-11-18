@@ -129,7 +129,7 @@ fn check_families(dir: &str, families: &[(&str, &str)]) -> usize {
                 let mut d = vec![0.0; n];
                 let pairs = sp.list(&x, 99.0);
                 sp.energy(&pairs, &x, &mut d);
-                qp.qp_energy(&sp, &qp_list, &lambdas, &x, &mut d, &mut eq);
+                qp.qp_energy(&sp, &qp_list, None, &lambdas, &x, &mut d, &mut eq);
                 if k == 0 {
                     check_all(
                         &format!("{name}_{label} dnb"),
@@ -172,7 +172,7 @@ fn check_families(dir: &str, families: &[(&str, &str)]) -> usize {
                         );
                         let mut e2 = vec![QEnergies::default(); lambdas.len()];
                         let mut g = vec![0.0; n];
-                        qp.qp_energy(&sp, &qp_list, &unit, &x, &mut g, &mut e2);
+                        qp.qp_energy(&sp, &qp_list, None, &unit, &x, &mut g, &mut e2);
                         check_all(
                             &format!("{name}_{label} dqp state {s}"),
                             &g,
@@ -229,7 +229,7 @@ fn thrombin_q_pairs_match_q() {
             .collect();
         let mut eq = vec![QEnergies::default(); lambdas.len()];
         let mut d = vec![0.0; n];
-        qp.qp_energy(&sp, &list, &lambdas, x, &mut d, &mut eq);
+        qp.qp_energy(&sp, &list, None, &lambdas, x, &mut d, &mut eq);
         qp.qq_energy(&sp, &lambdas, x, &mut d, &mut eq);
         for (s, st) in states.iter().enumerate() {
             for (key, v) in [
@@ -257,7 +257,7 @@ fn weighted(
 ) -> (f64, Vec<f64>) {
     let mut eq = vec![QEnergies::default(); l.len()];
     let mut d = vec![0.0; x.len()];
-    qp.qp_energy(sp, list, l, x, &mut d, &mut eq);
+    qp.qp_energy(sp, list, None, l, x, &mut d, &mut eq);
     qp.qq_energy(sp, l, x, &mut d, &mut eq);
     let e = eq
         .iter()

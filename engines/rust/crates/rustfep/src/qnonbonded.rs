@@ -23,6 +23,7 @@
 
 use crate::fep::Fep;
 use crate::nonbonded::SolutePairs;
+use crate::pbc::PbcBox;
 use crate::topology::{Boundary, Topology};
 
 /// A Q–Q list entry (`nbqq`): Q atom, partner atom, partner Q index if
@@ -43,6 +44,8 @@ pub struct QPPair {
     pub j: usize,
     pub ljcod: u8,
     pub qljcod: u8,
+    /// Periodic box: index of the group's reference atom (`nbqp_cgp`).
+    pub cgp: usize,
 }
 
 /// Per-state Q nonbonded energies (`EQ%qq`, `EQ%qp`).
@@ -253,17 +256,35 @@ impl QPairs {
     /// tested) or `nbqplis2` (without: any group atom within `rcq`), with
     /// cut-off `rcq` around the solute centre.
     pub fn qp_list(&self, sp: &SolutePairs, x: &[f64], rcq: f64) -> Vec<QPPair> {
+        self.qp_list_pbc(sp, x, rcq, None).0
+    }
+
+    /// `nbqplist`/`nbqplis2`, or in a box `nbqplist_box`/`nbqplis2_box`:
+    /// distances to the Q switching atom (minimum image) instead of the
+    /// sphere centre, no excluded atoms, and each group's reference atom
+    /// (switching atom, or first atom within `rcq`) for the kernel shift.
+    pub fn qp_list_pbc(
+        &self,
+        sp: &SolutePairs,
+        x: &[f64],
+        rcq: f64,
+        pbc: Option<(&PbcBox, usize)>,
+    ) -> (Vec<QPPair>, Vec<usize>) {
         let mut out = Vec::new();
+        let mut refs = Vec::new();
         let nqat = self.iqseq.len();
         if nqat == 0 {
-            return out;
+            return (out, refs);
         }
         let rcut2 = rcq * rcq;
         for (s, members) in &sp.groups[..sp.ncgp_solute] {
-            if sp.excl[*s] {
+            if pbc.is_none() && sp.excl[*s] {
                 continue;
             }
             let r2 = |a: usize| {
+                if let Some((b0, qs)) = pbc {
+                    return b0.d2(x, a, qs);
+                }
                 let c = &x[3 * a..3 * a + 3];
                 let (dx, dy, dz) = (
                     c[0] - self.xpcent[0],
@@ -272,16 +293,18 @@ impl QPairs {
                 );
                 dx * dx + dy * dy + dz * dz
             };
-            let inside = if sp.switch_atoms {
+            let reference = if sp.switch_atoms {
                 // nbqplist: `if (r2 > rcut2) cycle` (NaN stays inside).
-                r2(*s) <= rcut2 || r2(*s).is_nan()
+                (r2(*s) <= rcut2 || r2(*s).is_nan()).then_some(*s)
             } else {
                 // nbqplis2: first group atom with r2 <= rcut2.
-                members.iter().any(|&a| r2(a) <= rcut2)
+                members.iter().copied().find(|&a| r2(a) <= rcut2)
             };
-            if !inside {
+            let Some(reference) = reference else {
                 continue;
-            }
+            };
+            refs.push(reference);
+            let cgp = refs.len() - 1;
             for &i in members {
                 if (0..self.nstates).any(|st| (0..nqat).any(|q| self.qconn(st, i, q) <= 3)) {
                     continue;
@@ -297,19 +320,22 @@ impl QPairs {
                         j: i,
                         ljcod,
                         qljcod,
+                        cgp,
                     });
                 }
             }
         }
-        out
+        (out, refs)
     }
 
     /// Q–ordinary kernel for the topology's rule (`nonbond_qp`,
     /// `nonbond_qp_qvdw` or `nonbon2_qp`), accumulating into `eq`.
+    #[allow(clippy::too_many_arguments)]
     pub fn qp_energy(
         &self,
         sp: &SolutePairs,
         list: &[QPPair],
+        shifts: Option<&[[f64; 3]]>,
         lambdas: &[f64],
         x: &[f64],
         d: &mut [f64],
@@ -318,7 +344,11 @@ impl QPairs {
         for p in list {
             let i = self.iqseq[p.iq];
             let (i3, j3) = (3 * i, 3 * p.j);
-            let dx = [x[j3] - x[i3], x[j3 + 1] - x[i3 + 1], x[j3 + 2] - x[i3 + 2]];
+            let mut dx = [x[j3] - x[i3], x[j3 + 1] - x[i3 + 1], x[j3 + 2] - x[i3 + 2]];
+            if let Some(sh) = shifts {
+                let s = sh[p.cgp];
+                dx = [dx[0] - s[0], dx[1] - s[1], dx[2] - s[2]];
+            }
             let rr = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
             let lj = (p.ljcod - 1) as usize;
             let tj = sp.iac[p.j];

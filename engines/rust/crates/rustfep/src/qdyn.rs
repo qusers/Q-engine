@@ -18,7 +18,10 @@
 //!
 //! Energy frames carry the EVB off-diagonal elements (`offdiag`).
 //!
-//! Not covered: Q's own text log (`write_out`), periodic boxes (rejected).
+//! Periodic boxes: restart files carry the box (read and written).
+//!
+//! Not covered: Q's own text log (`write_out`); constant pressure and
+//! `control_box` (refused until T7.5c).
 
 use crate::energy_file::{put_ene, q_state_energies};
 use crate::fep;
@@ -73,14 +76,15 @@ fn theta(sys: &System) -> Option<Vec<f32>> {
 
 fn write_restart(path: &Path, sys: &System, x: &[f64], v: &[f64]) -> Result<(), String> {
     let t = theta(sys);
-    std::fs::write(path, restart::write(x, v, t.as_deref(), None))
+    let pbc = sys.pbc.map(|b| (b.len, b.center));
+    std::fs::write(path, restart::write(x, v, t.as_deref(), pbc))
         .map_err(|e| err(&format!("cannot write {}", path.display()), e))
 }
 
 pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Summary, String> {
     let logerr = |e: std::io::Error| err("log", e);
-    if inp.periodic {
-        return Err("periodic boundary conditions are not supported yet".into());
+    if inp.periodic && (inp.constant_pressure || inp.control_box) {
+        return Err("constant pressure and control_box are not supported yet (T7.5c)".into());
     }
     let path = |name: &str| -> PathBuf { dir.join(name) };
     let mut top: Topology = topology::read(&path(&inp.top_file))
@@ -112,7 +116,12 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
     let natom = top.nat_pro;
     let (mut x, mut v) = if inp.restart {
         let name = inp.restart_file.as_deref().unwrap_or_default();
-        let r = Restart::read(&read(&path(name))?, natom, false).map_err(|e| err(name, e.0))?;
+        let r =
+            Restart::read(&read(&path(name))?, natom, inp.periodic).map_err(|e| err(name, e.0))?;
+        // prep_coord: a periodic restart file carries the box.
+        if let (Some(b), Some((len, center))) = (sys.pbc.as_mut(), r.periodic_box) {
+            *b = crate::pbc::PbcBox::new(len, center);
+        }
         if polarisation_state(&sys) {
             let n = sys.restraints.shells.len();
             if let Some(t) = r.theta_corr(n).map_err(|e| err(name, e.0))? {

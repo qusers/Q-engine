@@ -360,6 +360,7 @@ impl Solvent {
     }
 
     /// `nonbon2_qw` (or `nonbon2_qw_box` with `qbox`): per-state `(el, vdw)`.
+    #[allow(clippy::too_many_arguments)]
     pub fn qw_energy(
         &self,
         sp: &SolutePairs,

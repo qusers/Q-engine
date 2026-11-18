@@ -36,6 +36,7 @@ use crate::fep::Fep;
 use crate::input::QdynInput;
 use crate::lrf::Lrf;
 use crate::nonbonded::{Pair, SolutePairs};
+use crate::pbc::PbcBox;
 use crate::prestrain::{InputRestraints, RestraintEnergies};
 use crate::qbonded::{MorseState, QBonded};
 use crate::qnonbonded::{QEnergies, QPPair, QPairs};
@@ -193,6 +194,14 @@ pub struct System {
     tscale: (f64, f64),
     /// Q main's `excluded_thermostat`.
     pub excluded_thermostat: ExcludedThermostat,
+    /// Periodic box (`use_PBC`), with the FEP `[PBC] switching_atom`
+    /// (0-based) for the Q lists, the put-back flags and the reference
+    /// pairs of the current lists.
+    pub pbc: Option<PbcBox>,
+    pbc_opts: PbcOptions,
+    pp_refs: Vec<(usize, usize)>,
+    pw_refs: Vec<(usize, usize)>,
+    qp_refs: Vec<usize>,
     /// Topology `solvent_type` (0 SPC-type, 1 three-atom).
     pub solvent_type: i32,
     /// FEP `[off_diagonals]`: states i, j; Q atoms k, l (topology atoms,
@@ -203,6 +212,20 @@ pub struct System {
     nexats: usize,
     /// Atoms the last `temperature` call found hot: (index, kinetic energy).
     pub hot_atoms: Vec<(usize, f64)>,
+}
+
+/// Periodic-box settings used by `put_back_in_box`.
+#[derive(Debug, Clone, Default)]
+struct PbcOptions {
+    qswitch: usize,
+    rigid_box_center: bool,
+    put_solute: bool,
+    put_solvent: bool,
+    /// Q's `mass = 1.0/winv` (default `REAL`) and `mol_mass = 1/Σ mass`.
+    mass: Vec<f64>,
+    mol_mass: Vec<f64>,
+    /// 0-based first atom of each molecule, plus `natom`.
+    istart_mol: Vec<usize>,
 }
 
 /// Q main's `[MD] excluded_thermostat` (sphere boundary only).
@@ -273,17 +296,30 @@ impl System {
             wpol_born: inp.wpol_born,
             crg_q_tot,
         };
-        let restraints = SphereRestraints::new(top, &sp, &settings);
+        let restraints = if matches!(top.boundary, Boundary::Periodic { .. }) {
+            SphereRestraints::periodic(top)
+        } else {
+            SphereRestraints::new(top, &sp, &settings)
+        };
         let mass: Vec<f64> = top
             .iac
             .iter()
             .map(|&t| top.atom_types[t as usize - 1].mass)
             .collect();
-        let (rexcl_o, xpcent) = match &top.boundary {
+        let (rexcl_o, xpcent, pbc) = match &top.boundary {
             Boundary::Sphere {
                 rexcl_o, xpcent, ..
-            } => (*rexcl_o, *xpcent),
-            Boundary::Periodic { .. } => panic!("periodic boxes are not supported yet"),
+            } => (*rexcl_o, *xpcent, None),
+            Boundary::Periodic {
+                boxlength,
+                boxcenter,
+            } => {
+                assert!(
+                    !inp.use_lrf,
+                    "LRF in a periodic box is not implemented yet (T7.5b)"
+                );
+                (0.0, [0.0; 3], Some(PbcBox::new(*boxlength, *boxcenter)))
+            }
         };
         let sv = Solvent::new(top);
         // prep_sim: Q dies on mixed or non-3-atomic solvent.
@@ -312,7 +348,39 @@ impl System {
                 })
                 .collect()
         });
+        let pbc_opts = if pbc.is_some() {
+            let natom = top.nat_pro;
+            let mut istart_mol: Vec<usize> =
+                top.istart_mol.iter().map(|&m| m as usize - 1).collect();
+            istart_mol.push(natom);
+            let mass: Vec<f64> = shake.winv.iter().map(|&w| f64::from(1.0f32 / w)).collect();
+            let mol_mass = (0..istart_mol.len() - 1)
+                .map(|m| {
+                    let mut t = 0.0;
+                    for j in istart_mol[m]..istart_mol[m + 1] {
+                        t += top.atom_types[top.iac[j] as usize - 1].mass;
+                    }
+                    1.0 / t
+                })
+                .collect();
+            PbcOptions {
+                qswitch: fep.and_then(|f| f.qswitch).map_or(0, |q| q as usize - 1),
+                rigid_box_center: inp.rigid_box_center,
+                put_solute: inp.put_solute_back_in_box,
+                put_solvent: inp.put_solvent_back_in_box,
+                mass,
+                mol_mass,
+                istart_mol,
+            }
+        } else {
+            PbcOptions::default()
+        };
         System {
+            pbc,
+            pbc_opts,
+            pp_refs: Vec::new(),
+            pw_refs: Vec::new(),
+            qp_refs: Vec::new(),
             off_diagonals,
             solvent_type: top.solvent_type,
             excluded_thermostat,
@@ -358,6 +426,18 @@ impl System {
 
     /// `make_pair_lists` (sphere).
     pub fn make_pair_lists(&mut self, x: &[f64]) {
+        if let Some(b) = self.pbc {
+            (self.pairs, self.pp_refs) = self.sp.list_pbc(x, self.rcpp, Some(&b));
+            (self.pw, self.pw_refs) = self.sv.pw_list_pbc(&self.sp, x, self.rcpw, Some(&b));
+            self.ww = self.sv.ww_list_pbc(&self.sp, x, self.rcww, Some(&b));
+            if let Some((qp, _)) = &self.q {
+                let qs = self.pbc_opts.qswitch;
+                (self.qp_list, self.qp_refs) =
+                    qp.qp_list_pbc(&self.sp, x, self.rcq, Some((&b, qs)));
+                self.qw_list = self.sv.qw_list_box(x, &b, qs, self.rcq, qp.iqseq.len());
+            }
+            return;
+        }
         self.pairs = self.sp.list(x, self.rcpp);
         self.pw = self.sv.pw_list(&self.sp, x, self.rcpw);
         self.ww = self.sv.ww_list(&self.sp, x, self.rcww);
@@ -389,27 +469,56 @@ impl System {
             qw: vec![(0.0, 0.0); ns],
             ..Energies::default()
         };
-        (e.pp_el, e.pp_vdw) = self.sp.energy(&self.pairs, x, &mut d);
+        // Box: per-call group shifts (`nb*_cgp%x/y/z`) and Q-list centres.
+        let (pp_sh, pw_sh, qp_sh) = match &self.pbc {
+            Some(b) => {
+                let qs = self.pbc_opts.qswitch;
+                let qp_pairs: Vec<(usize, usize)> = self.qp_refs.iter().map(|&a| (qs, a)).collect();
+                (
+                    Some(b.group_shifts(x, &self.pp_refs)),
+                    Some(b.group_shifts(x, &self.pw_refs)),
+                    Some(b.group_shifts(x, &qp_pairs)),
+                )
+            }
+            None => (None, None, None),
+        };
+        let qbox = self.pbc.as_ref().map(|b| (b, self.pbc_opts.qswitch));
+        (e.pp_el, e.pp_vdw) = self
+            .sp
+            .energy_shifted(&self.pairs, pp_sh.as_deref(), x, &mut d);
         if self.sp.geometric {
-            (e.pw_el, e.pw_vdw) = self
-                .sv
-                .pw_energy_geometric(&self.sp, &self.pw, None, x, &mut d);
+            (e.pw_el, e.pw_vdw) =
+                self.sv
+                    .pw_energy_geometric(&self.sp, &self.pw, pw_sh.as_deref(), x, &mut d);
             if let Some((qp, _)) = &self.q {
-                qp.qp_energy(&self.sp, &self.qp_list, &self.lambdas, x, &mut d, &mut e.q);
+                qp.qp_energy(
+                    &self.sp,
+                    &self.qp_list,
+                    qp_sh.as_deref(),
+                    &self.lambdas,
+                    x,
+                    &mut d,
+                    &mut e.q,
+                );
             }
             if self.sv.nwat > 0 {
                 // nonbond_ww_spc + nonbond_qw_spc, or the three-atom kernels.
                 let three_atom = self.solvent_type == 1;
-                (e.ww_el, e.ww_vdw) = self
-                    .sv
-                    .ww_energy_geometric(&self.sp, &self.ww, three_atom, None, x, &mut d);
+                (e.ww_el, e.ww_vdw) = self.sv.ww_energy_geometric(
+                    &self.sp,
+                    &self.ww,
+                    three_atom,
+                    self.pbc.as_ref(),
+                    x,
+                    &mut d,
+                );
                 if let Some((qp, _)) = &self.q {
                     e.qw = self.sv.qw_energy_geometric(
                         &self.sp,
                         qp,
                         &self.qw_list,
                         three_atom,
-                        None,
+                        qbox,
                         &self.lambdas,
                         x,
                         &mut d,
@@ -418,22 +527,34 @@ impl System {
             }
         } else {
             if let Some((qp, _)) = &self.q {
-                qp.qp_energy(&self.sp, &self.qp_list, &self.lambdas, x, &mut d, &mut e.q);
+                qp.qp_energy(
+                    &self.sp,
+                    &self.qp_list,
+                    qp_sh.as_deref(),
+                    &self.lambdas,
+                    x,
+                    &mut d,
+                    &mut e.q,
+                );
             }
             if self.sv.nwat > 0 {
-                (e.pw_el, e.pw_vdw) = self.sv.pw_energy(&self.sp, &self.pw, x, &mut d);
+                (e.pw_el, e.pw_vdw) =
+                    self.sv
+                        .pw_energy_shifted(&self.sp, &self.pw, pw_sh.as_deref(), x, &mut d);
                 if let Some((qp, _)) = &self.q {
                     e.qw = self.sv.qw_energy(
                         &self.sp,
                         qp,
                         &self.qw_list,
-                        None,
+                        qbox,
                         &self.lambdas,
                         x,
                         &mut d,
                     );
                 }
-                (e.ww_el, e.ww_vdw) = self.sv.ww_energy(&self.sp, &self.ww, x, &mut d);
+                (e.ww_el, e.ww_vdw) =
+                    self.sv
+                        .ww_energy_pbc(&self.sp, &self.ww, self.pbc.as_ref(), x, &mut d);
             }
         }
         if let Some(lrf) = &self.lrf {
@@ -454,9 +575,12 @@ impl System {
         e.w_torsion = b.torsion(b.ntors_solute..b.torsions.len(), x, &mut d);
         e.improper = b.improper(0..b.nimps_solute, x, &mut d);
         e.w_improper = b.improper(b.nimps_solute..b.impropers.len(), x, &mut d);
-        (e.fix, e.shell) = self.restraints.fix_shell(x, &mut d);
+        // Q: fix_shell, restrain_solvent and watpol only without PBC.
+        if self.pbc.is_none() {
+            (e.fix, e.shell) = self.restraints.fix_shell(x, &mut d);
+        }
         e.restraints = self.input_restraints.energy(&self.lambdas, x, &mut d);
-        if self.sv.nwat > 0 {
+        if self.sv.nwat > 0 && self.pbc.is_none() {
             e.radial = self.restraints.radial(self.last_tfree, x, &mut d);
             if self.restraints.wpol_restr {
                 e.water_pol = self.restraints.watpol(istep, x, &mut d);
@@ -614,12 +738,47 @@ impl System {
         v: &mut [f64],
     ) -> Result<(Energies, Temperatures), String> {
         if istep.is_multiple_of(self.nb_cycle) {
+            if self.pbc.is_some() && (self.pbc_opts.put_solute || self.pbc_opts.put_solvent) {
+                self.put_back_in_box(x);
+            }
             self.make_pair_lists(x);
         }
         let (mut e, d) = self.pot_energy(istep, x);
         e.offd = self.offdiag(x);
         let (_, t) = self.integrate(x, v, &d)?;
         Ok((e, t))
+    }
+
+    /// Sizes of the current lists as Q's dump counts them: `nbpp`,
+    /// `nbpw`, `nbww` (with terminators), `nbww_true`, `nbqp`, `nbqw`.
+    pub fn list_sizes(&self) -> [usize; 6] {
+        let true_pairs = self.ww.iter().filter(|e| e.is_some()).count();
+        [
+            self.pairs.len(),
+            self.pw.len(),
+            self.ww.len(),
+            9 * true_pairs,
+            self.qp_list.len(),
+            self.qw_list.len(),
+        ]
+    }
+
+    /// `put_back_in_box`: with `rigid_box_center` off the box centre
+    /// becomes the solute's geometric centre (all atoms without solute);
+    /// each selected molecule whose mass centre (`Σ x·mass · mol_mass`) is
+    /// outside the box along an axis is moved by one box length.
+    pub fn put_back_in_box(&mut self, x: &mut [f64]) {
+        if let Some(b) = self.pbc.as_mut() {
+            put_back(b, &self.pbc_opts, self.nat_solute, self.natom, x);
+        }
+    }
+
+    /// `put_back_in_box` on `x` without changing this system's box centre
+    /// (for comparing with Q's dumped frames).
+    pub fn clone_put_back(&self, x: &mut [f64]) {
+        if let Some(mut b) = self.pbc {
+            put_back(&mut b, &self.pbc_opts, self.nat_solute, self.natom, x);
+        }
     }
 
     /// `offdiag`: `Hij = A·exp(−mu·r)` with `r` the distance between the
@@ -770,5 +929,51 @@ impl System {
             }
         }
         Ok((v, iters))
+    }
+}
+
+/// `put_back_in_box` (see [`System::put_back_in_box`]).
+fn put_back(b: &mut PbcBox, o: &PbcOptions, nat_solute: usize, natom: usize, x: &mut [f64]) {
+    let mut boxc = [0.0; 3];
+    if !o.rigid_box_center {
+        let slutet = if nat_solute > 0 { nat_solute } else { natom };
+        for i in 0..slutet {
+            for k in 0..3 {
+                boxc[k] += x[3 * i + k];
+            }
+        }
+        boxc = boxc.map(|c| c / slutet as f64);
+        b.center = boxc;
+    } else {
+        boxc = b.center;
+    }
+    let lo: [f64; 3] = std::array::from_fn(|k| boxc[k] - b.len[k] / 2.0);
+    let hi: [f64; 3] = std::array::from_fn(|k| boxc[k] + b.len[k] / 2.0);
+    let nmol = o.istart_mol.len() - 1;
+    // Waters: solvent atoms over the size of the last molecule.
+    let size = o.istart_mol[nmol] - o.istart_mol[nmol - 1];
+    let nw = (natom - nat_solute) / size;
+    let start = if o.put_solute { 0 } else { nmol - nw };
+    let stop = if o.put_solvent { nmol } else { nmol - nw };
+    for m in start..stop {
+        let mut cm = [0.0; 3];
+        for j in o.istart_mol[m]..o.istart_mol[m + 1] {
+            for k in 0..3 {
+                cm[k] += x[3 * j + k] * o.mass[j];
+            }
+        }
+        for k in 0..3 {
+            cm[k] *= o.mol_mass[m];
+            let delta = if cm[k] > hi[k] {
+                -b.len[k]
+            } else if cm[k] < lo[k] {
+                b.len[k]
+            } else {
+                continue;
+            };
+            for j in o.istart_mol[m]..o.istart_mol[m + 1] {
+                x[3 * j + k] += delta;
+            }
+        }
     }
 }

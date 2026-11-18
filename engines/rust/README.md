@@ -30,6 +30,7 @@ cargo test --release --test geometric_solvent_oracle -- --include-ignored  # geo
 cargo test --release --test restraint_cases_oracle -- --include-ignored   # all restraint sections, Born correction
 cargo test --release --test qatom_oracle -- --include-ignored             # q_atom cut-off, list variants, library LJ, polar pairs
 cargo test --release --test evb_oracle                    # EVB couplings and off-diagonals
+cargo test --release --test pbc_oracle -- --include-ignored              # periodic box (NVT, no LRF)
 cargo test --release --test trajectory_oracle -- --include-ignored  # DCD trajectories vs Q
 cargo test --release --test qfep_oracle                   # qfep reports vs Q (byte for byte)
 cargo test --release --test qdyn_oracle -- --include-ignored  # qdyn driver + qdyn→qfep pipeline (~3 min)
@@ -60,6 +61,7 @@ python3 scripts/reference/solvent_cases.py $Q             # geometric water fixt
 python3 scripts/reference/restraint_cases.py $Q           # restraint and Born fixtures (~20 s)
 python3 scripts/reference/qatom_cases.py $Q               # Q-atom option fixtures (~20 s)
 python3 scripts/reference/evb_md_cases.py $Q              # EVB fixtures (~5 s)
+python3 scripts/reference/pbc_cases.py $Q                 # periodic-box fixtures via Q's qprep (~15 s)
 python3 scripts/reference/verify_fixtures.py
 ```
 
