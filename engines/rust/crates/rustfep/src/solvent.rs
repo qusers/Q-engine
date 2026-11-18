@@ -228,9 +228,11 @@ impl Solvent {
 
     /// One arithmetic-rule pair (`nonbon2_pw`/`nonbon2_ww` body). The energy
     /// accumulators are passed separately to keep Q's addition order.
+    /// The shift is optional at compile time (without a box `v − 0.0 == v`,
+    /// so skipping it gives the same result).
     #[allow(clippy::too_many_arguments)]
-    #[inline]
-    fn pair2(
+    #[inline(always)]
+    fn pair2_at<const SHIFT: bool>(
         sp: &SolutePairs,
         i: usize,
         j: usize,
@@ -248,11 +250,12 @@ impl Solvent {
         a *= a;
         a = a * a * a;
         let (i3, j3) = (3 * i, 3 * j);
-        let dx = [
-            x[j3] - x[i3] - shift[0],
-            x[j3 + 1] - x[i3 + 1] - shift[1],
-            x[j3 + 2] - x[i3 + 2] - shift[2],
-        ];
+        let xi: &[f64; 3] = x[i3..i3 + 3].try_into().unwrap();
+        let xj: &[f64; 3] = x[j3..j3 + 3].try_into().unwrap();
+        let mut dx = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
+        if SHIFT {
+            dx = [dx[0] - shift[0], dx[1] - shift[1], dx[2] - shift[2]];
+        }
         let r2 = 1.0 / (dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2]);
         let r = r2.sqrt();
         let r6 = r2 * r2 * r2;
@@ -292,9 +295,20 @@ impl Solvent {
         d: &mut [f64],
     ) -> (f64, f64) {
         let (mut el, mut vdw) = (0.0, 0.0);
-        for p in list {
-            let s = shifts.map_or([0.0; 3], |sh| sh[p.cgp]);
-            Self::pair2(sp, p.i, p.j, p.ljcod, s, x, d, &mut el, &mut vdw);
+        match shifts {
+            None => {
+                for p in list {
+                    Self::pair2_at::<false>(
+                        sp, p.i, p.j, p.ljcod, [0.0; 3], x, d, &mut el, &mut vdw,
+                    );
+                }
+            }
+            Some(sh) => {
+                for p in list {
+                    let s = sh[p.cgp];
+                    Self::pair2_at::<true>(sp, p.i, p.j, p.ljcod, s, x, d, &mut el, &mut vdw);
+                }
+            }
         }
         (el, vdw)
     }
@@ -330,15 +344,19 @@ impl Solvent {
                 while let Some(o) = list[ip] {
                     for j in o..o + 3 {
                         let code = sp.ljcod[sp.iac[i]][sp.iac[j]];
-                        let s = pbc.map_or([0.0; 3], |b0| {
+                        if let Some(b0) = pbc {
                             let ow = self.nat_solute + 3 * iw;
-                            b0.shift([
+                            let s = b0.shift([
                                 x[3 * j] - x[3 * ow],
                                 x[3 * j + 1] - x[3 * ow + 1],
                                 x[3 * j + 2] - x[3 * ow + 2],
-                            ])
-                        });
-                        Self::pair2(sp, i, j, code, s, x, d, &mut el, &mut vdw);
+                            ]);
+                            Self::pair2_at::<true>(sp, i, j, code, s, x, d, &mut el, &mut vdw);
+                        } else {
+                            Self::pair2_at::<false>(
+                                sp, i, j, code, [0.0; 3], x, d, &mut el, &mut vdw,
+                            );
+                        }
                     }
                     ip += 1;
                 }

@@ -330,10 +330,29 @@ impl SolutePairs {
         x: &[f64],
         shifts: Option<&[[f64; 3]]>,
     ) -> ([f64; 3], f64, f64, f64, f64) {
-        let (i3, j3) = (3 * p.i, 3 * p.j);
-        let mut dx = [x[j3] - x[i3], x[j3 + 1] - x[i3 + 1], x[j3 + 2] - x[i3 + 2]];
-        if let Some(sh) = shifts {
-            let s = sh[p.cgp];
+        match (self.geometric, shifts) {
+            (true, None) => self.pair_at::<true, false>(p, x, &[]),
+            (true, Some(sh)) => self.pair_at::<true, true>(p, x, sh),
+            (false, None) => self.pair_at::<false, false>(p, x, &[]),
+            (false, Some(sh)) => self.pair_at::<false, true>(p, x, sh),
+        }
+    }
+
+    /// [`Self::pair`] specialised on the combination rule and on the box
+    /// shift (without a box no shift is subtracted; `v − 0.0 == v` exactly,
+    /// so the result is the same).
+    #[inline(always)]
+    fn pair_at<const GEOMETRIC: bool, const SHIFT: bool>(
+        &self,
+        p: &Pair,
+        x: &[f64],
+        shifts: &[[f64; 3]],
+    ) -> ([f64; 3], f64, f64, f64, f64) {
+        let xi: &[f64; 3] = x[3 * p.i..3 * p.i + 3].try_into().unwrap();
+        let xj: &[f64; 3] = x[3 * p.j..3 * p.j + 3].try_into().unwrap();
+        let mut dx = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
+        if SHIFT {
+            let s = shifts[p.cgp];
             dx = [dx[0] - s[0], dx[1] - s[1], dx[2] - s[2]];
         }
         let r2 = 1.0 / (dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2]);
@@ -345,7 +364,7 @@ impl SolutePairs {
         }
         let c = (p.ljcod - 1) as usize;
         let (ti, tj) = (self.iac[p.i], self.iac[p.j]);
-        let (va, vb) = if self.geometric {
+        let (va, vb) = if GEOMETRIC {
             (
                 r6 * r6 * self.avdw[ti][c] * self.avdw[tj][c],
                 r6 * self.bvdw[ti][c] * self.bvdw[tj][c],
@@ -392,11 +411,26 @@ impl SolutePairs {
         x: &[f64],
         d: &mut [f64],
     ) -> (f64, f64) {
+        match (self.geometric, shifts) {
+            (true, None) => self.energy_at::<true, false>(pairs, &[], x, d),
+            (true, Some(sh)) => self.energy_at::<true, true>(pairs, sh, x, d),
+            (false, None) => self.energy_at::<false, false>(pairs, &[], x, d),
+            (false, Some(sh)) => self.energy_at::<false, true>(pairs, sh, x, d),
+        }
+    }
+
+    fn energy_at<const GEOMETRIC: bool, const SHIFT: bool>(
+        &self,
+        pairs: &[Pair],
+        shifts: &[[f64; 3]],
+        x: &[f64],
+        d: &mut [f64],
+    ) -> (f64, f64) {
         let (mut el, mut vdw) = (0.0, 0.0);
         let (twos, rest) = pairs.as_chunks::<2>();
         for [pa, pb] in twos {
-            let (dxa, vela, vaa, vba, dva) = self.pair(pa, x, shifts);
-            let (dxb, velb, vab, vbb, dvb) = self.pair(pb, x, shifts);
+            let (dxa, vela, vaa, vba, dva) = self.pair_at::<GEOMETRIC, SHIFT>(pa, x, shifts);
+            let (dxb, velb, vab, vbb, dvb) = self.pair_at::<GEOMETRIC, SHIFT>(pb, x, shifts);
             for c in 0..3 {
                 d[3 * pa.i + c] -= dva * dxa[c];
                 d[3 * pb.i + c] -= dvb * dxb[c];
@@ -406,14 +440,14 @@ impl SolutePairs {
                 d[3 * pb.j + c] += dvb * dxb[c];
             }
             el = el + vela + velb;
-            vdw = if self.geometric {
+            vdw = if GEOMETRIC {
                 vdw + vaa + vab - vba - vbb
             } else {
                 vdw + vaa - vba + vab - vbb
             };
         }
         if let [pa] = rest {
-            let (dxa, vela, vaa, vba, dva) = self.pair(pa, x, shifts);
+            let (dxa, vela, vaa, vba, dva) = self.pair_at::<GEOMETRIC, SHIFT>(pa, x, shifts);
             for c in 0..3 {
                 d[3 * pa.i + c] -= dva * dxa[c];
             }
