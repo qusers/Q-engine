@@ -165,8 +165,10 @@ impl InputRestraints {
                         if pick(i) {
                             if mode == 1 {
                                 n += 1;
+                                // Q: dr(:) = dr(:) + x(...) - xtop(...),
+                                // i.e. (dr + x) - xtop.
                                 for k in 0..3 {
-                                    dr[k] += x[3 * i + k] - self.xtop[3 * i + k];
+                                    dr[k] = dr[k] + x[3 * i + k] - self.xtop[3 * i + k];
                                 }
                             } else {
                                 total += self.mass[i];
