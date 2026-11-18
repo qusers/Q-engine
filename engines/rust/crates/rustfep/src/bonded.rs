@@ -144,6 +144,19 @@ impl BondedTerms {
     /// redefined as Q terms. `exclude_bonded` with the topology's excluded
     /// atoms drops torsions and impropers whose four atoms are all excluded.
     pub fn new(top: &Topology, fep: Option<&Fep>, exclude_bonded: bool) -> BondedTerms {
+        Self::with_shake(top, fep, exclude_bonded, &[], &[])
+    }
+
+    /// As [`BondedTerms::new`], with `init_shake`'s changes applied before
+    /// `shrink_topology`: shaken bonds (0-based topology indices) are
+    /// removed (code −1) and cleared angles get code 0.
+    pub fn with_shake(
+        top: &Topology,
+        fep: Option<&Fep>,
+        exclude_bonded: bool,
+        shaken_bonds: &[usize],
+        cleared_angles: &[usize],
+    ) -> BondedTerms {
         let d2r = deg2rad();
         let mut bonds: Vec<BondTerm> = top
             .bonds
@@ -210,6 +223,13 @@ impl BondedTerms {
                     }
                 }
             }
+        }
+
+        for &b in shaken_bonds {
+            bonds[b].cod = -1;
+        }
+        for &a in cleared_angles {
+            angles[a].cod = 0;
         }
 
         let excl: &[bool] = match &top.boundary {

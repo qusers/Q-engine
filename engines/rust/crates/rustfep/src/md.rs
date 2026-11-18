@@ -1,19 +1,23 @@
 //! Force assembly and leap-frog dynamics (`md.f90`: `pot_energy`,
-//! `md_run`, `temperature`), QGPU `c783d270`. This increment covers
-//! simulation-sphere systems without SHAKE or LRF; solvent terms, LRF,
-//! restraints from the input and SHAKE are added by later increments.
+//! `md_run`, `temperature`), QGPU `c783d270`, for simulation-sphere
+//! systems.
 //!
-//! The gradient is accumulated in `pot_energy`'s order:
-//! 1. nonbonded terms: solute pairs, then Q–ordinary;
-//! 2. bonded terms, alternating solute and solvent per type
-//!    (Urey–Bradley after both angle sets for CHARMM);
-//! 3. fix/shell restraints;
-//! 4. Q–Q pairs;
-//! 5. Q bonded terms per state.
+//! `pot_energy` order, which fixes the gradient's summation order:
+//! 1. **Nonbonded.** Geometric rule: solute pairs, solute–water,
+//!    Q–ordinary. Arithmetic rule: solute pairs, Q–ordinary, solute–water,
+//!    Q–water, water–water. Then LRF.
+//! 2. **Bonded:** solute and solvent per type (Urey–Bradley for CHARMM).
+//! 3. **Restraints:** fix/shell, input restraints, then (with water) the
+//!    radial restraint and water polarisation.
+//! 4. **Q–Q pairs**, then Q bonded terms per state.
 //!
-//! The integrator is Q's leap-frog with Berendsen scaling:
-//! `v = (v - d·winv·dt)·Tscale`, then `x += v·dt`. `winv` is default
-//! `REAL`, and Tscale comes from the previous `temperature` call.
+//! `md_run`: lists (and LRF fields) are rebuilt every `NBcycle` steps. The
+//! leap-frog update is `v = (v − d·winv·dt)·Tscale`, `x += v·dt`, then
+//! SHAKE with `v = (x − x_old)/dt`, and `temperature` gives Tfree and the
+//! next Tscale. The radial restraint uses the last Tfree.
+//!
+//! Not yet covered: the geometric-rule water kernels (SPC, three-atom) and
+//! periodic boxes.
 
 // Index loops mirror Q's atom loops over parallel arrays.
 #![allow(clippy::needless_range_loop)]
@@ -21,19 +25,28 @@
 use crate::bonded::{BondedTerms, FF_CHARMM};
 use crate::fep::Fep;
 use crate::input::QdynInput;
+use crate::lrf::Lrf;
 use crate::nonbonded::{Pair, SolutePairs};
+use crate::prestrain::{InputRestraints, RestraintEnergies};
 use crate::qbonded::{MorseState, QBonded};
 use crate::qnonbonded::{QEnergies, QPPair, QPairs};
 use crate::restraints::{SphereRestraints, SphereSettings};
-use crate::topology::Topology;
+use crate::shake::{Shake, ShakeFlags};
+use crate::solvent::Solvent;
+use crate::topology::{Boundary, Topology};
 
 const BOLTZ: f32 = 0.001986;
 
-/// Energies of one force evaluation (Q's `E` and `EQ` subset).
+/// Energies of one force evaluation (Q's `E` and `EQ`).
 #[derive(Debug, Clone, Default)]
 pub struct Energies {
     pub pp_el: f64,
     pub pp_vdw: f64,
+    pub pw_el: f64,
+    pub pw_vdw: f64,
+    pub ww_el: f64,
+    pub ww_vdw: f64,
+    pub lrf: f64,
     pub bond: f64,
     pub angle: f64,
     pub torsion: f64,
@@ -44,32 +57,61 @@ pub struct Energies {
     pub w_improper: f64,
     pub fix: f64,
     pub shell: f64,
+    pub radial: f64,
+    pub water_pol: f64,
+    pub restraints: RestraintEnergies,
     pub q: Vec<QEnergies>,
+    pub qw: Vec<(f64, f64)>,
     pub q_bonded: Vec<[f64; 4]>,
+}
+
+/// Temperatures from `temperature`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Temperatures {
+    pub tfree: f64,
+    pub tfree_solute: f64,
+    pub tfree_solvent: f64,
+    pub kinetic: f64,
+    pub tscale_solute: f64,
+    pub tscale_solvent: f64,
 }
 
 pub struct System {
     pub natom: usize,
     pub nat_solute: usize,
     pub sp: SolutePairs,
+    pub sv: Solvent,
     pub bonded: BondedTerms,
     pub q: Option<(QPairs, QBonded)>,
     pub morse: MorseState,
     pub restraints: SphereRestraints,
+    pub input_restraints: InputRestraints,
+    pub shake: Shake,
     pub lambdas: Vec<f64>,
-    pub winv: Vec<f32>,
     pub mass: Vec<f64>,
     pub rcpp: f64,
+    pub rcpw: f64,
+    pub rcww: f64,
     pub rcq: f64,
+    pub rc_lrf: Option<f64>,
     pub nb_cycle: usize,
     pub dt: f64,
     pub tau_t: f64,
     pub temp0: f64,
-    pub ndegfree: i64,
+    pub separate_scaling: bool,
+    pub detail_temps: bool,
     pub rexcl_o: f64,
+    pub xpcent: [f64; 3],
+    /// Tfree of the last `temperature` call (radial restraint).
+    pub last_tfree: f64,
     pairs: Vec<Pair>,
+    pw: Vec<Pair>,
+    ww: Vec<Option<usize>>,
     qp_list: Vec<QPPair>,
-    qp_built: bool,
+    qw_list: Vec<usize>,
+    lrf: Option<Lrf>,
+    qlists_built: bool,
+    tscale: (f64, f64),
 }
 
 impl System {
@@ -81,8 +123,29 @@ impl System {
         if let Some(f) = fep {
             sp.apply_special_exclusions(f).expect("special exclusions");
         }
+        let flags = ShakeFlags {
+            solvent: inp.shake_solvent,
+            solute: inp.shake_solute,
+            hydrogens: inp.shake_hydrogens,
+        };
+        let shake = Shake::new(top, fep, &inp.lambdas, flags, &sp.excl);
+        let bonded = BondedTerms::with_shake(
+            top,
+            fep,
+            inp.exclude_bonded,
+            &shake.removed_bonds,
+            &shake.cleared_angles,
+        );
         let q = fep.map(|f| (QPairs::new(top, f, &sp), QBonded::new(f, top.ff_type)));
         let nqb = q.as_ref().map_or(0, |(_, b)| b.bonds.len());
+        let mut crg_q_tot = 0.0;
+        if let Some(f) = fep {
+            for row in &f.qcrg {
+                for (s, &c) in row.iter().enumerate() {
+                    crg_q_tot += f64::from(c) * inp.lambdas[s];
+                }
+            }
+        }
         let settings = SphereSettings {
             rexcl_i: inp.rexcl_i.unwrap_or(0.85),
             fk_pshell: inp.fk_pshell.unwrap_or(10.0),
@@ -93,7 +156,7 @@ impl System {
             fkwpol: inp.fkwpol.filter(|&v| v != -1.0),
             wpol_restr: inp.wpol_restr,
             wpol_born: inp.wpol_born,
-            crg_q_tot: 0.0,
+            crg_q_tot,
         };
         let restraints = SphereRestraints::new(top, &sp, &settings);
         let mass: Vec<f64> = top
@@ -101,59 +164,111 @@ impl System {
             .iter()
             .map(|&t| top.atom_types[t as usize - 1].mass)
             .collect();
-        let ndegfree = restraints.ndegfree;
+        let (rexcl_o, xpcent) = match &top.boundary {
+            Boundary::Sphere {
+                rexcl_o, xpcent, ..
+            } => (*rexcl_o, *xpcent),
+            Boundary::Periodic { .. } => panic!("periodic boxes are not supported yet"),
+        };
+        let sv = Solvent::new(top);
+        assert!(
+            top.ivdw_rule == 2 || sv.nwat == 0,
+            "geometric-rule water kernels are not implemented yet (T4.1b)"
+        );
+        let detail_temps = shake.ndegfree_solvent * shake.ndegfree_solute != 0;
         System {
             natom: top.nat_pro,
             nat_solute: top.nat_solute,
-            bonded: BondedTerms::new(top, fep, inp.exclude_bonded),
+            bonded,
             q,
             morse: MorseState::new(nqb),
             restraints,
+            input_restraints: InputRestraints::new(top, inp).expect("input restraints"),
             lambdas: inp.lambdas.clone(),
-            winv: mass.iter().map(|&m| (1.0 / m) as f32).collect(),
             mass,
             rcpp: inp.rcpp,
+            rcpw: inp.rcpw,
+            rcww: inp.rcww,
             rcq: inp.rcq,
+            rc_lrf: if inp.use_lrf { inp.rc_lrf } else { None },
             nb_cycle: inp.nb_cycle.max(1) as usize,
             dt: inp.dt,
             tau_t: inp.tau_t,
             temp0: inp.temp0,
-            ndegfree,
-            rexcl_o: match &top.boundary {
-                crate::topology::Boundary::Sphere { rexcl_o, .. } => *rexcl_o,
-                crate::topology::Boundary::Periodic { .. } => f64::INFINITY,
-            },
+            separate_scaling: inp.separate_scaling && detail_temps,
+            detail_temps,
+            rexcl_o,
+            xpcent,
+            last_tfree: 0.0,
+            shake,
+            sv,
             sp,
             pairs: Vec::new(),
+            pw: Vec::new(),
+            ww: Vec::new(),
             qp_list: Vec::new(),
-            qp_built: false,
+            qw_list: Vec::new(),
+            lrf: None,
+            qlists_built: false,
+            tscale: (1.0, 1.0),
         }
     }
 
-    /// `make_pair_lists` (sphere, no LRF, solute only).
+    /// `make_pair_lists` (sphere).
     pub fn make_pair_lists(&mut self, x: &[f64]) {
         self.pairs = self.sp.list(x, self.rcpp);
+        self.pw = self.sv.pw_list(&self.sp, x, self.rcpw);
+        self.ww = self.sv.ww_list(&self.sp, x, self.rcww);
+        if let Some(rc) = self.rc_lrf {
+            self.lrf = Some(Lrf::build(
+                &self.sp, &self.sv, x, self.rcpp, self.rcpw, self.rcww, rc,
+            ));
+        }
         if let Some((qp, _)) = &self.q {
-            // nbqplist is rebuilt each list update unless rcq exceeds the
-            // exclusion radius, in which case Q builds it once.
-            if !self.qp_built || self.rcq <= self.rexcl_o {
+            // nbqplist/nbqwlist are built once when rcq exceeds the
+            // exclusion radius.
+            if !self.qlists_built || self.rcq <= self.rexcl_o {
                 self.qp_list = qp.qp_list(&self.sp, x, self.rcq);
-                self.qp_built = true;
+                self.qw_list = self
+                    .sv
+                    .qw_list(&self.sp, x, self.xpcent, self.rcq, qp.iqseq.len());
+                self.qlists_built = true;
             }
         }
     }
 
-    /// `pot_energy`: energies and the total gradient.
-    pub fn pot_energy(&mut self, x: &[f64]) -> (Energies, Vec<f64>) {
+    /// `pot_energy` at step `istep` (water polarisation needs it).
+    pub fn pot_energy(&mut self, istep: usize, x: &[f64]) -> (Energies, Vec<f64>) {
         let n = x.len();
         let mut d = vec![0.0; n];
+        let ns = self.lambdas.len();
         let mut e = Energies {
-            q: vec![QEnergies::default(); self.lambdas.len()],
+            q: vec![QEnergies::default(); ns],
+            qw: vec![(0.0, 0.0); ns],
             ..Energies::default()
         };
         (e.pp_el, e.pp_vdw) = self.sp.energy(&self.pairs, x, &mut d);
-        if let Some((qp, _)) = &self.q {
-            qp.qp_energy(&self.sp, &self.qp_list, &self.lambdas, x, &mut d, &mut e.q);
+        if self.sp.geometric {
+            (e.pw_el, e.pw_vdw) = self.sv.pw_energy(&self.sp, &self.pw, x, &mut d);
+            if let Some((qp, _)) = &self.q {
+                qp.qp_energy(&self.sp, &self.qp_list, &self.lambdas, x, &mut d, &mut e.q);
+            }
+        } else {
+            if let Some((qp, _)) = &self.q {
+                qp.qp_energy(&self.sp, &self.qp_list, &self.lambdas, x, &mut d, &mut e.q);
+            }
+            if self.sv.nwat > 0 {
+                (e.pw_el, e.pw_vdw) = self.sv.pw_energy(&self.sp, &self.pw, x, &mut d);
+                if let Some((qp, _)) = &self.q {
+                    e.qw = self
+                        .sv
+                        .qw_energy(&self.sp, qp, &self.qw_list, &self.lambdas, x, &mut d);
+                }
+                (e.ww_el, e.ww_vdw) = self.sv.ww_energy(&self.sp, &self.ww, x, &mut d);
+            }
+        }
+        if let Some(lrf) = &self.lrf {
+            e.lrf = lrf.energy(&self.sp, x, &mut d);
         }
         let b = &self.bonded;
         let (ps, pw) = (0..b.nbonds_solute, b.nbonds_solute..b.bonds.len());
@@ -171,6 +286,13 @@ impl System {
         e.improper = b.improper(0..b.nimps_solute, x, &mut d);
         e.w_improper = b.improper(b.nimps_solute..b.impropers.len(), x, &mut d);
         (e.fix, e.shell) = self.restraints.fix_shell(x, &mut d);
+        e.restraints = self.input_restraints.energy(&self.lambdas, x, &mut d);
+        if self.sv.nwat > 0 {
+            e.radial = self.restraints.radial(self.last_tfree, x, &mut d);
+            if self.restraints.wpol_restr {
+                e.water_pol = self.restraints.watpol(istep, x, &mut d);
+            }
+        }
         if let Some((qp, qb)) = &self.q {
             qp.qq_energy(&self.sp, &self.lambdas, x, &mut d, &mut e.q);
             for (s, &l) in self.lambdas.iter().enumerate() {
@@ -180,55 +302,100 @@ impl System {
         (e, d)
     }
 
-    /// `temperature`: Tfree and the Berendsen factors (single scaling).
-    pub fn temperature(&self, v: &[f64]) -> (f64, f64) {
+    /// `temperature`: Tfree and the Berendsen factors.
+    pub fn temperature(&mut self, v: &[f64]) -> Temperatures {
         let ekin = |i: usize| {
             0.5 * self.mass[i]
                 * (v[3 * i] * v[3 * i] + v[3 * i + 1] * v[3 * i + 1] + v[3 * i + 2] * v[3 * i + 2])
         };
-        let mut solute = 0.0;
+        let (mut solute, mut solvent, mut total) = (0.0, 0.0, 0.0);
         for i in 0..self.nat_solute {
+            let k = ekin(i);
+            total += k;
             if !self.sp.excl[i] {
-                solute += ekin(i);
+                solute += k;
             }
         }
-        let mut solvent = 0.0;
+        let mut total_w = 0.0;
         for i in self.nat_solute..self.natom {
+            let k = ekin(i);
+            total_w += k;
             if !self.sp.excl[i] {
-                solvent += ekin(i);
+                solvent += k;
             }
         }
-        let tfree = 2.0 * (solvent + solute) / f64::from(BOLTZ) / f64::from(self.ndegfree as f32);
-        let t = if tfree != 0.0 {
-            self.temp0 / tfree - 1.0
+        let b = f64::from(BOLTZ);
+        let real = |n: i64| f64::from(n as f32);
+        let sh = &self.shake;
+        let tfree = 2.0 * (solvent + solute) / b / real(sh.ndegfree);
+        let (mut tfs, mut tfw) = (solute, solvent);
+        if self.detail_temps {
+            tfs = 2.0 * solute / b / real(sh.ndegfree_solute);
+            tfw = 2.0 * solvent / b / real(sh.ndegfree_solvent);
+        }
+        let (mut tsu, mut tsw) = self.tscale_raw();
+        let ratio = self.dt / self.tau_t;
+        if self.separate_scaling {
+            if tfw != 0.0 {
+                tsw = self.temp0 / tfw - 1.0;
+            }
+            tsw = (1.0 + ratio * tsw).sqrt();
+            if tfs != 0.0 {
+                tsu = self.temp0 / tfs - 1.0;
+            }
+            tsu = (1.0 + ratio * tsu).sqrt();
         } else {
-            0.0
-        };
-        (tfree, (1.0 + self.dt / self.tau_t * t).sqrt())
+            if tfree != 0.0 {
+                tsw = self.temp0 / tfree - 1.0;
+            }
+            tsw = (1.0 + ratio * tsw).sqrt();
+            tsu = tsw;
+        }
+        self.tscale = (tsu, tsw);
+        self.last_tfree = tfree;
+        Temperatures {
+            tfree,
+            tfree_solute: tfs,
+            tfree_solvent: tfw,
+            kinetic: total + total_w,
+            tscale_solute: tsu,
+            tscale_solvent: tsw,
+        }
     }
 
-    /// One `md_run` step from `x`, `v` (velocities entering the step) with
-    /// Berendsen factor `tscale`; returns the energies, the new factor and
-    /// Tfree.
+    fn tscale_raw(&self) -> (f64, f64) {
+        self.tscale
+    }
+
+    /// One `md_run` step from `x`, `v` (velocities entering the step);
+    /// returns the energies and the temperatures after the step.
     pub fn step(
         &mut self,
         istep: usize,
         x: &mut [f64],
         v: &mut [f64],
-        tscale: f64,
-    ) -> (Energies, f64, f64) {
+    ) -> Result<(Energies, Temperatures), String> {
         if istep.is_multiple_of(self.nb_cycle) {
             self.make_pair_lists(x);
         }
-        let (e, d) = self.pot_energy(x);
+        let (e, d) = self.pot_energy(istep, x);
+        let (tsu, tsw) = self.tscale;
+        let xx = x.to_vec();
         for i in 0..self.natom {
-            let w = f64::from(self.winv[i]);
+            let w = f64::from(self.shake.winv[i]);
+            let ts = if i < self.nat_solute { tsu } else { tsw };
             for k in 3 * i..3 * i + 3 {
-                v[k] = (v[k] - d[k] * w * self.dt) * tscale;
+                v[k] = (v[k] - d[k] * w * self.dt) * ts;
                 x[k] += v[k] * self.dt;
             }
         }
-        let (tfree, ts) = self.temperature(v);
-        (e, ts, tfree)
+        if self.shake.constraints() > 0 {
+            self.shake.shake(&xx, x)?;
+            for k in 0..x.len() {
+                v[k] = (x[k] - xx[k]) / self.dt;
+            }
+        }
+        let t = self.temperature(v);
+        Ok((e, t))
     }
 }

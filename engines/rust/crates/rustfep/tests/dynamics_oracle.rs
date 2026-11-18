@@ -28,7 +28,7 @@ fn run(top_path: &str, json: &str, fep_path: Option<&str>) -> (usize, f64, f64) 
     let frames = data["frames"].as_array().unwrap();
     let mut x = floats(&frames[0]["x"]);
     let mut v = floats(&frames[0]["v"]);
-    let (_, mut ts) = sys.temperature(&v);
+    sys.temperature(&v);
     let (mut worst_x, mut worst_e) = (0.0f64, 0.0f64);
     for (k, frame) in frames.iter().enumerate() {
         let step = frame["step"].as_u64().unwrap() as usize;
@@ -41,8 +41,7 @@ fn run(top_path: &str, json: &str, fep_path: Option<&str>) -> (usize, f64, f64) 
         if k + 1 == frames.len() {
             break;
         }
-        let (e, t, _) = sys.step(step, &mut x, &mut v, ts);
-        ts = t;
+        let (e, _) = sys.step(step, &mut x, &mut v).unwrap();
         let qe = &frame["energies"];
         for (key, val) in [
             ("pp_el", e.pp_el),
@@ -125,5 +124,90 @@ fn fep_trajectories_track_q() {
             println!("{json}_{label}: {n} frames, worst x/v diff {wx:e}, worst energy rel {we:e}");
             assert!(wx <= 1e-9 && we <= 1e-9, "{json}_{label} diverges");
         }
+    }
+}
+
+/// Criterion T5.4: solvated thrombin dynamics (Q's own frame 0; sphere,
+/// restraints, polarisation, optional cut-offs, LRF, SHAKE, separate
+/// scaling) track Q's trajectory at every checkpoint.
+// About 100 s in release mode: a documented longer target (README).
+#[test]
+#[ignore = "long: cargo test --release --test dynamics_oracle -- --ignored"]
+fn thrombin_trajectories_track_q() {
+    let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+    let f = fep::load(
+        &std::fs::read_to_string(fixture("solvated/thrombin_mid.fep")).unwrap(),
+        &top,
+    )
+    .unwrap();
+    for case in [
+        "thrombin_dynamics",
+        "thrombin_cut_dynamics",
+        "thrombin_lrf_dynamics",
+        "thrombin_shake_dynamics",
+        "thrombin_separate_dynamics",
+        "thrombin_shake_all_dynamics",
+    ] {
+        let data: Value = serde_json::from_str(
+            &std::fs::read_to_string(fixture(&format!("solvated/{case}.json"))).unwrap(),
+        )
+        .unwrap();
+        let inp = input::parse(data["input"].as_str().unwrap()).unwrap();
+        let raw = std::fs::read(fixture(&format!("solvated/{case}.f64"))).unwrap();
+        let all: Vec<f64> = raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_le_bytes(*c))
+            .collect();
+        let n = 3 * top.nat_pro;
+        let seg = data["segment"].as_u64().unwrap() as usize;
+        let gated = data["gated_steps"].as_u64().unwrap() as usize;
+        let frames = data["frames"].as_array().unwrap();
+        let mut sys = System::new(&top, Some(&f), &inp);
+        let mut x = all[..n].to_vec();
+        let mut v = all[n..2 * n].to_vec();
+        sys.temperature(&v);
+        let (mut worst_x, mut worst_e) = (0.0f64, 0.0f64);
+        for step in 0..gated {
+            let (e, t) = sys.step(step, &mut x, &mut v).unwrap();
+            let qe = &frames[step]["energies"];
+            for (key, val) in [
+                ("pp_el", e.pp_el),
+                ("pp_vdw", e.pp_vdw),
+                ("pw_el", e.pw_el),
+                ("pw_vdw", e.pw_vdw),
+                ("ww_el", e.ww_el),
+                ("ww_vdw", e.ww_vdw),
+                ("lrf", e.lrf),
+                ("bond", e.bond),
+                ("angle", e.angle),
+                ("torsion", e.torsion),
+                ("improper", e.improper),
+                ("r_fix", e.fix),
+                ("r_shell", e.shell),
+                ("r_solvent_radial", e.radial),
+                ("r_water_pol", e.water_pol),
+            ] {
+                let want = qe[key].as_f64().unwrap();
+                worst_e = worst_e.max((val - want).abs() / (1.0 + want.abs()));
+            }
+            let want_t = frames[step + 1]["Tfree"].as_f64().unwrap();
+            worst_e = worst_e.max((t.tfree - want_t).abs() / want_t);
+            if (step + 1) % seg == 0 {
+                let c = (step + 1) / seg;
+                let b = &all[c * 3 * n..(c + 1) * 3 * n];
+                for k in 0..n {
+                    worst_x = worst_x
+                        .max((x[k] - b[k]).abs())
+                        .max((v[k] - b[n + k]).abs());
+                }
+            }
+        }
+        println!(
+            "{case}: {gated} steps, worst x/v diff {worst_x:e}, worst energy/Tfree rel {worst_e:e}"
+        );
+        assert!(worst_x <= 1e-9, "{case} trajectory diverges: {worst_x:e}");
+        assert!(worst_e <= 1e-9, "{case} energies diverge: {worst_e:e}");
     }
 }

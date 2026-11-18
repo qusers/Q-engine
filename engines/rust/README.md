@@ -24,6 +24,7 @@ export PATH=/opt/homebrew/opt/rustup/bin:$PATH
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace     # needs the regenerated fixtures below
+cargo test --release --test dynamics_oracle -- --ignored   # solvated thrombin dynamics (~2 min)
 ```
 
 Q reference fixtures (needs GNU Fortran, Python 3 with NumPy, and the Q
