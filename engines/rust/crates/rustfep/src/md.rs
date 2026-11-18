@@ -73,6 +73,9 @@ pub struct Energies {
     pub q: Vec<QEnergies>,
     pub qw: Vec<(f64, f64)>,
     pub q_bonded: Vec<[f64; 4]>,
+    /// `offdiag` (Q's `offd`): EVB off-diagonal elements for the energy
+    /// file, from the positions of this force call.
+    pub offd: Vec<crate::energy_file::OffDiagonal>,
 }
 
 /// The λ-weighted totals `pot_energy` forms at its end (`E%q`, `E%qx`,
@@ -192,6 +195,9 @@ pub struct System {
     pub excluded_thermostat: ExcludedThermostat,
     /// Topology `solvent_type` (0 SPC-type, 1 three-atom).
     pub solvent_type: i32,
+    /// FEP `[off_diagonals]`: states i, j; Q atoms k, l (topology atoms,
+    /// 0-based); A, mu.
+    off_diagonals: Vec<(i32, i32, usize, usize, f64, f64)>,
     /// `Tscale_excl`: Berendsen factor of the excluded atoms.
     tscale_excl: f64,
     nexats: usize,
@@ -297,7 +303,17 @@ impl System {
             }
         }
         let nexats = sp.excl.iter().filter(|&&e| e).count();
+        let off_diagonals = fep.map_or(Vec::new(), |f| {
+            f.off_diagonals
+                .iter()
+                .map(|o| {
+                    let atom = |q: i32| f.iqseq[q as usize - 1] as usize - 1;
+                    (o.i, o.j, atom(o.k), atom(o.l), o.a, o.mu)
+                })
+                .collect()
+        });
         System {
+            off_diagonals,
             solvent_type: top.solvent_type,
             excluded_thermostat,
             tscale_excl: 1.0,
@@ -591,9 +607,29 @@ impl System {
         if istep.is_multiple_of(self.nb_cycle) {
             self.make_pair_lists(x);
         }
-        let (e, d) = self.pot_energy(istep, x);
+        let (mut e, d) = self.pot_energy(istep, x);
+        e.offd = self.offdiag(x);
         let (_, t) = self.integrate(x, v, &d)?;
         Ok((e, t))
+    }
+
+    /// `offdiag`: `Hij = A·exp(−mu·r)` with `r` the distance between the
+    /// two Q atoms, for every `[off_diagonals]` entry (energy file only;
+    /// it does not enter the forces).
+    pub fn offdiag(&self, x: &[f64]) -> Vec<crate::energy_file::OffDiagonal> {
+        self.off_diagonals
+            .iter()
+            .map(|&(i, j, k, l, a, mu)| {
+                let d = |c: usize| x[3 * l + c] - x[3 * k + c];
+                let r = (d(0) * d(0) + d(1) * d(1) + d(2) * d(2)).sqrt();
+                crate::energy_file::OffDiagonal {
+                    i,
+                    j,
+                    hij: a * (-mu * r).exp(),
+                    rkl: r,
+                }
+            })
+            .collect()
     }
 
     /// The update half of an `md_run` step from the gradient `d`: leap-frog

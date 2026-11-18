@@ -16,8 +16,9 @@
 //!
 //! The log goes to `log` in QGPU's format (`qgpu_log`), with Q's values.
 //!
-//! Not covered: Q's own text log (`write_out`), periodic boxes (rejected),
-//! EVB off-diagonal output (energy frames carry none).
+//! Energy frames carry the EVB off-diagonal elements (`offdiag`).
+//!
+//! Not covered: Q's own text log (`write_out`), periodic boxes (rejected).
 
 use crate::energy_file::{put_ene, q_state_energies};
 use crate::fep;
@@ -185,7 +186,7 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
             && istep.is_multiple_of(inp.iene_cycle as usize)
             && istep > 0
         {
-            put_ene(out, &eq, &[]).map_err(|e| err("energy file", e))?;
+            put_ene(out, &eq, &e.offd).map_err(|e| err("energy file", e))?;
             summary.energy_frames += 1;
         }
         if istep.is_multiple_of(1000) {
