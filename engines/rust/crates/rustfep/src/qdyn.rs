@@ -93,11 +93,23 @@ fn write_restart(path: &Path, sys: &System, x: &[f64], v: &[f64]) -> Result<(), 
         .map_err(|e| err(&format!("cannot write {}", path.display()), e))
 }
 
+/// Q main's NEQ line in `write_out` (at output steps and after the run).
+fn work_line(log: &mut impl Write, istep: usize, sys: &System) -> std::io::Result<()> {
+    use crate::fortran::e_edit;
+    if sys.neq.is_none() {
+        return Ok(());
+    }
+    writeln!(
+        log,
+        "At step {istep}, work accumulated was {} and dU and dlambda were {}{}",
+        e_edit(24, 16, sys.work),
+        e_edit(24, 16, sys.du_dlambda),
+        e_edit(24, 16, sys.dlambda)
+    )
+}
+
 pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Summary, String> {
     let logerr = |e: std::io::Error| err("log", e);
-    if inp.lambda_scaling.is_some() {
-        return Err("[lambda_scaling] is not supported yet (T8.5)".into());
-    }
     let path = |name: &str| -> PathBuf { dir.join(name) };
     let mut top: Topology = topology::read(&path(&inp.top_file))
         .map_err(|e| err(&format!("topology {}", inp.top_file), e))?;
@@ -183,6 +195,15 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
     };
 
     let nsteps = inp.nsteps.max(0) as usize;
+    // md_run: NEQ checks (Q dies) before the minimisation.
+    if inp.lambda_scaling.is_some() {
+        if sys.lambdas.len() != 2 {
+            return Err("lambda_scaling (NEQ) requires exactly 2 FEP states".into());
+        }
+        if inp.minimize {
+            return Err("lambda_scaling (NEQ) does not support energy minimization".into());
+        }
+    }
     sys.begin_md_run(&mut v);
     let mut t = sys.temperature(&mut v);
     qgpu_log::temperature(log, &sys, &v, &t).map_err(logerr)?;
@@ -221,6 +242,7 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
                 Block::Step(istep)
             };
             qgpu_log::energies(log, block, &e, &eq, &sys.lambdas, &sys, &t).map_err(logerr)?;
+            work_line(log, istep, &sys).map_err(logerr)?;
         }
         if let Some(trj) = &mut trj
             && istep.is_multiple_of(inp.itrj_cycle as usize)
@@ -257,6 +279,7 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
     let (e, _) = sys.pot_energy(nsteps, &x);
     let eq = q_state_energies(&e, &sys.lambdas);
     qgpu_log::energies(log, Block::Final, &e, &eq, &sys.lambdas, &sys, &t).map_err(logerr)?;
+    work_line(log, nsteps, &sys).map_err(logerr)?;
     write_restart(&xfin, &sys, &x, &v)?;
     summary.steps = nsteps;
     summary.final_tfree = t.tfree;

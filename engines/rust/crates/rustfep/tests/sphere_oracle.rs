@@ -18,6 +18,76 @@ const CASES: [&str; 3] = [
     "na_water_implicit_rstr",
 ];
 
+/// T8.5: non-equilibrium switching.
+const NEQ_CASES: [&str; 3] = [
+    "na_water_neq_sigmoidal",
+    "na_water_neq_sigmoid_l4",
+    "na_water_neq_linear",
+];
+
+fn bits(v: &Value) -> f64 {
+    f64::from_bits(u64::from_str_radix(v.as_str().unwrap(), 16).unwrap())
+}
+
+/// λ, dλ and dU/dλ of every `pot_energy` call and the work after every
+/// step equal Q's records; the trajectory criterion holds.
+#[allow(clippy::needless_range_loop)]
+fn neq(case: &str) {
+    let c = load(case);
+    let frames = c.meta["frames"].as_array().unwrap();
+    let calls = c.meta["neq"]["calls"].as_array().unwrap();
+    let work = c.meta["neq"]["work"].as_array().unwrap();
+    let mut sys = System::new(&c.top, Some(&c.fep), &c.inp);
+    let mut x = block(&c, 0, 0).to_vec();
+    let mut v = block(&c, 0, 1).to_vec();
+    sys.temperature(&mut v);
+    let nsteps = c.inp.nsteps as usize;
+    let check = |sys: &System, k: usize, istep: usize| {
+        let q = &calls[k];
+        let tag = format!("{case} call at step {istep}");
+        assert_eq!(q["step"].as_u64().unwrap() as usize, istep, "{tag}");
+        let n = sys.neq.unwrap();
+        let lam = n.schedule(istep, sys.lambdas[0]);
+        for s in 0..2 {
+            assert!(same(lam[s], bits(&q["lambda"][s])), "{tag}: lambda {s}");
+        }
+        assert!(same(sys.dlambda, bits(&q["dlambda"])), "{tag}: dlambda");
+        let (ours, want) = (sys.du_dlambda, bits(&q["du_dlambda"]));
+        assert!(same(ours, want), "{tag}: dU/dlambda {ours:e} vs {want:e}");
+    };
+    let mut worst: f64 = 0.0;
+    for istep in 0..nsteps {
+        sys.step(istep, &mut x, &mut v).unwrap();
+        check(&sys, istep, istep);
+        let w = &work[istep];
+        assert_eq!(w["step"].as_u64().unwrap() as usize, istep);
+        assert!(
+            same(sys.work, bits(&w["work"])),
+            "{case} step {istep}: work {:e} vs {:e}",
+            sys.work,
+            bits(&w["work"])
+        );
+        if let Some(k) = frames
+            .iter()
+            .position(|f| f["step"].as_u64().unwrap() as usize == istep + 1)
+        {
+            let (qx, qv) = (block(&c, k, 0), block(&c, k, 1));
+            for i in 0..c.n {
+                worst = worst.max((x[i] - qx[i]).abs()).max((v[i] - qv[i]).abs());
+            }
+        }
+    }
+    // qdyn's final pot_energy at step nsteps.
+    sys.make_pair_lists(&x);
+    sys.pot_energy(nsteps, &x);
+    check(&sys, nsteps, nsteps);
+    assert_eq!(calls.len(), nsteps + 1, "{case}: calls");
+    println!(
+        "{case}: λ, dλ, dU/dλ and work bit-identical over {nsteps} steps; worst x/v {worst:e}"
+    );
+    assert!(worst <= 1e-9, "{case}: trajectory diverges: {worst:e}");
+}
+
 /// T8.4: energy minimisation before MD.
 const MIN_CASES: [&str; 4] = [
     "na_water_minimize",
@@ -271,7 +341,14 @@ fn driver(case: &str) {
         std::fs::copy(fixture(&format!("sphere/{case}.{name}")), dir.join(name)).unwrap();
     }
     let text = std::fs::read_to_string(fixture(&format!("sphere/{case}_driver.inp"))).unwrap();
-    qdyn::run(&text, &dir, &mut std::io::sink()).unwrap();
+    let mut log = Vec::new();
+    qdyn::run(&text, &dir, &mut log).unwrap();
+    if let Some(want) = meta["driver_work_lines"].as_array() {
+        let log = String::from_utf8(log).unwrap();
+        let ours: Vec<&str> = log.lines().filter(|l| l.starts_with("At step ")).collect();
+        let want: Vec<&str> = want.iter().map(|l| l.as_str().unwrap()).collect();
+        assert_eq!(ours, want, "{case}: work lines");
+    }
     for (ours, want) in [("run.en", "driver.en"), ("final.re", "driver.re")] {
         let a = std::fs::read(dir.join(ours)).unwrap();
         let b = std::fs::read(fixture(&format!("sphere/{case}_{want}"))).unwrap();
@@ -289,6 +366,16 @@ fn driver(case: &str) {
 fn sphere_static_terms_match_q() {
     for case in CASES {
         static_terms(case);
+    }
+}
+
+// T8.5.
+#[test]
+#[ignore = "long: cargo test --release --test sphere_oracle -- --ignored"]
+fn sphere_neq_matches_q() {
+    for case in NEQ_CASES {
+        neq(case);
+        driver(case);
     }
 }
 

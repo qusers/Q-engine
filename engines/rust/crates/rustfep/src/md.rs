@@ -222,6 +222,44 @@ pub struct System {
     pub npt: Option<Npt>,
     /// Q main's `min_bonded_only` (phase 1 of the minimisation).
     min_bonded_only: bool,
+    /// Q main's non-equilibrium switching (`[lambda_scaling]`), with the
+    /// last call's λ step and dU/dλ and the accumulated work.
+    pub neq: Option<Neq>,
+    pub dlambda: f64,
+    pub du_dlambda: f64,
+    pub work: f64,
+}
+
+/// Q main's `[lambda_scaling]` schedule (two states).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Neq {
+    pub sigmoidal: bool,
+    pub l_sigmoid: f64,
+    pub nsteps: usize,
+}
+
+impl Neq {
+    /// `schedule_lambda(step, endpoint1)`: `ratio = real(step)/real(nsteps)`
+    /// (default `REAL`), optionally `sigmoid_rescale`d; state 1 moves from
+    /// its endpoint to the other end, state 2 is the complement.
+    pub fn schedule(&self, step: usize, endpoint1: f64) -> [f64; 2] {
+        let mut ratio = step as f32 / self.nsteps as f32;
+        if self.sigmoidal {
+            ratio = sigmoid_rescale(ratio, self.l_sigmoid);
+        }
+        let lam1 = endpoint1 * f64::from(1.0f32 - ratio) + (1.0 - endpoint1) * f64::from(ratio);
+        [lam1, 1.0 - lam1]
+    }
+}
+
+/// Q main's `sigmoid_rescale` (default `REAL` result and sigmoid values,
+/// `exp` in binary64), normalised so 0 → 0 and 1 → 1.
+pub fn sigmoid_rescale(u: f32, l: f64) -> f32 {
+    let a = 2.0f32 * u - 1.0f32;
+    let s = (1.0 / (1.0 + (-(f64::from(a) * l)).exp())) as f32;
+    let s0 = (1.0 / (1.0 + l.exp())) as f32;
+    let s1 = (1.0 / (1.0 + (-l).exp())) as f32;
+    (s - s0) / (s1 - s0)
 }
 
 /// Q main's `[MD] minimize` settings.
@@ -427,6 +465,14 @@ impl System {
             hot_atoms: Vec::new(),
             randm: None,
             min_bonded_only: false,
+            neq: inp.lambda_scaling.as_ref().map(|l| Neq {
+                sigmoidal: l.sigmoidal(),
+                l_sigmoid: l.l_sigmoid,
+                nsteps: inp.nsteps.max(0) as usize,
+            }),
+            dlambda: 0.0,
+            du_dlambda: 0.0,
+            work: 0.0,
             npt: (inp.periodic && inp.constant_pressure).then(|| Npt {
                 max_vol_displ: inp.max_vol_displ.unwrap_or(0.0),
                 pressure_seed: inp.pressure_seed.unwrap_or(3781),
@@ -607,6 +653,38 @@ impl System {
 
     /// `pot_energy` at step `istep` (water polarisation needs it).
     pub fn pot_energy(&mut self, istep: usize, x: &[f64]) -> (Energies, Vec<f64>) {
+        // Q main NEQ: the schedule's λ for this call (restored afterwards)
+        // and the λ step of the work integral.
+        let Some(neq) = self.neq else {
+            return self.pot_energy_at(istep, x);
+        };
+        let old = self.lambdas.clone();
+        let lam = neq.schedule(istep, old[0]);
+        let next = neq.schedule(istep + 1, old[0]);
+        self.lambdas = lam.to_vec();
+        self.dlambda = next[0] - lam[0];
+        let (e, d) = self.pot_energy_at(istep, x);
+        let state = |s: usize| {
+            let q = e.q_bonded.get(s).copied().unwrap_or([0.0; 4]);
+            let p = e.q.get(s).copied().unwrap_or_default();
+            let w = e.qw.get(s).copied().unwrap_or((0.0, 0.0));
+            let r = e.restraints.states.get(s).copied().unwrap_or(0.0);
+            (q, p.qq_el + p.qp_el + w.0, p.qq_vdw + p.qp_vdw + w.1, r)
+        };
+        let ((q1, el1, vdw1, r1), (q2, el2, vdw2, r2)) = (state(0), state(1));
+        let du = (q2[0] - q1[0])
+            + (q2[1] - q1[1])
+            + (q2[2] - q1[2])
+            + (q2[3] - q1[3])
+            + (el2 - el1)
+            + (vdw2 - vdw1)
+            + (r2 - r1);
+        self.du_dlambda = -du;
+        self.lambdas = old;
+        (e, d)
+    }
+
+    fn pot_energy_at(&mut self, istep: usize, x: &[f64]) -> (Energies, Vec<f64>) {
         let n = x.len();
         let mut d = vec![0.0; n];
         let ns = self.lambdas.len();
@@ -808,6 +886,13 @@ impl System {
             self.make_pair_lists(x);
         }
         let (mut e, d) = self.pot_energy(istep, x);
+        // Q main NEQ work integral over steps 2 to nsteps − 2.
+        if let Some(neq) = self.neq
+            && istep >= 2
+            && (istep as i64) <= neq.nsteps as i64 - 2
+        {
+            self.work += self.du_dlambda * self.dlambda;
+        }
         e.offd = self.offdiag(x);
         let (_, t) = self.integrate(x, v, &d)?;
         Ok((e, t))
