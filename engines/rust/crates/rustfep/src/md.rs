@@ -283,6 +283,7 @@ struct Deferred {
     pw: bool,
     ww: bool,
     qp: bool,
+    qw: bool,
 }
 
 /// State of the threaded kernels: whether threads are used, the
@@ -299,6 +300,9 @@ struct ParState {
     /// Q–ordinary pairs (sphere).
     qp: Option<crate::par::Rows>,
     qp_buf: std::cell::RefCell<crate::par::Buffers<[f64; 3]>>,
+    /// Arithmetic-rule Q–water (sphere).
+    qw: Option<crate::par::Rows>,
+    qw_buf: std::cell::RefCell<crate::par::Buffers<[f64; 9]>>,
     pw_buf: std::cell::RefCell<crate::par::Buffers<[f64; 3]>>,
     ww_buf: std::cell::RefCell<crate::par::Buffers<[f64; 3]>>,
 }
@@ -618,6 +622,8 @@ impl System {
                 self.qw_list = self
                     .sv
                     .qw_list(&self.sp, x, self.xpcent, self.rcq, qp.iqseq.len());
+                self.par.qw = (self.par.on && !self.sp.geometric)
+                    .then(|| self.sv.qw_rows(self.natom, qp, &self.qw_list));
                 self.qlists_built = true;
             }
         }
@@ -739,9 +745,30 @@ impl System {
                         .pw_energy_shifted(&self.sp, &self.pw, pw_sh.as_deref(), x, d)
                 };
                 if let Some((qp, _)) = &self.q {
-                    e.qw =
-                        self.sv
-                            .qw_energy(&self.sp, qp, &self.qw_list, qbox, &self.lambdas, x, d);
+                    if let (Some(rows), None) = (&self.par.qw, &qbox) {
+                        let mut buf = self.par.qw_buf.borrow_mut();
+                        self.sv.qw_forces(
+                            &self.sp,
+                            qp,
+                            &self.qw_list,
+                            rows,
+                            &mut buf,
+                            &self.lambdas,
+                            x,
+                            d,
+                        );
+                        deferred.qw = true;
+                    } else {
+                        e.qw = self.sv.qw_energy(
+                            &self.sp,
+                            qp,
+                            &self.qw_list,
+                            qbox,
+                            &self.lambdas,
+                            x,
+                            d,
+                        );
+                    }
                 }
                 (e.ww_el, e.ww_vdw) = if let (Some((rows, pairs)), None) = (&self.par.ww, &self.pbc)
                 {
@@ -764,13 +791,16 @@ impl System {
     /// The energy sums of the threaded kernels, each replayed in Q's order;
     /// the independent sums run concurrently.
     fn deferred_energies(&self, deferred: &Deferred, e: &mut Energies) {
-        if !(deferred.pp || deferred.pw || deferred.ww || deferred.qp) {
+        if !(deferred.pp || deferred.pw || deferred.ww || deferred.qp || deferred.qw) {
             return;
         }
         let pp = self.par.pp_buf.borrow();
         let pw = self.par.pw_buf.borrow();
         let ww = self.par.ww_buf.borrow();
         let qpb = self.par.qp_buf.borrow();
+        let qwb = self.par.qw_buf.borrow();
+        let qwt = &qwb.terms;
+        let mut qwsum = vec![[0.0f64; 2]; self.lambdas.len()];
         let (pp, pw, ww, qpt) = (&pp.terms, &pw.terms, &ww.terms, &qpb.terms);
         let ns = self.lambdas.len();
         let mut qsum = vec![[0.0f64; 2]; ns];
@@ -801,6 +831,13 @@ impl System {
                     sc.spawn(move |_| *vdw = qp.qp_sum(qpt, s, true, st[1]));
                 }
             }
+            if deferred.qw {
+                for (s, slot) in qwsum.iter_mut().enumerate() {
+                    let [el, vdw] = slot;
+                    sc.spawn(move |_| *el = Solvent::qw_sum(qwt, ns, s, false));
+                    sc.spawn(move |_| *vdw = Solvent::qw_sum(qwt, ns, s, true));
+                }
+            }
         });
         if deferred.pp {
             (e.pp_el, e.pp_vdw) = (pp_el, pp_vdw);
@@ -815,6 +852,9 @@ impl System {
             for (q, [el, vdw]) in e.q.iter_mut().zip(qsum) {
                 (q.qp_el, q.qp_vdw) = (el, vdw);
             }
+        }
+        if deferred.qw {
+            e.qw = qwsum.into_iter().map(|[el, vdw]| (el, vdw)).collect();
         }
     }
 

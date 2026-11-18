@@ -476,6 +476,178 @@ impl Solvent {
         })
     }
 
+    /// One (water, Q atom) pair of `nonbon2_qw` (no box): the three
+    /// λ-summed `dv` (oxygen, H1, H2), the three atom vectors `x_w − x_i`, and
+    /// per state the terms `[Vel_O, Vel_H1, Vel_H2, V_a(O), V_a(H1), V_a(H2),
+    /// V_b(O), V_b(H1), V_b(H2)]`, in Q's arithmetic (as [`Self::qw_energy`]).
+    #[allow(clippy::too_many_arguments)]
+    fn qw_terms(
+        &self,
+        sp: &SolutePairs,
+        qp: &QPairs,
+        j: usize,
+        iq: usize,
+        lambdas: &[f64],
+        x: &[f64],
+        out: &mut [[f64; 9]],
+    ) -> [f64; 3] {
+        let i = qp.iqseq[iq];
+        let ns = self.nat_solute;
+        let (tow, thw) = (sp.iac[ns], sp.iac[ns + 1]);
+        let at = |a: usize, k: usize| x[3 * a + k];
+        let dv3 = |w: usize| {
+            [
+                at(w, 0) - at(i, 0),
+                at(w, 1) - at(i, 1),
+                at(w, 2) - at(i, 2),
+            ]
+        };
+        let (do_, dh1, dh2) = (dv3(j), dv3(j + 1), dv3(j + 2));
+        let inv = |v: [f64; 3]| 1.0 / (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        let (r2o, r2h1, r2h2) = (inv(do_), inv(dh1), inv(dh2));
+        let ro = r2o.sqrt();
+        let r6o_hc = r2o * r2o * r2o;
+        let rh1 = r2h1.sqrt();
+        let r6h1_hc = r2h1 * r2h1 * r2h1;
+        let rh2 = r2h2.sqrt();
+        let r6h2_hc = r2h2 * r2h2 * r2h2;
+        let ti = sp.iac[i];
+        let (lo, lh) = (
+            sp.ljcod[tow][ti] as usize - 1,
+            sp.ljcod[thw][ti] as usize - 1,
+        );
+        let (ao, bo, ah, bh) = (
+            sp.avdw[tow][lo],
+            sp.bvdw[tow][lo],
+            sp.avdw[thw][lh],
+            sp.bvdw[thw][lh],
+        );
+        let lj = |a: f64, b: f64, r6: f64| {
+            let mut a = a;
+            a *= a;
+            a = a * a * a;
+            (b * a * a * r6 * r6, 2.0 * b * a * r6)
+        };
+        let (mut r6o, mut r6h1, mut r6h2) = (r6o_hc, r6h1_hc, r6h2_hc);
+        let mut terms = [(0.0, 0.0); 3];
+        if !qp.qvdw_flag {
+            terms = [
+                lj(sp.avdw[ti][lo] + ao, sp.bvdw[ti][lo] * bo, r6o),
+                lj(sp.avdw[ti][lh] + ah, sp.bvdw[ti][lh] * bh, r6h1),
+                lj(sp.avdw[ti][lh] + ah, sp.bvdw[ti][lh] * bh, r6h2),
+            ];
+        }
+        let (mut dvo, mut dvh1, mut dvh2) = (0.0, 0.0, 0.0);
+        for (s, &lambda) in lambdas.iter().enumerate() {
+            if qp.qvdw_flag {
+                let sc = |col: usize| {
+                    qp.sc_lookup[(iq * (qp.natyps + qp.iqseq.len()) + col) * qp.nstates + s]
+                };
+                r6o = 1.0 / (1.0 / r6o_hc + sc(tow));
+                r6h1 = 1.0 / (1.0 / r6h1_hc + sc(thw));
+                r6h2 = 1.0 / (1.0 / r6h2_hc + sc(thw));
+                let qt = qp.qiac[iq][s];
+                let (qa, qb) = (qp.qavdw[qt][0], qp.qbvdw[qt][0]);
+                terms = [
+                    lj(qa + ao, qb * bo, r6o),
+                    lj(qa + ah, qb * bh, r6h1),
+                    lj(qa + ah, qb * bh, r6h2),
+                ];
+            }
+            let q = qp.qcrg[iq][s];
+            let velo = f64::from(self.crg_ow * q) * ro;
+            let velh1 = f64::from(self.crg_hw * q) * rh1;
+            let velh2 = f64::from(self.crg_hw * q) * rh2;
+            let [(vao, vbo), (vah1, vbh1), (vah2, vbh2)] = terms;
+            dvo += r2o * (-velo - (12.0 * vao - 6.0 * vbo) * r6o / r6o_hc) * lambda;
+            dvh1 += r2h1 * (-velh1 - (12.0 * vah1 - 6.0 * vbh1) * r6h1 / r6h1_hc) * lambda;
+            dvh2 += r2h2 * (-velh2 - (12.0 * vah2 - 6.0 * vbh2) * r6h2 / r6h2_hc) * lambda;
+            out[s] = [velo, velh1, velh2, vao, vah1, vah2, vbo, vbh1, vbh2];
+        }
+        [dvo, dvh1, dvh2]
+    }
+
+    /// Q's gradient update order in [`Self::qw_energy`] (no box): per water
+    /// in the list, per Q atom, the Q atom three times (oxygen, H1, H2: Q's
+    /// `d − dvO·dO − dvH1·dH1 − dvH2·dH2`), then the oxygen, H1 and H2. Units
+    /// are `3·pair + k`, pairs `list index · nqat + Q index`.
+    pub fn qw_rows(&self, natom: usize, qp: &QPairs, list: &[usize]) -> Rows {
+        let nq = qp.iqseq.len();
+        let mut serial = Vec::with_capacity(6 * nq * list.len());
+        for (l, &j) in list.iter().enumerate() {
+            for (iq, &i) in qp.iqseq.iter().enumerate() {
+                let base = (3 * (l * nq + iq)) as u32;
+                for k in 0..3u32 {
+                    serial.push(Update {
+                        atom: i as u32,
+                        other: (j as u32) + k,
+                        unit: base + k,
+                    });
+                }
+                for k in 0..3u32 {
+                    serial.push(Update {
+                        atom: j as u32 + k,
+                        other: i as u32,
+                        unit: base + k,
+                    });
+                }
+            }
+        }
+        Rows::new(natom, 3 * nq * list.len(), &serial)
+    }
+
+    /// The gradient part of [`Self::qw_energy`] (no box) on the thread pool,
+    /// bit-identical (`par`); the per-state terms stay in `buf.terms`
+    /// (index `pair · nstates + s`) for [`Self::qw_sum`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn qw_forces(
+        &self,
+        sp: &SolutePairs,
+        qp: &QPairs,
+        list: &[usize],
+        rows: &Rows,
+        buf: &mut Buffers<[f64; 9]>,
+        lambdas: &[f64],
+        x: &[f64],
+        d: &mut [f64],
+    ) {
+        use rayon::prelude::*;
+        let (nq, ns) = (qp.iqseq.len(), lambdas.len());
+        let npairs = nq * list.len();
+        buf.terms.resize(npairs * ns, [0.0; 9]);
+        buf.dv.resize(rows.len());
+        let dv = &buf.dv;
+        buf.terms[..npairs * ns]
+            .par_chunks_mut(ns)
+            .enumerate()
+            .with_min_len(512)
+            .for_each(|(pair, out)| {
+                let (l, iq) = (pair / nq, pair % nq);
+                let v = self.qw_terms(sp, qp, list[l], iq, lambdas, x, out);
+                for (k, &vk) in v.iter().enumerate() {
+                    let [a, b] = rows.places(3 * pair + k);
+                    dv.set(a as usize, vk);
+                    dv.set(b as usize, vk);
+                }
+            });
+        rows.apply(&buf.dv, x, d);
+        buf.terms.truncate(npairs * ns);
+    }
+
+    /// `EQ(s)%qw%el` (`vdw` false) or `%vdw` (true) in Q's order over the
+    /// terms of [`Self::qw_forces`].
+    pub fn qw_sum(terms: &[[f64; 9]], ns: usize, s: usize, vdw: bool) -> f64 {
+        let mut acc = 0.0;
+        for t in terms.iter().skip(s).step_by(ns) {
+            acc = if vdw {
+                acc + t[3] + t[4] + t[5] - t[6] - t[7] - t[8]
+            } else {
+                acc + t[0] + t[1] + t[2]
+            };
+        }
+        acc
+    }
+
     /// `nonbon2_qw` (or `nonbon2_qw_box` with `qbox`): per-state `(el, vdw)`.
     #[allow(clippy::too_many_arguments)]
     pub fn qw_energy(

@@ -62,6 +62,9 @@ pub struct Rows {
     other: Vec<u32>,
     /// Per unit, the row positions of its updates (`[i side, j side]`).
     at: Vec<[u32; 2]>,
+    /// Atom boundaries of the parallel chunks of [`Rows::apply`], chosen
+    /// for about equal numbers of updates (rows of Q atoms can be long).
+    chunks: Vec<u32>,
 }
 
 impl Rows {
@@ -90,7 +93,37 @@ impl Rows {
                 slot[1] = k;
             }
         }
-        Rows { start, other, at }
+        // About 256 chunks of equal update counts (whole rows each).
+        let total = serial.len().max(1);
+        let target = total.div_ceil(256).max(1);
+        let mut chunks = vec![0u32];
+        let mut next = target;
+        for a in 0..natom {
+            if start[a + 1] as usize >= next {
+                chunks.push(a as u32 + 1);
+                next = start[a + 1] as usize + target;
+            }
+        }
+        if *chunks.last().unwrap() as usize != natom {
+            chunks.push(natom as u32);
+        }
+        Rows {
+            start,
+            other,
+            at,
+            chunks,
+        }
+    }
+
+    /// Row places of unit `u`'s two updates.
+    #[inline(always)]
+    pub fn places(&self, u: usize) -> [u32; 2] {
+        self.at[u]
+    }
+
+    /// Number of units.
+    pub fn units(&self) -> usize {
+        self.at.len()
     }
 
     /// Number of updates.
@@ -132,33 +165,36 @@ impl Rows {
     /// Phase 2: adds `dv·(x_a − x_o)` to each atom's gradient in row order
     /// (see the module notes); rows run in parallel.
     pub fn apply(&self, dv: &Scalars, x: &[f64], d: &mut [f64]) {
-        const BLOCK: usize = 64;
-        let natom = self.start.len() - 1;
         let start = &self.start;
-        d[..3 * natom]
-            .par_chunks_mut(3 * BLOCK)
-            .enumerate()
-            .for_each(|(b, chunk)| {
-                for (k, dout) in chunk.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                    let a = b * BLOCK + k;
-                    let (lo, hi) = (start[a] as usize, start[a + 1] as usize);
-                    if lo == hi {
-                        continue;
-                    }
-                    let xa = [x[3 * a], x[3 * a + 1], x[3 * a + 2]];
-                    // The running sum stays in registers (one store per atom).
-                    let mut da = *dout;
-                    for (k, &o) in (lo..hi).zip(&self.other[lo..hi]) {
-                        let v = dv.get(k);
-                        let o = o as usize;
-                        let xo: &[f64; 3] = x[3 * o..3 * o + 3].try_into().unwrap();
-                        da[0] += v * (xa[0] - xo[0]);
-                        da[1] += v * (xa[1] - xo[1]);
-                        da[2] += v * (xa[2] - xo[2]);
-                    }
-                    *dout = da;
+        // Disjoint slices of `d`, one per chunk of whole rows.
+        let mut parts = Vec::with_capacity(self.chunks.len());
+        let mut rest = &mut d[..3 * (start.len() - 1)];
+        for w in self.chunks.windows(2) {
+            let (head, tail) = rest.split_at_mut(3 * (w[1] - w[0]) as usize);
+            parts.push((w[0] as usize, head));
+            rest = tail;
+        }
+        parts.into_par_iter().for_each(|(first, chunk)| {
+            for (k, dout) in chunk.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let a = first + k;
+                let (lo, hi) = (start[a] as usize, start[a + 1] as usize);
+                if lo == hi {
+                    continue;
                 }
-            });
+                let xa = [x[3 * a], x[3 * a + 1], x[3 * a + 2]];
+                // The running sum stays in registers (one store per atom).
+                let mut da = *dout;
+                for (k, &o) in (lo..hi).zip(&self.other[lo..hi]) {
+                    let v = dv.get(k);
+                    let o = o as usize;
+                    let xo: &[f64; 3] = x[3 * o..3 * o + 3].try_into().unwrap();
+                    da[0] += v * (xa[0] - xo[0]);
+                    da[1] += v * (xa[1] - xo[1]);
+                    da[2] += v * (xa[2] - xo[2]);
+                }
+                *dout = da;
+            }
+        });
     }
 
     /// Phases 1–2: `f` gives each unit's `dv` and energy terms; the
