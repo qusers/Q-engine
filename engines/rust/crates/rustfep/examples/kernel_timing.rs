@@ -1,7 +1,7 @@
 //! Times the solute-solute kernel, serial and threaded, on relaxed thrombin.
 //! `RUSTFEP_THREADS=4 cargo run --release --example kernel_timing`
 use rustfep::reference::fixture;
-use rustfep::{fep, nonbonded::PairBuffers, par, restart, topology};
+use rustfep::{fep, par, restart, topology};
 use std::time::Instant;
 
 fn main() {
@@ -34,9 +34,9 @@ fn main() {
         t.elapsed().as_secs_f64() * 1e3 / reps.min(20) as f64
     );
     let t = Instant::now();
-    let sc = sp.scatter(&pairs);
+    let sc = sp.rows(&pairs);
     println!("scatter build {:.2} ms", t.elapsed().as_secs_f64() * 1e3);
-    let mut buf = PairBuffers::default();
+    let mut buf = par::Buffers::default();
     let mut d2 = vec![0.0; n];
     let mut e2 = (0.0, 0.0);
     let t = Instant::now();
@@ -51,8 +51,8 @@ fn main() {
     let same = d1.iter().zip(&d2).all(|(a, b)| a.to_bits() == b.to_bits()) && e1 == e2;
     println!("bit-identical: {same}");
     let mut dvs = rustfep::par::Scalars::default();
-    dvs.resize(sc.rows.len());
-    for k in 0..sc.rows.len() {
+    dvs.resize(sc.len());
+    for k in 0..sc.len() {
         dvs.set(k, 1e-3 * (k % 7) as f64);
     }
     let t = Instant::now();
@@ -62,6 +62,6 @@ fn main() {
     println!(
         "apply only {:.2} ms ({} entries)",
         t.elapsed().as_secs_f64() * 1e3 / reps as f64,
-        sc.rows.len()
+        sc.len()
     );
 }

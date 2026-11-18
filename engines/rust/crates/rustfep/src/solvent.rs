@@ -27,6 +27,7 @@
 //! types. Arithmetic, accumulation and gradient order repeat Q's.
 
 use crate::nonbonded::{Pair, SolutePairs};
+use crate::par::{Buffers, Rows, Update};
 use crate::pbc::PbcBox;
 use crate::qnonbonded::QPairs;
 use crate::topology::Topology;
@@ -238,6 +239,28 @@ impl Solvent {
         el: &mut f64,
         vdw: &mut f64,
     ) {
+        let (dx, dv, vel, va, vb) = Self::pair2_terms::<SHIFT>(sp, i, j, code, shift, x);
+        let (i3, j3) = (3 * i, 3 * j);
+        for k in 0..3 {
+            d[i3 + k] -= dv * dx[k];
+        }
+        for k in 0..3 {
+            d[j3 + k] += dv * dx[k];
+        }
+        *el += vel;
+        *vdw = *vdw + va - vb;
+    }
+
+    /// The terms of [`Self::pair2_at`]: `(dx, dv, Vel, V_a, V_b)`.
+    #[inline(always)]
+    fn pair2_terms<const SHIFT: bool>(
+        sp: &SolutePairs,
+        i: usize,
+        j: usize,
+        code: u8,
+        shift: [f64; 3],
+        x: &[f64],
+    ) -> ([f64; 3], f64, f64, f64, f64) {
         let c = (code - 1) as usize;
         let (ti, tj) = (sp.iac[i], sp.iac[j]);
         let mut a = sp.avdw[ti][c] + sp.avdw[tj][c];
@@ -259,14 +282,81 @@ impl Solvent {
         let va = b * a * a * r12;
         let vb = 2.0 * b * a * r6;
         let dv = r2 * (-vel - 12.0 * va + 6.0 * vb);
-        for k in 0..3 {
-            d[i3 + k] -= dv * dx[k];
+        (dx, dv, vel, va, vb)
+    }
+
+    /// Q's gradient update order for pairs handled one at a time (`i`, then
+    /// `j`), as `nonbon2_pw` and `nonbon2_ww` do.
+    pub fn sequential_rows(natom: usize, pairs: &[Pair]) -> Rows {
+        let mut serial = Vec::with_capacity(2 * pairs.len());
+        for (k, p) in pairs.iter().enumerate() {
+            let unit = k as u32;
+            serial.push(Update {
+                atom: p.ai,
+                other: p.aj,
+                unit,
+            });
+            serial.push(Update {
+                atom: p.aj,
+                other: p.ai,
+                unit,
+            });
         }
-        for k in 0..3 {
-            d[j3 + k] += dv * dx[k];
+        Rows::new(natom, pairs.len(), &serial)
+    }
+
+    /// `nonbon2_pw` or `nonbon2_ww` (arithmetic rule, no box) on the thread
+    /// pool over a pair list in Q's loop order, bit-identical to the serial
+    /// loops (`par`).
+    pub fn arithmetic_par(
+        sp: &SolutePairs,
+        pairs: &[Pair],
+        rows: &Rows,
+        buf: &mut Buffers<[f64; 3]>,
+        x: &[f64],
+        d: &mut [f64],
+    ) -> (f64, f64) {
+        rows.run(
+            buf,
+            x,
+            d,
+            |k| {
+                let p = &pairs[k];
+                let (_, dv, vel, va, vb) =
+                    Self::pair2_terms::<false>(sp, p.i(), p.j(), p.ljcod, [0.0; 3], x);
+                (dv, [vel, va, vb])
+            },
+            |e| {
+                let (mut el, mut vdw) = (0.0, 0.0);
+                for t in e {
+                    el += t[0];
+                    vdw = vdw + t[1] - t[2];
+                }
+                (el, vdw)
+            },
+        )
+    }
+
+    /// The pairs of `nonbon2_ww` in its loop order (each water's three atoms
+    /// against the listed waters' three atoms), for [`Self::arithmetic_par`].
+    pub fn ww_pairs(&self, sp: &SolutePairs, list: &[Option<usize>]) -> Vec<Pair> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        for iw in 0..self.nwat {
+            let mut ip = start;
+            for ia in 0..3 {
+                let i = self.nat_solute + 3 * iw + ia;
+                ip = start;
+                while let Some(o) = list[ip] {
+                    for j in o..o + 3 {
+                        out.push(Pair::new(i, j, sp.ljcod[sp.iac[i]][sp.iac[j]], 0));
+                    }
+                    ip += 1;
+                }
+            }
+            start = ip + 1;
         }
-        *el += vel;
-        *vdw = *vdw + va - vb;
+        out
     }
 
     /// `nonbon2_pw`: returns `(el, vdw)`.

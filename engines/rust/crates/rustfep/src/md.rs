@@ -280,8 +280,14 @@ pub fn sigmoid_rescale(u: f32, l: f64) -> f32 {
 #[derive(Debug, Default)]
 struct ParState {
     on: bool,
-    pp: Option<crate::nonbonded::PairScatter>,
-    buf: std::cell::RefCell<crate::nonbonded::PairBuffers>,
+    pp: Option<crate::par::Rows>,
+    pp_buf: std::cell::RefCell<crate::par::Buffers<[f64; 3]>>,
+    /// Arithmetic-rule solute–water and water–water (sphere): rows, and the
+    /// water–water pairs in Q's loop order.
+    pw: Option<crate::par::Rows>,
+    ww: Option<(crate::par::Rows, Vec<Pair>)>,
+    pw_buf: std::cell::RefCell<crate::par::Buffers<[f64; 3]>>,
+    ww_buf: std::cell::RefCell<crate::par::Buffers<[f64; 3]>>,
 }
 
 /// Q main's `[MD] minimize` settings.
@@ -547,7 +553,8 @@ impl System {
     pub fn make_pair_lists(&mut self, x: &[f64]) {
         if let Some(b) = self.pbc {
             (self.pairs, self.pp_refs) = self.sp.list_pbc(x, self.rcpp, Some(&b));
-            self.par.pp = self.par.on.then(|| self.sp.scatter(&self.pairs));
+            self.par.pp = self.par.on.then(|| self.sp.rows(&self.pairs));
+            (self.par.pw, self.par.ww) = (None, None);
             (self.pw, self.pw_refs) = self.sv.pw_list_pbc(&self.sp, x, self.rcpw, Some(&b));
             self.ww = self.sv.ww_list_pbc(&self.sp, x, self.rcww, Some(&b));
             if let Some((qp, _)) = &self.q {
@@ -571,9 +578,14 @@ impl System {
             return;
         }
         self.pairs = self.sp.list(x, self.rcpp);
-        self.par.pp = self.par.on.then(|| self.sp.scatter(&self.pairs));
+        self.par.pp = self.par.on.then(|| self.sp.rows(&self.pairs));
         self.pw = self.sv.pw_list(&self.sp, x, self.rcpw);
         self.ww = self.sv.ww_list(&self.sp, x, self.rcww);
+        if self.par.on && !self.sp.geometric {
+            self.par.pw = Some(Solvent::sequential_rows(self.natom, &self.pw));
+            let pairs = self.sv.ww_pairs(&self.sp, &self.ww);
+            self.par.ww = Some((Solvent::sequential_rows(self.natom, &pairs), pairs));
+        }
         if let Some(rc) = self.rc_lrf {
             self.lrf = Some(Lrf::build(
                 &self.sp, &self.sv, x, self.rcpp, self.rcpw, self.rcww, rc,
@@ -626,7 +638,7 @@ impl System {
         let qbox = self.pbc.as_ref().map(|b| (b, self.pbc_opts.qswitch));
         (e.pp_el, e.pp_vdw) = if let (Some(sc), None) = (&self.par.pp, &pp_sh) {
             self.sp
-                .energy_par(&self.pairs, sc, &mut self.par.buf.borrow_mut(), x, d)
+                .energy_par(&self.pairs, sc, &mut self.par.pp_buf.borrow_mut(), x, d)
         } else {
             self.sp.energy_shifted(&self.pairs, pp_sh.as_deref(), x, d)
         };
@@ -682,17 +694,26 @@ impl System {
                 );
             }
             if self.sv.nwat > 0 {
-                (e.pw_el, e.pw_vdw) =
+                (e.pw_el, e.pw_vdw) = if let (Some(rows), None) = (&self.par.pw, &pw_sh) {
+                    let mut buf = self.par.pw_buf.borrow_mut();
+                    Solvent::arithmetic_par(&self.sp, &self.pw, rows, &mut buf, x, d)
+                } else {
                     self.sv
-                        .pw_energy_shifted(&self.sp, &self.pw, pw_sh.as_deref(), x, d);
+                        .pw_energy_shifted(&self.sp, &self.pw, pw_sh.as_deref(), x, d)
+                };
                 if let Some((qp, _)) = &self.q {
                     e.qw =
                         self.sv
                             .qw_energy(&self.sp, qp, &self.qw_list, qbox, &self.lambdas, x, d);
                 }
-                (e.ww_el, e.ww_vdw) =
+                (e.ww_el, e.ww_vdw) = if let (Some((rows, pairs)), None) = (&self.par.ww, &self.pbc)
+                {
+                    let mut buf = self.par.ww_buf.borrow_mut();
+                    Solvent::arithmetic_par(&self.sp, pairs, rows, &mut buf, x, d)
+                } else {
                     self.sv
-                        .ww_energy_pbc(&self.sp, &self.ww, self.pbc.as_ref(), x, d);
+                        .ww_energy_pbc(&self.sp, &self.ww, self.pbc.as_ref(), x, d)
+                };
             }
         }
         if let Some(lrf) = &self.lrf {
@@ -1256,7 +1277,8 @@ impl System {
         // only the LRF fields, so the rebuilt lists stay in use.
         if let Some(rc) = self.rc_lrf {
             (self.pairs, self.pp_refs) = self.sp.list_pbc(x, self.rcpp, Some(&b));
-            self.par.pp = self.par.on.then(|| self.sp.scatter(&self.pairs));
+            self.par.pp = self.par.on.then(|| self.sp.rows(&self.pairs));
+            (self.par.pw, self.par.ww) = (None, None);
             (self.pw, self.pw_refs) = self.sv.pw_list_pbc(&self.sp, x, self.rcpw, Some(&b));
             self.ww = self.sv.ww_list_pbc(&self.sp, x, self.rcww, Some(&b));
             self.lrf = Some(Lrf::build_pbc(
