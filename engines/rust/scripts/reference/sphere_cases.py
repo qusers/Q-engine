@@ -16,6 +16,8 @@ come from bendFEP's qdyn.patch (frames: x, v, d, dpw, dww).
       minimisation before MD (every minimisation pot_energy call is dumped
       at step 0); Q's minimisation log lines are kept (minimize_log)
 
+  na_water_force_rms  T8.6: force_rms on; Q's log SUM lines (with the RMS
+      force) of the driver run are kept
   na_water_neq_*  T8.5: [lambda_scaling] switching of the Na+ discharge
       (default sigmoidal from state 1, sigmoidal L 4 from state 2, linear),
       run with build/qdyn-neq (qdyn.patch + rustfep-neq.patch, which prints
@@ -163,6 +165,11 @@ def cases(top_na):
             "top": na, "fep": qr.na_fep_text("geometric"), "run": NA_RUN, "stride": 10, "driver": 50,
             "lambdas": (1.0, 0.0), "restraints": "[lambda_scaling]\nscaling_parameter linear\n", "neq": True,
         },
+        # T8.6: Q prints the RMS force in its log's SUM line.
+        "na_water_force_rms": {
+            "top": na, "fep": qr.na_fep_text("geometric"), "run": NA_RUN, "stride": 10, "driver": 50,
+            "md": [("[MD]\n", "[MD]\nforce_rms                 on\n")],
+        },
         "thrombin_minimize": {
             "case": qr.THROMBIN, "fep": thrombin_fep, "run": THROMBIN_RUN, "stride": 10, "driver": 20,
             "md": minimize(5, 0.0001, 0.001),
@@ -232,6 +239,9 @@ def main():
             first = next(i for i, line in enumerate(log) if line.startswith("Two-phase steepest descent"))
             final = next(i for i, line in enumerate(log) if line.startswith("Phase 2 final total energy"))
             record["minimize_log"] = log[first:final + 1]
+        if "force_rms" in md:
+            dlog = (qr.BUILD / "runs" / f"{name}_driver" / "qdyn.log").read_text().splitlines()
+            record["driver_sum_lines"] = [line for line in dlog if line.startswith("SUM ")]
         if spec.get("neq"):
             record["patches"] = [str(p.relative_to(ROOT)) for p in NEQ_PATCHES]
             record["neq"] = neq_records(name)
