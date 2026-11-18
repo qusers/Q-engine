@@ -92,6 +92,11 @@ fn write_restart(path: &Path, sys: &System, x: &[f64], v: &[f64]) -> Result<(), 
 
 pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Summary, String> {
     let logerr = |e: std::io::Error| err("log", e);
+    if inp.minimize || inp.lambda_scaling.is_some() {
+        return Err(
+            "energy minimisation and [lambda_scaling] are not supported yet (T8.4, T8.5)".into(),
+        );
+    }
     let path = |name: &str| -> PathBuf { dir.join(name) };
     let mut top: Topology = topology::read(&path(&inp.top_file))
         .map_err(|e| err(&format!("topology {}", inp.top_file), e))?;

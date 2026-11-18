@@ -86,6 +86,20 @@ pub struct WallRestraint {
     pub ih: i32,
 }
 
+/// `[lambda_scaling]`: `scaling_parameter` (Q compares it with
+/// `'sigmoidal'` exactly; anything else is linear) and `L_sigmoid`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LambdaScaling {
+    pub scaling_parameter: String,
+    pub l_sigmoid: f64,
+}
+
+impl LambdaScaling {
+    pub fn sigmoidal(&self) -> bool {
+        self.scaling_parameter == "sigmoidal"
+    }
+}
+
 /// Settings after `initialize`, in Q's internal units (`dt`, `tau_t` in
 /// internal time units; `pressure` in Q's internal pressure unit).
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -136,6 +150,16 @@ pub struct QdynInput {
     pub iene_cycle: i32,
     pub itrj_cycle: i32,
     pub ivolume_cycle: Option<i32>,
+    /// Q main's `[MD] minimize` (`do_minimize`); the parameters are set only
+    /// when it is on (`max_minimize_steps` 1000, `minimize_tolerance` 0.1,
+    /// `minimize_step_size` 0.001 by default, as default-`REAL` literals).
+    pub minimize: bool,
+    pub max_min_steps: Option<i32>,
+    pub min_tol: Option<f64>,
+    pub min_step: Option<f64>,
+    /// Q main's `[lambda_scaling]` (non-equilibrium switching); `None`
+    /// without the section (`equilibrium_simulation`).
+    pub lambda_scaling: Option<LambdaScaling>,
     pub trajectory_mask: Vec<String>,
     pub top_file: String,
     pub restart: bool,
@@ -261,6 +285,16 @@ pub fn parse(text: &str) -> R<QdynInput> {
             .unwrap_or(false);
     }
 
+    // Optional [lambda_scaling] section: non-equilibrium switching.
+    if prm.find_section("lambda_scaling") {
+        q.lambda_scaling = Some(LambdaScaling {
+            scaling_parameter: prm
+                .string_by_key("scaling_parameter", 80)
+                .unwrap_or_else(|| "sigmoidal".into()),
+            l_sigmoid: prm.real8_by_key("L_sigmoid").unwrap_or(8.0),
+        });
+    }
+
     if !prm.find_section("md") {
         return err(
             "Wrong input format (no [MD] section; legacy positional inputs are not readable by the reference qdyn)",
@@ -310,6 +344,22 @@ pub fn parse(text: &str) -> R<QdynInput> {
     q.shake_hydrogens = flag(&mut prm, "shake_hydrogens", false, true)?;
     q.use_lrf = flag(&mut prm, "lrf", false, false)?;
     q.force_rms = flag(&mut prm, "force_rms", false, false)?;
+    q.minimize = flag(&mut prm, "minimize", false, false)?;
+    if q.minimize {
+        q.max_min_steps = Some(
+            prm.integer_by_key("max_minimize_steps")
+                .map_or(1000, |v| v as i32),
+        );
+        // Default-REAL literals (`min_tol = 0.1`, `min_step = 0.001`).
+        q.min_tol = Some(
+            prm.real8_by_key("minimize_tolerance")
+                .unwrap_or(f64::from(0.1f32)),
+        );
+        q.min_step = Some(
+            prm.real8_by_key("minimize_step_size")
+                .unwrap_or(f64::from(0.001f32)),
+        );
+    }
 
     if !prm.find_section("cut-offs") {
         (q.rcpp, q.rcww, q.rcpw, q.rcq, q.rc_lrf) = (10.0, 10.0, 10.0, 99.0, Some(99.0));
@@ -632,6 +682,18 @@ impl QdynInput {
         let _ = writeln!(w, "iene_cycle {}", self.iene_cycle);
         let _ = writeln!(w, "itrj_cycle {}", self.itrj_cycle);
         let _ = writeln!(w, "ivolume_cycle {}", n(self.ivolume_cycle));
+        let _ = writeln!(w, "do_minimize {}", tf(self.minimize));
+        let _ = writeln!(w, "max_min_steps {}", n(self.max_min_steps));
+        let _ = writeln!(w, "min_tol {}", h(self.min_tol));
+        let _ = writeln!(w, "min_step {}", h(self.min_step));
+        let ls = self.lambda_scaling.as_ref();
+        let _ = writeln!(w, "equilibrium_simulation {}", tf(ls.is_none()));
+        let _ = writeln!(
+            w,
+            "scaling_parameter |{}|",
+            ls.map_or(SENTINEL_STR, |l| l.scaling_parameter.as_str())
+        );
+        let _ = writeln!(w, "L_sigmoid {}", h(ls.map(|l| l.l_sigmoid)));
         for k in 0..MAX_MASK_ROWS {
             let row = self
                 .trajectory_mask

@@ -133,6 +133,21 @@ def cases():
         "excluded_thermostat_legacy": BASE.replace("[MD]", "[MD]\nexcluded_thermostat Legacy"),
         "excluded_thermostat_separate_long": BASE.replace("[MD]", "[MD]\nexcluded_thermostat separate_and_more_than_16"),
         "reject_excluded_thermostat_bad": BASE.replace("[MD]", "[MD]\nexcluded_thermostat berendsen"),
+        # Q main's energy minimisation keys (T8.1).
+        "minimize_defaults": BASE.replace("[MD]", "[MD]\nminimize on"),
+        "minimize_values": BASE.replace("[MD]", "[MD]\nminimize ON\nmax_minimize_steps 250\n"
+                                        "minimize_tolerance 0.05\nminimize_step_size 2.5D-3"),
+        "minimize_off_with_values": BASE.replace("[MD]", "[MD]\nminimize off\nmax_minimize_steps 250"),
+        "minimize_bad_value": BASE.replace("[MD]", "[MD]\nminimize maybe"),
+        "minimize_bad_numbers": BASE.replace("[MD]", "[MD]\nminimize on\nmax_minimize_steps lots\n"
+                                             "minimize_tolerance tiny"),
+        # Q main's [lambda_scaling] (non-equilibrium switching, T8.1).
+        "lambda_scaling_empty": BASE + "\n[lambda_scaling]\n",
+        "lambda_scaling_linear": BASE + "\n[lambda_scaling]\nscaling_parameter linear\n",
+        "lambda_scaling_sigmoid_l": BASE + "\n[lambda_scaling]\nscaling_parameter sigmoidal\nL_sigmoid 12.5\n",
+        "lambda_scaling_upper": BASE + "\n[LAMBDA_SCALING]\nSCALING_PARAMETER Sigmoidal\nl_sigmoid 4\n",
+        "lambda_scaling_bad_l": BASE + "\n[lambda_scaling]\nL_sigmoid steep\n",
+        "lambda_scaling_first": "[lambda_scaling]\nscaling_parameter linear\n\n" + BASE,
         "case_quirks": BASE.replace("steps                     100", "STEPS 50\nsteps 100")
         .replace("[cut-offs]", "[CUT-OFFS]").replace("topology                  system.top", "TOPOLOGY system.top")
         .replace("shake_solvent             on", "shake_solvent ON"),
