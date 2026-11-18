@@ -313,13 +313,7 @@ impl System {
             Boundary::Periodic {
                 boxlength,
                 boxcenter,
-            } => {
-                assert!(
-                    !inp.use_lrf,
-                    "LRF in a periodic box is not implemented yet (T7.5b)"
-                );
-                (0.0, [0.0; 3], Some(PbcBox::new(*boxlength, *boxcenter)))
-            }
+            } => (0.0, [0.0; 3], Some(PbcBox::new(*boxlength, *boxcenter))),
         };
         let sv = Solvent::new(top);
         // prep_sim: Q dies on mixed or non-3-atomic solvent.
@@ -435,6 +429,18 @@ impl System {
                 (self.qp_list, self.qp_refs) =
                     qp.qp_list_pbc(&self.sp, x, self.rcq, Some((&b, qs)));
                 self.qw_list = self.sv.qw_list_box(x, &b, qs, self.rcq, qp.iqseq.len());
+            }
+            if let Some(rc) = self.rc_lrf {
+                self.lrf = Some(Lrf::build_pbc(
+                    &self.sp,
+                    &self.sv,
+                    x,
+                    self.rcpp,
+                    self.rcpw,
+                    self.rcww,
+                    rc,
+                    Some(&b),
+                ));
             }
             return;
         }

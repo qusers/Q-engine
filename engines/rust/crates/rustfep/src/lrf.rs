@@ -14,7 +14,11 @@
 //! expansion at every non-Q, non-excluded atom with the current positions.
 //! Accumulation order and the arithmetic of each expression follow Q.
 
+// Index loops mirror Q's atom loops over parallel arrays.
+#![allow(clippy::needless_range_loop)]
+
 use crate::nonbonded::SolutePairs;
+use crate::pbc::PbcBox;
 use crate::solvent::Solvent;
 
 /// One group's expansion: `[phi0, phi1(3), phi2(9), phi3(27)]`.
@@ -29,8 +33,12 @@ pub struct Lrf {
 }
 
 /// Add source charge `q` at `xa` to the expansion about `cent`.
-fn add(phi: &mut Phi, cent: [f64; 3], xa: &[f64], q: f32) {
-    let dr = [xa[0] - cent[0], xa[1] - cent[1], xa[2] - cent[2]];
+fn add(phi: &mut Phi, cent: [f64; 3], xa: &[f64], q: f32, shift: [f64; 3]) {
+    let dr = [
+        xa[0] - cent[0] - shift[0],
+        xa[1] - cent[1] - shift[1],
+        xa[2] - cent[2] - shift[2],
+    ];
     let r2 = dr[0] * dr[0] + dr[1] * dr[1] + dr[2] * dr[2];
     let field0 = f64::from(q) / (r2 * r2.sqrt());
     phi[0] += field0 * r2;
@@ -85,6 +93,29 @@ impl Lrf {
         rcww: f64,
         rclrf: f64,
     ) -> Lrf {
+        Self::build_pbc(sp, sv, x, rcpp, rcpw, rcww, rclrf, None)
+    }
+
+    /// As [`Lrf::build`], or in a periodic box (`nb*_box_lrf`, switching
+    /// atoms only): minimum-image distances, no excluded atoms, and each
+    /// contribution shifted by the image of the source group's reference
+    /// atom (switching atom or oxygen) relative to the target group centre.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_pbc(
+        sp: &SolutePairs,
+        sv: &Solvent,
+        x: &[f64],
+        rcpp: f64,
+        rcpw: f64,
+        rcww: f64,
+        rclrf: f64,
+        pbc: Option<&PbcBox>,
+    ) -> Lrf {
+        assert!(
+            pbc.is_none() || sp.switch_atoms,
+            "LRF in a periodic box without switching atoms is not implemented yet"
+        );
+        let excl = |a: usize| pbc.is_none() && sp.excl[a];
         let ng = sp.groups.len();
         let mut group_of = vec![0; x.len() / 3];
         let mut centre = vec![[0.0; 3]; ng];
@@ -105,6 +136,9 @@ impl Lrf {
             group_of,
         };
         let d2 = |a: usize, b: usize| {
+            if let Some(b0) = pbc {
+                return b0.d2(x, a, b);
+            }
             let (dx, dy, dz) = (
                 x[3 * a] - x[3 * b],
                 x[3 * a + 1] - x[3 * b + 1],
@@ -113,13 +147,19 @@ impl Lrf {
             dx * dx + dy * dy + dz * dz
         };
         let at = |a: usize| &x[3 * a..3 * a + 3];
+        // Box: image of `x_ref − centre` (zero in the sphere).
+        let sh = |r: usize, c: [f64; 3]| {
+            pbc.map_or([0.0; 3], |b0| {
+                b0.shift([x[3 * r] - c[0], x[3 * r + 1] - c[1], x[3 * r + 2] - c[2]])
+            })
+        };
         let lrf2 = rclrf * rclrf;
 
         // Solute-solute groups.
         let rc2 = rcpp * rcpp;
         for ig in 0..sp.ncgp_solute {
             let (si, ref mi) = sp.groups[ig];
-            if sp.excl[si] {
+            if excl(si) {
                 continue;
             }
             for jg in 0..sp.ncgp_solute {
@@ -128,7 +168,7 @@ impl Lrf {
                     continue;
                 }
                 let (sj, ref mj) = sp.groups[jg];
-                if sp.excl[sj] {
+                if excl(sj) {
                     continue;
                 }
                 let r2 = if sp.switch_atoms {
@@ -148,16 +188,18 @@ impl Lrf {
                 if r2 <= rc2 || r2 > lrf2 || r2.is_nan() {
                     continue;
                 }
+                let s1 = sh(si, lrf.centre[jg]);
                 for &i in mi {
                     if !sp.is_q[i] {
                         let c = lrf.centre[jg];
-                        add(&mut lrf.phi[jg], c, at(i), sp.crg[i]);
+                        add(&mut lrf.phi[jg], c, at(i), sp.crg[i], s1);
                     }
                 }
+                let s2 = sh(sj, lrf.centre[ig]);
                 for &j in mj {
                     if !sp.is_q[j] {
                         let c = lrf.centre[ig];
-                        add(&mut lrf.phi[ig], c, at(j), sp.crg[j]);
+                        add(&mut lrf.phi[ig], c, at(j), sp.crg[j], s2);
                     }
                 }
             }
@@ -167,12 +209,12 @@ impl Lrf {
         let rc2 = rcpw * rcpw;
         for ig in 0..sp.ncgp_solute {
             let (si, ref mi) = sp.groups[ig];
-            if sp.excl[si] {
+            if excl(si) {
                 continue;
             }
             for w in 0..sv.nwat {
                 let o = sv.nat_solute + 3 * w;
-                if sp.excl[o] {
+                if excl(o) {
                     continue;
                 }
                 let r2 = if sp.switch_atoms {
@@ -191,15 +233,17 @@ impl Lrf {
                     continue;
                 }
                 let jg = lrf.group_of[o];
+                let s1 = sh(si, lrf.centre[jg]);
                 for &i in mi {
                     if !sp.is_q[i] {
                         let c = lrf.centre[jg];
-                        add(&mut lrf.phi[jg], c, at(i), sp.crg[i]);
+                        add(&mut lrf.phi[jg], c, at(i), sp.crg[i], s1);
                     }
                 }
+                let s2 = sh(o, lrf.centre[ig]);
                 for j in o..o + 3 {
                     let c = lrf.centre[ig];
-                    add(&mut lrf.phi[ig], c, at(j), sp.crg[j]);
+                    add(&mut lrf.phi[ig], c, at(j), sp.crg[j], s2);
                 }
             }
         }
@@ -208,12 +252,12 @@ impl Lrf {
         let rc2 = rcww * rcww;
         for iw in 0..sv.nwat {
             let is = sv.nat_solute + 3 * iw;
-            if sp.excl[is] {
+            if excl(is) {
                 continue;
             }
             for jw in 0..sv.nwat {
                 let ja = sv.nat_solute + 3 * jw;
-                if sp.excl[ja] {
+                if excl(ja) {
                     continue;
                 }
                 let (a, b) = (iw + 1, jw + 1);
@@ -225,14 +269,16 @@ impl Lrf {
                     continue;
                 }
                 let jg = lrf.group_of[ja];
+                let s1 = sh(is, lrf.centre[jg]);
                 for i in is..is + 3 {
                     let c = lrf.centre[jg];
-                    add(&mut lrf.phi[jg], c, at(i), sp.crg[i]);
+                    add(&mut lrf.phi[jg], c, at(i), sp.crg[i], s1);
                 }
                 let ig = lrf.group_of[is];
+                let s2 = sh(ja, lrf.centre[ig]);
                 for j in ja..ja + 3 {
                     let c = lrf.centre[ig];
-                    add(&mut lrf.phi[ig], c, at(j), sp.crg[j]);
+                    add(&mut lrf.phi[ig], c, at(j), sp.crg[j], s2);
                 }
             }
         }

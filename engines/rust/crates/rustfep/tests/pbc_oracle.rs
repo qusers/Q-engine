@@ -1,7 +1,8 @@
 //! Criterion T7.5a (docs/overnight-plan.md): periodic box, NVT, no LRF,
 //! against Q main (scripts/reference/pbc_cases.py): Q's test ligand in a
 //! TIP3P box built by Q's qprep; geometric (SPC, with and without
-//! switching atoms), arithmetic and three-atom variants.
+//! switching atoms), arithmetic and three-atom variants, and the geometric
+//! case with LRF (T7.5b).
 
 use rustfep::md::System;
 use rustfep::reference::fixture;
@@ -9,11 +10,12 @@ use rustfep::{fep, input, qdyn, topology};
 use serde_json::Value;
 use std::path::Path;
 
-const CASES: [&str; 4] = [
+const CASES: [&str; 5] = [
     "lig_box_geometric",
     "lig_box_geometric_lis2",
     "lig_box_arithmetic",
     "lig_box_3atom",
+    "lig_box_geometric_lrf",
 ];
 
 fn same(a: f64, b: f64) -> bool {
@@ -93,6 +95,7 @@ fn static_terms(case: &str) {
             ("ww_vdw", e.ww_vdw),
             ("bond", e.bond),
             ("w_bond", e.w_bond),
+            ("lrf", e.lrf),
         ] {
             let want = qe[key].as_f64().unwrap();
             assert!(same(val, want), "{tag} {key}: {val:e} vs {want:e}");
