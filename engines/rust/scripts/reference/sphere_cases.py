@@ -177,6 +177,31 @@ def cases(top_na):
     }
 
 
+def thrombin_tfree(executable, q):
+    """Audit case: Q's own Tfree, Tfree_solute and Tfree_solvent at full
+    precision for every step (light dump mode) of 30 thrombin steps with
+    solvent SHAKE and separate scaling, with x and v at step 0. Older
+    fixtures store a Python (fsum) recomputation instead."""
+    name = "thrombin_tfree"
+    fep = (qr.BUILD / "test/data/inputs" / qr.THROMBIN_FEP).read_text()
+    run = dict(qr.THROMBIN_RUN, steps=31, shake=(1, 0, 0), separate=True)
+    env = {"BENDFEP_DUMP_STRIDE": "1", "BENDFEP_DUMP_MINIMAL": "1", "BENDFEP_DUMP_STATE": "1",
+           "BENDFEP_DUMP_LIGHT": "1000"}
+    text, inp, dump = qr.run_case(executable, q, name, dict(qr.THROMBIN), run, fep, LAMBDAS, dump_env=env)
+    temps = [{"step": f["step"], **f["temperatures"]} for f in dump["frames"]]
+    first = dump["frames"][0]
+    values = [v for key in ("x", "v") for row in first[key] for v in row]
+    (OUT / f"{name}.f64").write_bytes(struct.pack(f"<{len(values)}d", *values))
+    (OUT / f"{name}.top").write_text(text)
+    (OUT / f"{name}.fep").write_text(fep)
+    record = {"case": name, "q_revision": qr.REVISION, "synthetic": True, "topology": f"{name}.top",
+              "topology_sha256": qr.sha(text.encode()), "fep": f"{name}.fep", "input": inp, "run": run,
+              "lambdas": LAMBDAS, "natom": dump["natom"], "layout": "step 0: x, v [natom][3]",
+              "temperatures": temps}
+    (OUT / f"{name}.json").write_text(json.dumps(record, indent=1) + "\n")
+    print(f"{name}: Q temperatures for {len(temps)} steps")
+
+
 def main():
     q = Path(sys.argv[1]).resolve()
     executable, _ = qr.build(q)
@@ -184,6 +209,7 @@ def main():
     import q_topology
     OUT.mkdir(parents=True, exist_ok=True)
     top_na = q_topology.read(qr.BUILD / "test/data/topology" / NA_TOP)
+    thrombin_tfree(executable, q)
     original = qr.MD_INPUT
     for name, spec in cases(top_na).items():
         if "top" in spec:
