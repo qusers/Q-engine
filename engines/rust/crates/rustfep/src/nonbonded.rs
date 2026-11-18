@@ -55,8 +55,47 @@ pub struct SolutePairs {
     pub is_q: Vec<bool>,
     list14: Vec<[bool; MAX_NBR_RANGE]>,
     listex: Vec<[bool; MAX_NBR_RANGE]>,
-    list14long: Vec<(usize, usize)>,
-    listexlong: Vec<(usize, usize)>,
+    /// Long-range 1-4 and exclusion pairs, normalised to `(lo, hi)` and
+    /// sorted for binary search (Q main uses a CSR lookup; same answers as
+    /// a scan of the topology lists), with per-atom flags for a quick skip.
+    list14long: LongPairs,
+    listexlong: LongPairs,
+}
+
+/// A set of atom pairs `(lo, hi)`, sorted, with a flag per atom that has any.
+#[derive(Debug, Clone, Default)]
+struct LongPairs {
+    pairs: Vec<(usize, usize)>,
+    has: Vec<bool>,
+}
+
+impl LongPairs {
+    fn new(natom: usize, pairs: impl IntoIterator<Item = (usize, usize)>) -> LongPairs {
+        let mut l = LongPairs {
+            pairs: Vec::new(),
+            has: vec![false; natom],
+        };
+        for (i, j) in pairs {
+            l.insert(i, j);
+        }
+        l
+    }
+
+    fn insert(&mut self, i: usize, j: usize) {
+        let key = (i.min(j), i.max(j));
+        if let Err(k) = self.pairs.binary_search(&key) {
+            self.pairs.insert(k, key);
+        }
+        if key.0 >= self.has.len() {
+            self.has.resize(key.0 + 1, false);
+        }
+        self.has[key.0] = true;
+    }
+
+    #[inline]
+    fn contains(&self, lo: usize, hi: usize) -> bool {
+        self.has.get(lo).copied().unwrap_or(false) && self.pairs.binary_search(&(lo, hi)).is_ok()
+    }
 }
 
 impl SolutePairs {
@@ -119,16 +158,18 @@ impl SolutePairs {
             is_q,
             list14: top.list14.clone(),
             listex: top.listex.clone(),
-            list14long: top
-                .list14long
-                .iter()
-                .map(|&(a, b)| (a as usize - 1, b as usize - 1))
-                .collect(),
-            listexlong: top
-                .listexlong
-                .iter()
-                .map(|&(a, b)| (a as usize - 1, b as usize - 1))
-                .collect(),
+            list14long: LongPairs::new(
+                top.nat_pro,
+                top.list14long
+                    .iter()
+                    .map(|&(a, b)| (a as usize - 1, b as usize - 1)),
+            ),
+            listexlong: LongPairs::new(
+                top.nat_pro,
+                top.listexlong
+                    .iter()
+                    .map(|&(a, b)| (a as usize - 1, b as usize - 1)),
+            ),
         }
     }
 
@@ -162,7 +203,7 @@ impl SolutePairs {
             if hi - lo <= MAX_NBR_RANGE {
                 self.listex[lo][hi - lo - 1] = true;
             } else {
-                self.listexlong.push((i, j));
+                self.listexlong.insert(i, j);
             }
         }
         Ok(())
@@ -172,7 +213,7 @@ impl SolutePairs {
     fn neighbour(
         &self,
         bits: &[[bool; MAX_NBR_RANGE]],
-        long: &[(usize, usize)],
+        long: &LongPairs,
         i: usize,
         j: usize,
     ) -> bool {
@@ -180,8 +221,7 @@ impl SolutePairs {
         if hi - lo <= MAX_NBR_RANGE {
             bits[lo][hi - lo - 1]
         } else {
-            long.iter()
-                .any(|&(a, b)| (a == i && b == j) || (a == j && b == i))
+            long.contains(lo, hi)
         }
     }
 
