@@ -13,6 +13,7 @@ non_bond 5, solute and solvent put back in the box, 0.5 fs, no SHAKE, seed
   lig_box_geometric_lis2   same with switching atoms off
   lig_box_arithmetic       synthetic rule-2 variant (sets by mass), library LJ
   lig_box_3atom            synthetic solvent_type 1 (water H LJ nonzero)
+  lig_box_geometric_lrf    lig_box_geometric with LRF (rcLRF 12 A; T7.5b)
 
 Writes reference/system/pbc/<case>.{json,f64,top,fep} (frames: x, v, d,
 dpw, dww per dumped frame) and <case>_driver.{inp,en,re}.
@@ -209,16 +210,18 @@ def main():
         "lig_box_geometric_lis2": (switch_off(base), fep_text(top, True)),
         "lig_box_arithmetic": (arithmetic_variant(base), fep_text(top, False)),
         "lig_box_3atom": (three_atom_variant(base, h_type), fep_text(top, True)),
+        "lig_box_geometric_lrf": (base, fep_text(top, True)),
     }
     original = qr.MD_INPUT
     for name, (text, fep) in cases.items():
         (qr.BUILD / "test/data/topology" / f"{name}.top").write_text(text)
         case = {"topology": f"{name}.top", "variant": None}
+        run = dict(RUN, lrf="on") if name.endswith("_lrf") else RUN
         qr.MD_INPUT = PBC_INPUT
         try:
-            used, inp, dump = qr.run_case(executable, q, name, case, RUN, fep, LAMBDAS,
+            used, inp, dump = qr.run_case(executable, q, name, case, run, fep, LAMBDAS,
                                           dump_env={"BENDFEP_DUMP_STRIDE": str(STRIDE)})
-            _, dinp, _ = qr.run_case(executable, q, f"{name}_driver", case, dict(RUN, steps=DRIVER, energy=5),
+            _, dinp, _ = qr.run_case(executable, q, f"{name}_driver", case, dict(run, steps=DRIVER, energy=5),
                                      fep, LAMBDAS, dump=False)
         finally:
             qr.MD_INPUT = original
@@ -235,7 +238,7 @@ def main():
         (OUT / f"{name}.f64").write_bytes(struct.pack(f"<{len(values)}d", *values))
         record = {"case": name, "q_revision": qr.REVISION, "synthetic": True, "topology": f"{name}.top",
                   "source": "qprep of test/q6/test1/prep (QPREP_INPUT)", "qprep_input": QPREP_INPUT,
-                  "topology_sha256": qr.sha(text.encode()), "fep": f"{name}.fep", "input": inp, "run": RUN,
+                  "topology_sha256": qr.sha(text.encode()), "fep": f"{name}.fep", "input": inp, "run": run,
                   "lambdas": LAMBDAS, "natom": dump["natom"], "nat_solute": dump["nat_solute"],
                   "dump_stride": STRIDE, "layout": "per frame: x, v, d, dpw, dww [natom][3]", "frames": frames}
         (OUT / f"{name}.json").write_text(json.dumps(record, indent=1) + "\n")
