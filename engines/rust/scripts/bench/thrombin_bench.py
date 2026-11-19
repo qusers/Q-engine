@@ -8,7 +8,7 @@ configuration once in a rotated order; medians and ranges are reported.
   python3 scripts/bench/thrombin_bench.py [--rounds 5] [--configs a,b]
       [--label name] [--short 100] [--long 600]
 
-Configurations: q_serial, q_mpi4, qgpu_cpu, rustfep_t1, rustfep_t4
+Configurations: q_serial, q_mpi4 (q_mpiN for any N), qgpu_cpu, rustfep_t1, rustfep_t4
 (rustfep_tN for any N; rustfep_fN is the opt-in fast mode, RUSTFEP_FAST=1). Results: docs/results/bench_<label>.json.
 
 Q builds (Q's makefile, COMP=gcc, -O3) are made as in docs/performance.md:
@@ -50,6 +50,8 @@ def command(config):
         # `+name` sets RUSTFEP_NAME=1, `+name=0` RUSTFEP_NAME=0 (switches in controls).
         env.update({f"RUSTFEP_{f.partition('=')[0].upper()}": f.partition("=")[2] or "1" for f in flags})
         return [exe, "qdyn", "run.inp"], env
+    if config.startswith("q_mpi"):
+        return ["mpirun", "-np", config[len("q_mpi"):], EXE["q_mpi4"][-2], "run.inp"], {}
     return EXE[config], {}
 
 
