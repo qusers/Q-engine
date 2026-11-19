@@ -535,8 +535,19 @@ impl Lrf {
 
     /// `lrf_taylor`: returns `E%LRF` and adds the gradient.
     pub fn energy(&self, sp: &SolutePairs, x: &[f64], d: &mut [f64]) -> f64 {
+        self.energy_range(sp, 0..x.len() / 3, x, d)
+    }
+
+    /// [`Self::energy`] over the atoms of `atoms` (fast-mode blocks).
+    pub fn energy_range(
+        &self,
+        sp: &SolutePairs,
+        atoms: std::ops::Range<usize>,
+        x: &[f64],
+        d: &mut [f64],
+    ) -> f64 {
         let mut e = 0.0;
-        for i in 0..x.len() / 3 {
+        for i in atoms {
             if sp.excl[i] || sp.is_q[i] {
                 continue;
             }

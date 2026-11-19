@@ -77,13 +77,24 @@ pub fn fast() -> bool {
     })
 }
 
-/// Number of pair blocks of the fast mode. It is a constant, so results do
-/// not depend on the number of threads.
-pub const BLOCKS: usize = 32;
+/// Number of pair blocks of the fast mode: 32 unless `RUSTFEP_BLOCKS` sets
+/// another. It does not depend on the number of threads, so results do not
+/// either; a different block count changes the rounding of the sums.
+pub fn blocks() -> usize {
+    static BLOCKS: OnceLock<usize> = OnceLock::new();
+    *BLOCKS.get_or_init(|| {
+        std::env::var("RUSTFEP_BLOCKS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(32)
+    })
+}
 
-/// Block `b` of `n` items split into [`BLOCKS`] nearly equal ranges.
+/// Block `b` of `n` items split into [`blocks`] nearly equal ranges.
 pub fn block_range(n: usize, b: usize) -> std::ops::Range<usize> {
-    b * n / BLOCKS..(b + 1) * n / BLOCKS
+    let nb = blocks();
+    b * n / nb..(b + 1) * n / nb
 }
 
 /// Fast mode: task `k` runs `f(k, buffer_k)` with its private (zeroed)

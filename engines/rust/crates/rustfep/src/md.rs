@@ -1003,9 +1003,9 @@ impl System {
     }
 
     /// The opt-in fast threaded mode (sphere): the pair kernels in
-    /// `par::BLOCKS` blocks of each list, the ordinary bonded terms and the
-    /// LRF energy, each task with Q's serial kernel into a private gradient
-    /// buffer; beside them the restraints and Q-atom terms (the end of
+    /// `par::blocks` blocks of each list, with the same piece of the ordinary
+    /// bonded terms and of the LRF energy, each task with Q's serial kernels
+    /// into a private gradient buffer; beside them the restraints and Q-atom terms (the end of
     /// `pot_energy`) into one more. Buffers and per-block energies are
     /// combined in a fixed order, so
     /// the result is the same on any number of threads; it differs from the
@@ -1021,9 +1021,9 @@ impl System {
             bonded: [f64; 8],
             lrf: f64,
         }
-        let nb = crate::par::BLOCKS;
+        let nb = crate::par::blocks();
         let mut bufs = std::mem::take(&mut self.par.fast_bufs);
-        bufs.resize(nb + 3, Vec::new());
+        bufs.resize(nb + 1, Vec::new());
         for b in &mut bufs {
             b.resize(x.len(), 0.0);
         }
@@ -1034,7 +1034,7 @@ impl System {
         let three_atom = self.solvent_type == 1;
         let ns = lambdas.len();
         let block = crate::par::block_range;
-        let (bufs_blocks, bufs_rest) = bufs.split_at_mut(nb + 2);
+        let (bufs_blocks, bufs_rest) = bufs.split_at_mut(nb);
         // The end of `pot_energy` (as `pot_energy_rest`) on its own buffer.
         let (restraints, input_restraints) = (&mut self.restraints, &self.input_restraints);
         let (morse, qall, last_tfree) = (&mut self.morse, &self.q, self.last_tfree);
@@ -1062,28 +1062,28 @@ impl System {
         let mut blocks = || {
             crate::par::run_blocks(bufs_blocks, |k, dd| {
                 let mut o = Out::default();
-                if k == nb {
-                    let (ps, pw) = (0..b.nbonds_solute, b.nbonds_solute..b.bonds.len());
-                    o.bonded[0] = b.bond(ps, x, dd);
-                    o.bonded[1] = b.bond(pw, x, dd);
-                    let (ps, pw) = (0..b.nangles_solute, b.nangles_solute..b.angles.len());
-                    o.bonded[2] = b.angle(ps.clone(), x, dd);
-                    o.bonded[3] = b.angle(pw.clone(), x, dd);
-                    if b.ff_type == FF_CHARMM {
-                        o.bonded[2] += b.urey_bradley(ps, x, dd);
-                        o.bonded[3] += b.urey_bradley(pw, x, dd);
-                    }
-                    o.bonded[4] = b.torsion(0..b.ntors_solute, x, dd);
-                    o.bonded[5] = b.torsion(b.ntors_solute..b.torsions.len(), x, dd);
-                    o.bonded[6] = b.improper(0..b.nimps_solute, x, dd);
-                    o.bonded[7] = b.improper(b.nimps_solute..b.impropers.len(), x, dd);
-                    return o;
+                // Piece `k` of every ordinary bonded range and of the LRF
+                // atoms, so no task is longer than the others.
+                let piece = |r: std::ops::Range<usize>| {
+                    let p = block(r.len(), k);
+                    r.start + p.start..r.start + p.end
+                };
+                let (rs, rw) = (0..b.nbonds_solute, b.nbonds_solute..b.bonds.len());
+                o.bonded[0] = b.bond(piece(rs), x, dd);
+                o.bonded[1] = b.bond(piece(rw), x, dd);
+                let (rs, rw) = (0..b.nangles_solute, b.nangles_solute..b.angles.len());
+                o.bonded[2] = b.angle(piece(rs.clone()), x, dd);
+                o.bonded[3] = b.angle(piece(rw.clone()), x, dd);
+                if b.ff_type == FF_CHARMM {
+                    o.bonded[2] += b.urey_bradley(piece(rs), x, dd);
+                    o.bonded[3] += b.urey_bradley(piece(rw), x, dd);
                 }
-                if k == nb + 1 {
-                    if let Some(lrf) = lrf {
-                        o.lrf = lrf.energy(sp, x, dd);
-                    }
-                    return o;
+                o.bonded[4] = b.torsion(piece(0..b.ntors_solute), x, dd);
+                o.bonded[5] = b.torsion(piece(b.ntors_solute..b.torsions.len()), x, dd);
+                o.bonded[6] = b.improper(piece(0..b.nimps_solute), x, dd);
+                o.bonded[7] = b.improper(piece(b.nimps_solute..b.impropers.len()), x, dd);
+                if let Some(lrf) = lrf {
+                    o.lrf = lrf.energy_range(sp, piece(0..x.len() / 3), x, dd);
                 }
                 o.pp = sp.energy_shifted(&pairs[block(pairs.len(), k)], None, x, dd);
                 if let Some(qp) = q {
@@ -1124,7 +1124,12 @@ impl System {
         };
         crate::par::reduce_blocks(&bufs, d);
         self.par.fast_bufs = bufs;
+        let mut bonded = [0.0f64; 8];
         for o in &outs[..nb] {
+            for (a, v) in bonded.iter_mut().zip(o.bonded) {
+                *a += v;
+            }
+            e.lrf += o.lrf;
             let add = |a: &mut (f64, f64), v: (f64, f64)| {
                 a.0 += v.0;
                 a.1 += v.1;
@@ -1152,8 +1157,7 @@ impl System {
             e.w_torsion,
             e.improper,
             e.w_improper,
-        ] = outs[nb].bonded;
-        e.lrf = outs[nb + 1].lrf;
+        ] = bonded;
         (e.fix, e.shell, e.radial, e.water_pol) = (er.fix, er.shell, er.radial, er.water_pol);
         e.restraints = er.restraints;
         e.q_bonded = er.q_bonded;

@@ -1055,7 +1055,7 @@ impl Solvent {
     /// `b` is `(first water, end water, list offset of the first water)`,
     /// with about equal numbers of listed partners per block.
     pub fn ww_blocks(&self, list: &[Option<usize>]) -> Vec<(usize, usize, usize)> {
-        let nb = crate::par::BLOCKS;
+        let nb = crate::par::blocks();
         let total = list.len() - self.nwat.min(list.len());
         let mut out = Vec::with_capacity(nb);
         let (mut iw, mut ip, mut seen) = (0, 0, 0);

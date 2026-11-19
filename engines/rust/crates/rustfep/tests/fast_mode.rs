@@ -125,10 +125,20 @@ fn static_check(name: &str, (mut exact, x, _): (System, Vec<f64>, Vec<f64>)) {
             worst_e = worst_e.max((a - b).abs() / bound);
         }
     }
-    // Terms the fast mode leaves in Q's order are identical.
-    assert!(ee.lrf == ef.lrf && ee.bond == ef.bond && ee.angle == ef.angle);
-    assert!(ee.torsion == ef.torsion && ee.improper == ef.improper);
-    assert!(ee.w_bond == ef.w_bond && ee.w_angle == ef.w_angle);
+    // Bonded terms and the LRF energy are summed per block as well; `n` is
+    // bounded by ten terms per atom.
+    for (key, a, b) in [
+        ("lrf", ee.lrf, ef.lrf),
+        ("bond", ee.bond, ef.bond),
+        ("angle", ee.angle, ef.angle),
+        ("torsion", ee.torsion, ef.torsion),
+        ("improper", ee.improper, ef.improper),
+        ("w_bond", ee.w_bond, ef.w_bond),
+        ("w_angle", ee.w_angle, ef.w_angle),
+    ] {
+        let bound = (2 * 10 * x.len() / 3 + 16) as f64 * EPS * a.abs();
+        assert!((a - b).abs() <= bound, "{name}: {key}: {a} vs {b}");
+    }
     assert!(differing > 0, "{name}: the fast mode was not active");
     println!(
         "{name}: {differing} of {} gradient components differ, worst {worst:.3} of the bound; \
