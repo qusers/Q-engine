@@ -96,10 +96,11 @@ impl Lrf {
         Self::build_pbc(sp, sv, x, rcpp, rcpw, rcww, rclrf, None)
     }
 
-    /// [`Lrf::build`] (sphere) on the thread pool, bit-identical: the three
-    /// list loops run as in Q but record, per target group, its source
-    /// groups in visiting order; then each group's expansion is formed by
-    /// one task, adding its sources' atoms in that order.
+    /// [`Lrf::build`] (sphere) on the thread pool, bit-identical: each
+    /// target group's expansion is formed by one task, which finds the
+    /// group's sources itself in the order Q's three list loops reach them
+    /// (no shared job list; a visited pair's distance is evaluated once per
+    /// side).
     #[allow(clippy::too_many_arguments)]
     pub fn build_par(
         sp: &SolutePairs,
@@ -135,137 +136,132 @@ impl Lrf {
             dx * dx + dy * dy + dz * dz
         };
         let lrf2 = rclrf * rclrf;
-        // Sources: a solute group (its non-Q members) or a water (its first
-        // atom, flagged; all three atoms).
-        const WATER: u32 = 1 << 31;
-        // (target group, source) in Q's visiting order.
-        let mut jobs: Vec<(u32, u32)> = Vec::new();
         let bounds = (!sp.switch_atoms).then(|| sp.cgp_bounds(x));
-
-        let rc2 = rcpp * rcpp;
-        for ig in 0..sp.ncgp_solute {
+        // Q's parity rule: which of (a, b) and (b, a) its double loops visit
+        // (0-based indices; `a == b` passes, as in the solute loop).
+        let owns = |a: usize, b: usize| {
+            let (g1, g2) = (a + 1, b + 1);
+            !((g1 > g2 && (g1 + g2) % 2 == 0) || (g1 < g2 && (g1 + g2) % 2 == 1))
+        };
+        let far = |r2: f64, rc2: f64| !(r2 <= rc2 || r2 > lrf2 || r2.is_nan());
+        // The solute loop's distance for the visited pair (ig, jg).
+        let (pp2, pw2, ww2) = (rcpp * rcpp, rcpw * rcpw, rcww * rcww);
+        let r2_pp = |ig: usize, jg: usize| {
             let (si, ref mi) = sp.groups[ig];
-            if excl(si) {
-                continue;
-            }
-            for jg in 0..sp.ncgp_solute {
-                let (g1, g2) = (ig + 1, jg + 1);
-                if (g1 > g2 && (g1 + g2) % 2 == 0) || (g1 < g2 && (g1 + g2) % 2 == 1) {
-                    continue;
-                }
-                let (sj, ref mj) = sp.groups[jg];
-                if excl(sj) {
-                    continue;
-                }
-                let r2 = if sp.switch_atoms {
-                    d2(si, sj)
-                } else if let Some(b) = &bounds
-                    && SolutePairs::cgp_far(b, ig, jg, rcpp)
-                {
-                    // Q main's pre-filter: the last atom pair's distance.
-                    d2(*mi.last().unwrap(), *mj.last().unwrap())
-                } else {
-                    let mut last = f64::NAN;
-                    'search: for &a in mi {
-                        for &b in mj {
-                            last = d2(a, b);
-                            if last <= rc2 {
-                                break 'search;
-                            }
+            let (sj, ref mj) = sp.groups[jg];
+            if sp.switch_atoms {
+                d2(si, sj)
+            } else if let Some(b) = &bounds
+                && SolutePairs::cgp_far(b, ig, jg, rcpp)
+            {
+                // Q main's pre-filter: the last atom pair's distance.
+                d2(*mi.last().unwrap(), *mj.last().unwrap())
+            } else {
+                let mut last = f64::NAN;
+                'search: for &a in mi {
+                    for &b in mj {
+                        last = d2(a, b);
+                        if last <= pp2 {
+                            break 'search;
                         }
                     }
-                    last
-                };
-                if r2 <= rc2 || r2 > lrf2 || r2.is_nan() {
-                    continue;
                 }
-                jobs.push((jg as u32, ig as u32));
-                jobs.push((ig as u32, jg as u32));
+                last
             }
-        }
-        let rc2 = rcpw * rcpw;
-        for ig in 0..sp.ncgp_solute {
+        };
+        // The solute–water loop's distance for group `ig` and oxygen `o`.
+        let r2_pw = |ig: usize, o: usize| {
             let (si, ref mi) = sp.groups[ig];
-            if excl(si) {
-                continue;
-            }
-            for w in 0..sv.nwat {
-                let o = sv.nat_solute + 3 * w;
-                if excl(o) {
-                    continue;
-                }
-                let r2 = if sp.switch_atoms {
-                    d2(si, o)
-                } else {
-                    let mut last = f64::NAN;
-                    for &a in mi {
-                        last = d2(a, o);
-                        if last <= rc2 {
-                            break;
-                        }
+            if sp.switch_atoms {
+                d2(si, o)
+            } else {
+                let mut last = f64::NAN;
+                for &a in mi {
+                    last = d2(a, o);
+                    if last <= pw2 {
+                        break;
                     }
-                    last
-                };
-                if r2 <= rc2 || r2 > lrf2 || r2.is_nan() {
-                    continue;
                 }
-                jobs.push((group_of[o] as u32, ig as u32));
-                jobs.push((ig as u32, o as u32 | WATER));
+                last
             }
+        };
+        // Each water is its own charge group.
+        let oxygen = |w: usize| sv.nat_solute + 3 * w;
+        let mut water_of = vec![usize::MAX; ng];
+        for w in 0..sv.nwat {
+            let g = group_of[oxygen(w)];
+            assert!(
+                g >= sp.ncgp_solute && water_of[g] == usize::MAX,
+                "LRF: a water shares a charge group"
+            );
+            water_of[g] = w;
         }
-        let rc2 = rcww * rcww;
-        for iw in 0..sv.nwat {
-            let is = sv.nat_solute + 3 * iw;
-            if excl(is) {
-                continue;
-            }
-            for jw in 0..sv.nwat {
-                let ja = sv.nat_solute + 3 * jw;
-                if excl(ja) {
-                    continue;
-                }
-                let (a, b) = (iw + 1, jw + 1);
-                if (a > b && (a + b) % 2 == 0) || (a < b && (a + b) % 2 == 1) || a == b {
-                    continue;
-                }
-                let r2 = d2(is, ja);
-                if r2 <= rc2 || r2 > lrf2 || r2.is_nan() {
-                    continue;
-                }
-                jobs.push((group_of[ja] as u32, is as u32 | WATER));
-                jobs.push((group_of[is] as u32, ja as u32 | WATER));
-            }
-        }
-        // Stable bucket by target.
-        let mut start = vec![0usize; ng + 1];
-        for &(t, _) in &jobs {
-            start[t as usize + 1] += 1;
-        }
-        for g in 0..ng {
-            start[g + 1] += start[g];
-        }
-        let mut fill = start.clone();
-        let mut sources = vec![0u32; jobs.len()];
-        for &(t, src) in &jobs {
-            sources[fill[t as usize]] = src;
-            fill[t as usize] += 1;
-        }
-        drop(jobs);
+        // Every target group enumerates its own sources in the order Q's
+        // three list loops reach them (solute pairs, solute–water, water
+        // pairs; within a double loop by the outer index, where the target is
+        // either the inner partner or, at its own turn, meets all its inner
+        // partners), so each expansion gets Q's sequence of additions.
         let mut phi = vec![[0.0; 40]; ng];
         phi.par_iter_mut().enumerate().for_each(|(g, ph)| {
             let c = centre[g];
-            for &src in &sources[start[g]..start[g + 1]] {
-                if src & WATER != 0 {
-                    let o = (src & !WATER) as usize;
-                    for j in o..o + 3 {
-                        add(ph, c, &x[3 * j..3 * j + 3], sp.crg[j], [0.0; 3]);
+            let mut group = |src: usize| {
+                for &i in &sp.groups[src].1 {
+                    if !sp.is_q[i] {
+                        add(ph, c, &x[3 * i..3 * i + 3], sp.crg[i], [0.0; 3]);
                     }
-                } else {
-                    for &i in &sp.groups[src as usize].1 {
-                        if !sp.is_q[i] {
-                            add(ph, c, &x[3 * i..3 * i + 3], sp.crg[i], [0.0; 3]);
+                }
+            };
+            if g < sp.ncgp_solute {
+                if excl(sp.groups[g].0) {
+                    return;
+                }
+                for ig in 0..sp.ncgp_solute {
+                    if ig == g {
+                        for jg in 0..sp.ncgp_solute {
+                            if owns(g, jg) && !excl(sp.groups[jg].0) && far(r2_pp(g, jg), pp2) {
+                                group(jg);
+                            }
+                        }
+                    } else if owns(ig, g) && !excl(sp.groups[ig].0) && far(r2_pp(ig, g), pp2) {
+                        group(ig);
+                    }
+                }
+                for w in 0..sv.nwat {
+                    let o = oxygen(w);
+                    if !excl(o) && far(r2_pw(g, o), pw2) {
+                        for j in o..o + 3 {
+                            add(ph, c, &x[3 * j..3 * j + 3], sp.crg[j], [0.0; 3]);
                         }
                     }
+                }
+                return;
+            }
+            let w = water_of[g];
+            if w == usize::MAX || excl(oxygen(w)) {
+                return;
+            }
+            let o = oxygen(w);
+            for ig in 0..sp.ncgp_solute {
+                if !excl(sp.groups[ig].0) && far(r2_pw(ig, o), pw2) {
+                    group(ig);
+                }
+            }
+            let mut water = |src: usize| {
+                for j in src..src + 3 {
+                    add(ph, c, &x[3 * j..3 * j + 3], sp.crg[j], [0.0; 3]);
+                }
+            };
+            for iw in 0..sv.nwat {
+                let is = oxygen(iw);
+                if iw == w {
+                    for jw in 0..sv.nwat {
+                        let ja = oxygen(jw);
+                        if jw != w && owns(w, jw) && !excl(ja) && far(d2(o, ja), ww2) {
+                            water(ja);
+                        }
+                    }
+                } else if owns(iw, w) && !excl(is) && far(d2(is, o), ww2) {
+                    water(is);
                 }
             }
         });

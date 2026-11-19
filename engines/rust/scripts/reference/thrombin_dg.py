@@ -12,6 +12,8 @@ skipped).
 
   python3 scripts/reference/thrombin_dg.py run [--jobs N]   # all replicas
   python3 scripts/reference/thrombin_dg.py report           # criterion
+  python3 scripts/reference/thrombin_dg.py fast             # T9.4 (d): fast mode
+  python3 scripts/reference/thrombin_dg.py fast-report
 
 Runs live in build/t76/<engine>_<seed>/w<k>/; the summary is written to
 docs/results/thrombin_dg.json.
@@ -20,6 +22,7 @@ import argparse
 import concurrent.futures as cf
 import json
 import math
+import os
 from pathlib import Path
 import platform
 import shutil
@@ -50,6 +53,8 @@ IDENTITY_SEED = 1001
 REPLICAS = [("q", s) for s in Q_SEEDS] + [("rustfep", s) for s in R_SEEDS] + [("rustfep", IDENTITY_SEED)]
 # Seed-swap audit (after T7.6): each engine on the other engine's seeds.
 CROSS = [("rustfep", s) for s in Q_SEEDS if s != IDENTITY_SEED] + [("q", s) for s in R_SEEDS]
+FAST = [("rustfep_fast", s) for s in R_SEEDS]
+FAST_RESULT = ROOT / "docs/results/thrombin_dg_fast.json"
 CROSS_RESULT = ROOT / "docs/results/thrombin_dg_cross.json"
 
 
@@ -83,8 +88,10 @@ def run_replica(engine, seed):
         shutil.copyfile(src, d / "restart.re")
         (d / "run.inp").write_text(window_input(k, seed))
         cmd = [str(QDYN), "run.inp"] if engine == "q" else [str(RUSTFEP), "qdyn", "run.inp"]
+        # rustfep_fast: the opt-in fast threaded mode on 4 threads (T9.4 d).
+        env = dict(os.environ, RUSTFEP_FAST="1", RUSTFEP_THREADS="4") if engine == "rustfep_fast" else None
         with open(d / "run.log", "w") as log:
-            r = subprocess.run(cmd, cwd=d, stdout=log, stderr=subprocess.STDOUT)
+            r = subprocess.run(cmd, cwd=d, stdout=log, stderr=subprocess.STDOUT, env=env)
         if r.returncode:
             raise RuntimeError(f"{engine} seed {seed} window {k} failed (see {d / 'run.log'})")
     info = {"engine": engine, "seed": seed, "seconds": time.time() - start}
@@ -151,9 +158,11 @@ def run(jobs, replicas=REPLICAS):
             print(f"{e} seed {s}: {info['seconds'] / 60:.1f} min", flush=True)
 
 
-def report():
+def report(fast=False):
+    """T7.6, or with `fast` T9.4 (d): the fast-mode replicas (FAST) take the
+    place of the rustFEP replicas; the identity replica is Q's own pair."""
     rows = []
-    for engine, seed in REPLICAS:
+    for engine, seed in (FAST + [r for r in REPLICAS if r[0] == "q" or r[1] == IDENTITY_SEED] if fast else REPLICAS):
         rows.append({"engine": engine, "seed": seed, **qfep(engine, seed),
                      "minutes": json.loads((WORK / f"{engine}_{seed}" / "done.json").read_text())["seconds"] / 60})
     identity = []
@@ -163,7 +172,7 @@ def report():
             b = (WORK / f"rustfep_{IDENTITY_SEED}" / f"w{k}" / name).read_bytes()
             identity.append({"window": k, "file": name, "identical": a == b})
     q = [r for r in rows if r["engine"] == "q"]
-    rs = [r for r in rows if r["engine"] == "rustfep" and r["seed"] in R_SEEDS]
+    rs = [r for r in rows if r["engine"] == ("rustfep_fast" if fast else "rustfep") and r["seed"] in R_SEEDS]
     stats = {}
     for key in ("bar", "zwanzig", "ti", "os"):
         qv, rv = [r[key] for r in q], [r[key] for r in rs]
@@ -176,12 +185,12 @@ def report():
                       "sd_ok": (1 / 3) <= (sr / sq if sq else math.inf) <= 3}
     determinism = all(i["identical"] for i in identity)
     statistics_ok = all(stats[k]["mean_ok"] and stats[k]["sd_ok"] for k in ("bar", "zwanzig"))
-    summary = {"criterion": "T7.6 (docs/overnight-plan.md)", "q_revision": REVISION, "platform": platform.platform(),
+    summary = {"criterion": "T9.4 (d): fast mode, 4 threads (docs/overnight-plan.md)" if fast else "T7.6 (docs/overnight-plan.md)", "q_revision": REVISION, "platform": platform.platform(),
                "windows": WINDOWS, "steps_per_window": STEPS, "energy_interval": ENERGY, "kT": KT, "skip": SKIP,
                "replicas": rows, "identity_seed": IDENTITY_SEED, "identity": identity, "statistics": stats,
                "determinism_ok": determinism, "statistics_ok": statistics_ok, "met": determinism and statistics_ok}
     RESULT.parent.mkdir(parents=True, exist_ok=True)
-    RESULT.write_text(json.dumps(summary, indent=1) + "\n")
+    (FAST_RESULT if fast else RESULT).write_text(json.dumps(summary, indent=1) + "\n")
     for r in rows:
         print(f"{r['engine']:8s} {r['seed']}: BAR {r['bar']:8.3f}  Zwanzig {r['zwanzig']:8.3f}  "
               f"TI {r['ti']:8.3f}  OS {r['os']:8.3f}  ({r['minutes']:.1f} min)")
@@ -193,13 +202,17 @@ def report():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["run", "report", "cross", "cross-report"])
+    parser.add_argument("command", choices=["run", "report", "cross", "cross-report", "fast", "fast-report"])
     parser.add_argument("--jobs", type=int, default=8)
     a = parser.parse_args()
     if a.command == "run":
         run(a.jobs)
     elif a.command == "cross":
         run(a.jobs, CROSS)
+    elif a.command == "fast":
+        run(1, FAST)
+    elif a.command == "fast-report":
+        report(fast=True)
     elif a.command == "cross-report":
         cross_report()
     else:
