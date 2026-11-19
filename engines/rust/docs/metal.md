@@ -235,3 +235,17 @@ with a local `#[allow(unsafe_code)]` and a justification per block.
   build, so the work is moved, not hidden. Kept from the change: the
   table builder as its own module with a unit test in the default suite
   (`neighbours.rs`), called after the lists as before.
+- **P2, neighbour table built on the thread pool** (2026-11-19, written
+  before the change was measured). Profile of `606b776` (4 threads,
+  battery, Low Power Mode): the table build and upload take 16.4 ms per
+  rebuild on one thread while the pool is idle, 0.66 of 7.8 ms/step.
+  Change: counts per list chunk in parallel; the fill by destination-atom
+  ranges, one task per range writing its own part of the table (safe
+  Rust, no atomics; every segment keeps list order, so the table is the
+  same). Criterion: `thrombin_bench.py`, ≥ 7 interleaved rounds of
+  `rustfep_m4` (binary of `606b776`) and `rustfep_m4@metal_p2`: kept if
+  the median improves and the profile's table time per rebuild falls;
+  the unit test of `neighbours.rs` passes on 1 and 4 threads, and
+  `final.re`/`run.en` of `metal_check.py`'s run are identical to the
+  `606b776` binary's (which also carries the ΔG replicas of (f), run with
+  that binary, over to the new one).
