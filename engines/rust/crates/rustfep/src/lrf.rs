@@ -39,44 +39,88 @@ fn add(phi: &mut Phi, cent: [f64; 3], xa: &[f64], q: f32, shift: [f64; 3]) {
         xa[1] - cent[1] - shift[1],
         xa[2] - cent[2] - shift[2],
     ];
-    let r2 = dr[0] * dr[0] + dr[1] * dr[1] + dr[2] * dr[2];
-    let field0 = f64::from(q) / (r2 * r2.sqrt());
-    phi[0] += field0 * r2;
-    for a in 0..3 {
-        phi[1 + a] -= field0 * dr[a];
-    }
-    let field1 = 3.0 * field0 / r2;
-    for a in 0..3 {
-        for b in 0..3 {
-            let k = 4 + 3 * a + b;
-            phi[k] = if a == b {
-                phi[k] + field1 * dr[a] * dr[b] - field0
-            } else {
-                phi[k] + field1 * dr[a] * dr[b]
-            };
+    accumulate(phi, &[Radial::new(dr, f64::from(q))]);
+}
+
+#[derive(Clone, Copy)]
+struct Source {
+    x: [f64; 3],
+    q: f64,
+}
+
+/// Values shared by the different orders of a single source contribution.
+#[derive(Clone, Copy, Default)]
+struct Radial {
+    d: [f64; 3],
+    r2: f64,
+    f0: f64,
+    f1: f64,
+    f2: f64,
+}
+
+impl Radial {
+    #[inline]
+    fn new(d: [f64; 3], q: f64) -> Self {
+        let r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        let f0 = q / (r2 * r2.sqrt());
+        let f1 = 3.0 * f0 / r2;
+        Self {
+            d,
+            r2,
+            f0,
+            f1,
+            f2: -f1 / r2,
         }
     }
-    let field2 = -field1 / r2;
-    for a in 0..3 {
+}
+
+/// Process a plane at a time so that its nine coefficients can stay in
+/// registers across sources. Keep every product and sum in Q's order.
+#[inline(always)]
+fn plane<const A: usize>(phi: &mut Phi, tile: &[Radial]) {
+    let mut sums: [[f64; 3]; 3] =
+        std::array::from_fn(|b| std::array::from_fn(|c| phi[13 + 9 * A + 3 * b + c]));
+    for &Radial { d, r2, f2, .. } in tile {
+        let correction = d.map(|v| r2 * v);
         for b in 0..3 {
+            let prefix = 5.0 * d[A] * d[b];
             for c in 0..3 {
-                let k = 13 + 9 * a + 3 * b + c;
-                let cube = 5.0 * dr[a] * dr[b] * dr[c];
-                let term = if a == b && b == c {
-                    cube - r2 * 3.0 * dr[a]
-                } else if a == b {
-                    cube - r2 * dr[c]
-                } else if a == c {
-                    cube - r2 * dr[b]
+                let cube = prefix * d[c];
+                let term = if A == b && b == c {
+                    cube - r2 * 3.0 * d[A]
+                } else if A == b {
+                    cube - correction[c]
+                } else if A == c {
+                    cube - correction[b]
                 } else if b == c {
-                    cube - r2 * dr[a]
+                    cube - correction[A]
                 } else {
                     cube
                 };
-                phi[k] += field2 * term;
+                sums[b][c] += f2 * term;
             }
         }
     }
+    phi[13 + 9 * A..22 + 9 * A].copy_from_slice(sums.as_flattened());
+}
+
+#[inline(always)]
+fn accumulate(phi: &mut Phi, tile: &[Radial]) {
+    for &Radial { d, r2, f0, f1, .. } in tile {
+        phi[0] += f0 * r2;
+        for a in 0..3 {
+            phi[1 + a] -= f0 * d[a];
+            for b in 0..3 {
+                phi[4 + 3 * a + b] += f1 * d[a] * d[b];
+                if a == b {
+                    phi[4 + 3 * a + b] -= f0;
+                }
+            }
+        }
+    }
+    plane::<0>(phi, tile);
+    plane::<1>(phi, tile);
+    plane::<2>(phi, tile);
 }
 
 impl Lrf {
@@ -213,16 +257,26 @@ impl Lrf {
         // pairs; within a double loop by the outer index, where the target is
         // either the inner partner or, at its own turn, meets all its inner
         // partners), so each expansion gets Q's sequence of additions.
-        let mut phi = vec![[0.0; 40]; ng];
-        phi.par_iter_mut().enumerate().for_each(|(g, ph)| {
-            let c = centre[g];
-            let mut group = |src: usize| {
-                for &i in &sp.groups[src].1 {
-                    if !sp.is_q[i] {
-                        add(ph, c, &x[3 * i..3 * i + 3], sp.crg[i], [0.0; 3]);
-                    }
-                }
-            };
+        let atoms: Vec<_> = x
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(&sp.crg)
+            .map(|(&x, &q)| Source { x, q: f64::from(q) })
+            .collect();
+        let solute: Vec<Vec<_>> = sp.groups[..sp.ncgp_solute]
+            .iter()
+            .map(|(_, members)| {
+                members
+                    .iter()
+                    .copied()
+                    .filter(|&a| !sp.is_q[a])
+                    .map(|i| atoms[i])
+                    .collect()
+            })
+            .collect();
+        let sources = |g: usize, out: &mut Vec<Source>| {
+            let mut group = |src: usize| out.extend_from_slice(&solute[src]);
             if g < sp.ncgp_solute {
                 if excl(sp.groups[g].0) {
                     return;
@@ -241,9 +295,7 @@ impl Lrf {
                 for w in 0..sv.nwat {
                     let o = oxygen(w);
                     if !excl(o) && far(r2_pw(g, o), pw2) {
-                        for j in o..o + 3 {
-                            add(ph, c, &x[3 * j..3 * j + 3], sp.crg[j], [0.0; 3]);
-                        }
+                        out.extend_from_slice(&atoms[o..o + 3]);
                     }
                 }
                 return;
@@ -259,9 +311,7 @@ impl Lrf {
                 }
             }
             let mut water = |src: usize| {
-                for j in src..src + 3 {
-                    add(ph, c, &x[3 * j..3 * j + 3], sp.crg[j], [0.0; 3]);
-                }
+                out.extend_from_slice(&atoms[src..src + 3]);
             };
             for iw in 0..sv.nwat {
                 let is = oxygen(iw);
@@ -276,7 +326,25 @@ impl Lrf {
                     water(is);
                 }
             }
-        });
+        };
+        let mut phi = vec![[0.0; 40]; ng];
+        phi.par_iter_mut()
+            .enumerate()
+            .for_each_init(Vec::new, |list, (g, ph)| {
+                list.clear();
+                sources(g, list);
+                // A tile of 32 radial records fits in 2 KiB; the three planes
+                // replay it before moving on to the next sources in Q’s order.
+                const TILE: usize = 32;
+                let mut tile = [Radial::default(); TILE];
+                for chunk in list.chunks(TILE) {
+                    for (entry, src) in tile.iter_mut().zip(chunk) {
+                        *entry =
+                            Radial::new(std::array::from_fn(|a| src.x[a] - centre[g][a]), src.q);
+                    }
+                    accumulate(ph, &tile[..chunk.len()]);
+                }
+            });
         Lrf {
             centre,
             phi,

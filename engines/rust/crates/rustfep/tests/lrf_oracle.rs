@@ -48,6 +48,14 @@ fn thrombin_lrf_matches_q() {
             let x = &b[..n];
             // Every dumped step is a list-build step (non_bond 10).
             let lrf = Lrf::build(&sp, &sv, x, 10.0, 10.0, 10.0, 99.0);
+            let threaded = Lrf::build_par(&sp, &sv, x, 10.0, 10.0, 10.0, 99.0);
+            for (group, (got, want)) in threaded.phi.iter().zip(&lrf.phi).enumerate() {
+                assert_eq!(
+                    got.map(f64::to_bits),
+                    want.map(f64::to_bits),
+                    "{case} frame {k}, field coefficients of group {group}"
+                );
+            }
             let mut d = vec![0.0; n];
             let e = lrf.energy(&sp, x, &mut d);
             let want = frame["energies"]["lrf"].as_f64().unwrap();
