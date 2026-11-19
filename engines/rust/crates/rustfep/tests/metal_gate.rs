@@ -47,9 +47,10 @@ fn thrombin() -> (System, Vec<f64>, Vec<f64>) {
     thrombin_with(str::to_string)
 }
 
-/// Na⁺–benzene in SPC water (geometric rule, 10 Å cut-offs), Q's frame 0.
-fn geometric() -> (System, Vec<f64>, Vec<f64>) {
-    let case = "na_water_geometric_cut";
+/// Na⁺–benzene in water with the geometric rule, Q's frame 0:
+/// `na_water_geometric_cut` (SPC kernels, 10 Å cut-offs) or
+/// `na_water_3atom` (three-atom solvent kernels).
+fn solvent_case(case: &str) -> (System, Vec<f64>, Vec<f64>) {
     let meta: Value = serde_json::from_str(
         &std::fs::read_to_string(fixture(&format!("solvent/{case}.json"))).unwrap(),
     )
@@ -77,7 +78,7 @@ fn make(name: &str) -> (System, Vec<f64>, Vec<f64>) {
     if name == "thrombin" {
         thrombin()
     } else {
-        geometric()
+        solvent_case(name)
     }
 }
 
@@ -256,6 +257,14 @@ fn static_check(name: &str) {
 fn metal_static_terms_within_the_policy() {
     static_check("thrombin");
     static_check("na_water_geometric_cut");
+}
+
+/// Beyond the two systems of the policy: the three-atom solvent kernel
+/// (`nonbond_3atomsolvent`, all nine LJ pairs of a water pair), the one
+/// remaining parameter path of the GPU kernel, under the same bounds.
+#[test]
+fn metal_three_atom_solvent_within_the_policy() {
+    static_check("na_water_3atom");
 }
 
 /// (b): the GPU terms along a Metal trajectory against Q's kernels on the
