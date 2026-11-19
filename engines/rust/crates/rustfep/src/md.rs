@@ -1487,27 +1487,67 @@ impl System {
         let xx = x.to_vec();
         // Q main: excluded atoms use their own factor unless legacy.
         let split_excl = self.nexats > 0 && self.excluded_thermostat != ExcludedThermostat::Legacy;
-        for i in 0..self.natom {
-            let w = f64::from(self.shake.winv[i]);
-            let ts = if split_excl && self.sp.excl[i] {
-                self.tscale_excl
-            } else if i < self.nat_solute {
-                tsu
-            } else {
-                tsw
-            };
-            for k in 3 * i..3 * i + 3 {
-                v[k] = (v[k] - d[k] * w * self.dt) * ts;
-                x[k] += v[k] * self.dt;
+        let (dt, natom, nat_solute) = (self.dt, self.natom, self.nat_solute);
+        let (winv, excl, tse) = (&self.shake.winv, &self.sp.excl, self.tscale_excl);
+        // Element-wise, so atoms can be updated in any order (same bits).
+        type Chunk<'a> = (usize, ((&'a mut [f64], &'a mut [f64]), &'a [f64]));
+        let update = |(c, ((xc, vc), dc)): Chunk| {
+            for (k, ((xa, va), da)) in (xc.as_chunks_mut::<3>().0.iter_mut())
+                .zip(vc.as_chunks_mut::<3>().0)
+                .zip(dc.as_chunks::<3>().0)
+                .enumerate()
+            {
+                let i = c * LEAP + k;
+                let w = f64::from(winv[i]);
+                let ts = if split_excl && excl[i] {
+                    tse
+                } else if i < nat_solute {
+                    tsu
+                } else {
+                    tsw
+                };
+                for a in 0..3 {
+                    va[a] = (va[a] - da[a] * w * dt) * ts;
+                    xa[a] += va[a] * dt;
+                }
             }
+        };
+        const LEAP: usize = 512;
+        let n3 = 3 * natom;
+        let threaded = self.par.on && natom >= 4 * LEAP;
+        if threaded {
+            use rayon::prelude::*;
+            (x[..n3].par_chunks_mut(3 * LEAP))
+                .zip(v[..n3].par_chunks_mut(3 * LEAP))
+                .zip(d[..n3].par_chunks(3 * LEAP))
+                .enumerate()
+                .for_each(update);
+        } else {
+            (x[..n3].chunks_mut(3 * LEAP))
+                .zip(v[..n3].chunks_mut(3 * LEAP))
+                .zip(d[..n3].chunks(3 * LEAP))
+                .enumerate()
+                .for_each(update);
         }
         let mut iterations = 0;
         if self.shake.constraints() > 0 {
             let ts = std::time::Instant::now();
             iterations = self.shake.shake(&xx, x)?;
             crate::par::profile::add(7, ts);
-            for k in 0..x.len() {
-                v[k] = (x[k] - xx[k]) / self.dt;
+            if threaded {
+                use rayon::prelude::*;
+                (v.par_chunks_mut(3 * LEAP))
+                    .zip(x.par_chunks(3 * LEAP))
+                    .zip(xx.par_chunks(3 * LEAP))
+                    .for_each(|((vc, xc), oc)| {
+                        for ((vk, xk), ok) in vc.iter_mut().zip(xc).zip(oc) {
+                            *vk = (xk - ok) / dt;
+                        }
+                    });
+            } else {
+                for k in 0..x.len() {
+                    v[k] = (x[k] - xx[k]) / dt;
+                }
             }
         }
         let t = self.temperature(v);
