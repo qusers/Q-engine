@@ -647,6 +647,13 @@ impl System {
     /// The nonbonded part of `pot_energy` (and of `new_potential`): pair
     /// kernels in Q's order, then LRF.
     fn nonbonded_terms(&self, x: &[f64], d: &mut [f64], e: &mut Energies) {
+        let deferred = self.nonbonded_forces(x, d, e);
+        self.deferred_energies(&deferred, e, || {});
+    }
+
+    /// The nonbonded part of `pot_energy` without the energy sums of the
+    /// threaded kernels (see [`Self::deferred_energies`]).
+    fn nonbonded_forces(&self, x: &[f64], d: &mut [f64], e: &mut Energies) -> Deferred {
         // Box: per-call group shifts (`nb*_cgp%x/y/z`) and Q-list centres.
         let (pp_sh, pw_sh, qp_sh) = match &self.pbc {
             Some(b) => {
@@ -785,13 +792,21 @@ impl System {
         if let Some(lrf) = &self.lrf {
             e.lrf = lrf.energy(&self.sp, x, d);
         }
-        self.deferred_energies(&deferred, e);
+        deferred
     }
 
     /// The energy sums of the threaded kernels, each replayed in Q's order;
     /// the independent sums run concurrently.
-    fn deferred_energies(&self, deferred: &Deferred, e: &mut Energies) {
+    /// `meanwhile` runs on the calling thread while the sums proceed (it
+    /// must not depend on them).
+    fn deferred_energies(
+        &self,
+        deferred: &Deferred,
+        e: &mut Energies,
+        meanwhile: impl FnOnce() + Send,
+    ) {
         if !(deferred.pp || deferred.pw || deferred.ww || deferred.qp || deferred.qw) {
+            meanwhile();
             return;
         }
         let pp = self.par.pp_buf.borrow();
@@ -838,6 +853,7 @@ impl System {
                     sc.spawn(move |_| *vdw = Solvent::qw_sum(qwt, ns, s, true));
                 }
             }
+            meanwhile();
         });
         if deferred.pp {
             (e.pp_el, e.pp_vdw) = (pp_el, pp_vdw);
@@ -902,24 +918,43 @@ impl System {
         };
         // Q main: bonded-only minimisation skips nonbonds, restraints and Q-Q.
         let full = !self.min_bonded_only;
-        if full {
-            self.nonbonded_terms(x, &mut d, &mut e);
+        let deferred = if full {
+            self.nonbonded_forces(x, &mut d, &mut e)
+        } else {
+            Deferred::default()
+        };
+        // The ordinary bonded terms (Q's order, after the nonbonded
+        // gradient) run while the threaded kernels' energy sums are replayed.
+        let mut be = [0.0f64; 8];
+        {
+            let (b, dd, out) = (&self.bonded, &mut d, &mut be);
+            self.deferred_energies(&deferred, &mut e, move || {
+                let (ps, pw) = (0..b.nbonds_solute, b.nbonds_solute..b.bonds.len());
+                out[0] = b.bond(ps, x, dd);
+                out[1] = b.bond(pw, x, dd);
+                let (ps, pw) = (0..b.nangles_solute, b.nangles_solute..b.angles.len());
+                out[2] = b.angle(ps.clone(), x, dd);
+                out[3] = b.angle(pw.clone(), x, dd);
+                if b.ff_type == FF_CHARMM {
+                    out[2] += b.urey_bradley(ps, x, dd);
+                    out[3] += b.urey_bradley(pw, x, dd);
+                }
+                out[4] = b.torsion(0..b.ntors_solute, x, dd);
+                out[5] = b.torsion(b.ntors_solute..b.torsions.len(), x, dd);
+                out[6] = b.improper(0..b.nimps_solute, x, dd);
+                out[7] = b.improper(b.nimps_solute..b.impropers.len(), x, dd);
+            });
         }
-        let b = &self.bonded;
-        let (ps, pw) = (0..b.nbonds_solute, b.nbonds_solute..b.bonds.len());
-        e.bond = b.bond(ps, x, &mut d);
-        e.w_bond = b.bond(pw, x, &mut d);
-        let (ps, pw) = (0..b.nangles_solute, b.nangles_solute..b.angles.len());
-        e.angle = b.angle(ps.clone(), x, &mut d);
-        e.w_angle = b.angle(pw.clone(), x, &mut d);
-        if b.ff_type == FF_CHARMM {
-            e.angle += b.urey_bradley(ps, x, &mut d);
-            e.w_angle += b.urey_bradley(pw, x, &mut d);
-        }
-        e.torsion = b.torsion(0..b.ntors_solute, x, &mut d);
-        e.w_torsion = b.torsion(b.ntors_solute..b.torsions.len(), x, &mut d);
-        e.improper = b.improper(0..b.nimps_solute, x, &mut d);
-        e.w_improper = b.improper(b.nimps_solute..b.impropers.len(), x, &mut d);
+        [
+            e.bond,
+            e.w_bond,
+            e.angle,
+            e.w_angle,
+            e.torsion,
+            e.w_torsion,
+            e.improper,
+            e.w_improper,
+        ] = be;
         // Q: fix_shell, restrain_solvent and watpol only without PBC.
         if full {
             if self.pbc.is_none() {
