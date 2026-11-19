@@ -504,17 +504,23 @@ impl QPairs {
         x: &[f64],
         d: &mut [f64],
     ) {
+        // One task per pair: its distance once, then every state (as the
+        // serial loop), into the units `pair · nstates + s`.
         let ns = self.nstates;
-        rows.forces(buf, x, d, |u| {
-            let (k, s) = (u / ns, u % ns);
+        rows.compute_groups(ns, &mut buf.terms, &mut buf.dv, |k, terms, dv| {
             let p = &list[k];
             let i = self.iqseq[p.iq];
             let (i3, j3) = (3 * i, 3 * p.j);
             let dx = [x[j3] - x[i3], x[j3 + 1] - x[i3 + 1], x[j3 + 2] - x[i3 + 2]];
             let rr = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
-            let (dv, vel, va, vb) = self.qp_terms::<VARIANT>(sp, p, i, rr, s, lambdas);
-            (dv, [vel, va, vb])
+            for s in 0..ns {
+                let (v, vel, va, vb) = self.qp_terms::<VARIANT>(sp, p, i, rr, s, lambdas);
+                dv[s] = v;
+                terms[s] = [vel, va, vb];
+            }
         });
+        rows.apply(&buf.dv, x, d);
+        buf.terms.truncate(rows.units());
     }
 
     /// `EQ(s)%qp%el` (`vdw` false) or `%vdw` (true) in Q's order, from

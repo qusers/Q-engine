@@ -147,6 +147,29 @@ impl Rows {
             });
     }
 
+    /// Phase 1 for kernels whose units come in groups of `g` consecutive
+    /// units sharing work (a pair in all its FEP states): `f(group, terms,
+    /// dv)` fills the group's `g` slots. Groups run in parallel.
+    pub fn compute_groups<E, F>(&self, g: usize, terms: &mut Vec<E>, dv: &mut Vec<f64>, f: F)
+    where
+        E: Send + Copy + Default,
+        F: Fn(usize, &mut [E], &mut [f64]) + Sync,
+    {
+        let n = self.nunits;
+        terms.resize(n, E::default());
+        dv.resize(n, 0.0);
+        const GROUPS: usize = 1024;
+        terms[..n]
+            .par_chunks_mut(GROUPS * g)
+            .zip(dv[..n].par_chunks_mut(GROUPS * g))
+            .enumerate()
+            .for_each(|(c, (tc, vc))| {
+                for (k, (t, v)) in tc.chunks_mut(g).zip(vc.chunks_mut(g)).enumerate() {
+                    f(c * GROUPS + k, t, v);
+                }
+            });
+    }
+
     /// Phase 2: adds `dv·(x_a − x_o)` to each atom's gradient in row order
     /// (see the module notes); rows run in parallel.
     pub fn apply(&self, dv: &[f64], x: &[f64], d: &mut [f64]) {
