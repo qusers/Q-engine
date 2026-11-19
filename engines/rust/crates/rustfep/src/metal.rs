@@ -362,6 +362,8 @@ impl MetalPairs {
 
         let natom = sp.iac.len();
         let ns = sv.nat_solute;
+        // The kernel's 32-bit index arithmetic (16 output words per atom).
+        assert!(natom < 1 << 27, "Metal: too many atoms");
         let nt = sp.avdw.len();
         // Main table: per (type, type, LJ code) the coefficients of
         // `V_a = c12·r⁻¹²`, `V_b = c6·r⁻⁶` as the CPU kernels form them.
@@ -474,14 +476,22 @@ impl MetalPairs {
             "Metal: lists changed during a force call"
         );
         let t = since;
-        assert_eq!(table.offsets.len(), self.natom);
-        if self.neigh.len < table.entries.len() {
-            let n = table.entries.len();
+        // The kernel trusts the table: it must be this system's (its
+        // indices are checked where it is built, `NeighbourTable::build`).
+        assert_eq!(
+            (table.natom(), table.nat_solute()),
+            (self.natom, self.nat_solute),
+            "Metal: neighbour table of another system"
+        );
+        let (offsets, entries) = (table.offsets(), table.entries());
+        assert_eq!(offsets.len(), self.natom);
+        if self.neigh.len < entries.len() {
+            let n = entries.len();
             self.neigh = Shared::new(&self.device, n + n / 8).unwrap_or_else(|e| panic!("{e}"));
         }
-        self.offsets.as_mut_slice().copy_from_slice(&table.offsets);
-        self.neigh.as_mut_slice()[..table.entries.len()].copy_from_slice(&table.entries);
-        self.stats.entries = table.sizes;
+        self.offsets.as_mut_slice().copy_from_slice(offsets);
+        self.neigh.as_mut_slice()[..entries.len()].copy_from_slice(entries);
+        self.stats.entries = table.sizes();
         self.stats.rebuilds += 1;
         self.stats.lists += t.elapsed().as_secs_f64();
     }
@@ -533,9 +543,15 @@ impl MetalPairs {
             // and the offset is 0; the buffers are owned by `self` and
             // retained by the command buffer until it completes. The
             // kernel reads `atoms[..2·natom]`, `offsets[..natom]`,
-            // `neigh[..]` below the offsets written by `set_lists`, the LJ
+            // `neigh[..]` below the offsets copied by `set_lists`, the LJ
             // table at indices derived from stored types (all below its
             // length by construction in `new`), and writes `out[..natom]`.
+            // The offsets and entries come from a `NeighbourTable`, whose
+            // fields only `NeighbourTable::build` can write and which
+            // `set_lists` accepts only for this system's atom counts: every
+            // atom entry is below `natom` and every water entry is the
+            // first of three atoms below `natom`. Before the first
+            // `set_lists` the offsets are zero (no entries are read).
             unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
         }
         let size = |width| MTLSize {

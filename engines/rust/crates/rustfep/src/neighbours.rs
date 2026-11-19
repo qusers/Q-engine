@@ -15,26 +15,56 @@
 //! Entries keep the order of Q's lists.
 
 use crate::nonbonded::Pair;
+use rayon::prelude::*;
 
 /// Bits of an atom entry that hold the atom index.
 pub const ATOM_MASK: u32 = (1 << 30) - 1;
 
 #[derive(Debug, Clone, Default)]
 pub struct NeighbourTable {
-    /// Per atom: segment A is `entries[o[0]..o[1]]`, segment B
-    /// `entries[o[2]..o[3]]`.
-    pub offsets: Vec<[u32; 4]>,
-    pub entries: Vec<u32>,
-    /// Numbers of atom entries and of water entries.
-    pub sizes: (usize, usize),
+    // Private, so that a table can only come from `build`, which checks
+    // every index: the GPU kernel reads it without bounds checks.
+    offsets: Vec<[u32; 4]>,
+    entries: Vec<u32>,
+    sizes: (usize, usize),
+    natom: usize,
+    nat_solute: usize,
     /// Scratch: per atom the next free slot of each segment.
     cursor: Vec<[u32; 2]>,
 }
 
 impl NeighbourTable {
+    /// Per atom `o`: segment A is `entries()[o[0]..o[1]]`, segment B
+    /// `entries()[o[2]..o[3]]`.
+    pub fn offsets(&self) -> &[[u32; 4]] {
+        &self.offsets
+    }
+
+    /// The entries of all segments. Every atom entry names an atom below
+    /// [`Self::natom`]; every water entry is the first atom of a water
+    /// whose three atoms are below it.
+    pub fn entries(&self) -> &[u32] {
+        &self.entries
+    }
+
+    /// Numbers of atom entries and of water entries.
+    pub fn sizes(&self) -> (usize, usize) {
+        self.sizes
+    }
+
+    /// Atoms, and solute atoms, of the system the table was built for.
+    pub fn natom(&self) -> usize {
+        self.natom
+    }
+
+    pub fn nat_solute(&self) -> usize {
+        self.nat_solute
+    }
+
     /// Rebuilds the table from Q's lists: `pairs` (solute–solute), `pw`
     /// (solute atom, water atom) and `ww` (`nbwwlist`: per water its
-    /// partner waters' first atoms, each list ended by `None`).
+    /// partner waters' first atoms, each list ended by `None`). Runs on
+    /// the thread pool; the table does not depend on the thread count.
     pub fn build(
         &mut self,
         natom: usize,
@@ -43,24 +73,78 @@ impl NeighbourTable {
         pw: &[Pair],
         ww: &[Option<usize>],
     ) {
+        self.build_with(crate::par::threads(), natom, nat_solute, pairs, pw, ww);
+    }
+
+    /// [`Self::build`] in `tasks` pieces: the counts per piece of each
+    /// list, the fill per range of destination atoms (each range owns a
+    /// contiguous part of `entries`, and scans the lists in order, so
+    /// every segment is in list order whatever `tasks` is).
+    fn build_with(
+        &mut self,
+        tasks: usize,
+        natom: usize,
+        nat_solute: usize,
+        pairs: &[Pair],
+        pw: &[Pair],
+        ww: &[Option<usize>],
+    ) {
         assert!(natom <= ATOM_MASK as usize, "too many atoms for the table");
+        assert!(nat_solute <= natom && (natom - nat_solute).is_multiple_of(3));
+        (self.natom, self.nat_solute) = (natom, nat_solute);
         let ns = nat_solute;
+        let tasks = tasks.max(1);
         // Entries per segment (a water's segment B: counted at its first atom).
+        let count_pp = |part: &[Pair], count: &mut [[u32; 2]]| {
+            for p in part {
+                count[p.i()][0] += 1;
+                count[p.j()][0] += 1;
+            }
+        };
+        let count_pw = |part: &[Pair], count: &mut [[u32; 2]]| {
+            for p in part {
+                count[p.i()][1] += 1;
+                count[p.j()][0] += 1;
+            }
+        };
         let count = &mut self.cursor;
         count.clear();
         count.resize(natom, [0u32; 2]);
-        for p in pairs {
-            count[p.i()][0] += 1;
-            count[p.j()][0] += 1;
+        if tasks == 1 {
+            count_pp(pairs, count);
+            count_pw(pw, count);
+        } else {
+            let piece = |len: usize| len.div_ceil(tasks).max(1);
+            let counted = |f: &(dyn Fn(&mut [[u32; 2]]) + Sync)| {
+                let mut c = vec![[0u32; 2]; natom];
+                f(&mut c);
+                c
+            };
+            let parts = (pairs.par_chunks(piece(pairs.len())))
+                .map(|part| counted(&|c| count_pp(part, c)))
+                .chain(
+                    pw.par_chunks(piece(pw.len()))
+                        .map(|part| counted(&|c| count_pw(part, c))),
+                )
+                .collect::<Vec<_>>();
+            for part in &parts {
+                for (c, p) in count.iter_mut().zip(part) {
+                    c[0] += p[0];
+                    c[1] += p[1];
+                }
+            }
         }
-        for p in pw {
-            count[p.i()][1] += 1;
-            count[p.j()][0] += 1;
-        }
+        // Atom indices of `pairs` and `pw` are checked by the indexing
+        // above and below (a wrong one panics). A water entry stands for
+        // three atoms, so it must be the first atom of a water.
         let (mut iw, mut water_pairs) = (0, 0);
         for e in ww {
             match e {
                 Some(o) => {
+                    assert!(
+                        *o >= ns && (*o - ns).is_multiple_of(3) && *o + 3 <= natom,
+                        "nbwwlist entry {o} is not the first atom of a water"
+                    );
                     count[ns + 3 * iw][1] += 1;
                     count[*o][1] += 1;
                     water_pairs += 1;
@@ -92,35 +176,65 @@ impl NeighbourTable {
             count[i] = [a0, b0];
         }
         debug_assert_eq!(next as usize, total);
-        let cursor = count;
         self.entries.clear();
         self.entries.resize(total, 0);
-        let entries = &mut self.entries;
-        let mut put = |atom: usize, segment: usize, value: u32| {
-            let slot = &mut cursor[atom][segment];
-            entries[*slot as usize] = value;
-            *slot += 1;
-        };
-        let tag = |atom: usize, code: u8| atom as u32 | (u32::from(code - 1) << 30);
-        for p in pairs {
-            put(p.i(), 0, tag(p.j(), p.ljcod));
-            put(p.j(), 0, tag(p.i(), p.ljcod));
-        }
-        for p in pw {
-            put(p.i(), 1, tag(p.j(), p.ljcod));
-            put(p.j(), 0, tag(p.i(), p.ljcod));
-        }
-        let mut iw = 0;
-        for e in ww {
-            match e {
-                Some(o) => {
-                    put(ns + 3 * iw, 1, *o as u32);
-                    put(*o, 1, (ns + 3 * iw) as u32);
-                }
-                None => iw += 1,
-            }
-        }
         self.sizes = (2 * (pairs.len() + pw.len()), 2 * water_pairs);
+        // Ranges of destination atoms with about equal numbers of entries.
+        // The entries of atoms `lo..hi` are `entries[start(lo)..start(hi)]`
+        // (segments are laid out in atom order; a shared water segment
+        // lies with the water's first atom, which is also its key below).
+        let offsets = &self.offsets;
+        let start = |atom: usize| offsets.get(atom).map_or(total, |o| o[0] as usize);
+        let mut bounds = vec![0usize];
+        for k in 1..tasks {
+            let target = k * total / tasks;
+            let atom = offsets.partition_point(|o| (o[0] as usize) < target);
+            bounds.push(atom.max(*bounds.last().unwrap()));
+        }
+        bounds.push(natom);
+        let mut ranges = Vec::with_capacity(tasks);
+        let (mut entries, mut cursor) = (&mut self.entries[..], &mut self.cursor[..]);
+        for k in 0..tasks {
+            let (lo, hi) = (bounds[k], bounds[k + 1]);
+            let (e, rest) = entries.split_at_mut(start(hi) - start(lo));
+            let (c, more) = cursor.split_at_mut(hi - lo);
+            (entries, cursor) = (rest, more);
+            ranges.push((lo, hi, start(lo) as u32, e, c));
+        }
+        type Range<'a> = (usize, usize, u32, &'a mut [u32], &'a mut [[u32; 2]]);
+        let fill = |(lo, hi, base, entries, cursor): Range| {
+            let mut put = |atom: usize, segment: usize, value: u32| {
+                if atom >= lo && atom < hi {
+                    let slot = &mut cursor[atom - lo][segment];
+                    entries[(*slot - base) as usize] = value;
+                    *slot += 1;
+                }
+            };
+            let tag = |atom: usize, code: u8| atom as u32 | (u32::from(code - 1) << 30);
+            for p in pairs {
+                put(p.i(), 0, tag(p.j(), p.ljcod));
+                put(p.j(), 0, tag(p.i(), p.ljcod));
+            }
+            for p in pw {
+                put(p.i(), 1, tag(p.j(), p.ljcod));
+                put(p.j(), 0, tag(p.i(), p.ljcod));
+            }
+            let mut iw = 0;
+            for e in ww {
+                match e {
+                    Some(o) => {
+                        put(ns + 3 * iw, 1, *o as u32);
+                        put(*o, 1, (ns + 3 * iw) as u32);
+                    }
+                    None => iw += 1,
+                }
+            }
+        };
+        if tasks == 1 {
+            ranges.into_iter().for_each(fill);
+        } else {
+            ranges.into_par_iter().for_each(fill);
+        }
     }
 }
 
@@ -168,5 +282,64 @@ mod tests {
         // Rebuilding with other lists reuses the storage.
         t.build(8, 2, &[], &[], &[None, None]);
         assert!(t.entries.is_empty() && t.offsets.iter().all(|o| o == &[0; 4]));
+    }
+
+    /// The table is the same in any number of pieces (pseudo-random lists
+    /// of 40 solute atoms and 20 waters).
+    #[test]
+    fn the_table_does_not_depend_on_the_number_of_tasks() {
+        let (ns, nwat) = (40usize, 20usize);
+        let natom = ns + 3 * nwat;
+        let mut s = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |n: usize| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s % n as u64) as usize
+        };
+        let pairs: Vec<Pair> = (0..700)
+            .map(|_| Pair::new(next(ns), next(ns), 1 + next(3) as u8, 0))
+            .collect();
+        let pw: Vec<Pair> = (0..500)
+            .map(|_| Pair::new(next(ns), ns + next(3 * nwat), 1 + next(2) as u8, 0))
+            .collect();
+        let mut ww = Vec::new();
+        for _ in 0..nwat {
+            for _ in 0..next(6) {
+                ww.push(Some(ns + 3 * next(nwat)));
+            }
+            ww.push(None);
+        }
+        let mut one = NeighbourTable::default();
+        one.build_with(1, natom, ns, &pairs, &pw, &ww);
+        assert_eq!(one.entries.len(), one.sizes.0 + one.sizes.1);
+        // Every atom entry appears under its partner as well.
+        let mut directed = 0;
+        for i in 0..natom {
+            let o = one.offsets[i];
+            let hi = if i < ns { o[3] } else { o[1] };
+            for &e in &one.entries[o[0] as usize..hi as usize] {
+                let j = (e & ATOM_MASK) as usize;
+                let oj = one.offsets[j];
+                let (lo, hi) = if i < ns && j < ns {
+                    (oj[0], oj[1])
+                } else if j < ns {
+                    (oj[2], oj[3])
+                } else {
+                    (oj[0], oj[1])
+                };
+                let back = i as u32 | (e & !ATOM_MASK);
+                assert!(one.entries[lo as usize..hi as usize].contains(&back));
+                directed += 1;
+            }
+        }
+        assert_eq!(directed, one.sizes.0);
+        for tasks in [2, 3, 4, 7, 64, 1000] {
+            let mut many = NeighbourTable::default();
+            many.build_with(tasks, natom, ns, &pairs, &pw, &ww);
+            assert_eq!(many.offsets, one.offsets, "{tasks} tasks");
+            assert_eq!(many.entries, one.entries, "{tasks} tasks");
+            assert_eq!(many.sizes, one.sizes);
+        }
     }
 }
