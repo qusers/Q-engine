@@ -214,3 +214,17 @@ grow only as stated above. The precision scheme and (a)–(h) may not.
 methods are safe; the few unsafe calls (binding a buffer by index, reading
 and writing the contents of shared buffers) are confined to one module
 with a local `#[allow(unsafe_code)]` and a justification per block.
+
+## Performance changes (each criterion written before its control)
+
+- **P1, neighbour table built with the lists** (2026-11-19). First
+  profile of commit `f443509` (thrombin, 4 threads, battery): the
+  conversion of Q's lists to the neighbour table took about 14 ms per
+  rebuild on the main thread, after the list and LRF build. Change: the
+  table is built inside the list task, which runs beside the LRF field
+  build (`crate::neighbours`, plain Rust), and only copied to the GPU
+  buffer afterwards. Criterion: `thrombin_bench.py`, ≥ 7 interleaved rounds
+  of `rustfep_m4@metal_v1` (the binary of `f443509`) and `rustfep_m4`:
+  kept if the median improves; `final.re` and `run.en` of
+  `metal_check.py`'s run identical between the two binaries (the table
+  holds the same entries in the same order).
