@@ -476,9 +476,23 @@ impl Solvent {
         x: &[f64],
         d: &mut [f64],
     ) -> (f64, f64) {
+        self.ww_energy_range(sp, list, pbc, (0, self.nwat, 0), x, d)
+    }
+
+    /// [`Self::ww_energy_pbc`] over waters `block.0..block.1`, whose lists
+    /// start at `list[block.2]` (see [`Self::ww_blocks`]).
+    pub fn ww_energy_range(
+        &self,
+        sp: &SolutePairs,
+        list: &[Option<usize>],
+        pbc: Option<&PbcBox>,
+        block: (usize, usize, usize),
+        x: &[f64],
+        d: &mut [f64],
+    ) -> (f64, f64) {
         let (mut el, mut vdw) = (0.0, 0.0);
-        let mut start = 0;
-        for iw in 0..self.nwat {
+        let mut start = block.2;
+        for iw in block.0..block.1 {
             let mut ip = start;
             for ia in 0..3 {
                 let i = self.nat_solute + 3 * iw + ia;
@@ -909,6 +923,46 @@ impl Solvent {
         x: &[f64],
         d: &mut [f64],
     ) -> (f64, f64) {
+        self.ww_geometric_range(sp, list, three_atom, pbc, (0, self.nwat, 0), x, d)
+    }
+
+    /// The water blocks of the fast threaded mode for a `nbwwlist`: block
+    /// `b` is `(first water, end water, list offset of the first water)`,
+    /// with about equal numbers of listed partners per block.
+    pub fn ww_blocks(&self, list: &[Option<usize>]) -> Vec<(usize, usize, usize)> {
+        let nb = crate::par::BLOCKS;
+        let total = list.len() - self.nwat.min(list.len());
+        let mut out = Vec::with_capacity(nb);
+        let (mut iw, mut ip, mut seen) = (0, 0, 0);
+        for b in 0..nb {
+            let (first, offset) = (iw, ip);
+            let target = (b + 1) * total / nb;
+            while iw < self.nwat && (seen < target || b + 1 == nb) {
+                while list[ip].is_some() {
+                    ip += 1;
+                    seen += 1;
+                }
+                ip += 1;
+                iw += 1;
+            }
+            out.push((first, iw, offset));
+        }
+        out
+    }
+
+    /// [`Self::ww_energy_geometric`] over the waters of one block (as
+    /// [`Self::ww_energy_range`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ww_geometric_range(
+        &self,
+        sp: &SolutePairs,
+        list: &[Option<usize>],
+        three_atom: bool,
+        pbc: Option<&PbcBox>,
+        block: (usize, usize, usize),
+        x: &[f64],
+        d: &mut [f64],
+    ) -> (f64, f64) {
         let ns = self.nat_solute;
         let t = [sp.iac[ns], sp.iac[ns + 1], sp.iac[ns + 2]];
         let q = if three_atom {
@@ -929,8 +983,8 @@ impl Solvent {
             }
         }
         let (mut el, mut vdw) = (0.0, 0.0);
-        let mut start = 0;
-        for iw in 0..self.nwat {
+        let mut start = block.2;
+        for iw in block.0..block.1 {
             let mut ip = start;
             while let Some(o) = list[ip] {
                 // Box: one shift per water pair, from the atom-1 (O–O) vector.

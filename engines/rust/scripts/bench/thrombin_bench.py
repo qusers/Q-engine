@@ -9,7 +9,7 @@ configuration once in a rotated order; medians and ranges are reported.
       [--label name] [--short 100] [--long 600]
 
 Configurations: q_serial, q_mpi4, qgpu_cpu, rustfep_t1, rustfep_t4
-(rustfep_tN for any N). Results: docs/results/bench_<label>.json.
+(rustfep_tN for any N; rustfep_fN is the opt-in fast mode, RUSTFEP_FAST=1). Results: docs/results/bench_<label>.json.
 
 Q builds (Q's makefile, COMP=gcc, -O3) are made as in docs/performance.md:
 build/qdyn-bench/src/q6/qdyn and build/qdyn-bench-mpi/src/q6/bin/q6/qdynp.
@@ -36,13 +36,19 @@ RUSTFEP = str(ROOT / "target/release/rustfep")
 
 
 def command(config):
-    """`rustfep_tN` runs target/release/rustfep on N threads;
+    """`rustfep_tN` runs target/release/rustfep on N threads (`rustfep_fN`
+    in the fast mode);
     `rustfep_tN@label` runs the copy saved by `--save label`
     (build/bench/bin/<label>/rustfep), for controlled comparisons."""
-    if config.startswith("rustfep_t"):
+    if config.startswith(("rustfep_t", "rustfep_f")):
+        config, *flags = config.split("+")
         threads, _, label = config[len("rustfep_t"):].partition("@")
         exe = str(WORK / "bin" / label / "rustfep") if label else RUSTFEP
-        return [exe, "qdyn", "run.inp"], {"RUSTFEP_THREADS": threads}
+        fast = "1" if config.startswith("rustfep_f") else "0"
+        env = {"RUSTFEP_THREADS": threads, "RUSTFEP_FAST": fast}
+        # `+name` sets RUSTFEP_NAME=1 (experimental switches in controls).
+        env.update({f"RUSTFEP_{f.upper()}": "1" for f in flags})
+        return [exe, "qdyn", "run.inp"], env
     return EXE[config], {}
 
 
@@ -58,7 +64,7 @@ def prepare(directory, steps):
 
 
 def timed(config, steps):
-    d = WORK / f"{config.replace('@', '_')}_{steps}"
+    d = WORK / f"{config.replace('@', '_').replace('+', '_')}_{steps}"
     prepare(d, steps)
     cmd, env = command(config)
     start = time.perf_counter()
@@ -68,6 +74,18 @@ def timed(config, steps):
     if r.returncode:
         raise RuntimeError(f"{config} ({steps} steps) failed; see {d / 'stdout.log'}")
     return elapsed
+
+
+def power_state():
+    """Power source and Low Power Mode (macOS): both change every timing
+    (on battery with Low Power Mode all programs run about 2.5x slower)."""
+    try:
+        batt = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True).stdout.splitlines()[0]
+        low = [l.split()[-1] for l in subprocess.run(["pmset", "-g"], capture_output=True, text=True).stdout.splitlines()
+               if "lowpowermode" in l]
+        return {"source": batt.strip(), "lowpowermode": low[0] if low else None}
+    except (OSError, IndexError):
+        return None
 
 
 def main():
@@ -99,7 +117,7 @@ def main():
                for c, v in per_step.items()}
     record = {"label": args.label, "workload": "relaxed thrombin, thrombin_relaxed.json input",
               "short_steps": args.short, "long_steps": args.long, "rounds": args.rounds,
-              "platform": platform.platform(), "machine": platform.machine(),
+              "platform": platform.platform(), "machine": platform.machine(), "power": power_state(),
               "rustfep_commit": subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
                                                capture_output=True, text=True).stdout.strip(),
               "results": summary}

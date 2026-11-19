@@ -43,6 +43,103 @@ pub fn threads() -> usize {
     })
 }
 
+/// Whether the opt-in fast threaded mode is requested (`RUSTFEP_FAST` set
+/// to anything but `0`); see [`run_blocks`].
+pub fn fast() -> bool {
+    static FAST: OnceLock<bool> = OnceLock::new();
+    *FAST.get_or_init(|| std::env::var("RUSTFEP_FAST").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// Number of pair blocks of the fast mode. It is a constant, so results do
+/// not depend on the number of threads.
+pub const BLOCKS: usize = 32;
+
+/// Block `b` of `n` items split into [`BLOCKS`] nearly equal ranges.
+pub fn block_range(n: usize, b: usize) -> std::ops::Range<usize> {
+    b * n / BLOCKS..(b + 1) * n / BLOCKS
+}
+
+/// Fast mode: task `k` runs `f(k, buffer_k)` with its private (zeroed)
+/// gradient buffer; tasks run on the pool (or in turn with one thread).
+/// Each task's result depends only on `k`, so the schedule does not matter.
+pub fn run_blocks<R, F>(bufs: &mut [Vec<f64>], f: F) -> Vec<R>
+where
+    R: Send,
+    F: Fn(usize, &mut [f64]) -> R + Sync,
+{
+    let task = |(k, b): (usize, &mut Vec<f64>)| {
+        b.fill(0.0);
+        f(k, b)
+    };
+    if threads() > 1 {
+        bufs.par_iter_mut().enumerate().map(task).collect()
+    } else {
+        bufs.iter_mut().enumerate().map(task).collect()
+    }
+}
+
+/// Fast mode: `d[k] = ((bufs[0][k] + bufs[1][k]) + …)`, in buffer order for
+/// every component (elements in parallel).
+pub fn reduce_blocks(bufs: &[Vec<f64>], d: &mut [f64]) {
+    const CHUNK: usize = 1536;
+    let part = |(c, out): (usize, &mut [f64])| {
+        let (lo, hi) = (c * CHUNK, c * CHUNK + out.len());
+        out.copy_from_slice(&bufs[0][lo..hi]);
+        for b in &bufs[1..] {
+            for (o, v) in out.iter_mut().zip(&b[lo..hi]) {
+                *o += v;
+            }
+        }
+    };
+    if threads() > 1 {
+        d.par_chunks_mut(CHUNK).enumerate().for_each(part);
+    } else {
+        d.chunks_mut(CHUNK).enumerate().for_each(part);
+    }
+}
+
+/// Whether workers poll between the parallel regions of the MD steps
+/// (`RUSTFEP_SPIN` set to anything but `0`; opt-in, see [`keep_awake`]).
+pub fn spin() -> bool {
+    static SPIN: OnceLock<bool> = OnceLock::new();
+    *SPIN.get_or_init(|| std::env::var("RUSTFEP_SPIN").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// Keeps the pool's workers awake for the next `ms` milliseconds: each runs
+/// a job that polls for work instead of sleeping (as MPI processes do), so
+/// the short parallel regions of an MD step start without wake-up delays.
+/// Scheduling only; results are unaffected. No-op with one thread.
+pub fn keep_awake(ms: u64) {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+    static UNTIL: AtomicU64 = AtomicU64::new(0);
+    static LIVE: AtomicUsize = AtomicUsize::new(0);
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    let n = threads();
+    if n < 2 {
+        return;
+    }
+    let now = || {
+        EPOCH
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_micros() as u64
+    };
+    UNTIL.store(now() + 1000 * ms, Relaxed);
+    while LIVE.load(Relaxed) < n {
+        LIVE.fetch_add(1, Relaxed);
+        rayon::spawn(move || {
+            while now() < UNTIL.load(Relaxed) {
+                for _ in 0..64 {
+                    if rayon::yield_now() != Some(rayon::Yield::Executed) {
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+            LIVE.fetch_sub(1, Relaxed);
+        });
+    }
+}
+
 /// One gradient update in Q's serial order: the row's atom, its partner
 /// and the unit (pair, or pair and state) whose `dv` it uses.
 #[derive(Debug, Clone, Copy)]

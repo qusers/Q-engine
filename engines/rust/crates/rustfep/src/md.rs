@@ -291,6 +291,11 @@ struct Deferred {
 #[derive(Debug, Default)]
 struct ParState {
     on: bool,
+    /// The opt-in fast mode (`par::run_blocks`): block buffers and the
+    /// water blocks of the current `nbwwlist`.
+    fast: bool,
+    fast_bufs: Vec<Vec<f64>>,
+    ww_blocks: Vec<(usize, usize, usize)>,
     pp: Option<crate::par::Rows>,
     pp_buf: std::cell::RefCell<crate::par::Buffers<[f64; 3]>>,
     /// Arithmetic-rule solute–water and water–water (sphere): rows, and the
@@ -512,6 +517,7 @@ impl System {
             min_bonded_only: false,
             par: ParState {
                 on: crate::par::threads() > 1,
+                fast: crate::par::fast(),
                 ..ParState::default()
             },
             neq: inp.lambda_scaling.as_ref().map(|l| Neq {
@@ -598,12 +604,14 @@ impl System {
         // depend only on `x`; with threads they are built concurrently.
         let (sp, sv, natom, on) = (&self.sp, &self.sv, self.natom, self.par.on);
         let (rcpp, rcpw, rcww, rc_lrf) = (self.rcpp, self.rcpw, self.rcww, self.rc_lrf);
+        // The fast mode needs no accumulation rows.
+        let rows = on && !self.par.fast;
         let lists = || {
             let pairs = sp.list(x, rcpp);
-            let pp_rows = on.then(|| sp.rows(&pairs));
+            let pp_rows = rows.then(|| sp.rows(&pairs));
             let pw = sv.pw_list(sp, x, rcpw);
             let ww = sv.ww_list(sp, x, rcww);
-            let solvent_rows = (on && !sp.geometric).then(|| {
+            let solvent_rows = (rows && !sp.geometric).then(|| {
                 let pw_rows = Solvent::sequential_rows(natom, &pw);
                 let ww_pairs = sv.ww_pairs(sp, &ww);
                 (
@@ -628,6 +636,9 @@ impl System {
             (lists(), fields())
         };
         (self.pairs, self.par.pp, self.pw, self.ww) = (pairs, pp_rows, pw, ww);
+        if self.par.fast {
+            self.par.ww_blocks = self.sv.ww_blocks(&self.ww);
+        }
         if let Some((pw_rows, ww)) = solvent_rows {
             (self.par.pw, self.par.ww) = (Some(pw_rows), Some(ww));
         }
@@ -639,11 +650,11 @@ impl System {
             // exclusion radius.
             if !self.qlists_built || self.rcq <= self.rexcl_o {
                 self.qp_list = qp.qp_list(&self.sp, x, self.rcq);
-                self.par.qp = self.par.on.then(|| qp.qp_rows(self.natom, &self.qp_list));
+                self.par.qp = rows.then(|| qp.qp_rows(self.natom, &self.qp_list));
                 self.qw_list = self
                     .sv
                     .qw_list(&self.sp, x, self.xpcent, self.rcq, qp.iqseq.len());
-                self.par.qw = (self.par.on && !self.sp.geometric)
+                self.par.qw = (rows && !self.sp.geometric)
                     .then(|| self.sv.qw_rows(self.natom, qp, &self.qw_list));
                 self.qlists_built = true;
             }
@@ -934,6 +945,13 @@ impl System {
         };
         // Q main: bonded-only minimisation skips nonbonds, restraints and Q-Q.
         let full = !self.min_bonded_only;
+        if full && self.par.fast && self.pbc.is_none() {
+            let t = std::time::Instant::now();
+            self.fast_terms(x, &mut d, &mut e);
+            crate::par::profile::add(2, t);
+            self.pot_energy_rest(istep, x, &mut d, &mut e);
+            return (e, d);
+        }
         let t = std::time::Instant::now();
         let deferred = if full {
             self.nonbonded_forces(x, &mut d, &mut e)
@@ -975,30 +993,211 @@ impl System {
             e.w_improper,
         ] = be;
         crate::par::profile::add(3, t);
+        self.pot_energy_rest(istep, x, &mut d, &mut e);
+        (e, d)
+    }
+
+    /// The opt-in fast threaded mode (sphere): the pair kernels in
+    /// `par::BLOCKS` blocks of each list, the ordinary bonded terms and the
+    /// LRF energy, each task with Q's serial kernel into a private gradient
+    /// buffer. Buffers and per-block energies are combined in task order, so
+    /// the result is the same on any number of threads; it differs from the
+    /// serial order of Q (and of the default mode) in rounding only.
+    fn fast_terms(&mut self, x: &[f64], d: &mut [f64], e: &mut Energies) {
+        #[derive(Default)]
+        struct Out {
+            pp: (f64, f64),
+            pw: (f64, f64),
+            ww: (f64, f64),
+            q: Vec<QEnergies>,
+            qw: Vec<(f64, f64)>,
+            bonded: [f64; 8],
+            lrf: f64,
+        }
+        let nb = crate::par::BLOCKS;
+        let mut bufs = std::mem::take(&mut self.par.fast_bufs);
+        bufs.resize(nb + 2, Vec::new());
+        for b in &mut bufs {
+            b.resize(x.len(), 0.0);
+        }
+        let (sp, sv, b, lambdas) = (&self.sp, &self.sv, &self.bonded, &self.lambdas);
+        let (pairs, pw, ww, wwb) = (&self.pairs, &self.pw, &self.ww, &self.par.ww_blocks);
+        let (qp_list, qw_list, lrf) = (&self.qp_list, &self.qw_list, &self.lrf);
+        let q = self.q.as_ref().map(|(qp, _)| qp);
+        let three_atom = self.solvent_type == 1;
+        let ns = lambdas.len();
+        let block = crate::par::block_range;
+        let outs = crate::par::run_blocks(&mut bufs, |k, dd| {
+            let mut o = Out::default();
+            if k == nb {
+                let (ps, pw) = (0..b.nbonds_solute, b.nbonds_solute..b.bonds.len());
+                o.bonded[0] = b.bond(ps, x, dd);
+                o.bonded[1] = b.bond(pw, x, dd);
+                let (ps, pw) = (0..b.nangles_solute, b.nangles_solute..b.angles.len());
+                o.bonded[2] = b.angle(ps.clone(), x, dd);
+                o.bonded[3] = b.angle(pw.clone(), x, dd);
+                if b.ff_type == FF_CHARMM {
+                    o.bonded[2] += b.urey_bradley(ps, x, dd);
+                    o.bonded[3] += b.urey_bradley(pw, x, dd);
+                }
+                o.bonded[4] = b.torsion(0..b.ntors_solute, x, dd);
+                o.bonded[5] = b.torsion(b.ntors_solute..b.torsions.len(), x, dd);
+                o.bonded[6] = b.improper(0..b.nimps_solute, x, dd);
+                o.bonded[7] = b.improper(b.nimps_solute..b.impropers.len(), x, dd);
+                return o;
+            }
+            if k == nb + 1 {
+                if let Some(lrf) = lrf {
+                    o.lrf = lrf.energy(sp, x, dd);
+                }
+                return o;
+            }
+            o.pp = sp.energy_shifted(&pairs[block(pairs.len(), k)], None, x, dd);
+            if let Some(qp) = q {
+                o.q = vec![QEnergies::default(); ns];
+                let list = &qp_list[block(qp_list.len(), k)];
+                qp.qp_energy(sp, list, None, lambdas, x, dd, &mut o.q);
+            }
+            if sv.nwat == 0 && !sp.geometric {
+                return o;
+            }
+            let pw = &pw[block(pw.len(), k)];
+            let qw = &qw_list[block(qw_list.len(), k)];
+            if sp.geometric {
+                o.pw = sv.pw_energy_geometric(sp, pw, None, x, dd);
+                if sv.nwat > 0 {
+                    o.ww = sv.ww_geometric_range(sp, ww, three_atom, None, wwb[k], x, dd);
+                    if let Some(qp) = q {
+                        o.qw = sv.qw_energy_geometric(sp, qp, qw, three_atom, None, lambdas, x, dd);
+                    }
+                }
+            } else {
+                o.pw = sv.pw_energy_shifted(sp, pw, None, x, dd);
+                if let Some(qp) = q {
+                    o.qw = sv.qw_energy(sp, qp, qw, None, lambdas, x, dd);
+                }
+                o.ww = sv.ww_energy_range(sp, ww, None, wwb[k], x, dd);
+            }
+            o
+        });
+        crate::par::reduce_blocks(&bufs, d);
+        self.par.fast_bufs = bufs;
+        for o in &outs[..nb] {
+            let add = |a: &mut (f64, f64), v: (f64, f64)| {
+                a.0 += v.0;
+                a.1 += v.1;
+            };
+            e.pp_el += o.pp.0;
+            e.pp_vdw += o.pp.1;
+            e.pw_el += o.pw.0;
+            e.pw_vdw += o.pw.1;
+            e.ww_el += o.ww.0;
+            e.ww_vdw += o.ww.1;
+            for (a, v) in e.q.iter_mut().zip(&o.q) {
+                a.qp_el += v.qp_el;
+                a.qp_vdw += v.qp_vdw;
+            }
+            for (a, v) in e.qw.iter_mut().zip(&o.qw) {
+                add(a, *v);
+            }
+        }
+        [
+            e.bond,
+            e.w_bond,
+            e.angle,
+            e.w_angle,
+            e.torsion,
+            e.w_torsion,
+            e.improper,
+            e.w_improper,
+        ] = outs[nb].bonded;
+        e.lrf = outs[nb + 1].lrf;
+    }
+
+    /// The end of `pot_energy`: restraints and the Q-atom terms.
+    fn pot_energy_rest(&mut self, istep: usize, x: &[f64], d: &mut [f64], e: &mut Energies) {
+        let full = !self.min_bonded_only;
         let t = std::time::Instant::now();
         // Q: fix_shell, restrain_solvent and watpol only without PBC.
         if full {
             if self.pbc.is_none() {
-                (e.fix, e.shell) = self.restraints.fix_shell(x, &mut d);
+                (e.fix, e.shell) = self.restraints.fix_shell(x, d);
             }
-            e.restraints = self.input_restraints.energy(&self.lambdas, x, &mut d);
+            e.restraints = self.input_restraints.energy(&self.lambdas, x, d);
             if self.sv.nwat > 0 && self.pbc.is_none() {
-                e.radial = self.restraints.radial(self.last_tfree, x, &mut d);
+                e.radial = self.restraints.radial(self.last_tfree, x, d);
                 if self.restraints.wpol_restr {
-                    e.water_pol = self.restraints.watpol(istep, x, &mut d);
+                    e.water_pol = self.restraints.watpol(istep, x, d);
                 }
             }
         }
         if let Some((qp, qb)) = &self.q {
             if full {
-                qp.qq_energy(&self.sp, &self.lambdas, x, &mut d, &mut e.q);
+                qp.qq_energy(&self.sp, &self.lambdas, x, d, &mut e.q);
             }
             for (s, &l) in self.lambdas.iter().enumerate() {
-                e.q_bonded.push(qb.state(s, l, x, &mut d, &mut self.morse));
+                e.q_bonded.push(qb.state(s, l, x, d, &mut self.morse));
             }
         }
         crate::par::profile::add(4, t);
-        (e, d)
+    }
+
+    /// Diagnostics of the last fast-mode force call, for error bounds: per
+    /// gradient component the sum of the absolute block sums (a lower bound
+    /// of the sum of absolute contributions), and per atom the number of
+    /// pair contributions from the current lists.
+    pub fn fast_diagnostics(&self) -> (Vec<f64>, Vec<usize>) {
+        let n = 3 * self.natom;
+        let mut abs = vec![0.0; n];
+        for b in &self.par.fast_bufs {
+            for (a, v) in abs.iter_mut().zip(b) {
+                *a += v.abs();
+            }
+        }
+        let mut count = vec![0usize; self.natom];
+        for p in self.pairs.iter().chain(&self.pw) {
+            count[p.i()] += 1;
+            count[p.j()] += 1;
+        }
+        let mut iw = 0;
+        for o in &self.ww {
+            match o {
+                Some(o) => {
+                    for a in 0..3 {
+                        count[self.nat_solute + 3 * iw + a] += 3;
+                        count[o + a] += 3;
+                    }
+                }
+                None => iw += 1,
+            }
+        }
+        if let Some((qp, _)) = &self.q {
+            for p in &self.qp_list {
+                count[qp.iqseq[p.iq]] += 1;
+                count[p.j] += 1;
+            }
+            for &o in &self.qw_list {
+                for &i in &qp.iqseq {
+                    count[i] += 3;
+                }
+                for a in 0..3 {
+                    count[o + a] += qp.iqseq.len();
+                }
+            }
+        }
+        (abs, count)
+    }
+
+    /// Whether the fast threaded mode is in effect (sphere only; a
+    /// periodic box always runs the default kernels).
+    pub fn fast(&self) -> bool {
+        self.par.fast && self.pbc.is_none()
+    }
+
+    /// Switches the opt-in fast threaded mode (default: `RUSTFEP_FAST`);
+    /// takes effect at the next list build.
+    pub fn set_fast(&mut self, fast: bool) {
+        self.par.fast = fast;
     }
 
     /// Start of `md_run` (Q main): with `excluded_thermostat frozen` the
@@ -1144,6 +1343,9 @@ impl System {
         v: &mut [f64],
     ) -> Result<(Energies, Temperatures), String> {
         use crate::par::profile;
+        if crate::par::spin() {
+            crate::par::keep_awake(20);
+        }
         let t = std::time::Instant::now();
         if istep.is_multiple_of(self.nb_cycle) {
             if self.pbc.is_some() && (self.pbc_opts.put_solute || self.pbc_opts.put_solvent) {

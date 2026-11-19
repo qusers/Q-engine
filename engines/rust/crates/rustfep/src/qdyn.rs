@@ -189,6 +189,15 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
         sys.control_box(len)?;
     }
     qgpu_log::startup(log, &sys).map_err(logerr)?;
+    if sys.fast() {
+        // Not part of QGPU's log: the opt-in mode must be visible in the record.
+        writeln!(
+            log,
+            "Fast threaded mode (RUSTFEP_FAST): block-ordered sums, identical on any \
+             number of threads, not bit-identical to serial Q"
+        )
+        .map_err(logerr)?;
+    }
     if inp.iseed > 0 {
         v = sys.startup(&mut x, inp.iseed, inp.tmaxw)?.0;
     }
