@@ -15,6 +15,7 @@ Q builds (Q's makefile, COMP=gcc, -O3) are made as in docs/performance.md:
 build/qdyn-bench/src/q6/qdyn and build/qdyn-bench-mpi/src/q6/bin/q6/qdynp.
 """
 import argparse
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -103,6 +104,10 @@ def main():
         shutil.copy2(RUSTFEP, dest / "rustfep")
         print(f"saved {dest / 'rustfep'}")
         return
+    # One heavy job at a time on this machine (several agents may work in
+    # git worktrees): see scripts/bench/locked.py.
+    lock = open("/tmp/rustfep_heavy.lock", "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
     configs = args.configs.split(",")
     per_step = {c: [] for c in configs}
     for r in range(args.rounds):
