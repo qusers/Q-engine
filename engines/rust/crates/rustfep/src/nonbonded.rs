@@ -64,6 +64,20 @@ pub(crate) struct AtomParams {
     pub typ: u32,
 }
 
+/// Distance-independent factors for Q kernels which mix the parameters
+/// first. Arithmetic Q uses ((b*a)*a) and ((2*b)*a), with a = (Ai+Aj)^6.
+pub(crate) fn mixed_lj(geometric: bool, ai: f64, aj: f64, bi: f64, bj: f64) -> [f64; 2] {
+    let b = bi * bj;
+    if geometric {
+        [ai * aj, b]
+    } else {
+        let mut a = ai + aj;
+        a *= a;
+        a = a * a * a;
+        [b * a * a, 2.0 * b * a]
+    }
+}
+
 /// Static data for solute–solute pairs after qdyn's preparation.
 #[derive(Debug, Clone)]
 pub struct SolutePairs {
@@ -233,11 +247,8 @@ impl SolutePairs {
                         sp.geometric_products.push([ai * aj, bi * bj]);
                         [ai, aj, bi, bj]
                     } else {
-                        let mut a = ai + aj;
-                        let b = bi * bj;
-                        a *= a;
-                        a = a * a * a;
-                        [b * a * a, 2.0 * b * a, 0.0, 0.0]
+                        let [a, b] = mixed_lj(false, ai, aj, bi, bj);
+                        [a, b, 0.0, 0.0]
                     });
                 }
             }
@@ -258,6 +269,15 @@ impl SolutePairs {
     pub(crate) fn geometric_lj(&self, ti: u32, tj: u32, code: u8) -> [f64; 2] {
         self.geometric_products
             [(ti as usize * self.avdw.len() + tj as usize) * 3 + usize::from(code - 1)]
+    }
+
+    pub(crate) fn mixed_entry(&self, ti: u32, tj: u32, code: u8) -> [f64; 2] {
+        if self.geometric {
+            self.geometric_lj(ti, tj, code)
+        } else {
+            let [a, b, _, _] = *self.lj_entry(ti, tj, code);
+            [a, b]
+        }
     }
 
     /// `get_fep`'s special exclusions: a FEP `[excluded_pairs]` entry

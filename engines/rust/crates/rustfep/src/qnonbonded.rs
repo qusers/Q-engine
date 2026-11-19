@@ -22,7 +22,7 @@
 //!   sets 1 and 3 only.
 
 use crate::fep::Fep;
-use crate::nonbonded::SolutePairs;
+use crate::nonbonded::{AtomParams, SolutePairs, mixed_lj};
 use crate::par::{Buffers, Rows, Update};
 use crate::pbc::PbcBox;
 use crate::topology::{Boundary, Topology};
@@ -77,13 +77,14 @@ pub struct QPairs {
     pub nat_solute: usize,
     pub qq: Vec<Vec<QQPair>>,
     xpcent: [f64; 3],
-    /// Kernel tables derived from the fields above at construction:
-    /// `(charge, type)` of Q atom `q` in state `s` at `q * nstates + s`, and
-    /// for the arithmetic rule with Q-atom LJ types, per (Q type, atom type,
-    /// LJ code) Q's intermediates `[(b·a)·a, (2·b)·a]` (as
-    /// `SolutePairs::lj_entry`; a type-2 pair uses the Q type's first column).
-    qstate: Vec<(f32, u32)>,
+    // Q type in states with change_atoms, topology type otherwise.
+    qstate: Vec<AtomParams>,
+    // Q–ordinary and Q–Q LJ coefficients by ordered types and code.
     qlj: Vec<[f64; 2]>,
+    qq_lj: Vec<[f64; 2]>,
+    // Three solvent sites per Q atom and state. Each stores both LJ
+    // factors and Q's corresponding soft-core lookup value.
+    water: Vec<[[f64; 3]; 3]>,
 }
 
 impl QPairs {
@@ -228,6 +229,8 @@ impl QPairs {
         let mut qp = QPairs {
             qstate: Vec::new(),
             qlj: Vec::new(),
+            qq_lj: Vec::new(),
+            water: Vec::new(),
             nstates,
             qcrg: fep
                 .qcrg
@@ -251,28 +254,86 @@ impl QPairs {
             iqseq,
             xpcent,
         };
-        for (crg, typ) in qp.qcrg.iter().zip(&qp.qiac) {
-            for s in 0..qp.nstates {
-                qp.qstate.push((crg[s], typ[s] as u32));
+        for (iq, &i) in qp.iqseq.iter().enumerate() {
+            for s in 0..nstates {
+                let typ = if qp.qvdw_flag {
+                    qp.qiac[iq][s] as u32
+                } else {
+                    sp.atoms[i].typ
+                };
+                qp.qstate.push(AtomParams {
+                    crg: qp.qcrg[iq][s],
+                    typ,
+                });
             }
         }
-        if !geometric && qp.qvdw_flag {
+        if qp.qvdw_flag {
+            let has_qq = qp.qq.iter().flatten().any(|p| p.jq.is_some());
             for qt in 0..qp.qavdw.len() {
                 for tj in 0..qp.natyps {
                     for lj in 0..3 {
                         let col = if lj == 1 { 0 } else { lj };
-                        let mut a = qp.qavdw[qt][col];
-                        let mut b = qp.qbvdw[qt][col];
-                        a += sp.avdw[tj][lj];
-                        b *= sp.bvdw[tj][lj];
-                        a *= a;
-                        a = a * a * a;
-                        qp.qlj.push([b * a * a, 2.0 * b * a]);
+                        qp.qlj.push(mixed_lj(
+                            geometric,
+                            qp.qavdw[qt][col],
+                            sp.avdw[tj][lj],
+                            qp.qbvdw[qt][col],
+                            sp.bvdw[tj][lj],
+                        ));
+                    }
+                }
+                if has_qq {
+                    for qu in 0..qp.qavdw.len() {
+                        for lj in 0..3 {
+                            // Q–Q code 2 is exponential even for the arithmetic rule.
+                            qp.qq_lj.push(mixed_lj(
+                                geometric || lj == 1,
+                                qp.qavdw[qt][lj],
+                                qp.qavdw[qu][lj],
+                                qp.qbvdw[qt][lj],
+                                qp.qbvdw[qu][lj],
+                            ));
+                        }
                     }
                 }
             }
         }
+        if top.nat_pro >= ns + 3 {
+            for (iq, &i) in qp.iqseq.iter().enumerate() {
+                let ti = sp.atoms[i].typ;
+                for s in 0..nstates {
+                    let state = qp.state(iq, s);
+                    let water = std::array::from_fn(|site| {
+                        let tj = sp.atoms[ns + site].typ;
+                        let code = sp.ljcod[tj as usize][ti as usize];
+                        // Water LJ codes are 1 or 2. Both select Q column 1.
+                        let ([a, b], sc) = if qp.qvdw_flag {
+                            (qp.q_lj(state.typ, tj, code), qp.sc(iq, tj as usize, s))
+                        } else {
+                            (sp.mixed_entry(ti, tj, code), 0.0)
+                        };
+                        [a, b, sc]
+                    });
+                    qp.water.push(water);
+                }
+            }
+        }
         qp
+    }
+
+    #[inline]
+    pub(crate) fn state(&self, iq: usize, s: usize) -> AtomParams {
+        self.qstate[iq * self.nstates + s]
+    }
+
+    #[inline]
+    pub(crate) fn water_params(&self, iq: usize, s: usize) -> &[[f64; 3]; 3] {
+        &self.water[iq * self.nstates + s]
+    }
+
+    #[inline]
+    fn q_lj(&self, qt: u32, tj: u32, code: u8) -> [f64; 2] {
+        self.qlj[(qt as usize * self.natyps + tj as usize) * 3 + usize::from(code - 1)]
     }
 
     fn qconn(&self, s: usize, a: usize, q: usize) -> u8 {
@@ -402,94 +463,55 @@ impl QPairs {
         &self,
         sp: &SolutePairs,
         p: &QPPair,
-        i: usize,
         rr: f64,
         s: usize,
         lambdas: &[f64],
     ) -> (f64, f64, f64, f64) {
-        if VARIANT == 2 && self.qvdw_flag {
-            // `nonbon2_qp` with Q-atom LJ types, from the tables.
-            let r6_hc = rr * rr * rr;
-            let r2 = 1.0 / rr;
-            let r = r2.sqrt();
-            let lj = (p.ljcod - 1) as usize;
-            let (qc, qt) = self.qstate[p.iq * self.nstates + s];
-            let pj = sp.atoms[p.j];
-            let e = &self.qlj[(qt as usize * self.natyps + pj.typ as usize) * 3 + lj];
-            let r6 = 1.0 / (r6_hc + self.sc(p.iq, pj.typ as usize, s));
-            let mut v = f64::from(qc * pj.crg) * r;
-            if p.ljcod == 3 {
-                v *= sp.el14_scale;
-            }
-            let (vel, va, vb) = (v, e[0] * r6 * r6, e[1] * r6);
-            let dv = r2 * (-vel - (12.0 * va - 6.0 * vb) * r6 * r6_hc) * lambdas[s];
-            return (dv, vel, va, vb);
+        let pj = sp.atoms[p.j];
+        let state = self.state(p.iq, s);
+        let [a, b] = if VARIANT == 1 && p.qljcod != (if p.ljcod == 2 { 1 } else { p.ljcod }) {
+            // Explicitly constructed pairs can override the list builder's Q column.
+            let qcol = usize::from(p.qljcod - 1);
+            let col = usize::from(p.ljcod - 1);
+            mixed_lj(
+                true,
+                self.qavdw[state.typ as usize][qcol],
+                sp.avdw[pj.typ as usize][col],
+                self.qbvdw[state.typ as usize][qcol],
+                sp.bvdw[pj.typ as usize][col],
+            )
+        } else if self.qvdw_flag {
+            self.q_lj(state.typ, pj.typ, p.ljcod)
+        } else {
+            sp.mixed_entry(state.typ, pj.typ, p.ljcod)
+        };
+        let r2 = 1.0 / rr;
+        let r = r2.sqrt();
+        let mut vel = f64::from(state.crg * pj.crg) * r;
+        if p.ljcod == 3 {
+            vel *= sp.el14_scale;
         }
-        let lj = (p.ljcod - 1) as usize;
-        let tj = sp.iac[p.j];
-        let el14 = p.ljcod == 3;
-        let qcj = self.qcrg[p.iq][s] * sp.crg[p.j];
-        let (vel, va, vb, dv);
+        let (va, vb, dv);
         if VARIANT == 0 {
-            let r2 = 1.0 / rr;
             let r6 = r2 * r2 * r2;
-            let r = r2.sqrt();
-            let ti = sp.iac[i];
-            let a = sp.avdw[ti][lj] * sp.avdw[tj][lj];
-            let b = sp.bvdw[ti][lj] * sp.bvdw[tj][lj];
-            let mut v = f64::from(qcj) * r;
-            if el14 {
-                v *= sp.el14_scale;
-            }
-            vel = v;
             va = a * r6 * r6;
             vb = b * r6;
             dv = r2 * (-vel - 12.0 * va + 6.0 * vb) * lambdas[s];
         } else if VARIANT == 1 {
             let r6 = rr * rr * rr;
-            let r2 = 1.0 / rr;
-            let r = r2.sqrt();
-            let qt = self.qiac[p.iq][s];
-            let ql = (p.qljcod - 1) as usize;
-            let a = self.qavdw[qt][ql] * sp.avdw[tj][lj];
-            let b = self.qbvdw[qt][ql] * sp.bvdw[tj][lj];
-            let mut v = f64::from(qcj) * r;
-            if el14 {
-                v *= sp.el14_scale;
-            }
-            vel = v;
-            let r6_sc = r6 + self.sc(p.iq, tj, s);
+            let r6_sc = r6 + self.sc(p.iq, pj.typ as usize, s);
             va = a / (r6_sc * r6_sc);
             vb = b / r6_sc;
             dv = r2 * (-vel - (12.0 * va - 6.0 * vb) * (r6 / r6_sc)) * lambdas[s];
         } else {
             let r6_hc = rr * rr * rr;
-            let r2 = 1.0 / rr;
-            let r = r2.sqrt();
-            let (mut a, mut b, r6);
-            if !self.qvdw_flag {
-                let ti = sp.iac[i];
-                a = sp.avdw[ti][lj];
-                b = sp.bvdw[ti][lj];
-                r6 = 1.0 / r6_hc;
+            let r6 = if self.qvdw_flag {
+                1.0 / (r6_hc + self.sc(p.iq, pj.typ as usize, s))
             } else {
-                let qt = self.qiac[p.iq][s];
-                let col = if p.ljcod == 2 { 0 } else { lj };
-                a = self.qavdw[qt][col];
-                b = self.qbvdw[qt][col];
-                r6 = 1.0 / (r6_hc + self.sc(p.iq, tj, s));
-            }
-            a += sp.avdw[tj][lj];
-            b *= sp.bvdw[tj][lj];
-            a *= a;
-            a = a * a * a;
-            let mut v = f64::from(qcj) * r;
-            if el14 {
-                v *= sp.el14_scale;
-            }
-            vel = v;
-            va = b * a * a * r6 * r6;
-            vb = 2.0 * b * a * r6;
+                1.0 / r6_hc
+            };
+            va = a * r6 * r6;
+            vb = b * r6;
             dv = r2 * (-vel - (12.0 * va - 6.0 * vb) * r6 * r6_hc) * lambdas[s];
         }
         (dv, vel, va, vb)
@@ -559,11 +581,12 @@ impl QPairs {
         rows.compute_groups(ns, &mut buf.terms, &mut buf.dv, |k, terms, dv| {
             let p = &list[k];
             let i = self.iqseq[p.iq];
-            let (i3, j3) = (3 * i, 3 * p.j);
-            let dx = [x[j3] - x[i3], x[j3 + 1] - x[i3 + 1], x[j3 + 2] - x[i3 + 2]];
+            let x = x.as_chunks::<3>().0;
+            let (xi, xj) = (x[i], x[p.j]);
+            let dx = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
             let rr = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
             for s in 0..ns {
-                let (v, vel, va, vb) = self.qp_terms::<VARIANT>(sp, p, i, rr, s, lambdas);
+                let (v, vel, va, vb) = self.qp_terms::<VARIANT>(sp, p, rr, s, lambdas);
                 dv[s] = v;
                 terms[s] = [vel, va, vb];
             }
@@ -621,11 +644,11 @@ impl QPairs {
         d: &mut [f64],
         eq: &mut [QEnergies],
     ) {
+        let x = x.as_chunks::<3>().0;
+        let d = d.as_chunks_mut::<3>().0;
         for p in list {
             let i = self.iqseq[p.iq];
-            let (i3, j3) = (3 * i, 3 * p.j);
-            let xi: &[f64; 3] = x[i3..i3 + 3].try_into().unwrap();
-            let xj: &[f64; 3] = x[j3..j3 + 3].try_into().unwrap();
+            let (xi, xj) = (x[i], x[p.j]);
             let mut dx = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
             if SHIFT {
                 let s = shifts[p.cgp];
@@ -633,12 +656,12 @@ impl QPairs {
             }
             let rr = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
             for (s, q) in eq.iter_mut().enumerate().take(self.nstates) {
-                let (dv, vel, va, vb) = self.qp_terms::<VARIANT>(sp, p, i, rr, s, lambdas);
+                let (dv, vel, va, vb) = self.qp_terms::<VARIANT>(sp, p, rr, s, lambdas);
                 for c in 0..3 {
-                    d[i3 + c] -= dv * dx[c];
+                    d[i][c] -= dv * dx[c];
                 }
                 for c in 0..3 {
-                    d[j3 + c] += dv * dx[c];
+                    d[p.j][c] += dv * dx[c];
                 }
                 q.qp_el += vel;
                 q.qp_vdw = q.qp_vdw + va - vb;
@@ -656,86 +679,53 @@ impl QPairs {
         d: &mut [f64],
         eq: &mut [QEnergies],
     ) {
+        let x = x.as_chunks::<3>().0;
+        let d = d.as_chunks_mut::<3>().0;
         for s in 0..self.nstates {
             for p in &self.qq[s] {
                 let i = self.iqseq[p.iq];
-                let (i3, j3) = (3 * i, 3 * p.j);
-                let lj = (p.ljcod - 1) as usize;
-                let (qi, qj): (f64, f64) = if self.lib_charges {
-                    if sp.geometric {
-                        let qi = if p.jq.is_some() {
-                            sp.crg[i]
-                        } else {
-                            self.qcrg[p.iq][s]
-                        };
-                        (f64::from(qi), f64::from(sp.crg[p.j]))
+                let qi = self.state(p.iq, s);
+                let pj = sp.atoms[p.j];
+                let qj = p.jq.map(|jq| self.state(jq, s));
+                let (ci, cj) = if self.lib_charges {
+                    let ci = if sp.geometric && p.jq.is_none() {
+                        qi.crg
                     } else {
-                        (f64::from(sp.crg[i]), f64::from(sp.crg[p.j]))
-                    }
-                } else {
-                    let qj = match p.jq {
-                        Some(jq) => self.qcrg[jq][s],
-                        None => sp.crg[p.j],
+                        sp.atoms[i].crg
                     };
-                    (f64::from(self.qcrg[p.iq][s]), f64::from(qj))
+                    (ci, pj.crg)
+                } else {
+                    (qi.crg, qj.unwrap_or(pj).crg)
                 };
-                let (mut a, mut b);
-                let mut soft_b = 0.0;
-                if !self.qvdw_flag {
-                    let (ti, tj) = (sp.iac[i], sp.iac[p.j]);
-                    a = if sp.geometric {
-                        sp.avdw[ti][lj] * sp.avdw[tj][lj]
-                    } else {
-                        sp.avdw[ti][lj] + sp.avdw[tj][lj]
-                    };
-                    b = sp.bvdw[ti][lj] * sp.bvdw[tj][lj];
+                let [a, b] = if !self.qvdw_flag {
+                    sp.mixed_entry(qi.typ, pj.typ, p.ljcod)
+                } else if let Some(qu) = qj {
+                    self.qq_lj[(qi.typ as usize * self.qavdw.len() + qu.typ as usize) * 3
+                        + usize::from(p.ljcod - 1)]
                 } else {
-                    let qt = self.qiac[p.iq][s];
-                    a = self.qavdw[qt][lj];
-                    b = self.qbvdw[qt][lj];
-                    match p.jq {
-                        Some(jq) => {
-                            let qu = self.qiac[jq][s];
-                            if sp.geometric || p.ljcod == 2 {
-                                a *= self.qavdw[qu][lj];
-                            } else {
-                                a += self.qavdw[qu][lj];
-                            }
-                            b *= self.qbvdw[qu][lj];
-                            soft_b = self.qbvdw[qt][0] * self.qbvdw[qu][0];
-                        }
-                        None => {
-                            if p.ljcod == 2 {
-                                a = self.qavdw[qt][0];
-                                b = self.qbvdw[qt][0];
-                            }
-                            let tj = sp.iac[p.j];
-                            if sp.geometric {
-                                a *= sp.avdw[tj][lj];
-                            } else {
-                                a += sp.avdw[tj][lj];
-                            }
-                            b *= sp.bvdw[tj][lj];
-                        }
-                    }
-                }
-                let dx = [x[j3] - x[i3], x[j3 + 1] - x[i3 + 1], x[j3 + 2] - x[i3 + 2]];
+                    self.q_lj(qi.typ, pj.typ, p.ljcod)
+                };
+                let (xi, xj) = (x[i], x[p.j]);
+                let dx = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
                 let rr = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
                 let r6_hc = rr * rr * rr;
                 let column = self.natyps + p.jq.map_or(0, |q| q + 1) - 1;
-                let r6 = 1.0 / (rr * rr * rr + self.sc(p.iq, column, s));
+                let r6 = 1.0 / (r6_hc + self.sc(p.iq, column, s));
                 let r12 = r6 * r6;
                 let r2 = 1.0 / rr;
                 let r = r2.sqrt();
-                let mut vel = qi * qj * r * p.el_scale;
+                let mut vel = f64::from(ci) * f64::from(cj) * r * p.el_scale;
                 if p.ljcod == 3 {
                     vel *= sp.el14_scale;
                 }
                 let (va, vb, dv);
-                if self.qvdw_flag && p.jq.is_some() && p.ljcod == 2 {
+                if let Some(qu) = qj
+                    && self.qvdw_flag
+                    && p.ljcod == 2
+                {
                     va = a * (-b / r).exp();
                     if self.lib_charges && !sp.geometric {
-                        vb = soft_b * r6;
+                        vb = self.qbvdw[qi.typ as usize][0] * self.qbvdw[qu.typ as usize][0] * r6;
                         dv = r2 * (-vel - b * va / r + 6.0 * vb) * lambdas[s];
                     } else {
                         vb = 0.0;
@@ -746,17 +736,15 @@ impl QPairs {
                     vb = b * r6;
                     dv = r2 * (-vel - (12.0 * va - 6.0 * vb) * r6_hc * r6) * lambdas[s];
                 } else {
-                    a *= a;
-                    a = a * a * a;
-                    va = b * a * a * r12;
-                    vb = 2.0 * b * a * r6;
+                    va = a * r12;
+                    vb = b * r6;
                     dv = r2 * (-vel - (12.0 * va - 6.0 * vb) * r6 * r6_hc) * lambdas[s];
                 }
                 for c in 0..3 {
-                    d[i3 + c] -= dv * dx[c];
+                    d[i][c] -= dv * dx[c];
                 }
                 for c in 0..3 {
-                    d[j3 + c] += dv * dx[c];
+                    d[p.j][c] += dv * dx[c];
                 }
                 if p.jq.is_some() {
                     eq[s].qq_el += vel;

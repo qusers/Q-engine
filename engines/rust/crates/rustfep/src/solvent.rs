@@ -647,106 +647,78 @@ impl Solvent {
         (el, vdw)
     }
 
-    /// Box shift of a water whose oxygen is `o`: image of `x_O − x_qswitch`.
-    fn q_shift(qbox: Option<(&PbcBox, usize)>, x: &[f64], o: usize) -> [f64; 3] {
+    /// Periodic image of the oxygen relative to the Q switching atom.
+    fn q_shift(qbox: Option<(&PbcBox, usize)>, x: &[[f64; 3]], o: usize) -> [f64; 3] {
         qbox.map_or([0.0; 3], |(b0, qs)| {
-            b0.shift([
-                x[3 * o] - x[3 * qs],
-                x[3 * o + 1] - x[3 * qs + 1],
-                x[3 * o + 2] - x[3 * qs + 2],
-            ])
+            let (xo, xs) = (x[o], x[qs]);
+            b0.shift([xo[0] - xs[0], xo[1] - xs[1], xo[2] - xs[2]])
         })
     }
 
-    /// One (water, Q atom) pair of `nonbon2_qw` (no box): the three
-    /// λ-summed `dv` (oxygen, H1, H2), the three atom vectors `x_w − x_i`, and
-    /// per state the terms `[Vel_O, Vel_H1, Vel_H2, V_a(O), V_a(H1), V_a(H2),
-    /// V_b(O), V_b(H1), V_b(H2)]`, in Q's arithmetic (as [`Self::qw_energy`]).
-    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn qw_vectors(x: &[[f64; 3]], i: usize, j: usize, shift: [f64; 3]) -> [[f64; 3]; 3] {
+        let xi = x[i];
+        std::array::from_fn(|b| {
+            let xj = x[j + b];
+            [
+                xj[0] - xi[0] - shift[0],
+                xj[1] - xi[1] - shift[1],
+                xj[2] - xi[2] - shift[2],
+            ]
+        })
+    }
+
+    /// Q's three successive subtractions on the Q atom precede the water updates.
+    fn qw_gradient(d: &mut [[f64; 3]], i: usize, j: usize, dv: [f64; 3], dx: &[[f64; 3]; 3]) {
+        for k in 0..3 {
+            d[i][k] = d[i][k] - dv[0] * dx[0][k] - dv[1] * dx[1][k] - dv[2] * dx[2][k];
+        }
+        for b in 0..3 {
+            for k in 0..3 {
+                d[j + b][k] += dv[b] * dx[b][k];
+            }
+        }
+    }
+
+    /// Arithmetic Q–water terms, delivered to either Q's serial sum or the
+    /// exact threaded replay buffer in the same order.
+    #[inline]
     fn qw_terms(
         &self,
-        sp: &SolutePairs,
         qp: &QPairs,
-        j: usize,
         iq: usize,
         lambdas: &[f64],
-        x: &[f64],
-        out: &mut [[f64; 9]],
+        dx: &[[f64; 3]; 3],
+        mut record: impl FnMut(usize, [f64; 9]),
     ) -> [f64; 3] {
-        let i = qp.iqseq[iq];
-        let ns = self.nat_solute;
-        let (tow, thw) = (sp.iac[ns], sp.iac[ns + 1]);
-        let at = |a: usize, k: usize| x[3 * a + k];
-        let dv3 = |w: usize| {
-            [
-                at(w, 0) - at(i, 0),
-                at(w, 1) - at(i, 1),
-                at(w, 2) - at(i, 2),
-            ]
-        };
-        let (do_, dh1, dh2) = (dv3(j), dv3(j + 1), dv3(j + 2));
-        let inv = |v: [f64; 3]| 1.0 / (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-        let (r2o, r2h1, r2h2) = (inv(do_), inv(dh1), inv(dh2));
-        let ro = r2o.sqrt();
-        let r6o_hc = r2o * r2o * r2o;
-        let rh1 = r2h1.sqrt();
-        let r6h1_hc = r2h1 * r2h1 * r2h1;
-        let rh2 = r2h2.sqrt();
-        let r6h2_hc = r2h2 * r2h2 * r2h2;
-        let ti = sp.iac[i];
-        let (lo, lh) = (
-            sp.ljcod[tow][ti] as usize - 1,
-            sp.ljcod[thw][ti] as usize - 1,
-        );
-        let (ao, bo, ah, bh) = (
-            sp.avdw[tow][lo],
-            sp.bvdw[tow][lo],
-            sp.avdw[thw][lh],
-            sp.bvdw[thw][lh],
-        );
-        let lj = |a: f64, b: f64, r6: f64| {
-            let mut a = a;
-            a *= a;
-            a = a * a * a;
-            (b * a * a * r6 * r6, 2.0 * b * a * r6)
-        };
-        let (mut r6o, mut r6h1, mut r6h2) = (r6o_hc, r6h1_hc, r6h2_hc);
-        let mut terms = [(0.0, 0.0); 3];
-        if !qp.qvdw_flag {
-            terms = [
-                lj(sp.avdw[ti][lo] + ao, sp.bvdw[ti][lo] * bo, r6o),
-                lj(sp.avdw[ti][lh] + ah, sp.bvdw[ti][lh] * bh, r6h1),
-                lj(sp.avdw[ti][lh] + ah, sp.bvdw[ti][lh] * bh, r6h2),
-            ];
-        }
-        let (mut dvo, mut dvh1, mut dvh2) = (0.0, 0.0, 0.0);
+        let r2 = dx.map(|v| 1.0 / (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]));
+        let r = r2.map(f64::sqrt);
+        let hc = r2.map(|v| v * v * v);
+        let mut dv = [0.0; 3];
         for (s, &lambda) in lambdas.iter().enumerate() {
-            if qp.qvdw_flag {
-                let sc = |col: usize| {
-                    qp.sc_lookup[(iq * (qp.natyps + qp.iqseq.len()) + col) * qp.nstates + s]
+            let params = qp.water_params(iq, s);
+            let q = qp.state(iq, s).crg;
+            let charges = [self.crg_ow * q, self.crg_hw * q, self.crg_hw * q];
+            let mut terms = [0.0; 9];
+            for b in 0..3 {
+                // nonbon2_qw uses the first hydrogen type for both hydrogens.
+                let [a, bb, sc] = params[b.min(1)];
+                let r6 = if qp.qvdw_flag {
+                    1.0 / (1.0 / hc[b] + sc)
+                } else {
+                    hc[b]
                 };
-                r6o = 1.0 / (1.0 / r6o_hc + sc(tow));
-                r6h1 = 1.0 / (1.0 / r6h1_hc + sc(thw));
-                r6h2 = 1.0 / (1.0 / r6h2_hc + sc(thw));
-                let qt = qp.qiac[iq][s];
-                let (qa, qb) = (qp.qavdw[qt][0], qp.qbvdw[qt][0]);
-                terms = [
-                    lj(qa + ao, qb * bo, r6o),
-                    lj(qa + ah, qb * bh, r6h1),
-                    lj(qa + ah, qb * bh, r6h2),
-                ];
+                let vel = f64::from(charges[b]) * r[b];
+                let va = a * r6 * r6;
+                let vb = bb * r6;
+                dv[b] += r2[b] * (-vel - (12.0 * va - 6.0 * vb) * r6 / hc[b]) * lambda;
+                terms[b] = vel;
+                terms[3 + b] = va;
+                terms[6 + b] = vb;
             }
-            let q = qp.qcrg[iq][s];
-            let velo = f64::from(self.crg_ow * q) * ro;
-            let velh1 = f64::from(self.crg_hw * q) * rh1;
-            let velh2 = f64::from(self.crg_hw * q) * rh2;
-            let [(vao, vbo), (vah1, vbh1), (vah2, vbh2)] = terms;
-            dvo += r2o * (-velo - (12.0 * vao - 6.0 * vbo) * r6o / r6o_hc) * lambda;
-            dvh1 += r2h1 * (-velh1 - (12.0 * vah1 - 6.0 * vbh1) * r6h1 / r6h1_hc) * lambda;
-            dvh2 += r2h2 * (-velh2 - (12.0 * vah2 - 6.0 * vbh2) * r6h2 / r6h2_hc) * lambda;
-            out[s] = [velo, velh1, velh2, vao, vah1, vah2, vbo, vbh1, vbh2];
+            record(s, terms);
         }
-        [dvo, dvh1, dvh2]
+        dv
     }
 
     /// Q's gradient update order in [`Self::qw_energy`] (no box): per water
@@ -784,7 +756,7 @@ impl Solvent {
     #[allow(clippy::too_many_arguments)]
     pub fn qw_forces(
         &self,
-        sp: &SolutePairs,
+        _sp: &SolutePairs,
         qp: &QPairs,
         list: &[usize],
         rows: &Rows,
@@ -798,6 +770,7 @@ impl Solvent {
         let npairs = nq * list.len();
         buf.terms.resize(npairs * ns, [0.0; 9]);
         buf.dv.resize(3 * npairs, 0.0);
+        let x3 = x.as_chunks::<3>().0;
         buf.terms[..npairs * ns]
             .par_chunks_mut(ns)
             .zip(buf.dv[..3 * npairs].par_chunks_mut(3))
@@ -805,7 +778,8 @@ impl Solvent {
             .with_min_len(512)
             .for_each(|(pair, (out, dv))| {
                 let (l, iq) = (pair / nq, pair % nq);
-                dv.copy_from_slice(&self.qw_terms(sp, qp, list[l], iq, lambdas, x, out));
+                let dx = Self::qw_vectors(x3, qp.iqseq[iq], list[l], [0.0; 3]);
+                dv.copy_from_slice(&self.qw_terms(qp, iq, lambdas, &dx, |s, t| out[s] = t));
             });
         rows.apply(&buf.dv, x, d);
         buf.terms.truncate(npairs * ns);
@@ -829,7 +803,7 @@ impl Solvent {
     #[allow(clippy::too_many_arguments)]
     pub fn qw_energy(
         &self,
-        sp: &SolutePairs,
+        _sp: &SolutePairs,
         qp: &QPairs,
         list: &[usize],
         qbox: Option<(&PbcBox, usize)>,
@@ -838,94 +812,17 @@ impl Solvent {
         d: &mut [f64],
     ) -> Vec<(f64, f64)> {
         let mut eq = vec![(0.0, 0.0); lambdas.len()];
-        let ns = self.nat_solute;
-        let (tow, thw) = (sp.iac[ns], sp.iac[ns + 1]);
+        let x = x.as_chunks::<3>().0;
+        let d = d.as_chunks_mut::<3>().0;
         for &j in list {
             let shift = Self::q_shift(qbox, x, j);
             for (iq, &i) in qp.iqseq.iter().enumerate() {
-                let at = |a: usize, k: usize| x[3 * a + k];
-                let dv3 = |w: usize| {
-                    [
-                        at(w, 0) - at(i, 0) - shift[0],
-                        at(w, 1) - at(i, 1) - shift[1],
-                        at(w, 2) - at(i, 2) - shift[2],
-                    ]
-                };
-                let (do_, dh1, dh2) = (dv3(j), dv3(j + 1), dv3(j + 2));
-                let inv = |v: [f64; 3]| 1.0 / (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-                let (r2o, r2h1, r2h2) = (inv(do_), inv(dh1), inv(dh2));
-                let ro = r2o.sqrt();
-                let r6o_hc = r2o * r2o * r2o;
-                let rh1 = r2h1.sqrt();
-                let r6h1_hc = r2h1 * r2h1 * r2h1;
-                let rh2 = r2h2.sqrt();
-                let r6h2_hc = r2h2 * r2h2 * r2h2;
-                let ti = sp.iac[i];
-                let (lo, lh) = (
-                    sp.ljcod[tow][ti] as usize - 1,
-                    sp.ljcod[thw][ti] as usize - 1,
-                );
-                let (ao, bo, ah, bh) = (
-                    sp.avdw[tow][lo],
-                    sp.bvdw[tow][lo],
-                    sp.avdw[thw][lh],
-                    sp.bvdw[thw][lh],
-                );
-                let lj = |a: f64, b: f64, r6: f64| {
-                    let mut a = a;
-                    a *= a;
-                    a = a * a * a;
-                    (b * a * a * r6 * r6, 2.0 * b * a * r6)
-                };
-                let (mut r6o, mut r6h1, mut r6h2) = (r6o_hc, r6h1_hc, r6h2_hc);
-                let mut terms = [(0.0, 0.0); 3];
-                if !qp.qvdw_flag {
-                    terms = [
-                        lj(sp.avdw[ti][lo] + ao, sp.bvdw[ti][lo] * bo, r6o),
-                        lj(sp.avdw[ti][lh] + ah, sp.bvdw[ti][lh] * bh, r6h1),
-                        lj(sp.avdw[ti][lh] + ah, sp.bvdw[ti][lh] * bh, r6h2),
-                    ];
-                }
-                let (mut dvo, mut dvh1, mut dvh2) = (0.0, 0.0, 0.0);
-                for (s, &lambda) in lambdas.iter().enumerate() {
-                    if qp.qvdw_flag {
-                        let sc = |col: usize| {
-                            qp.sc_lookup[(iq * (qp.natyps + qp.iqseq.len()) + col) * qp.nstates + s]
-                        };
-                        r6o = 1.0 / (1.0 / r6o_hc + sc(tow));
-                        r6h1 = 1.0 / (1.0 / r6h1_hc + sc(thw));
-                        r6h2 = 1.0 / (1.0 / r6h2_hc + sc(thw));
-                        let qt = qp.qiac[iq][s];
-                        let (qa, qb) = (qp.qavdw[qt][0], qp.qbvdw[qt][0]);
-                        terms = [
-                            lj(qa + ao, qb * bo, r6o),
-                            lj(qa + ah, qb * bh, r6h1),
-                            lj(qa + ah, qb * bh, r6h2),
-                        ];
-                    }
-                    let q = qp.qcrg[iq][s];
-                    let velo = f64::from(self.crg_ow * q) * ro;
-                    let velh1 = f64::from(self.crg_hw * q) * rh1;
-                    let velh2 = f64::from(self.crg_hw * q) * rh2;
-                    let [(vao, vbo), (vah1, vbh1), (vah2, vbh2)] = terms;
-                    dvo += r2o * (-velo - (12.0 * vao - 6.0 * vbo) * r6o / r6o_hc) * lambda;
-                    dvh1 += r2h1 * (-velh1 - (12.0 * vah1 - 6.0 * vbh1) * r6h1 / r6h1_hc) * lambda;
-                    dvh2 += r2h2 * (-velh2 - (12.0 * vah2 - 6.0 * vbh2) * r6h2 / r6h2_hc) * lambda;
-                    eq[s].0 = eq[s].0 + velo + velh1 + velh2;
-                    eq[s].1 = eq[s].1 + vao + vah1 + vah2 - vbo - vbh1 - vbh2;
-                }
-                for k in 0..3 {
-                    d[3 * i + k] = d[3 * i + k] - dvo * do_[k] - dvh1 * dh1[k] - dvh2 * dh2[k];
-                }
-                for k in 0..3 {
-                    d[3 * j + k] += dvo * do_[k];
-                }
-                for k in 0..3 {
-                    d[3 * j + 3 + k] += dvh1 * dh1[k];
-                }
-                for k in 0..3 {
-                    d[3 * j + 6 + k] += dvh2 * dh2[k];
-                }
+                let dx = Self::qw_vectors(x, i, j, shift);
+                let dv = self.qw_terms(qp, iq, lambdas, &dx, |s, t| {
+                    eq[s].0 = eq[s].0 + t[0] + t[1] + t[2];
+                    eq[s].1 = eq[s].1 + t[3] + t[4] + t[5] - t[6] - t[7] - t[8];
+                });
+                Self::qw_gradient(d, i, j, dv, &dx);
             }
         }
         eq
@@ -1169,7 +1066,8 @@ impl Solvent {
     ) -> Vec<(f64, f64)> {
         let mut eq = vec![(0.0, 0.0); lambdas.len()];
         let ns = self.nat_solute;
-        let t = [sp.iac[ns], sp.iac[ns + 1], sp.iac[ns + 2]];
+        let x = x.as_chunks::<3>().0;
+        let d = d.as_chunks_mut::<3>().0;
         // SPC: only the oxygen carries LJ (aO, bO); three-atom: a1..a3.
         let nlj = if three_atom { 3 } else { 1 };
         let q = if three_atom {
@@ -1180,12 +1078,7 @@ impl Solvent {
         for &j in list {
             let shift = Self::q_shift(qbox, x, j);
             for (iq, &i) in qp.iqseq.iter().enumerate() {
-                let mut dx = [[0.0; 3]; 3];
-                for b in 0..3 {
-                    for k in 0..3 {
-                        dx[b][k] = x[3 * (j + b) + k] - x[3 * i + k] - shift[k];
-                    }
-                }
+                let dx = Self::qw_vectors(x, i, j, shift);
                 let sum = |v: [f64; 3]| v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
                 // Distances in each kernel's own form.
                 let mut r = [0.0; 3];
@@ -1202,34 +1095,29 @@ impl Solvent {
                         r2[b] = r[b] * r[b];
                     }
                 }
-                let ti = sp.iac[i];
-                let mut lcode = [0usize; 3];
-                for b in 0..nlj {
-                    lcode[b] = (sp.ljcod[t[b]][ti] - 1) as usize;
-                }
                 let mut va = [0.0; 3];
                 let mut vb = [0.0; 3];
                 if !qp.qvdw_flag {
                     for b in 0..nlj {
                         let r6 = 1.0 / r6_hc[b];
-                        let c = lcode[b];
-                        va[b] = sp.avdw[ti][c] * sp.avdw[t[b]][c] * r6 * r6;
-                        vb[b] = sp.bvdw[ti][c] * sp.bvdw[t[b]][c] * r6;
+                        let [a, bb, _] = qp.water_params(iq, 0)[b];
+                        va[b] = a * r6 * r6;
+                        vb[b] = bb * r6;
                     }
                 }
                 let mut dv = [0.0; 3];
                 for (s, &lambda) in lambdas.iter().enumerate() {
                     let mut r6_sc = r6_hc;
                     if qp.qvdw_flag {
-                        let qt = qp.qiac[iq][s];
+                        let params = qp.water_params(iq, s);
                         for b in 0..nlj {
-                            let c = lcode[b];
-                            r6_sc[b] = r6_hc[b] + qp.sc(iq, t[b], s);
-                            va[b] = qp.qavdw[qt][0] * sp.avdw[t[b]][c] / (r6_sc[b] * r6_sc[b]);
-                            vb[b] = qp.qbvdw[qt][0] * sp.bvdw[t[b]][c] / r6_sc[b];
+                            let [a, bb, sc] = params[b];
+                            r6_sc[b] = r6_hc[b] + sc;
+                            va[b] = a / (r6_sc[b] * r6_sc[b]);
+                            vb[b] = bb / r6_sc[b];
                         }
                     }
-                    let qs = qp.qcrg[iq][s];
+                    let qs = qp.state(iq, s).crg;
                     let mut vel = [0.0; 3];
                     for b in 0..3 {
                         vel[b] = f64::from(q[b] * qs) * r[b];
@@ -1249,15 +1137,7 @@ impl Solvent {
                         eq[s].1 + va[0] - vb[0]
                     };
                 }
-                for k in 0..3 {
-                    d[3 * i + k] =
-                        d[3 * i + k] - dv[0] * dx[0][k] - dv[1] * dx[1][k] - dv[2] * dx[2][k];
-                }
-                for b in 0..3 {
-                    for k in 0..3 {
-                        d[3 * (j + b) + k] += dv[b] * dx[b][k];
-                    }
-                }
+                Self::qw_gradient(d, i, j, dv, &dx);
             }
         }
         eq
