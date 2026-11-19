@@ -33,8 +33,11 @@ pub fn threads() -> usize {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n > 0)
             .unwrap_or(1);
-        if n > 1 {
-            // Ignore an already-built pool (tests may initialise it first).
+        {
+            // Also with one thread: code shared with the threaded paths (the
+            // LRF field build) then runs on a single worker instead of
+            // rayon's default pool. Ignore an already-built pool (tests may
+            // initialise it first).
             let mut pool = rayon::ThreadPoolBuilder::new().num_threads(n);
             // Linux: one worker per allowed CPU, as `mpirun` binds its
             // processes. Unpinned workers can share a core for long
@@ -43,6 +46,7 @@ pub fn threads() -> usize {
             // `RUSTFEP_PIN=0` leaves placement to the scheduler. Scheduling
             // only; results are unaffected.
             if cfg!(target_os = "linux")
+                && n > 1
                 && std::env::var("RUSTFEP_PIN").as_deref() != Ok("0")
                 && let Some(cpus) = core_affinity::get_core_ids().filter(|c| c.len() >= n)
             {

@@ -606,9 +606,8 @@ impl System {
         let (rcpp, rcpw, rcww, rc_lrf) = (self.rcpp, self.rcpw, self.rcww, self.rc_lrf);
         // The fast mode needs no accumulation rows.
         let rows = on && !self.par.fast;
-        let pw_shells = rc_lrf
-            .filter(|_| on)
-            .map(|rc| crate::solvent::PwShells::new(sp, sv, x, rcpw, rc));
+        // Also on one thread (the tiled field build is the faster one).
+        let pw_shells = rc_lrf.map(|rc| crate::solvent::PwShells::new(sp, sv, x, rcpw, rc));
         let lists = || {
             let pairs = sp.list(x, rcpp);
             let pp_rows = rows.then(|| sp.rows(&pairs));
