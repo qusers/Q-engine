@@ -19,7 +19,7 @@
 
 use crate::nonbonded::SolutePairs;
 use crate::pbc::PbcBox;
-use crate::solvent::{GroupBox, Solvent};
+use crate::solvent::Solvent;
 
 /// One group's expansion: `[phi0, phi1(3), phi2(9), phi3(27)]`.
 pub type Phi = [f64; 40];
@@ -181,6 +181,7 @@ impl Lrf {
         };
         let lrf2 = rclrf * rclrf;
         let bounds = (!sp.switch_atoms).then(|| sp.cgp_bounds(x));
+        let boxes = bounds.as_ref().map(|_| sp.group_boxes(x));
         // Q's parity rule: which of (a, b) and (b, a) its double loops visit
         // (0-based indices; `a == b` passes, as in the solute loop).
         let owns = |a: usize, b: usize| {
@@ -200,33 +201,22 @@ impl Lrf {
             {
                 // Q main's pre-filter: the last atom pair's distance.
                 d2(*mi.last().unwrap(), *mj.last().unwrap())
+            } else if SolutePairs::first_within(mi, mj, x, boxes.as_ref().map(|b| &b[jg]), pp2, d2)
+                .is_some()
+            {
+                pp2
             } else {
-                let mut last = f64::NAN;
-                'search: for &a in mi {
-                    for &b in mj {
-                        last = d2(a, b);
-                        if last <= pp2 {
-                            break 'search;
-                        }
-                    }
-                }
-                last
+                mi.last()
+                    .zip(mj.last())
+                    .map_or(f64::NAN, |(&a, &b)| d2(a, b))
             }
         };
         // The solute–water loop's distance for group `ig` and oxygen `o`.
-        let pw_bounds: Vec<_> = if sp.switch_atoms {
-            Vec::new()
-        } else {
-            sp.groups[..sp.ncgp_solute]
-                .iter()
-                .map(|(_, m)| GroupBox::new(m, x))
-                .collect()
-        };
         let r2_pw = |ig: usize, o: usize| {
             let (si, ref mi) = sp.groups[ig];
             if sp.switch_atoms {
                 d2(si, o)
-            } else if pw_bounds[ig].beyond(&x[3 * o..3 * o + 3], pw2) {
+            } else if boxes.as_ref().unwrap()[ig].beyond(&x[3 * o..3 * o + 3], pw2) {
                 // Every inside test fails. Q compares the last member's
                 // actual distance (which can be NaN) against the LRF cutoff.
                 mi.last().map_or(f64::NAN, |&a| d2(a, o))
@@ -414,6 +404,7 @@ impl Lrf {
         // Solute-solute groups (Q main's bounding-sphere pre-filter in the
         // sphere `nbpplis2_lrf`).
         let bounds = (!sp.switch_atoms && pbc.is_none()).then(|| sp.cgp_bounds(x));
+        let boxes = bounds.as_ref().map(|_| sp.group_boxes(x));
         let rc2 = rcpp * rcpp;
         for ig in 0..sp.ncgp_solute {
             let (si, ref mi) = sp.groups[ig];
@@ -436,17 +427,21 @@ impl Lrf {
                 {
                     // Q main's pre-filter: the last atom pair's distance.
                     d2(*mi.last().unwrap(), *mj.last().unwrap())
+                } else if SolutePairs::first_within(
+                    mi,
+                    mj,
+                    x,
+                    boxes.as_ref().map(|b| &b[jg]),
+                    rc2,
+                    d2,
+                )
+                .is_some()
+                {
+                    rc2
                 } else {
-                    let mut last = f64::NAN;
-                    'search: for &a in mi {
-                        for &b in mj {
-                            last = d2(a, b);
-                            if last <= rc2 {
-                                break 'search;
-                            }
-                        }
-                    }
-                    last
+                    mi.last()
+                        .zip(mj.last())
+                        .map_or(f64::NAN, |(&a, &b)| d2(a, b))
                 };
                 if r2 <= rc2 || r2 > lrf2 || r2.is_nan() {
                     continue;

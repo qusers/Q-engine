@@ -131,3 +131,40 @@ fn pruned_water_pair_uses_the_last_atom_for_the_lrf_cutoff() {
         }
     }
 }
+
+#[test]
+fn solute_box_pruning_preserves_the_last_pair_distance() {
+    let top = topology::read(&fixture("benzene_geometric.top")).unwrap();
+    let mut sp = SolutePairs::new(&top, &[]);
+    let mut sv = Solvent::new(&top);
+    sp.switch_atoms = false;
+    sp.groups = vec![(0, vec![0, 1]), (2, vec![2, 3])];
+    sp.ncgp_solute = 2;
+    sp.nat_solute = 4;
+    sp.excl[..4].fill(false);
+    sp.crg[..4].fill(1.0);
+    sv.nat_solute = 4;
+    sv.nwat = 0;
+    // Q visits (group 1, group 0). The spheres overlap at the cutoff,
+    // but both outer atoms can be farther than 10 from group 0's box.
+    for (first_y, last_y, in_field) in [
+        (13.0, 15.0, true),
+        (13.0, 15.0_f64.next_up(), false),
+        (13.0, f64::NAN, false),
+        (10.0, 15.0, false),
+    ] {
+        let x = [
+            -6.0, 0.0, 0.0, 6.0, 0.0, 0.0, -6.0, first_y, 0.0, 6.0, last_y, 0.0,
+        ];
+        assert!(!SolutePairs::cgp_far(&sp.cgp_bounds(&x), 1, 0, 10.0));
+        for build in [Lrf::build, Lrf::build_par] {
+            let lrf = build(&sp, &sv, &x, 10.0, 10.0, 10.0, 15.0);
+            for field in &lrf.phi {
+                assert_eq!(field[0] > 0.0, in_field);
+                if !in_field {
+                    assert_eq!(field.map(f64::to_bits), [0; 40]);
+                }
+            }
+        }
+    }
+}

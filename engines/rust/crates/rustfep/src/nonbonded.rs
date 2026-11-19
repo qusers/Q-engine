@@ -299,6 +299,34 @@ impl SolutePairs {
         r2 > lim * lim
     }
 
+    pub(crate) fn group_boxes(&self, x: &[f64]) -> Vec<crate::solvent::GroupBox> {
+        self.groups[..self.ncgp_solute]
+            .iter()
+            .map(|(_, members)| crate::solvent::GroupBox::new(members, x))
+            .collect()
+    }
+
+    /// First in-range pair in Q's nested atom order. A point beyond the
+    /// partner's box cannot pass any of the inner squared-distance tests.
+    pub(crate) fn first_within(
+        mi: &[usize],
+        mj: &[usize],
+        x: &[f64],
+        partner: Option<&crate::solvent::GroupBox>,
+        rc2: f64,
+        d2: impl Fn(usize, usize) -> f64,
+    ) -> Option<(usize, usize)> {
+        for &a in mi {
+            if partner.is_some_and(|b| b.beyond(&x[3 * a..3 * a + 3], rc2)) {
+                continue;
+            }
+            if let Some(&b) = mj.iter().find(|&&b| d2(a, b) <= rc2) {
+                return Some((a, b));
+            }
+        }
+        None
+    }
+
     /// `nbpplist` / `nbpplis2` with cut-off `rcpp` at positions `x`.
     pub fn list(&self, x: &[f64], rcpp: f64) -> Vec<Pair> {
         self.list_pbc(x, rcpp, None).0
@@ -327,6 +355,7 @@ impl SolutePairs {
         let mut cgps = Vec::new();
         // Q main's bounding-sphere pre-filter (sphere `nbpplis2`).
         let bounds = (!self.switch_atoms && pbc.is_none()).then(|| self.cgp_bounds(x));
+        let boxes = bounds.as_ref().map(|_| self.group_boxes(x));
         for ig in 0..self.ncgp_solute {
             let (si, ref mi) = self.groups[ig];
             if self.excl[si] {
@@ -353,8 +382,7 @@ impl SolutePairs {
                     let r2 = d2(si, sj);
                     (r2 <= rcut2 || r2.is_nan()).then_some((si, sj))
                 } else {
-                    mi.iter()
-                        .find_map(|&a| mj.iter().find(|&&b| d2(a, b) <= rcut2).map(|&b| (a, b)))
+                    Self::first_within(mi, mj, x, boxes.as_ref().map(|b| &b[jg]), rcut2, d2)
                 };
                 let Some(reference) = reference else {
                     continue;
