@@ -206,6 +206,13 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
              without RUSTFEP_METAL the CPU kernels run"
         )
         .map_err(logerr)?;
+    } else if crate::par::metal() {
+        // Requested but not in effect: say so rather than fall back silently.
+        writeln!(
+            log,
+            "Metal mode not used: RUSTFEP_METAL is set, but a periodic box runs the CPU kernels"
+        )
+        .map_err(logerr)?;
     }
     if inp.iseed > 0 {
         v = sys.startup(&mut x, inp.iseed, inp.tmaxw)?.0;

@@ -110,7 +110,7 @@ def run_replica(engine, seed):
             r = subprocess.run(cmd, cwd=d, stdout=log, stderr=subprocess.STDOUT, env=env)
         if r.returncode:
             raise RuntimeError(f"{engine} seed {seed} window {k} failed (see {d / 'run.log'})")
-        if engine == "rustfep_metal" and "Metal mode" not in (d / "run.log").read_text():
+        if engine == "rustfep_metal" and "Metal mode:" not in (d / "run.log").read_text():
             raise RuntimeError(f"{engine} seed {seed} window {k}: the Metal path was not active")
     info = {"engine": engine, "seed": seed, "seconds": time.time() - start}
     done.write_text(json.dumps(info) + "\n")

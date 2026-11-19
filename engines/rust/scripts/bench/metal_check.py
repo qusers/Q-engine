@@ -26,7 +26,7 @@ def main():
             for n in ("4", "4_again", "1")}
     ok = True
     for n, r in runs.items():
-        active = "Metal mode" in r[2]
+        active = "Metal mode:" in r[2]
         same = [r[k] == runs["4"][k] for k in range(3)]
         ok &= all(same) and active
         print(f"metal, {n:8s} threads: final.re {same[0]}, run.en {same[1]}, log {same[2]} "

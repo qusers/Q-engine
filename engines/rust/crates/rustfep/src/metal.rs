@@ -15,9 +15,12 @@
 //!   `(hi_j − hi_i) + (lo_j − lo_i)` has full f32 relative precision;
 //! - charges: Q's own f32 values; LJ coefficients: Q's f64 per-type-pair
 //!   values rounded to f32;
-//! - pair arithmetic: f32, with fast math disabled (IEEE semantics);
+//! - pair arithmetic: f32, with fast math disabled and no fused
+//!   multiply-add (IEEE semantics, one rounding per operation);
 //! - per-atom sums of gradient and energies: compensated f32 pairs
-//!   (two-sum), converted to f64 on the CPU, where everything else happens.
+//!   (two-sum; the low word is a plain f32 sum of the exact rounding
+//!   errors, so about 38 bits for a thousand terms), converted to f64 on
+//!   the CPU, where everything else happens.
 //!
 //! `unsafe` is confined to [`Shared`] (views of buffer memory shared with
 //! the GPU) and to the buffer binding in [`MetalPairs::submit`]; each block
@@ -54,6 +57,10 @@ unsafe extern "C" {}
 const SHADER: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
+
+// No fused multiply-add unless written: the two evaluations of a pair are
+// inlined at different places and must round alike (exact antisymmetry).
+#pragma clang fp contract(off)
 
 struct Atom {
     packed_float3 hi;

@@ -138,13 +138,16 @@ fn within_policy(
         worst = worst.max(diff / bound);
     }
     // 4: Newton's third law for the GPU terms.
+    let mut net = 0.0f64;
     for c in 0..3 {
         let total: f64 = check.gpu.iter().skip(c).step_by(3).sum();
         assert!(
             total.abs() <= 1e-6,
             "{label}: summed GPU gradient {c}: {total:e}"
         );
+        net = net.max(total.abs());
     }
+    println!("{label}: largest component of the summed GPU gradient {net:.3e} kcal/mol/A");
     // The f64 evaluation of the neighbour table equals Q's kernels on the
     // lists (to summation order), so the absolute sums belong to the same
     // terms.
