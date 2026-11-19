@@ -458,7 +458,7 @@ pub mod profile {
         "restraints and Q terms",
         "integration and temperature",
         "outputs",
-        "other",
+        "  of integration: SHAKE",
     ];
     static NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 

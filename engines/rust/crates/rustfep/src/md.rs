@@ -1504,7 +1504,9 @@ impl System {
         }
         let mut iterations = 0;
         if self.shake.constraints() > 0 {
+            let ts = std::time::Instant::now();
             iterations = self.shake.shake(&xx, x)?;
+            crate::par::profile::add(7, ts);
             for k in 0..x.len() {
                 v[k] = (x[k] - xx[k]) / self.dt;
             }
