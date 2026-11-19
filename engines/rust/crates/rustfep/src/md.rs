@@ -594,27 +594,46 @@ impl System {
             }
             return;
         }
-        self.pairs = self.sp.list(x, self.rcpp);
-        self.par.pp = self.par.on.then(|| self.sp.rows(&self.pairs));
-        self.pw = self.sv.pw_list(&self.sp, x, self.rcpw);
-        self.ww = self.sv.ww_list(&self.sp, x, self.rcww);
-        if self.par.on && !self.sp.geometric {
-            self.par.pw = Some(Solvent::sequential_rows(self.natom, &self.pw));
-            let pairs = self.sv.ww_pairs(&self.sp, &self.ww);
-            self.par.ww = Some((Solvent::sequential_rows(self.natom, &pairs), pairs));
+        // The pair lists (with their accumulation rows) and the LRF fields
+        // depend only on `x`; with threads they are built concurrently.
+        let (sp, sv, natom, on) = (&self.sp, &self.sv, self.natom, self.par.on);
+        let (rcpp, rcpw, rcww, rc_lrf) = (self.rcpp, self.rcpw, self.rcww, self.rc_lrf);
+        let lists = || {
+            let pairs = sp.list(x, rcpp);
+            let pp_rows = on.then(|| sp.rows(&pairs));
+            let pw = sv.pw_list(sp, x, rcpw);
+            let ww = sv.ww_list(sp, x, rcww);
+            let solvent_rows = (on && !sp.geometric).then(|| {
+                let pw_rows = Solvent::sequential_rows(natom, &pw);
+                let ww_pairs = sv.ww_pairs(sp, &ww);
+                (
+                    pw_rows,
+                    (Solvent::sequential_rows(natom, &ww_pairs), ww_pairs),
+                )
+            });
+            (pairs, pp_rows, pw, ww, solvent_rows)
+        };
+        let fields = || {
+            let t_lrf = std::time::Instant::now();
+            let lrf = rc_lrf.map(|rc| {
+                let build = if on { Lrf::build_par } else { Lrf::build };
+                build(sp, sv, x, rcpp, rcpw, rcww, rc)
+            });
+            crate::par::profile::add(1, t_lrf);
+            lrf
+        };
+        let ((pairs, pp_rows, pw, ww, solvent_rows), lrf) = if on {
+            rayon::join(lists, fields)
+        } else {
+            (lists(), fields())
+        };
+        (self.pairs, self.par.pp, self.pw, self.ww) = (pairs, pp_rows, pw, ww);
+        if let Some((pw_rows, ww)) = solvent_rows {
+            (self.par.pw, self.par.ww) = (Some(pw_rows), Some(ww));
         }
-        let t_lrf = std::time::Instant::now();
-        if let Some(rc) = self.rc_lrf {
-            let build = if self.par.on {
-                Lrf::build_par
-            } else {
-                Lrf::build
-            };
-            self.lrf = Some(build(
-                &self.sp, &self.sv, x, self.rcpp, self.rcpw, self.rcww, rc,
-            ));
+        if self.rc_lrf.is_some() {
+            self.lrf = lrf;
         }
-        crate::par::profile::add(1, t_lrf);
         if let Some((qp, _)) = &self.q {
             // nbqplist/nbqwlist are built once when rcq exceeds the
             // exclusion radius.
