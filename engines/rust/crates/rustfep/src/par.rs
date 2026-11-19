@@ -191,20 +191,66 @@ impl Rows {
         for u in serial {
             start[u.atom as usize + 1] += 1;
         }
+        Self::from_counts(start, nunits, serial.len(), |push| {
+            for &u in serial {
+                push(u);
+            }
+        })
+    }
+
+    /// Build rows directly from the force list. Within a block Q visits
+    /// every i side before any j side (two solute pairs or one water pair).
+    pub(crate) fn from_pairs<const BLOCK: usize>(
+        natom: usize,
+        pairs: &[crate::nonbonded::Pair],
+    ) -> Rows {
+        let mut start = vec![0; natom + 1];
+        for p in pairs {
+            start[p.i() + 1] += 1;
+            start[p.j() + 1] += 1;
+        }
+        Self::from_counts(start, pairs.len(), 2 * pairs.len(), |push| {
+            for (b, block) in pairs.chunks(BLOCK).enumerate() {
+                for (offset, p) in block.iter().enumerate() {
+                    push(Update {
+                        atom: p.ai,
+                        other: p.aj,
+                        unit: (b * BLOCK + offset) as u32,
+                    });
+                }
+                for (offset, p) in block.iter().enumerate() {
+                    push(Update {
+                        atom: p.aj,
+                        other: p.ai,
+                        unit: (b * BLOCK + offset) as u32,
+                    });
+                }
+            }
+        })
+    }
+
+    fn from_counts(
+        mut start: Vec<u32>,
+        nunits: usize,
+        updates: usize,
+        write: impl FnOnce(&mut dyn FnMut(Update)),
+    ) -> Rows {
+        let natom = start.len() - 1;
         for a in 0..natom {
             start[a + 1] += start[a];
         }
         let mut fill = start.clone();
-        let mut other = vec![0u32; serial.len()];
-        let mut unit = vec![0u32; serial.len()];
-        for u in serial {
-            let k = fill[u.atom as usize];
-            fill[u.atom as usize] += 1;
-            other[k as usize] = u.other;
-            unit[k as usize] = u.unit;
-        }
+        let mut other = vec![0; updates];
+        let mut unit = vec![0; updates];
+        write(&mut |u| {
+            let slot = &mut fill[u.atom as usize];
+            let k = *slot as usize;
+            *slot += 1;
+            other[k] = u.other;
+            unit[k] = u.unit;
+        });
         // About 256 chunks of equal update counts (whole rows each).
-        let total = serial.len().max(1);
+        let total = updates.max(1);
         let target = total.div_ceil(256).max(1);
         let mut chunks = vec![0u32];
         let mut next = target;

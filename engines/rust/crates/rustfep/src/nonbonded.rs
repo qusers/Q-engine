@@ -17,7 +17,7 @@
 //! updates interleaved as in Q, and the energies accumulate in Q's order
 //! (which differs between the geometric and arithmetic kernels).
 
-use crate::par::{Buffers, Rows, Update};
+use crate::par::{Buffers, Rows};
 use crate::pbc::PbcBox;
 use crate::topology::{Boundary, MAX_NBR_RANGE, Topology};
 
@@ -534,24 +534,7 @@ impl SolutePairs {
     /// Q's gradient update order in [`Self::energy_shifted`]: per block of
     /// two pairs, the two `i` atoms, then the two `j` atoms.
     pub fn rows(&self, pairs: &[Pair]) -> Rows {
-        let mut serial = Vec::with_capacity(2 * pairs.len());
-        let up = |k: usize, i_side: bool| {
-            let p = &pairs[k];
-            let (atom, other) = if i_side { (p.ai, p.aj) } else { (p.aj, p.ai) };
-            Update {
-                atom,
-                other,
-                unit: k as u32,
-            }
-        };
-        let n2 = pairs.len() / 2 * 2;
-        for k in (0..n2).step_by(2) {
-            serial.extend([up(k, true), up(k + 1, true), up(k, false), up(k + 1, false)]);
-        }
-        if n2 < pairs.len() {
-            serial.extend([up(n2, true), up(n2, false)]);
-        }
-        Rows::new(self.iac.len(), pairs.len(), &serial)
+        Rows::from_pairs::<2>(self.iac.len(), pairs)
     }
 
     /// The gradient part of [`Self::energy_shifted`] without a box shift

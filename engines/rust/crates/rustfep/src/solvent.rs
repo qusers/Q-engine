@@ -429,21 +429,7 @@ impl Solvent {
     /// Q's gradient update order for pairs handled one at a time (`i`, then
     /// `j`), as `nonbon2_pw` and `nonbon2_ww` do.
     pub fn sequential_rows(natom: usize, pairs: &[Pair]) -> Rows {
-        let mut serial = Vec::with_capacity(2 * pairs.len());
-        for (k, p) in pairs.iter().enumerate() {
-            let unit = k as u32;
-            serial.push(Update {
-                atom: p.ai,
-                other: p.aj,
-                unit,
-            });
-            serial.push(Update {
-                atom: p.aj,
-                other: p.ai,
-                unit,
-            });
-        }
-        Rows::new(natom, pairs.len(), &serial)
+        Rows::from_pairs::<1>(natom, pairs)
     }
 
     /// The gradient part of `nonbon2_pw` or `nonbon2_ww` (arithmetic rule,
