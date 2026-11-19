@@ -527,6 +527,17 @@ impl QPairs {
     /// `start`, over the terms of [`Self::qp_forces`].
     pub fn qp_sums(&self, terms: &[[f64; 3]], start: &[[f64; 2]]) -> Vec<[f64; 2]> {
         let ns = self.nstates;
+        if ns == 2 {
+            // Accumulators in registers (the common two-state case).
+            let [mut a, mut b] = [start[0], start[1]];
+            for t in terms.as_chunks::<2>().0 {
+                a[0] += t[0][0];
+                a[1] = a[1] + t[0][1] - t[0][2];
+                b[0] += t[1][0];
+                b[1] = b[1] + t[1][1] - t[1][2];
+            }
+            return vec![a, b];
+        }
         let mut acc = start.to_vec();
         for (k, t) in terms.iter().enumerate() {
             let a = &mut acc[k % ns];

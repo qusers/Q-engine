@@ -337,6 +337,16 @@ impl Solvent {
 
     /// Per state `(el, vdw)` of `nonbon2_qw` in Q's order in one pass.
     pub fn qw_sums(terms: &[[f64; 9]], ns: usize) -> Vec<(f64, f64)> {
+        if ns == 2 {
+            let (mut a, mut b) = ((0.0, 0.0), (0.0, 0.0));
+            for t in terms.as_chunks::<2>().0 {
+                a.0 = a.0 + t[0][0] + t[0][1] + t[0][2];
+                a.1 = a.1 + t[0][3] + t[0][4] + t[0][5] - t[0][6] - t[0][7] - t[0][8];
+                b.0 = b.0 + t[1][0] + t[1][1] + t[1][2];
+                b.1 = b.1 + t[1][3] + t[1][4] + t[1][5] - t[1][6] - t[1][7] - t[1][8];
+            }
+            return vec![a, b];
+        }
         let mut acc = vec![(0.0, 0.0); ns];
         for (k, t) in terms.iter().enumerate() {
             let a = &mut acc[k % ns];
