@@ -413,12 +413,22 @@ impl Rows {
                 let xa = x3[a];
                 // The running sum stays in registers (one store per atom).
                 let mut da = *dout;
-                for (&o, &u) in self.other[lo..hi].iter().zip(&self.unit[lo..hi]) {
+                let mut add = |o: u32, u: u32| {
                     let v = dv[u as usize];
                     let xo = &x3[o as usize];
                     da[0] += v * (xa[0] - xo[0]);
                     da[1] += v * (xa[1] - xo[1]);
                     da[2] += v * (xa[2] - xo[2]);
+                };
+                let (partner_groups, partner_tail) = self.other[lo..hi].as_chunks::<4>();
+                let (unit_groups, unit_tail) = self.unit[lo..hi].as_chunks::<4>();
+                for (partners, units) in partner_groups.iter().zip(unit_groups) {
+                    for k in 0..4 {
+                        add(partners[k], units[k]);
+                    }
+                }
+                for (&o, &u) in partner_tail.iter().zip(unit_tail) {
+                    add(o, u);
                 }
                 *dout = da;
             }
