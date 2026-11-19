@@ -317,12 +317,24 @@ impl Solvent {
         x: &[f64],
         d: &mut [f64],
     ) {
-        rows.forces(buf, x, d, |k| {
+        let one = |k: usize| {
             let p = &pairs[k];
             let (_, dv, vel, va, vb) =
                 Self::pair2_terms::<false>(sp, p.i(), p.j(), p.ljcod, [0.0; 3], x);
             (dv, [vel, va, vb])
-        });
+        };
+        // Two pairs per iteration (better instruction overlap); same values.
+        let two = |k: usize| {
+            let (pa, pb) = (&pairs[k], &pairs[k + 1]);
+            let (_, dva, vela, vaa, vba) =
+                Self::pair2_terms::<false>(sp, pa.i(), pa.j(), pa.ljcod, [0.0; 3], x);
+            let (_, dvb, velb, vab, vbb) =
+                Self::pair2_terms::<false>(sp, pb.i(), pb.j(), pb.ljcod, [0.0; 3], x);
+            ([dva, dvb], [[vela, vaa, vba], [velb, vab, vbb]])
+        };
+        rows.compute2(&mut buf.terms, &mut buf.dv, one, two);
+        rows.apply(&buf.dv, x, d);
+        buf.terms.truncate(rows.units());
     }
 
     /// `(el, vdw)` of those kernels in Q's order in one pass.
