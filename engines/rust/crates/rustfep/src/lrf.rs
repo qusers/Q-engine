@@ -19,7 +19,7 @@
 
 use crate::nonbonded::SolutePairs;
 use crate::pbc::PbcBox;
-use crate::solvent::Solvent;
+use crate::solvent::{GroupBox, Solvent};
 
 /// One group's expansion: `[phi0, phi1(3), phi2(9), phi3(27)]`.
 pub type Phi = [f64; 40];
@@ -170,10 +170,22 @@ impl Lrf {
             }
         };
         // The solute–water loop's distance for group `ig` and oxygen `o`.
+        let pw_bounds: Vec<_> = if sp.switch_atoms {
+            Vec::new()
+        } else {
+            sp.groups[..sp.ncgp_solute]
+                .iter()
+                .map(|(_, m)| GroupBox::new(m, x))
+                .collect()
+        };
         let r2_pw = |ig: usize, o: usize| {
             let (si, ref mi) = sp.groups[ig];
             if sp.switch_atoms {
                 d2(si, o)
+            } else if pw_bounds[ig].beyond(&x[3 * o..3 * o + 3], pw2) {
+                // Every inside test fails. Q compares the last member's
+                // actual distance (which can be NaN) against the LRF cutoff.
+                mi.last().map_or(f64::NAN, |&a| d2(a, o))
             } else {
                 let mut last = f64::NAN;
                 for &a in mi {

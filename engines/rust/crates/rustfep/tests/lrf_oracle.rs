@@ -91,3 +91,35 @@ fn thrombin_lrf_matches_q() {
         }
     }
 }
+
+#[test]
+fn pruned_water_pair_uses_the_last_atom_for_the_lrf_cutoff() {
+    let top = topology::read(&fixture("benzene_geometric.top")).unwrap();
+    let mut sp = SolutePairs::new(&top, &[]);
+    let mut sv = Solvent::new(&top);
+    // One two-atom solute group and one water, with its oxygen at the origin.
+    sp.switch_atoms = false;
+    sp.ncgp_solute = 1;
+    sp.nat_solute = 2;
+    sp.groups = vec![(0, vec![0, 1]), (2, vec![2, 3, 4])];
+    sp.excl[..5].fill(false);
+    sp.crg[..5].fill(1.0);
+    sv.nat_solute = 2;
+    sv.nwat = 1;
+    for (first, last, in_field) in [
+        (12.0, 15.0, true),
+        (12.0, 15.0_f64.next_up(), false),
+        (12.0, f64::NAN, false),
+        (10.0, 15.0, false),
+    ] {
+        let x = [
+            first, 0.0, 0.0, last, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+        ];
+        let serial = Lrf::build(&sp, &sv, &x, 10.0, 10.0, 10.0, 15.0);
+        let threaded = Lrf::build_par(&sp, &sv, &x, 10.0, 10.0, 10.0, 15.0);
+        assert_eq!(serial.phi[1][0] > 0.0, in_field);
+        for (got, want) in threaded.phi.iter().zip(&serial.phi) {
+            assert_eq!(got.map(f64::to_bits), want.map(f64::to_bits));
+        }
+    }
+}

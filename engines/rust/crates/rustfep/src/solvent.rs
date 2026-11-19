@@ -32,6 +32,36 @@ use crate::pbc::PbcBox;
 use crate::qnonbonded::QPairs;
 use crate::topology::Topology;
 
+/// Bounds for the no-switching-atom solute–water test in a sphere.
+/// Each component gap is bounded by that component of every finite atom
+/// distance. Squaring and adding in Q's order preserves that lower bound
+/// even at a rounded cut-off.
+pub(crate) struct GroupBox {
+    lo: [f64; 3],
+    hi: [f64; 3],
+}
+
+impl GroupBox {
+    pub(crate) fn new(members: &[usize], x: &[f64]) -> Self {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for &i in members {
+            for a in 0..3 {
+                lo[a] = lo[a].min(x[3 * i + a]);
+                hi[a] = hi[a].max(x[3 * i + a]);
+            }
+        }
+        Self { lo, hi }
+    }
+
+    #[inline]
+    pub(crate) fn beyond(&self, o: &[f64], rc2: f64) -> bool {
+        let gap = |a: usize| (self.lo[a] - o[a]).max(o[a] - self.hi[a]).max(0.);
+        let (dx, dy, dz) = (gap(0), gap(1), gap(2));
+        dx * dx + dy * dy + dz * dz > rc2
+    }
+}
+
 /// Water data shared by the kernels.
 #[derive(Debug, Clone)]
 pub struct Solvent {
@@ -92,9 +122,14 @@ impl Solvent {
             if sp.excl[*s] {
                 continue;
             }
+            let bounds = (!sp.switch_atoms && pbc.is_none()).then(|| GroupBox::new(members, x));
             for w in 0..self.nwat {
                 let o = self.nat_solute + 3 * w;
-                if sp.excl[o] {
+                if sp.excl[o]
+                    || bounds
+                        .as_ref()
+                        .is_some_and(|b| b.beyond(&x[3 * o..3 * o + 3], rcut2))
+                {
                     continue;
                 }
                 let reference = if sp.switch_atoms {
@@ -1115,5 +1150,26 @@ impl Solvent {
             }
         }
         eq
+    }
+}
+
+#[cfg(test)]
+mod group_box_tests {
+    use super::GroupBox;
+
+    #[test]
+    fn pruning_preserves_inclusive_atom_cutoff() {
+        let x = [f64::NAN, 1.0, 0.0, 2.0, 1.0, 0.0, -2.0, -1.0, 0.0];
+        let bounds = GroupBox::new(&[0, 1, 2], &x);
+        let oxygen = [5.0, 5.0, 0.0];
+        // The nearest atom lies on the box corner at exactly distance 5.
+        assert!(!bounds.beyond(&oxygen, 25.0));
+        assert!(bounds.beyond(&oxygen, 25.0_f64.next_down()));
+        assert!(!bounds.beyond(&[2.0, 1.0, 0.0], 0.0));
+        // Q compares squared distances. Both can underflow to zero or
+        // overflow to infinity even for distinct coordinates.
+        let point = GroupBox::new(&[0], &[0.0; 3]);
+        assert!(!point.beyond(&[1e-200, 0.0, 0.0], 0.0));
+        assert!(!point.beyond(&[1e200, 0.0, 0.0], f64::INFINITY));
     }
 }
