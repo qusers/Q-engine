@@ -3,9 +3,9 @@
 //! `metal`, macOS). Design, precision scheme, error bound and acceptance
 //! policy: `docs/metal.md` (T10). Q reference `ebb00769`.
 //!
-//! The CPU builds Q's pair lists as always; [`MetalPairs::set_lists`] turns
-//! them into a per-atom neighbour table (each pair under both of its
-//! atoms). One GPU thread sums the listed terms of one atom, so no sum
+//! The CPU builds Q's pair lists as always and turns them into a per-atom
+//! neighbour table (`crate::neighbours`: each pair under both of its
+//! atoms), which [`MetalPairs::set_lists`] uploads. One GPU thread sums the listed terms of one atom, so no sum
 //! depends on scheduling and each pair is evaluated from both sides, the
 //! two evaluations being exact negatives of each other.
 //!
@@ -26,7 +26,8 @@
 // Index loops over parallel per-atom and per-type arrays, as in `md.rs`.
 #![allow(clippy::needless_range_loop)]
 
-use crate::nonbonded::{Pair, SolutePairs};
+use crate::neighbours::{ATOM_MASK, NeighbourTable};
+use crate::nonbonded::SolutePairs;
 use crate::solvent::Solvent;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -249,7 +250,7 @@ impl<T: Plain> Shared<T> {
 pub struct Stats {
     pub calls: usize,
     pub rebuilds: usize,
-    /// Neighbour-table conversion and upload.
+    /// Neighbour-table build and upload.
     pub lists: f64,
     /// Position upload, encoding and commit.
     pub submit: f64,
@@ -361,7 +362,6 @@ impl MetalPairs {
 
         let natom = sp.iac.len();
         let ns = sv.nat_solute;
-        assert!(natom < 1 << 30, "Metal: too many atoms for the list format");
         let nt = sp.avdw.len();
         // Main table: per (type, type, LJ code) the coefficients of
         // `V_a = c12·r⁻¹²`, `V_b = c6·r⁻⁶` as the CPU kernels form them.
@@ -466,94 +466,22 @@ impl MetalPairs {
         self.device.name().to_string()
     }
 
-    /// Converts Q's current lists (`nbpp`, `nbpw`, `nbww`) into the
-    /// neighbour table: per atom a segment of solute partners and a
-    /// segment of water partners (for a water: partner molecules, shared
-    /// by its three atoms), in list order.
-    pub fn set_lists(&mut self, pairs: &[Pair], pw: &[Pair], ww: &[Option<usize>]) {
+    /// Uploads the neighbour table of Q's current lists (built on the CPU
+    /// by [`NeighbourTable::build`], started at `since`, for the timings).
+    pub fn set_lists(&mut self, table: &NeighbourTable, since: Instant) {
         assert!(
             self.pending.is_none(),
             "Metal: lists changed during a force call"
         );
-        let t = Instant::now();
-        let (n, ns) = (self.natom, self.nat_solute);
-        // Entries per segment (water segment B: counted at the first atom).
-        let mut count = vec![[0u32; 2]; n];
-        for p in pairs {
-            count[p.i()][0] += 1;
-            count[p.j()][0] += 1;
+        let t = since;
+        assert_eq!(table.offsets.len(), self.natom);
+        if self.neigh.len < table.entries.len() {
+            let n = table.entries.len();
+            self.neigh = Shared::new(&self.device, n + n / 8).unwrap_or_else(|e| panic!("{e}"));
         }
-        for p in pw {
-            count[p.i()][1] += 1;
-            count[p.j()][0] += 1;
-        }
-        let mut iw = 0;
-        let mut water_pairs = 0;
-        for e in ww {
-            match e {
-                Some(o) => {
-                    count[ns + 3 * iw][1] += 1;
-                    count[*o][1] += 1;
-                    water_pairs += 1;
-                }
-                None => iw += 1,
-            }
-        }
-        let total = 2 * (pairs.len() + pw.len() + water_pairs);
-        assert!(
-            total < u32::MAX as usize,
-            "Metal: neighbour table too large"
-        );
-        if self.neigh.len < total {
-            self.neigh =
-                Shared::new(&self.device, total + total / 8).unwrap_or_else(|e| panic!("{e}"));
-        }
-        // Segment starts; `cursor` is the next free slot of each segment.
-        let mut cursor = vec![[0u32; 2]; n];
-        let offsets = self.offsets.as_mut_slice();
-        let mut next = 0u32;
-        for i in 0..n {
-            let a0 = next;
-            next += count[i][0];
-            // A solute atom, or the first atom of a water, starts a segment;
-            // a water's other atoms share it.
-            let (b0, b1) = if i < ns || (i - ns) % 3 == 0 {
-                let b0 = next;
-                next += count[i][1];
-                (b0, next)
-            } else {
-                let first = i - (i - ns) % 3;
-                (offsets[first][2], offsets[first][3])
-            };
-            offsets[i] = [a0, a0 + count[i][0], b0, b1];
-            cursor[i] = [a0, b0];
-        }
-        debug_assert_eq!(next as usize, total);
-        let neigh = self.neigh.as_mut_slice();
-        let mut put = |atom: usize, seg: usize, value: u32| {
-            neigh[cursor[atom][seg] as usize] = value;
-            cursor[atom][seg] += 1;
-        };
-        let tag = |atom: usize, code: u8| atom as u32 | (u32::from(code - 1) << 30);
-        for p in pairs {
-            put(p.i(), 0, tag(p.j(), p.ljcod));
-            put(p.j(), 0, tag(p.i(), p.ljcod));
-        }
-        for p in pw {
-            put(p.i(), 1, tag(p.j(), p.ljcod));
-            put(p.j(), 0, tag(p.i(), p.ljcod));
-        }
-        let mut iw = 0;
-        for e in ww {
-            match e {
-                Some(o) => {
-                    put(ns + 3 * iw, 1, *o as u32);
-                    put(*o, 1, (ns + 3 * iw) as u32);
-                }
-                None => iw += 1,
-            }
-        }
-        self.stats.entries = (2 * (pairs.len() + pw.len()), 2 * water_pairs);
+        self.offsets.as_mut_slice().copy_from_slice(&table.offsets);
+        self.neigh.as_mut_slice()[..table.entries.len()].copy_from_slice(&table.entries);
+        self.stats.entries = table.sizes;
         self.stats.rebuilds += 1;
         self.stats.lists += t.elapsed().as_secs_f64();
     }
@@ -721,7 +649,7 @@ impl MetalPairs {
             };
             let ti = self.params[i][0].1 as usize;
             let mut atom_entry = |k: usize, slot: usize| {
-                let (j, c) = ((neigh[k] & 0x3fff_ffff) as usize, (neigh[k] >> 30) as usize);
+                let (j, c) = ((neigh[k] & ATOM_MASK) as usize, (neigh[k] >> 30) as usize);
                 let tj = self.params[j][0].1 as usize;
                 let scale = if c == 2 { self.el14 } else { 1.0 };
                 term(j, 0, self.lj64[(ti * nt + tj) * 3 + c], scale, slot);
@@ -752,10 +680,10 @@ impl MetalPairs {
         let s = &self.stats;
         let per = |v: f64, n: usize| 1000.0 * v / n.max(1) as f64;
         format!(
-            "Metal ({}): {} force calls, {} list conversions\n  \
+            "Metal ({}): {} force calls, {} list rebuilds\n  \
              per call (ms): upload and commit {:.3}, GPU kernel {:.3}, commit to completion {:.3}, \
              of which blocked in wait {:.3}, read-back {:.3}\n  \
-             per list conversion (ms): {:.3}; directed entries: {} atom, {} water\n",
+             per neighbour-table build and upload (ms): {:.3}; entries: {} atom, {} water\n",
             self.device_name(),
             s.calls,
             s.rebuilds,

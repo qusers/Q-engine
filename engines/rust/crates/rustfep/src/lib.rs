@@ -12,6 +12,7 @@ pub mod lrf;
 pub mod md;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub mod metal;
+pub mod neighbours;
 pub mod nonbonded;
 pub mod par;
 pub mod pbc;

@@ -56,13 +56,13 @@ use crate::metal::MetalPairs;
 /// `Option<MetalPairs>` is always `None`.
 #[cfg(not(all(feature = "metal", target_os = "macos")))]
 mod no_metal {
-    use crate::nonbonded::Pair;
+    use crate::neighbours::NeighbourTable;
 
     #[derive(Debug)]
     pub enum MetalPairs {}
 
     impl MetalPairs {
-        pub fn set_lists(&mut self, _: &[Pair], _: &[Pair], _: &[Option<usize>]) {
+        pub fn set_lists(&mut self, _: &NeighbourTable, _: std::time::Instant) {
             match *self {}
         }
         pub fn submit(&mut self, _: &[f64]) {
@@ -384,6 +384,8 @@ struct ParState {
     fast: bool,
     fast_bufs: Vec<Vec<f64>>,
     ww_blocks: Vec<(usize, usize, usize)>,
+    /// Metal path: the neighbour table of the current lists.
+    gpu_table: crate::neighbours::NeighbourTable,
     pp: Option<crate::par::Rows>,
     pp_buf: std::cell::RefCell<crate::par::Buffers<[f64; 3]>>,
     /// Arithmetic-rule solute–water and water–water (sphere): rows, and the
@@ -761,7 +763,12 @@ impl System {
             self.par.ww_blocks = self.sv.ww_blocks(&self.ww);
         }
         if let Some(gpu) = &mut self.gpu {
-            gpu.set_lists(&self.pairs, &self.pw, &self.ww);
+            // After the lists (building it inside the list task, beside the
+            // LRF fields, was not faster: docs/metal.md, P1).
+            let table = &mut self.par.gpu_table;
+            let t = std::time::Instant::now();
+            table.build(self.natom, self.nat_solute, &self.pairs, &self.pw, &self.ww);
+            gpu.set_lists(table, t);
         }
         if let Some((pw_rows, ww)) = solvent_rows {
             (self.par.pw, self.par.ww) = (Some(pw_rows), Some(ww));

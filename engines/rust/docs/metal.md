@@ -228,3 +228,10 @@ with a local `#[allow(unsafe_code)]` and a justification per block.
   kept if the median improves; `final.re` and `run.en` of
   `metal_check.py`'s run identical between the two binaries (the table
   holds the same entries in the same order).
+  **Result: not met, placement reverted.** `bench_ctl_metal_table.json`
+  (7 rounds, battery, Low Power Mode): previous binary 7.70 ms/step
+  (6.44–7.98), table inside the list task 7.72 (7.11–8.11); `final.re`
+  identical. The list task shares the saturated thread pool with the LRF
+  build, so the work is moved, not hidden. Kept from the change: the
+  table builder as its own module with a unit test in the default suite
+  (`neighbours.rs`), called after the lists as before.
