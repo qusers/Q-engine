@@ -446,6 +446,17 @@ impl SolutePairs {
         }
     }
 
+    /// One pair's `(dv, [Vel, V_a, V_b])` without a box (used by the
+    /// threaded kernel and for timing).
+    pub fn pair_terms(&self, p: &Pair, x: &[f64]) -> (f64, [f64; 3]) {
+        let (_, vel, va, vb, dv) = if self.geometric {
+            self.pair_at::<true, false>(p, x, &[])
+        } else {
+            self.pair_at::<false, false>(p, x, &[])
+        };
+        (dv, [vel, va, vb])
+    }
+
     /// Q's gradient update order in [`Self::energy_shifted`]: per block of
     /// two pairs, the two `i` atoms, then the two `j` atoms.
     pub fn rows(&self, pairs: &[Pair]) -> Rows {

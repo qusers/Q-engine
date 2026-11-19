@@ -58,17 +58,18 @@ fn main() {
     let mut dvb: Vec<f64> = Vec::new();
     let t = Instant::now();
     for _ in 0..reps {
-        sc.compute(&mut terms, &mut dvb, |k| {
-            let p = &pairs[k];
-            let (i3, j3) = (3 * p.i(), 3 * p.j());
-            let dx = [x[j3] - x[i3], x[j3 + 1] - x[i3 + 1], x[j3 + 2] - x[i3 + 2]];
-            let r2 = 1.0 / (dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2]);
-            let r = r2.sqrt();
-            (r2 * r, [r, r2, r * r2])
-        });
+        sc.compute(&mut terms, &mut dvb, |k| sp.pair_terms(&pairs[k], &x));
     }
     println!(
-        "compute only {:.2} ms",
+        "compute {:.2} ms",
+        t.elapsed().as_secs_f64() * 1e3 / reps as f64
+    );
+    let t = Instant::now();
+    for _ in 0..reps {
+        sc.apply(&dvb, &x, &mut d2);
+    }
+    println!(
+        "apply {:.2} ms",
         t.elapsed().as_secs_f64() * 1e3 / reps as f64
     );
 }
