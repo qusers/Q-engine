@@ -52,6 +52,14 @@ fn qdyn(path: Option<&String>) -> ExitCode {
     };
     // Production default: the fast mode (`RUSTFEP_FAST=0` for the exact one).
     rustfep::par::set_default_fast(true);
+    // The Metal path is opt-in and must not fall back silently.
+    if rustfep::par::metal() && !rustfep::METAL_AVAILABLE {
+        eprintln!(
+            "qdyn: RUSTFEP_METAL is set, but this build has no Metal support \
+             (build with `--features metal` on macOS)"
+        );
+        return ExitCode::FAILURE;
+    }
     let stdout = std::io::stdout();
     let mut log = std::io::BufWriter::new(stdout.lock());
     let result = rustfep::qdyn::run(&text, std::path::Path::new("."), &mut log);

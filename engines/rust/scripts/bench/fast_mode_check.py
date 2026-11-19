@@ -39,7 +39,9 @@ def run(name, steps, cmd, env):
     shutil.copyfile(SOLVATED / "thrombin_mid.fep", d / "system.fep")
     shutil.copyfile(SOLVATED / "thrombin_relaxed.re", d / "restart.re")
     with open(d / "run.log", "w") as log:
-        subprocess.run(cmd, cwd=d, stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, **env), check=True)
+        # The CPU modes unless a caller asks for the Metal path (metal_check.py).
+        subprocess.run(cmd, cwd=d, stdout=log, stderr=subprocess.STDOUT,
+                       env={**os.environ, "RUSTFEP_METAL": "0", **env}, check=True)
     lines = [l for l in (d / "run.log").read_text().splitlines() if " ms" not in l and "threads" not in l.lower()]
     return (d / "final.re").read_bytes(), (d / "run.en").read_bytes(), "\n".join(lines)
 

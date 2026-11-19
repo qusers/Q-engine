@@ -14,6 +14,8 @@ skipped).
   python3 scripts/reference/thrombin_dg.py report           # criterion
   python3 scripts/reference/thrombin_dg.py fast             # T9.4 (d): fast mode
   python3 scripts/reference/thrombin_dg.py fast-report
+  python3 scripts/reference/thrombin_dg.py metal [--seeds 2001-2012]   # T10 (f): Metal path
+  python3 scripts/reference/thrombin_dg.py metal-report
 
 Runs live in build/t76/<engine>_<seed>/w<k>/; the summary is written to
 docs/results/thrombin_dg.json.
@@ -55,6 +57,14 @@ REPLICAS = [("q", s) for s in Q_SEEDS] + [("rustfep", s) for s in R_SEEDS] + [("
 CROSS = [("rustfep", s) for s in Q_SEEDS if s != IDENTITY_SEED] + [("q", s) for s in R_SEEDS]
 FAST = [("rustfep_fast", s) for s in R_SEEDS]
 FAST_RESULT = ROOT / "docs/results/thrombin_dg_fast.json"
+# T10 (f) (docs/metal.md): the Metal path on 4 CPU threads, against the
+# recorded Q replicas and the recorded fast-mode replicas of the same seeds.
+METAL_SEEDS = list(range(2001, 2013))
+METAL_RESULT = ROOT / "docs/results/thrombin_dg_metal.json"
+FAST12_RESULT = ROOT / "docs/results/thrombin_dg_fast_12.json"
+HPC_RESULT = ROOT / "docs/results/thrombin_dg_hpc.json"
+METAL_HPC_SEEDS = list(range(3001, 3041))
+METAL_HPC_RESULT = ROOT / "docs/results/thrombin_dg_metal_hpc.json"
 CROSS_RESULT = ROOT / "docs/results/thrombin_dg_cross.json"
 
 
@@ -90,12 +100,18 @@ def run_replica(engine, seed):
         cmd = [str(QDYN), "run.inp"] if engine == "q" else [str(RUSTFEP), "qdyn", "run.inp"]
         # rustfep_fast: the opt-in fast threaded mode on 4 threads (T9.4 d).
         # "rustfep" is the exact mode (the command's default is the fast mode).
-        env = (dict(os.environ, RUSTFEP_FAST="1", RUSTFEP_THREADS="4") if engine == "rustfep_fast"
-               else dict(os.environ, RUSTFEP_FAST="0"))
+        env = (dict(os.environ, RUSTFEP_FAST="1", RUSTFEP_THREADS="4", RUSTFEP_METAL="0") if engine == "rustfep_fast"
+               else dict(os.environ, RUSTFEP_FAST="1", RUSTFEP_THREADS="4", RUSTFEP_METAL="1") if engine == "rustfep_metal"
+               else dict(os.environ, RUSTFEP_FAST="0", RUSTFEP_METAL="0"))
+        if engine == "rustfep_metal":
+            # One heavy job at a time on this machine (scripts/bench/locked.py).
+            cmd = [sys.executable, str(ROOT / "scripts/bench/locked.py"), *cmd]
         with open(d / "run.log", "w") as log:
             r = subprocess.run(cmd, cwd=d, stdout=log, stderr=subprocess.STDOUT, env=env)
         if r.returncode:
             raise RuntimeError(f"{engine} seed {seed} window {k} failed (see {d / 'run.log'})")
+        if engine == "rustfep_metal" and "Metal mode" not in (d / "run.log").read_text():
+            raise RuntimeError(f"{engine} seed {seed} window {k}: the Metal path was not active")
     info = {"engine": engine, "seed": seed, "seconds": time.time() - start}
     done.write_text(json.dumps(info) + "\n")
     return info
@@ -202,11 +218,86 @@ def report(fast=False):
     print(f"determinism (seed {IDENTITY_SEED}): {determinism}; statistics: {statistics_ok}; met: {summary['met']}")
 
 
+def compare(ours, ref, sd_range):
+    """The T7.6 rule for one estimator: mean difference within 3 combined
+    standard errors, and the SD ratio within `sd_range`."""
+    mo, mr = statistics.mean(ours), statistics.mean(ref)
+    so, sr = statistics.stdev(ours), statistics.stdev(ref)
+    bound = 3 * math.sqrt(so ** 2 / len(ours) + sr ** 2 / len(ref))
+    ratio = so / sr if sr else math.inf
+    return {"metal_mean": mo, "metal_sd": so, "n_metal": len(ours), "ref_mean": mr, "ref_sd": sr, "n_ref": len(ref),
+            "difference": mo - mr, "bound": bound, "mean_ok": abs(mo - mr) <= bound, "sd_ratio": ratio,
+            "sd_range": list(sd_range), "sd_ok": sd_range[0] <= ratio <= sd_range[1]}
+
+
+def metal_report(hpc=False):
+    """T10 (f) (docs/metal.md). Default: 12 Metal replicas (seeds 2001-2012)
+    against the 10 recorded Q replicas and the 12 recorded fast-mode
+    replicas, SD ratio within [1/3, 3]. `hpc`: the extended gate, seeds
+    3001-3040 against the 40 exact and 40 fast replicas of
+    thrombin_dg_hpc.json with T9.5's SD bounds [0.63, 1.59]. The reference
+    values are the recorded ones (their runs are not repeated here)."""
+    seeds = METAL_HPC_SEEDS if hpc else METAL_SEEDS
+    rows = []
+    for seed in seeds:
+        done = WORK / f"rustfep_metal_{seed}" / "done.json"
+        if not done.exists():
+            raise SystemExit(f"replica rustfep_metal_{seed} is not finished")
+        rows.append({"engine": "rustfep_metal", "seed": seed, **qfep("rustfep_metal", seed),
+                     "minutes": json.loads(done.read_text())["seconds"] / 60})
+    if hpc:
+        recorded = json.loads(HPC_RESULT.read_text())["replicas"]
+        refs = {"exact_hpc": [r for r in recorded if r["engine"] == "rustfep"],
+                "fast_hpc": [r for r in recorded if r["engine"] == "rustfep_fast"]}
+        sd_range = (0.63, 1.59)
+    else:
+        refs = {"q": [r for r in json.loads(RESULT.read_text())["replicas"] if r["engine"] == "q"],
+                "fast": json.loads(FAST12_RESULT.read_text())["replicas"]}
+        sd_range = (1 / 3, 3)
+    assert all(len(v) == n for v, n in zip(refs.values(), (40, 40) if hpc else (10, 12))), {k: len(v) for k, v in refs.items()}
+    stats = {name: {key: compare([r[key] for r in rows], [r[key] for r in ref], sd_range)
+                    for key in ("bar", "zwanzig", "ti", "os")} for name, ref in refs.items()}
+    met = all(stats[name][key]["mean_ok"] and stats[name][key]["sd_ok"] for name in refs for key in ("bar", "zwanzig"))
+    summary = {"criterion": "T10 (f) extended: Metal path against the habrok replicas (docs/metal.md)" if hpc
+               else "T10 (f): Metal path, 4 CPU threads (docs/metal.md)",
+               "q_revision": REVISION, "platform": platform.platform(),
+               "rustfep_commit": subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
+                                                capture_output=True, text=True).stdout.strip(),
+               "windows": WINDOWS, "steps_per_window": STEPS, "energy_interval": ENERGY, "kT": KT, "skip": SKIP,
+               "replicas": rows, "references": {k: [{"seed": r["seed"], "bar": r["bar"], "zwanzig": r["zwanzig"]} for r in v]
+                                                for k, v in refs.items()},
+               "statistics": stats, "met": met}
+    (METAL_HPC_RESULT if hpc else METAL_RESULT).write_text(json.dumps(summary, indent=1) + "\n")
+    for r in rows:
+        print(f"{r['engine']} {r['seed']}: BAR {r['bar']:8.3f}  Zwanzig {r['zwanzig']:8.3f}  "
+              f"TI {r['ti']:8.3f}  OS {r['os']:8.3f}  ({r['minutes']:.1f} min)")
+    for name, per in stats.items():
+        for key, s in per.items():
+            print(f"{key:8s} vs {name:9s} Metal {s['metal_mean']:.3f} ± {s['metal_sd']:.3f}  ref {s['ref_mean']:.3f} ± {s['ref_sd']:.3f}"
+                  f"  |diff| {abs(s['difference']):.3f} <= {s['bound']:.3f}: {s['mean_ok']}  sd ratio {s['sd_ratio']:.2f}: {s['sd_ok']}")
+    print(f"T10 (f){' extended' if hpc else ''} met: {met}")
+
+
+def seed_list(text, default):
+    if not text:
+        return default
+    lo, _, hi = text.partition("-")
+    return list(range(int(lo), int(hi or lo) + 1))
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["run", "report", "cross", "cross-report", "fast", "fast-report"])
+    parser.add_argument("command", choices=["run", "report", "cross", "cross-report", "fast", "fast-report",
+                                            "metal", "metal-report", "metal-hpc-report"])
     parser.add_argument("--jobs", type=int, default=8)
+    parser.add_argument("--seeds", help="metal: seed range, e.g. 2001-2012 (default) or 3001-3040")
     a = parser.parse_args()
+    if a.command == "metal":
+        return run(1, [("rustfep_metal", s) for s in seed_list(a.seeds, METAL_SEEDS)])
+    if a.command == "metal-report":
+        return metal_report()
+    if a.command == "metal-hpc-report":
+        return metal_report(hpc=True)
     if a.command == "run":
         run(a.jobs)
     elif a.command == "cross":

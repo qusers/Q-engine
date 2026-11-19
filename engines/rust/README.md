@@ -53,6 +53,21 @@ python3 scripts/reference/thrombin_dg.py fast && python3 scripts/reference/throm
 `RUSTFEP_PROFILE=1` prints phase times; `RUSTFEP_SPIN=1` keeps idle
 workers polling (experimental). See [docs/4-thread-gap.md](docs/4-thread-gap.md).
 
+Metal GPU path (opt-in, macOS, mixed precision; design, policy and results
+in [docs/metal.md](docs/metal.md)). It needs the cargo feature `metal`;
+the default build contains none of it:
+
+```sh
+cargo build --release --features metal -p rustfep-cli
+RUSTFEP_METAL=1 RUSTFEP_THREADS=4 rustfep qdyn run.inp   # pair forces of sphere runs on the GPU (the log says "Metal mode")
+cargo test --release --features metal -p rustfep --test metal_gate   # static and trajectory bounds, repeatability
+RUSTFEP_THREADS=4 cargo test --release --features metal -p rustfep --test metal_gate -- --ignored --nocapture   # drift vs CPU spread (~10 min)
+RUSTFEP_METAL=1 RUSTFEP_THREADS=4 cargo test --release --features metal -p rustfep --test relaxed_gate -- --ignored --nocapture
+python3 scripts/bench/metal_check.py                     # run-to-run and thread-count identity (feature build)
+python3 scripts/bench/thrombin_bench.py --rounds 7 --configs rustfep_f4,rustfep_m4 --label metal   # feature build
+python3 scripts/reference/thrombin_dg.py metal && python3 scripts/reference/thrombin_dg.py metal-report   # ΔG replicas
+```
+
 Q reference fixtures (needs GNU Fortran, Python 3 with NumPy, and the Q
 checkout; provenance in [reference/PROVENANCE.md](reference/PROVENANCE.md)):
 

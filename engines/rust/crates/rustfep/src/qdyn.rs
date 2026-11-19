@@ -198,6 +198,15 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
         )
         .map_err(logerr)?;
     }
+    if let Some((device, _)) = sys.metal_report() {
+        writeln!(
+            log,
+            "Metal mode: solute-solute, solute-water and water-water pair forces on the GPU \
+             ({device}) in mixed precision (f32 pair terms, compensated sums; docs/metal.md); \
+             without RUSTFEP_METAL the CPU kernels run"
+        )
+        .map_err(logerr)?;
+    }
     if inp.iseed > 0 {
         v = sys.startup(&mut x, inp.iseed, inp.tmaxw)?.0;
     }
@@ -314,6 +323,9 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
     }
     if crate::par::profile::enabled() {
         eprint!("{}", crate::par::profile::report(nsteps));
+        if let Some((_, report)) = sys.metal_report() {
+            eprint!("{report}");
+        }
     }
     qgpu_log::md_loop(log, start.elapsed().as_secs_f64() * 1000.0, nsteps).map_err(logerr)?;
     sys.make_pair_lists(&x);

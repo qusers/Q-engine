@@ -10,6 +10,8 @@ pub mod fortran;
 pub mod input;
 pub mod lrf;
 pub mod md;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub mod metal;
 pub mod nonbonded;
 pub mod par;
 pub mod pbc;
@@ -29,4 +31,8 @@ pub mod topology;
 pub mod trajectory;
 
 /// The Q source revision this implementation reproduces.
+/// Whether this build contains the opt-in Metal GPU path (cargo feature
+/// `metal` on macOS; `docs/metal.md`).
+pub const METAL_AVAILABLE: bool = cfg!(all(feature = "metal", target_os = "macos"));
+
 pub const Q_REVISION: &str = "ebb00769cc91e6c1cb1c9eccf4be4adb97ce743a";

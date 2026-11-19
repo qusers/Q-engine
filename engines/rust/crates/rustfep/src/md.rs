@@ -48,6 +48,40 @@ use crate::shake::{Shake, ShakeFlags};
 use crate::solvent::Solvent;
 use crate::topology::{Boundary, Topology};
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use crate::metal::MetalPairs;
+
+/// Without the `metal` feature (or off macOS) the GPU path does not exist:
+/// an uninhabited stand-in keeps the call sites free of `cfg`, and
+/// `Option<MetalPairs>` is always `None`.
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
+mod no_metal {
+    use crate::nonbonded::Pair;
+
+    #[derive(Debug)]
+    pub enum MetalPairs {}
+
+    impl MetalPairs {
+        pub fn set_lists(&mut self, _: &[Pair], _: &[Pair], _: &[Option<usize>]) {
+            match *self {}
+        }
+        pub fn submit(&mut self, _: &[f64]) {
+            match *self {}
+        }
+        pub fn finish(&mut self, _: &mut [f64]) -> [f64; 6] {
+            match *self {}
+        }
+        pub fn report(&self) -> String {
+            match *self {}
+        }
+        pub fn device_name(&self) -> String {
+            match *self {}
+        }
+    }
+}
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
+use no_metal::MetalPairs;
+
 /// Q's `boltz` (default `REAL`).
 pub const BOLTZ: f32 = 0.001986;
 
@@ -232,6 +266,60 @@ pub struct System {
     pub work: f64,
     /// RMS of the last step's gradient (`force_rms`).
     pub last_grms: f64,
+    /// The opt-in Metal path (`docs/metal.md`): the solute–solute,
+    /// solute–water and water–water kernels of the fast mode on the GPU.
+    gpu: Option<MetalPairs>,
+}
+
+/// The Metal path against the CPU kernels on the same positions and lists
+/// ([`System::metal_check`]; validation only).
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[derive(Debug, Clone)]
+pub struct MetalCheck {
+    /// Gradient and `E_pp`, `E_pw`, `E_ww` (el, vdW each) from the GPU.
+    pub gpu: Vec<f64>,
+    pub gpu_energies: [f64; 6],
+    /// The same from Q's serial kernels (`nonbond_pp`, `nonbon2_pw`, …).
+    pub cpu: Vec<f64>,
+    pub cpu_energies: [f64; 6],
+    /// The neighbour table evaluated in f64, with the absolute sums of
+    /// the error bounds.
+    pub reference: crate::metal::Reference,
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl System {
+    /// Evaluates the GPU pair terms at `x` with the current lists, and
+    /// the same terms with Q's serial CPU kernels. `None` when the Metal
+    /// path is off.
+    pub fn metal_check(&mut self, x: &[f64]) -> Option<MetalCheck> {
+        let gpu = self.gpu.as_mut()?;
+        let mut g = vec![0.0; x.len()];
+        gpu.submit(x);
+        let gpu_energies = gpu.finish(&mut g);
+        let reference = gpu.reference(x);
+        let (sp, sv) = (&self.sp, &self.sv);
+        let mut d = vec![0.0; x.len()];
+        let pp = sp.energy_shifted(&self.pairs, None, x, &mut d);
+        let three_atom = self.solvent_type == 1;
+        let (mut pw, mut ww) = ((0.0, 0.0), (0.0, 0.0));
+        if sp.geometric {
+            pw = sv.pw_energy_geometric(sp, &self.pw, None, x, &mut d);
+            if sv.nwat > 0 {
+                ww = sv.ww_energy_geometric(sp, &self.ww, three_atom, None, x, &mut d);
+            }
+        } else if sv.nwat > 0 {
+            pw = sv.pw_energy_shifted(sp, &self.pw, None, x, &mut d);
+            ww = sv.ww_energy_pbc(sp, &self.ww, None, x, &mut d);
+        }
+        Some(MetalCheck {
+            gpu: g,
+            gpu_energies,
+            cpu: d,
+            cpu_energies: [pp.0, pp.1, pw.0, pw.1, ww.0, ww.1],
+            reference,
+        })
+    }
 }
 
 /// Q's `force_rms` value: `sqrt(dot_product(d, d)/(3*natom))`.
@@ -465,6 +553,15 @@ impl System {
             }
         }
         let nexats = sp.excl.iter().filter(|&&e| e).count();
+        // The Metal path (opt-in) is the fast mode with three pair kernels
+        // on the GPU; a periodic box runs the CPU kernels in every mode.
+        let gpu = if crate::par::metal() && pbc.is_none() {
+            Self::new_gpu(&sp, &sv, top.solvent_type, xpcent)
+                .map(Some)
+                .unwrap_or_else(|e| panic!("{e}"))
+        } else {
+            None
+        };
         let off_diagonals = fep.map_or(Vec::new(), |f| {
             f.off_diagonals
                 .iter()
@@ -517,9 +614,10 @@ impl System {
             min_bonded_only: false,
             par: ParState {
                 on: crate::par::threads() > 1,
-                fast: crate::par::fast(),
+                fast: crate::par::fast() || gpu.is_some(),
                 ..ParState::default()
             },
+            gpu,
             neq: inp.lambda_scaling.as_ref().map(|l| Neq {
                 sigmoidal: l.sigmoidal(),
                 l_sigmoid: l.l_sigmoid,
@@ -570,6 +668,24 @@ impl System {
             qlists_built: false,
             tscale: (1.0, 1.0),
         }
+    }
+
+    /// The GPU kernels for this system, or why they cannot be had.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn new_gpu(
+        sp: &SolutePairs,
+        sv: &Solvent,
+        solvent_type: i32,
+        origin: [f64; 3],
+    ) -> Result<MetalPairs, String> {
+        MetalPairs::new(sp, sv, solvent_type == 1, origin)
+    }
+
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    fn new_gpu(_: &SolutePairs, _: &Solvent, _: i32, _: [f64; 3]) -> Result<MetalPairs, String> {
+        Err("RUSTFEP_METAL is set, but this build has no Metal support \
+             (build with `--features metal` on macOS)"
+            .into())
     }
 
     /// `make_pair_lists` (sphere).
@@ -643,6 +759,9 @@ impl System {
         (self.pairs, self.par.pp, self.pw, self.ww) = (pairs, pp_rows, pw, ww);
         if self.par.fast {
             self.par.ww_blocks = self.sv.ww_blocks(&self.ww);
+        }
+        if let Some(gpu) = &mut self.gpu {
+            gpu.set_lists(&self.pairs, &self.pw, &self.ww);
         }
         if let Some((pw_rows, ww)) = solvent_rows {
             (self.par.pw, self.par.ww) = (Some(pw_rows), Some(ww));
@@ -1022,7 +1141,13 @@ impl System {
         }
         let nb = crate::par::blocks();
         let mut bufs = std::mem::take(&mut self.par.fast_bufs);
-        bufs.resize(nb + 1, Vec::new());
+        // Metal: the GPU terms start now and are collected after the CPU
+        // terms into one more buffer, the last of the reduction.
+        let on_gpu = self.gpu.is_some();
+        if let Some(gpu) = &mut self.gpu {
+            gpu.submit(x);
+        }
+        bufs.resize(nb + 1 + usize::from(on_gpu), Vec::new());
         for b in &mut bufs {
             b.resize(x.len(), 0.0);
         }
@@ -1084,7 +1209,9 @@ impl System {
                 if let Some(lrf) = lrf {
                     o.lrf = lrf.energy_range(sp, piece(0..x.len() / 3), x, dd);
                 }
-                o.pp = sp.energy_shifted(&pairs[block(pairs.len(), k)], None, x, dd);
+                if !on_gpu {
+                    o.pp = sp.energy_shifted(&pairs[block(pairs.len(), k)], None, x, dd);
+                }
                 if let Some(qp) = q {
                     o.q = vec![QEnergies::default(); ns];
                     let list = &qp_list[block(qp_list.len(), k)];
@@ -1096,20 +1223,28 @@ impl System {
                 let pw = &pw[block(pw.len(), k)];
                 let qw = &qw_list[block(qw_list.len(), k)];
                 if sp.geometric {
-                    o.pw = sv.pw_energy_geometric(sp, pw, None, x, dd);
+                    if !on_gpu {
+                        o.pw = sv.pw_energy_geometric(sp, pw, None, x, dd);
+                    }
                     if sv.nwat > 0 {
-                        o.ww = sv.ww_geometric_range(sp, ww, three_atom, None, wwb[k], x, dd);
+                        if !on_gpu {
+                            o.ww = sv.ww_geometric_range(sp, ww, three_atom, None, wwb[k], x, dd);
+                        }
                         if let Some(qp) = q {
                             o.qw = sv
                                 .qw_energy_geometric(sp, qp, qw, three_atom, None, lambdas, x, dd);
                         }
                     }
                 } else {
-                    o.pw = sv.pw_energy_shifted(sp, pw, None, x, dd);
+                    if !on_gpu {
+                        o.pw = sv.pw_energy_shifted(sp, pw, None, x, dd);
+                    }
                     if let Some(qp) = q {
                         o.qw = sv.qw_energy(sp, qp, qw, None, lambdas, x, dd);
                     }
-                    o.ww = sv.ww_energy_range(sp, ww, None, wwb[k], x, dd);
+                    if !on_gpu {
+                        o.ww = sv.ww_energy_range(sp, ww, None, wwb[k], x, dd);
+                    }
                 }
                 o
             })
@@ -1121,6 +1256,7 @@ impl System {
             rest(&mut bufs_rest[0], &mut er);
             outs
         };
+        let gpu_energies = self.gpu.as_mut().map(|gpu| gpu.finish(&mut bufs[nb + 1]));
         crate::par::reduce_blocks(&bufs, d);
         self.par.fast_bufs = bufs;
         let mut bonded = [0.0f64; 8];
@@ -1157,6 +1293,9 @@ impl System {
             e.improper,
             e.w_improper,
         ] = bonded;
+        if let Some(g) = gpu_energies {
+            [e.pp_el, e.pp_vdw, e.pw_el, e.pw_vdw, e.ww_el, e.ww_vdw] = g;
+        }
         (e.fix, e.shell, e.radial, e.water_pol) = (er.fix, er.shell, er.radial, er.water_pol);
         e.restraints = er.restraints;
         e.q_bonded = er.q_bonded;
@@ -1246,9 +1385,46 @@ impl System {
     }
 
     /// Switches the fast threaded mode (default: `par::fast`);
-    /// takes effect at the next list build.
+    /// takes effect at the next list build. Leaving the fast mode also
+    /// leaves the Metal path.
     pub fn set_fast(&mut self, fast: bool) {
         self.par.fast = fast;
+        if !fast {
+            self.gpu = None;
+        }
+    }
+
+    /// Whether the Metal GPU path is in effect (sphere only).
+    pub fn metal(&self) -> bool {
+        self.gpu.is_some() && self.fast()
+    }
+
+    /// Switches the Metal path (default: `par::metal`), which implies the
+    /// fast mode; takes effect at the next list build. Fails in a build
+    /// without Metal support or for a periodic box.
+    pub fn set_metal(&mut self, on: bool) -> Result<(), String> {
+        if !on {
+            self.gpu = None;
+            return Ok(());
+        }
+        if self.pbc.is_some() {
+            return Err("the Metal path covers sphere runs only".into());
+        }
+        if self.gpu.is_none() {
+            self.gpu = Some(Self::new_gpu(
+                &self.sp,
+                &self.sv,
+                self.solvent_type,
+                self.xpcent,
+            )?);
+        }
+        self.par.fast = true;
+        Ok(())
+    }
+
+    /// Name of the GPU and the Metal path's timings (`RUSTFEP_PROFILE`).
+    pub fn metal_report(&self) -> Option<(String, String)> {
+        self.gpu.as_ref().map(|g| (g.device_name(), g.report()))
     }
 
     /// Start of `md_run` (Q main): with `excluded_thermostat frozen` the

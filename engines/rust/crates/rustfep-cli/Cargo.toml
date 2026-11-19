@@ -14,5 +14,9 @@ path = "src/main.rs"
 [dependencies]
 rustfep = { path = "../rustfep" }
 
+[features]
+# The opt-in Metal GPU path (macOS; docs/metal.md).
+metal = ["rustfep/metal"]
+
 [lints]
 workspace = true

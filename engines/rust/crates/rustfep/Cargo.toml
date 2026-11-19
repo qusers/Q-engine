@@ -17,3 +17,31 @@ sha2 = "0.11.1"
 [dependencies]
 core_affinity = "0.8.3"
 rayon = "1.12"
+
+# The opt-in Metal GPU path (docs/metal.md): macOS only, and only with the
+# `metal` feature, so the default build and Linux builds compile none of it.
+[features]
+metal = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6.2", optional = true }
+objc2-foundation = { version = "0.3.2", optional = true, default-features = false, features = [
+    "std",
+    "NSError",
+    "NSString",
+] }
+objc2-metal = { version = "0.3.2", optional = true, default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "MTLAllocation",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLComputeCommandEncoder",
+    "MTLComputePipeline",
+    "MTLDevice",
+    "MTLLibrary",
+    "MTLResource",
+    "MTLTypes",
+] }

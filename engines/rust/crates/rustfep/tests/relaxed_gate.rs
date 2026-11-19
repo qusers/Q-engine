@@ -54,6 +54,18 @@ fn relaxed_thrombin_is_exchangeable_with_q() {
     let no = observables.len();
     sys.begin_md_run(&mut v);
     sys.temperature(&mut v);
+    // The mode under test (the exact mode unless RUSTFEP_FAST or
+    // RUSTFEP_METAL select another; T9.4 and T10 run this gate with them).
+    println!(
+        "mode: {}",
+        if sys.metal() {
+            "Metal GPU path"
+        } else if sys.fast() {
+            "fast"
+        } else {
+            "exact"
+        }
+    );
     let mut series = Vec::with_capacity(steps);
     for istep in 0..steps {
         let (e, t) = sys.step(istep, &mut x, &mut v).unwrap();

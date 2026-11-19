@@ -1,0 +1,381 @@
+//! Criterion T10 (a), (b), (c1) and (d) (docs/metal.md, written before the
+//! kernels): the opt-in Metal GPU path against the CPU fast mode, which is
+//! within policy A of the exact mode (bit-identical to Q `ebb00769`).
+//! (c2), (e), (f), (g) and (h) are checked by `scripts/bench/metal_check.py`,
+//! `relaxed_gate`, `thrombin_dg.py metal` and the benchmark.
+//!
+//!   cargo test --release --features metal --test metal_gate
+//!   RUSTFEP_THREADS=4 cargo test --release --features metal --test metal_gate \
+//!       -- --ignored --nocapture        # (d), about ten minutes
+#![cfg(all(feature = "metal", target_os = "macos"))]
+
+use rustfep::md::{Energies, MetalCheck, System};
+use rustfep::reference::fixture;
+use rustfep::{fep, input, restart, topology};
+use serde_json::Value;
+
+/// f32 unit round-off.
+const U: f64 = 1.0 / 16_777_216.0;
+
+/// Thrombin (arithmetic rule, LRF, SHAKE) from the relaxed restart, with
+/// `edit` applied to the input text.
+fn thrombin_with(edit: impl Fn(&str) -> String) -> (System, Vec<f64>, Vec<f64>) {
+    let meta: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture("solvated/thrombin_relaxed.json")).unwrap(),
+    )
+    .unwrap();
+    let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+    let fep = fep::load(
+        &std::fs::read_to_string(fixture("solvated/thrombin_mid.fep")).unwrap(),
+        &top,
+    )
+    .unwrap();
+    let inp = input::parse(&edit(meta["input"].as_str().unwrap())).unwrap();
+    let mut sys = System::new(&top, Some(&fep), &inp);
+    let data = std::fs::read(fixture("solvated/thrombin_relaxed.re")).unwrap();
+    let r = restart::Restart::read(&data, top.nat_pro, false).unwrap();
+    let n = sys.restraints.shells.len();
+    if let Some(t) = r.theta_corr(n).unwrap() {
+        for (s, t) in sys.restraints.shells.iter_mut().zip(t) {
+            s.theta_corr = t;
+        }
+    }
+    (sys, r.x, r.v)
+}
+
+fn thrombin() -> (System, Vec<f64>, Vec<f64>) {
+    thrombin_with(str::to_string)
+}
+
+/// Na⁺–benzene in SPC water (geometric rule, 10 Å cut-offs), Q's frame 0.
+fn geometric() -> (System, Vec<f64>, Vec<f64>) {
+    let case = "na_water_geometric_cut";
+    let meta: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture(&format!("solvent/{case}.json"))).unwrap(),
+    )
+    .unwrap();
+    let raw = std::fs::read(fixture(&format!("solvent/{case}.f64"))).unwrap();
+    let all: Vec<f64> = raw
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_le_bytes(*c))
+        .collect();
+    let top = topology::read(&fixture(&format!("solvent/{case}.top"))).unwrap();
+    let fep = fep::load(
+        &std::fs::read_to_string(fixture("solvent/na_water.fep")).unwrap(),
+        &top,
+    )
+    .unwrap();
+    let inp = input::parse(meta["input"].as_str().unwrap()).unwrap();
+    let n = 3 * top.nat_pro;
+    let sys = System::new(&top, Some(&fep), &inp);
+    (sys, all[..n].to_vec(), all[n..2 * n].to_vec())
+}
+
+fn make(name: &str) -> (System, Vec<f64>, Vec<f64>) {
+    if name == "thrombin" {
+        thrombin()
+    } else {
+        geometric()
+    }
+}
+
+fn gpu_energies(e: &Energies) -> [f64; 6] {
+    [e.pp_el, e.pp_vdw, e.pw_el, e.pw_vdw, e.ww_el, e.ww_vdw]
+}
+
+const ENERGY_NAMES: [&str; 6] = ["pp_el", "pp_vdw", "pw_el", "pw_vdw", "ww_el", "ww_vdw"];
+
+/// (a) 1–4 for a gradient and the six GPU energies against a reference,
+/// with the absolute sums of `check`. Returns the largest ratio to a bound
+/// and the largest absolute gradient difference.
+fn within_policy(
+    label: &str,
+    gradient: &[f64],
+    energies: [f64; 6],
+    reference_gradient: &[f64],
+    reference_energies: [f64; 6],
+    check: &MetalCheck,
+) -> (f64, f64) {
+    let r = &check.reference;
+    let n = gradient.len();
+    let (mut worst, mut worst_abs, mut square) = (0.0f64, 0.0f64, 0.0f64);
+    for k in 0..n {
+        let diff = (gradient[k] - reference_gradient[k]).abs();
+        let bound = 100.0 * U * r.abs[k] + 1e-9;
+        assert!(
+            diff <= bound,
+            "{label}: gradient {k}: |{} - {}| = {diff:e} > {bound:e}",
+            gradient[k],
+            reference_gradient[k]
+        );
+        worst = worst.max(diff / bound);
+        worst_abs = worst_abs.max(diff);
+        square += diff * diff;
+    }
+    // 2: independent pair errors.
+    let norm = square.sqrt();
+    let bound = 100.0 * U * r.squares.sqrt() + 1e-9 * (n as f64).sqrt();
+    assert!(
+        norm <= bound,
+        "{label}: gradient 2-norm {norm:e} > {bound:e}"
+    );
+    worst = worst.max(norm / bound);
+    // 3: energies.
+    for k in 0..6 {
+        let factor = if k % 2 == 0 { 16.0 } else { 80.0 };
+        let bound = factor * U * r.energy_abs[k] + 1e-9 * (1.0 + reference_energies[k].abs());
+        let diff = (energies[k] - reference_energies[k]).abs();
+        assert!(
+            diff <= bound,
+            "{label}: {}: |{} - {}| = {diff:e} > {bound:e}",
+            ENERGY_NAMES[k],
+            energies[k],
+            reference_energies[k]
+        );
+        worst = worst.max(diff / bound);
+    }
+    // 4: Newton's third law for the GPU terms.
+    for c in 0..3 {
+        let total: f64 = check.gpu.iter().skip(c).step_by(3).sum();
+        assert!(
+            total.abs() <= 1e-6,
+            "{label}: summed GPU gradient {c}: {total:e}"
+        );
+    }
+    // The f64 evaluation of the neighbour table equals Q's kernels on the
+    // lists (to summation order), so the absolute sums belong to the same
+    // terms.
+    for k in 0..n {
+        let diff = (r.gradient[k] - check.cpu[k]).abs();
+        assert!(
+            diff <= 1e-10 * (1.0 + r.abs[k]),
+            "{label}: neighbour table differs from the lists at {k}: {diff:e}"
+        );
+    }
+    (worst, worst_abs)
+}
+
+fn norm(v: &[f64]) -> f64 {
+    v.iter().map(|a| a * a).sum::<f64>().sqrt()
+}
+
+/// (a): the first force call, Metal against the fast mode.
+fn static_check(name: &str) {
+    let (mut fast, x, _) = make(name);
+    let (mut metal, _, _) = make(name);
+    fast.set_metal(false).unwrap();
+    fast.set_fast(true);
+    metal.set_metal(true).unwrap();
+    assert!(metal.metal() && !fast.metal() && fast.fast());
+    fast.make_pair_lists(&x);
+    metal.make_pair_lists(&x);
+    let (ef, df) = fast.pot_energy(0, &x);
+    let (em, dm) = metal.pot_energy(0, &x);
+    let check = metal.metal_check(&x).unwrap();
+    let (worst, worst_abs) =
+        within_policy(name, &dm, gpu_energies(&em), &df, gpu_energies(&ef), &check);
+    // 5: the CPU's energies are the fast mode's, bit for bit.
+    let cpu = |e: &Energies| {
+        let mut v = vec![
+            e.lrf,
+            e.bond,
+            e.angle,
+            e.torsion,
+            e.improper,
+            e.w_bond,
+            e.w_angle,
+            e.w_torsion,
+            e.w_improper,
+            e.fix,
+            e.shell,
+            e.radial,
+            e.water_pol,
+            e.restraints.protein,
+        ];
+        v.extend(&e.restraints.states);
+        for q in &e.q {
+            v.extend([q.qq_el, q.qq_vdw, q.qp_el, q.qp_vdw]);
+        }
+        for q in &e.qw {
+            v.extend([q.0, q.1]);
+        }
+        for q in &e.q_bonded {
+            v.extend(q);
+        }
+        v.iter().map(|a| a.to_bits()).collect::<Vec<u64>>()
+    };
+    assert_eq!(
+        cpu(&em),
+        cpu(&ef),
+        "{name}: a CPU energy differs from the fast mode"
+    );
+    let differing = (0..x.len()).filter(|&k| dm[k] != df[k]).count();
+    assert!(differing > 0, "{name}: the Metal path was not active");
+    let diff: Vec<f64> = (0..x.len()).map(|k| dm[k] - df[k]).collect();
+    let sizes = metal.list_sizes();
+    println!(
+        "{name}: lists pp {} pw {} ww {}; worst ratio to a bound {worst:.4}; largest |dg| \
+         {worst_abs:.3e} kcal/mol/A; relative RMS error {:.3e} (|dg| {:.3e}, |g| {:.3e})",
+        sizes[0],
+        sizes[1],
+        sizes[3],
+        norm(&diff) / norm(&df),
+        norm(&diff),
+        norm(&df)
+    );
+    for k in 0..6 {
+        let (a, b) = (gpu_energies(&em)[k], gpu_energies(&ef)[k]);
+        println!(
+            "  {:7} metal {a:.9} fast {b:.9} diff {:.3e} (sum of |terms| {:.6e}; f64 table {:.9})",
+            ENERGY_NAMES[k],
+            a - b,
+            check.reference.energy_abs[k],
+            check.reference.energies[k]
+        );
+    }
+    // (c1): a second system gives the same bits, and so does a second call.
+    let (mut again, _, _) = make(name);
+    again.set_metal(true).unwrap();
+    again.make_pair_lists(&x);
+    let (ea, da) = again.pot_energy(0, &x);
+    let bits = |d: &[f64]| d.iter().map(|a| a.to_bits()).collect::<Vec<u64>>();
+    assert_eq!(bits(&da), bits(&dm), "{name}: gradient not reproducible");
+    assert_eq!(
+        bits(&gpu_energies(&ea)),
+        bits(&gpu_energies(&em)),
+        "{name}: energies not reproducible"
+    );
+    let repeat = metal.metal_check(&x).unwrap();
+    assert_eq!(bits(&repeat.gpu), bits(&check.gpu));
+    assert_eq!(bits(&repeat.gpu_energies), bits(&check.gpu_energies));
+}
+
+#[test]
+fn metal_static_terms_within_the_policy() {
+    static_check("thrombin");
+    static_check("na_water_geometric_cut");
+}
+
+/// (b): the GPU terms along a Metal trajectory against Q's kernels on the
+/// same positions and lists.
+#[test]
+fn metal_terms_along_a_trajectory_within_the_policy() {
+    let (mut sys, mut x, mut v) = thrombin();
+    sys.set_metal(true).unwrap();
+    sys.begin_md_run(&mut v);
+    sys.temperature(&mut v);
+    let nb = sys.nb_cycle;
+    let (mut worst, mut worst_abs) = (0.0f64, 0.0f64);
+    let mut checked = Vec::new();
+    for istep in 0..60 {
+        let check = [0, 1, 24, 25, 26, 50, 59].contains(&istep).then(|| {
+            if istep % nb == 0 {
+                // The lists the step is about to build (the same again).
+                sys.make_pair_lists(&x);
+            }
+            sys.metal_check(&x).unwrap()
+        });
+        let (e, _) = sys.step(istep, &mut x, &mut v).unwrap();
+        if let Some(c) = check {
+            let label = format!("thrombin step {istep}");
+            let (w, a) = within_policy(&label, &c.gpu, c.gpu_energies, &c.cpu, c.cpu_energies, &c);
+            worst = worst.max(w);
+            worst_abs = worst_abs.max(a);
+            // The step itself evaluated these positions and lists.
+            assert_eq!(
+                gpu_energies(&e).map(f64::to_bits),
+                c.gpu_energies.map(f64::to_bits),
+                "{label}: the step's GPU call saw other positions or lists"
+            );
+            checked.push(istep);
+        }
+    }
+    println!(
+        "thrombin trajectory: steps {checked:?} within the policy; worst ratio to a bound \
+         {worst:.4}; largest |dg| {worst_abs:.3e} kcal/mol/A"
+    );
+}
+
+/// Uniform noise of ±`size` on every coordinate (replica `seed`).
+fn perturb(x: &mut [f64], seed: u64, size: f64) {
+    let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    for v in x {
+        // xorshift64*
+        s ^= s >> 12;
+        s ^= s << 25;
+        s ^= s >> 27;
+        let r = (s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64;
+        *v += size * (2.0 * r - 1.0);
+    }
+}
+
+/// (d): slope of `E_pot + E_kin` without a thermostat, Metal against the
+/// spread of perturbed CPU fast-mode runs.
+#[test]
+#[ignore = "long: RUSTFEP_THREADS=4 cargo test --release --features metal --test metal_gate -- --ignored --nocapture"]
+fn metal_drift() {
+    const STEPS: usize = 5000;
+    let run = |metal: bool, seed: u64| {
+        let (mut sys, mut x, mut v) = thrombin_with(|text| {
+            let new = text.replace(
+                "bath_coupling             10.0",
+                "bath_coupling             1000000000.0",
+            );
+            assert_ne!(new, text);
+            new
+        });
+        if metal {
+            sys.set_metal(true).unwrap();
+        } else {
+            sys.set_metal(false).unwrap();
+            sys.set_fast(true);
+        }
+        assert_eq!(sys.metal(), metal);
+        if seed > 0 {
+            perturb(&mut x, seed, 1e-6);
+        }
+        sys.begin_md_run(&mut v);
+        let t0 = sys.temperature(&mut v).temp;
+        let mut total = Vec::with_capacity(STEPS);
+        let mut temp = 0.0;
+        for istep in 0..STEPS {
+            let (e, t) = sys.step(istep, &mut x, &mut v).unwrap();
+            total.push(e.totals(&sys.lambdas).potential + t.kinetic);
+            temp = t.temp;
+        }
+        // Least-squares slope against time in ps (1 fs steps).
+        let n = STEPS as f64;
+        let (tm, em) = ((n - 1.0) / 2.0, total.iter().sum::<f64>() / n);
+        let (mut sxy, mut sxx) = (0.0, 0.0);
+        for (k, e) in total.iter().enumerate() {
+            sxy += (k as f64 - tm) * (e - em);
+            sxx += (k as f64 - tm) * (k as f64 - tm);
+        }
+        let slope = 1000.0 * sxy / sxx;
+        println!(
+            "{} seed {seed}: slope {slope:9.3} kcal/mol/ps; E_tot {:.2} -> {:.2}; T {t0:.2} -> {temp:.2} K",
+            if metal { "metal" } else { "fast " },
+            total[0],
+            total[STEPS - 1]
+        );
+        slope
+    };
+    let cpu: Vec<f64> = (1..=8).map(|s| run(false, s)).collect();
+    let metal: Vec<f64> = [0, 1, 2].iter().map(|&s| run(true, s)).collect();
+    let lo = cpu.iter().cloned().fold(f64::INFINITY, f64::min);
+    let hi = cpu.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let w = hi - lo;
+    println!(
+        "CPU slopes in [{lo:.3}, {hi:.3}] (width {w:.3}); allowed [{:.3}, {:.3}]; Metal {metal:.3?}",
+        lo - w,
+        hi + w
+    );
+    for m in metal {
+        assert!(
+            m >= lo - w && m <= hi + w,
+            "Metal slope {m} outside the CPU range"
+        );
+    }
+}

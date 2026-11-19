@@ -81,6 +81,14 @@ pub fn fast() -> bool {
     })
 }
 
+/// Whether the Metal GPU path is requested: `RUSTFEP_METAL` set to anything
+/// but `0` (opt-in; it implies the fast mode; `docs/metal.md`). A build
+/// without the `metal` feature refuses the request (`System::new`).
+pub fn metal() -> bool {
+    static METAL: OnceLock<bool> = OnceLock::new();
+    *METAL.get_or_init(|| std::env::var("RUSTFEP_METAL").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
 /// Number of pair blocks of the fast mode: 32 unless `RUSTFEP_BLOCKS` sets
 /// another. It does not depend on the number of threads, so results do not
 /// either; a different block count changes the rounding of the sums.
