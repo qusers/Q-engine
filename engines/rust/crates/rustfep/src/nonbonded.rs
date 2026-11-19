@@ -91,6 +91,8 @@ pub struct SolutePairs {
     /// [`Self::lj_entry`] and [`AtomParams`]).
     pub(crate) atoms: Vec<AtomParams>,
     pub(crate) lj: Vec<[f64; 4]>,
+    // nonbond_pw and nonbond_qp multiply the two parameters first.
+    geometric_products: Vec<[f64; 2]>,
     list14: Vec<[bool; MAX_NBR_RANGE]>,
     listex: Vec<[bool; MAX_NBR_RANGE]>,
     /// Long-range 1-4 and exclusion pairs, normalised to `(lo, hi)` and
@@ -160,6 +162,7 @@ impl SolutePairs {
         let mut sp = SolutePairs {
             atoms: Vec::new(),
             lj: Vec::new(),
+            geometric_products: Vec::new(),
             crg: top
                 .crg
                 .iter()
@@ -227,6 +230,7 @@ impl SolutePairs {
                     let (ai, aj) = (sp.avdw[ti][c], sp.avdw[tj][c]);
                     let (bi, bj) = (sp.bvdw[ti][c], sp.bvdw[tj][c]);
                     sp.lj.push(if geometric {
+                        sp.geometric_products.push([ai * aj, bi * bj]);
                         [ai, aj, bi, bj]
                     } else {
                         let mut a = ai + aj;
@@ -248,6 +252,12 @@ impl SolutePairs {
     pub(crate) fn lj_entry(&self, ti: u32, tj: u32, code: u8) -> &[f64; 4] {
         let nt = self.avdw.len();
         &self.lj[(ti as usize * nt + tj as usize) * 3 + (code - 1) as usize]
+    }
+
+    #[inline]
+    pub(crate) fn geometric_lj(&self, ti: u32, tj: u32, code: u8) -> [f64; 2] {
+        self.geometric_products
+            [(ti as usize * self.avdw.len() + tj as usize) * 3 + usize::from(code - 1)]
     }
 
     /// `get_fep`'s special exclusions: a FEP `[excluded_pairs]` entry

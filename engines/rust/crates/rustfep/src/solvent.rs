@@ -941,16 +941,14 @@ impl Solvent {
         d: &mut [f64],
     ) -> (f64, f64) {
         let (mut el, mut vdw) = (0.0, 0.0);
+        let x = x.as_chunks::<3>().0;
+        let d = d.as_chunks_mut::<3>().0;
         for p in list {
             let (i, j) = (p.i(), p.j());
-            let (ti, tj, c) = (sp.iac[i], sp.iac[j], (p.ljcod - 1) as usize);
-            let alj = sp.avdw[ti][c] * sp.avdw[tj][c];
-            let blj = sp.bvdw[ti][c] * sp.bvdw[tj][c];
-            let mut dx = [
-                x[3 * j] - x[3 * i],
-                x[3 * j + 1] - x[3 * i + 1],
-                x[3 * j + 2] - x[3 * i + 2],
-            ];
+            let (pi, pj) = (sp.atoms[i], sp.atoms[j]);
+            let [alj, blj] = sp.geometric_lj(pi.typ, pj.typ, p.ljcod);
+            let (xi, xj) = (x[i], x[j]);
+            let mut dx = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
             if let Some(sh) = shifts {
                 let s = sh[p.cgp()];
                 dx = [dx[0] - s[0], dx[1] - s[1], dx[2] - s[2]];
@@ -960,15 +958,15 @@ impl Solvent {
             let r = r2.sqrt();
             let r6 = r2 * r2 * r2;
             let r12 = r6 * r6;
-            let vel = f64::from(sp.crg[i] * sp.crg[j]) * r;
+            let vel = f64::from(pi.crg * pj.crg) * r;
             let va = alj * r12;
             let vb = blj * r6;
             let dv = r2 * (-vel - 12.0 * va + 6.0 * vb);
             for k in 0..3 {
-                d[3 * i + k] -= dv * dx[k];
+                d[i][k] -= dv * dx[k];
             }
             for k in 0..3 {
-                d[3 * j + k] += dv * dx[k];
+                d[j][k] += dv * dx[k];
             }
             el += vel;
             vdw = vdw + va - vb;
@@ -976,65 +974,48 @@ impl Solvent {
         (el, vdw)
     }
 
-    /// One atom of water `iw` against the three atoms of the water whose
-    /// first atom is `o`, as `nonbond_ww_spc`/`nonbond_3atomsolvent` write
-    /// it: distances as `sqrt(1/r²)`, `r2 = r·r`; `lj[b]` gives `(A, B)` or
-    /// `None` (Coulomb only, SPC hydrogens).
+    /// One site against three partner sites, in Q's order. SPC uses LJ
+    /// for the O–O interaction only. Three-atom solvent uses LJ for all nine.
     #[allow(clippy::too_many_arguments)]
-    fn ww_atom(
-        i: usize,
-        o: usize,
+    #[inline(always)]
+    fn ww_atom<const LJ_SITES: usize>(
+        xi: [f64; 3],
+        water: &[[f64; 3]; 3],
         shift: [f64; 3],
-        qi: f32,
-        q: [f32; 3],
-        lj: [Option<(f64, f64)>; 3],
-        x: &[f64],
-        d: &mut [f64],
+        charges: &[f64; 3],
+        lj: &[[f64; 2]; 3],
+        di: &mut [f64; 3],
+        dj: &mut [[f64; 3]; 3],
         el: &mut f64,
         vdw: &mut f64,
     ) {
-        let mut dx = [[0.0; 3]; 3];
-        let mut r = [0.0; 3];
         for b in 0..3 {
-            let j = o + b;
-            dx[b] = [
-                x[3 * j] - x[3 * i] - shift[0],
-                x[3 * j + 1] - x[3 * i + 1] - shift[1],
-                x[3 * j + 2] - x[3 * i + 2] - shift[2],
+            let xj = water[b];
+            let dx = [
+                xj[0] - xi[0] - shift[0],
+                xj[1] - xi[1] - shift[1],
+                xj[2] - xi[2] - shift[2],
             ];
-            let s = dx[b][0] * dx[b][0] + dx[b][1] * dx[b][1] + dx[b][2] * dx[b][2];
-            r[b] = (1.0 / s).sqrt();
-        }
-        for b in 0..3 {
-            let j = o + b;
-            let r2 = r[b] * r[b];
-            let vel = f64::from(qi * q[b]) * r[b];
-            let dv = match lj[b] {
-                Some((a, bb)) => {
-                    let va = a * (r2 * r2 * r2) * (r2 * r2 * r2);
-                    let vb = bb * (r2 * r2 * r2);
-                    *vdw = *vdw + va - vb;
-                    *el += vel;
-                    r2 * (-vel - 12.0 * va + 6.0 * vb)
-                }
-                None => {
-                    *el += vel;
-                    r2 * (-vel)
-                }
+            let rr = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
+            let r = (1.0 / rr).sqrt();
+            let r2 = r * r;
+            let vel = charges[b] * r;
+            *el += vel;
+            let dv = if b < LJ_SITES {
+                let [a, bb] = lj[b];
+                let r6 = r2 * r2 * r2;
+                let va = a * r6 * r6;
+                let vb = bb * r6;
+                *vdw = *vdw + va - vb;
+                r2 * (-vel - 12.0 * va + 6.0 * vb)
+            } else {
+                r2 * (-vel)
             };
             for k in 0..3 {
-                d[3 * i + k] -= dv * dx[b][k];
-                d[3 * j + k] += dv * dx[b][k];
+                di[k] -= dv * dx[k];
+                dj[b][k] += dv * dx[k];
             }
         }
-    }
-
-    fn lj_pair(sp: &SolutePairs, ta: usize, tb: usize) -> (f64, f64) {
-        let c = (sp.ljcod[ta][tb] - 1) as usize;
-        (
-            sp.avdw[ta][c] * sp.avdw[tb][c],
-            sp.bvdw[ta][c] * sp.bvdw[tb][c],
-        )
     }
 
     /// `nonbond_ww_spc` (`three_atom` false) or `nonbond_3atomsolvent`
@@ -1095,39 +1076,79 @@ impl Solvent {
         } else {
             [self.crg_ow, self.crg_hw, self.crg_hw]
         };
-        let mut lj = [[None; 3]; 3];
-        for a in 0..3 {
-            for b in 0..3 {
-                if three_atom {
-                    // A_ab is symmetric: Q uses A_12 for (2, 1) etc.
-                    let (lo, hi) = (a.min(b), a.max(b));
-                    lj[a][b] = Some(Self::lj_pair(sp, t[lo], t[hi]));
-                } else if a == 0 && b == 0 {
-                    lj[0][0] = Some(Self::lj_pair(sp, t[0], t[0]));
-                }
-            }
-        }
+        // Q multiplies the charges in default REAL before widening.
+        let charges = q.map(|qi| q.map(|qj| f64::from(qi * qj)));
+        let lj = std::array::from_fn::<_, 3, _>(|a: usize| {
+            std::array::from_fn(|b| {
+                // Q uses A12 for (2,1) too, even for asymmetric code tables.
+                let (ti, tj) = (t[a.min(b)], t[a.max(b)]);
+                sp.geometric_lj(ti as u32, tj as u32, sp.ljcod[ti][tj])
+            })
+        });
+        let waters = x.as_chunks::<3>().0[ns..].as_chunks::<3>().0;
+        let gradients = d.as_chunks_mut::<3>().0[ns..].as_chunks_mut::<3>().0;
         let (mut el, mut vdw) = (0.0, 0.0);
-        let mut start = block.2;
+        let mut ip = block.2;
         for iw in block.0..block.1 {
-            let mut ip = start;
+            let xi = &waters[iw];
+            // Every listed neighbour is a different water. Carry the row's
+            // incoming gradients through each update, then store them once.
+            let mut di = gradients[iw];
             while let Some(o) = list[ip] {
-                // Box: one shift per water pair, from the atom-1 (O–O) vector.
-                let oi = ns + 3 * iw;
+                let jw = (o - ns) / 3;
+                let xj = &waters[jw];
+                let dj = &mut gradients[jw];
                 let shift = pbc.map_or([0.0; 3], |b0| {
                     b0.shift([
-                        x[3 * o] - x[3 * oi],
-                        x[3 * o + 1] - x[3 * oi + 1],
-                        x[3 * o + 2] - x[3 * oi + 2],
+                        xj[0][0] - xi[0][0],
+                        xj[0][1] - xi[0][1],
+                        xj[0][2] - xi[0][2],
                     ])
                 });
-                for a in 0..3 {
-                    let i = ns + 3 * iw + a;
-                    Self::ww_atom(i, o, shift, q[a], q, lj[a], x, d, &mut el, &mut vdw);
+                if three_atom {
+                    for a in 0..3 {
+                        Self::ww_atom::<3>(
+                            xi[a],
+                            xj,
+                            shift,
+                            &charges[a],
+                            &lj[a],
+                            &mut di[a],
+                            dj,
+                            &mut el,
+                            &mut vdw,
+                        );
+                    }
+                } else {
+                    Self::ww_atom::<1>(
+                        xi[0],
+                        xj,
+                        shift,
+                        &charges[0],
+                        &lj[0],
+                        &mut di[0],
+                        dj,
+                        &mut el,
+                        &mut vdw,
+                    );
+                    for a in 1..3 {
+                        Self::ww_atom::<0>(
+                            xi[a],
+                            xj,
+                            shift,
+                            &charges[a],
+                            &lj[a],
+                            &mut di[a],
+                            dj,
+                            &mut el,
+                            &mut vdw,
+                        );
+                    }
                 }
                 ip += 1;
             }
-            start = ip + 1;
+            gradients[iw] = di;
+            ip += 1;
         }
         (el, vdw)
     }
