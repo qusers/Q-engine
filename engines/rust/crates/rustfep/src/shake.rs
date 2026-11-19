@@ -190,6 +190,82 @@ impl Shake {
     /// vectors of the reference `xx`. Returns the total iteration count
     /// (Q returns this divided by `nmol`), or an error on Q's failure.
     pub fn shake(&self, xx: &[f64], x: &mut [f64]) -> Result<usize, String> {
+        if crate::par::threads() > 1 && self.molecules.len() > 64 {
+            return self.shake_par(xx, x);
+        }
+        self.shake_serial(xx, x)
+    }
+
+    /// SHAKE with molecules in parallel: each molecule's constraints touch
+    /// only its own atoms, so every molecule iterates exactly as in the
+    /// serial loop; the iteration total is an integer sum.
+    fn shake_par(&self, xx: &[f64], x: &mut [f64]) -> Result<usize, String> {
+        use rayon::prelude::*;
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        // Molecules own disjoint atoms; relaxed atomics give each task
+        // shared access without `unsafe` (plain loads and stores).
+        let cells: Vec<AtomicU64> = x.iter().map(|v| AtomicU64::new(v.to_bits())).collect();
+        let out: Result<Vec<usize>, String> = self
+            .molecules
+            .par_iter()
+            .map(|m| {
+                let mut ready = vec![false; m.len()];
+                let mut nits = 0;
+                let get = |k: usize| f64::from_bits(cells[k].load(Relaxed));
+                let set = |k: usize, v: f64| cells[k].store(v.to_bits(), Relaxed);
+                loop {
+                    for (ic, c) in m.iter().enumerate() {
+                        if ready[ic] {
+                            continue;
+                        }
+                        if self.winv[c.i] + self.winv[c.j] == 0.0 {
+                            ready[ic] = true;
+                            continue;
+                        }
+                        let (i3, j3) = (3 * c.i, 3 * c.j);
+                        let xij = [
+                            get(i3) - get(j3),
+                            get(i3 + 1) - get(j3 + 1),
+                            get(i3 + 2) - get(j3 + 2),
+                        ];
+                        let xij2 = xij[0] * xij[0] + xij[1] * xij[1] + xij[2] * xij[2];
+                        let diff = c.dist2 - xij2;
+                        if diff.abs() < f64::from(SHAKE_TOL) * c.dist2 {
+                            ready[ic] = true;
+                        }
+                        let xxij = [
+                            xx[i3] - xx[j3],
+                            xx[i3 + 1] - xx[j3 + 1],
+                            xx[i3 + 2] - xx[j3 + 2],
+                        ];
+                        let scp = xij[0] * xxij[0] + xij[1] * xxij[1] + xij[2] * xxij[2];
+                        let (wi, wj) = (self.winv[c.i], self.winv[c.j]);
+                        let corr = diff / (2.0 * scp * f64::from(wi + wj));
+                        for (k, &r) in xxij.iter().enumerate() {
+                            set(i3 + k, get(i3 + k) + r * corr * f64::from(wi));
+                        }
+                        for (k, &r) in xxij.iter().enumerate() {
+                            set(j3 + k, get(j3 + k) - r * corr * f64::from(wj));
+                        }
+                    }
+                    nits += 1;
+                    if ready.iter().all(|&r| r) {
+                        return Ok(nits);
+                    }
+                    if nits >= SHAKE_MAX_ITER {
+                        return Err("shake failure".to_string());
+                    }
+                }
+            })
+            .collect();
+        let total = out?.into_iter().sum();
+        for (v, c) in x.iter_mut().zip(&cells) {
+            *v = f64::from_bits(c.load(Relaxed));
+        }
+        Ok(total)
+    }
+
+    fn shake_serial(&self, xx: &[f64], x: &mut [f64]) -> Result<usize, String> {
         let mut total = 0;
         for m in &self.molecules {
             let mut ready = vec![false; m.len()];
