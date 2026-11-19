@@ -39,6 +39,20 @@ cargo run --release -p rustfep-cli -- qdyn run.inp           # qdyn drop-in (Q's
 cargo run --release -p rustfep-cli -- qfep < run.qfep.inp   # qfep drop-in
 ```
 
+Threads and modes (environment variables of `rustfep qdyn`):
+
+```sh
+RUSTFEP_THREADS=4 rustfep qdyn run.inp                  # default mode: bit-identical to serial Q on any thread count
+RUSTFEP_THREADS=4 RUSTFEP_FAST=1 rustfep qdyn run.inp   # opt-in fast mode: same on any thread count, rounding differs from serial Q (sphere only)
+cargo test --release --test fast_mode                   # fast mode vs default mode (static terms, short trajectories)
+python3 scripts/bench/fast_mode_check.py                # fast mode: thread-count invariance; default mode: identity with Q
+python3 scripts/bench/thrombin_bench.py                 # speed benchmark (rustfep_tN default, rustfep_fN fast mode; run on mains power)
+python3 scripts/reference/thrombin_dg.py fast && python3 scripts/reference/thrombin_dg.py fast-report  # fast-mode ΔG replicas vs Q (~25 min)
+```
+
+`RUSTFEP_PROFILE=1` prints phase times; `RUSTFEP_SPIN=1` keeps idle
+workers polling (experimental). See [docs/4-thread-gap.md](docs/4-thread-gap.md).
+
 Q reference fixtures (needs GNU Fortran, Python 3 with NumPy, and the Q
 checkout; provenance in [reference/PROVENANCE.md](reference/PROVENANCE.md)):
 
