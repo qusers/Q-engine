@@ -50,6 +50,8 @@ fn qdyn(path: Option<&String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Production default: the fast mode (`RUSTFEP_FAST=0` for the exact one).
+    rustfep::par::set_default_fast(true);
     let stdout = std::io::stdout();
     let mut log = std::io::BufWriter::new(stdout.lock());
     let result = rustfep::qdyn::run(&text, std::path::Path::new("."), &mut log);

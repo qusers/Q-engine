@@ -43,11 +43,25 @@ pub fn threads() -> usize {
     })
 }
 
-/// Whether the opt-in fast threaded mode is requested (`RUSTFEP_FAST` set
-/// to anything but `0`); see [`run_blocks`].
+static DEFAULT_FAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets the mode used when `RUSTFEP_FAST` is not set. The library default
+/// is the exact mode (bit-identical to serial Q, which the oracles need);
+/// the `rustfep qdyn` command selects the fast mode (user, 2026-11-19).
+/// Call before the first [`fast`].
+pub fn set_default_fast(fast: bool) {
+    DEFAULT_FAST.store(fast, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the fast threaded mode is selected (see [`run_blocks`]):
+/// `RUSTFEP_FAST=0` selects the exact mode, any other value the fast mode;
+/// unset, the default of [`set_default_fast`].
 pub fn fast() -> bool {
     static FAST: OnceLock<bool> = OnceLock::new();
-    *FAST.get_or_init(|| std::env::var("RUSTFEP_FAST").is_ok_and(|v| !v.is_empty() && v != "0"))
+    *FAST.get_or_init(|| match std::env::var("RUSTFEP_FAST") {
+        Ok(v) if !v.is_empty() => v != "0",
+        _ => DEFAULT_FAST.load(std::sync::atomic::Ordering::Relaxed),
+    })
 }
 
 /// Number of pair blocks of the fast mode. It is a constant, so results do

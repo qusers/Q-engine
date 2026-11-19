@@ -89,7 +89,9 @@ def run_replica(engine, seed):
         (d / "run.inp").write_text(window_input(k, seed))
         cmd = [str(QDYN), "run.inp"] if engine == "q" else [str(RUSTFEP), "qdyn", "run.inp"]
         # rustfep_fast: the opt-in fast threaded mode on 4 threads (T9.4 d).
-        env = dict(os.environ, RUSTFEP_FAST="1", RUSTFEP_THREADS="4") if engine == "rustfep_fast" else None
+        # "rustfep" is the exact mode (the command's default is the fast mode).
+        env = (dict(os.environ, RUSTFEP_FAST="1", RUSTFEP_THREADS="4") if engine == "rustfep_fast"
+               else dict(os.environ, RUSTFEP_FAST="0"))
         with open(d / "run.log", "w") as log:
             r = subprocess.run(cmd, cwd=d, stdout=log, stderr=subprocess.STDOUT, env=env)
         if r.returncode:

@@ -42,8 +42,8 @@ cargo run --release -p rustfep-cli -- qfep < run.qfep.inp   # qfep drop-in
 Threads and modes (environment variables of `rustfep qdyn`):
 
 ```sh
-RUSTFEP_THREADS=4 rustfep qdyn run.inp                  # default mode: bit-identical to serial Q on any thread count
-RUSTFEP_THREADS=4 RUSTFEP_FAST=1 rustfep qdyn run.inp   # opt-in fast mode: same on any thread count, rounding differs from serial Q (sphere only)
+RUSTFEP_THREADS=4 rustfep qdyn run.inp                  # fast mode (the command's default): same result on any thread count; rounding differs from serial Q, as Q MPI's does
+RUSTFEP_THREADS=4 RUSTFEP_FAST=0 rustfep qdyn run.inp   # exact mode: bit-identical to serial Q on any thread count (slower on threads; the library and test default)
 cargo test --release --test fast_mode                   # fast mode vs default mode (static terms, short trajectories)
 python3 scripts/bench/fast_mode_check.py                # fast mode: thread-count invariance; default mode: identity with Q
 python3 scripts/bench/thrombin_bench.py                 # speed benchmark (rustfep_tN default, rustfep_fN fast mode; run on mains power)

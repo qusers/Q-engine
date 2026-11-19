@@ -1236,7 +1236,7 @@ impl System {
         self.par.fast && self.pbc.is_none()
     }
 
-    /// Switches the opt-in fast threaded mode (default: `RUSTFEP_FAST`);
+    /// Switches the fast threaded mode (default: `par::fast`);
     /// takes effect at the next list build.
     pub fn set_fast(&mut self, fast: bool) {
         self.par.fast = fast;
