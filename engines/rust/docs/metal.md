@@ -249,3 +249,42 @@ with a local `#[allow(unsafe_code)]` and a justification per block.
   `final.re`/`run.en` of `metal_check.py`'s run are identical to the
   `606b776` binary's (which also carries the ΔG replicas of (f), run with
   that binary, over to the new one).
+  **Result: met as written, but the wall-clock gain is within noise.**
+  `bench_ctl_metal_table_par.json` (9 rounds, battery, Low Power Mode):
+  previous binary 7.91 ms/step (7.59–8.48), parallel build 7.84
+  (7.25–8.13); the ranges overlap. The profile is clear: table build and
+  upload 16.4 → 7.4 ms per rebuild, "pair lists and LRF fields" 2.90 →
+  2.48 ms/step. Results identical: `final.re` and `run.en` of the
+  600-step run on 4 threads and `final.re` on 1 thread equal the `606b776`
+  binary's byte for byte; the unit test builds the table in 1, 2, 3, 4,
+  7, 64 and 1000 pieces and requires equality.
+
+## Supplementary analyses (each written before its run)
+
+- **S1, relaxed gate with replicas** (2026-11-19 23:05, written after the
+  prescribed run of criterion (e) on the final kernel failed and before
+  any further relaxed run). Finding: with the kernel of `db238da` the
+  gate reports 1 of 210 intervals outside (block 9, `tfree_solute`
+  298.439 K against Q's 297.931–298.157 with a margin of 0.235, i.e.
+  0.047 K beyond it); the earlier kernel (`606b776`) passed with a
+  largest excursion of 0.32. **(e) is therefore not met as written for
+  the final kernel, whatever follows.** A leave-one-out of the fixture
+  (each of Q's 17 runs against the other 16, same rule) gives 0 failing
+  runs and a largest excursion of 0.86, so the rule rarely rejects Q's
+  own runs. Q's range in block 9 is the narrowest of the decorrelated
+  blocks (0.23 K; the others 0.37–0.79), and the Metal value lies 0.07 K
+  above the highest block mean of any Q run in any block (298.370).
+  Question: a real shift of the Metal path, or one unlucky block?
+  Analysis (ignored test `metal_relaxed_replicas` in `metal_gate`): 8
+  perturbed starts (uniform ±1e-6 Å, seeds 1–8, as in (d)) of the CPU
+  fast mode and 8 of the Metal path, 5,000 steps each with the fixture's
+  input, each evaluated by the gate's rule against Q's 17 runs.
+  Reported per run: intervals outside and the largest excursion; per mode
+  the mean and SD over runs of every observable's run mean. Rule, fixed
+  now: the Metal path shows **no systematic shift** if for each of the 10
+  observables `|mean_metal − mean_fast| ≤ 3·sqrt(s_m²/8 + s_f²/8)` (the
+  T7.6 mean rule on run means), and its number of runs with an interval
+  outside does not exceed the fast mode's by more than 2. If the rule
+  holds, the failure of (e) is attributed to chance with that evidence
+  stated; if not, the Metal path has a statistical defect and is
+  reported as failing.
