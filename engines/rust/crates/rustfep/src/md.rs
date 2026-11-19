@@ -947,9 +947,8 @@ impl System {
         let full = !self.min_bonded_only;
         if full && self.par.fast && self.pbc.is_none() {
             let t = std::time::Instant::now();
-            self.fast_terms(x, &mut d, &mut e);
+            self.fast_terms(istep, x, &mut d, &mut e);
             crate::par::profile::add(2, t);
-            self.pot_energy_rest(istep, x, &mut d, &mut e);
             return (e, d);
         }
         let t = std::time::Instant::now();
@@ -1000,10 +999,12 @@ impl System {
     /// The opt-in fast threaded mode (sphere): the pair kernels in
     /// `par::BLOCKS` blocks of each list, the ordinary bonded terms and the
     /// LRF energy, each task with Q's serial kernel into a private gradient
-    /// buffer. Buffers and per-block energies are combined in task order, so
+    /// buffer; beside them the restraints and Q-atom terms (the end of
+    /// `pot_energy`) into one more. Buffers and per-block energies are
+    /// combined in a fixed order, so
     /// the result is the same on any number of threads; it differs from the
     /// serial order of Q (and of the default mode) in rounding only.
-    fn fast_terms(&mut self, x: &[f64], d: &mut [f64], e: &mut Energies) {
+    fn fast_terms(&mut self, istep: usize, x: &[f64], d: &mut [f64], e: &mut Energies) {
         #[derive(Default)]
         struct Out {
             pp: (f64, f64),
@@ -1016,7 +1017,7 @@ impl System {
         }
         let nb = crate::par::BLOCKS;
         let mut bufs = std::mem::take(&mut self.par.fast_bufs);
-        bufs.resize(nb + 2, Vec::new());
+        bufs.resize(nb + 3, Vec::new());
         for b in &mut bufs {
             b.resize(x.len(), 0.0);
         }
@@ -1027,59 +1028,94 @@ impl System {
         let three_atom = self.solvent_type == 1;
         let ns = lambdas.len();
         let block = crate::par::block_range;
-        let outs = crate::par::run_blocks(&mut bufs, |k, dd| {
-            let mut o = Out::default();
-            if k == nb {
-                let (ps, pw) = (0..b.nbonds_solute, b.nbonds_solute..b.bonds.len());
-                o.bonded[0] = b.bond(ps, x, dd);
-                o.bonded[1] = b.bond(pw, x, dd);
-                let (ps, pw) = (0..b.nangles_solute, b.nangles_solute..b.angles.len());
-                o.bonded[2] = b.angle(ps.clone(), x, dd);
-                o.bonded[3] = b.angle(pw.clone(), x, dd);
-                if b.ff_type == FF_CHARMM {
-                    o.bonded[2] += b.urey_bradley(ps, x, dd);
-                    o.bonded[3] += b.urey_bradley(pw, x, dd);
+        let (bufs_blocks, bufs_rest) = bufs.split_at_mut(nb + 2);
+        // The end of `pot_energy` (as `pot_energy_rest`) on its own buffer.
+        let (restraints, input_restraints) = (&mut self.restraints, &self.input_restraints);
+        let (morse, qall, last_tfree) = (&mut self.morse, &self.q, self.last_tfree);
+        let mut er = Energies {
+            q: vec![QEnergies::default(); ns],
+            ..Energies::default()
+        };
+        let mut rest = |dd: &mut Vec<f64>, e: &mut Energies| {
+            dd.fill(0.0);
+            (e.fix, e.shell) = restraints.fix_shell(x, dd);
+            e.restraints = input_restraints.energy(lambdas, x, dd);
+            if sv.nwat > 0 {
+                e.radial = restraints.radial(last_tfree, x, dd);
+                if restraints.wpol_restr {
+                    e.water_pol = restraints.watpol(istep, x, dd);
                 }
-                o.bonded[4] = b.torsion(0..b.ntors_solute, x, dd);
-                o.bonded[5] = b.torsion(b.ntors_solute..b.torsions.len(), x, dd);
-                o.bonded[6] = b.improper(0..b.nimps_solute, x, dd);
-                o.bonded[7] = b.improper(b.nimps_solute..b.impropers.len(), x, dd);
-                return o;
             }
-            if k == nb + 1 {
-                if let Some(lrf) = lrf {
-                    o.lrf = lrf.energy(sp, x, dd);
+            if let Some((qp, qb)) = qall {
+                qp.qq_energy(sp, lambdas, x, dd, &mut e.q);
+                for (s, &l) in lambdas.iter().enumerate() {
+                    e.q_bonded.push(qb.state(s, l, x, dd, morse));
                 }
-                return o;
             }
-            o.pp = sp.energy_shifted(&pairs[block(pairs.len(), k)], None, x, dd);
-            if let Some(qp) = q {
-                o.q = vec![QEnergies::default(); ns];
-                let list = &qp_list[block(qp_list.len(), k)];
-                qp.qp_energy(sp, list, None, lambdas, x, dd, &mut o.q);
-            }
-            if sv.nwat == 0 && !sp.geometric {
-                return o;
-            }
-            let pw = &pw[block(pw.len(), k)];
-            let qw = &qw_list[block(qw_list.len(), k)];
-            if sp.geometric {
-                o.pw = sv.pw_energy_geometric(sp, pw, None, x, dd);
-                if sv.nwat > 0 {
-                    o.ww = sv.ww_geometric_range(sp, ww, three_atom, None, wwb[k], x, dd);
-                    if let Some(qp) = q {
-                        o.qw = sv.qw_energy_geometric(sp, qp, qw, three_atom, None, lambdas, x, dd);
+        };
+        let mut blocks = || {
+            crate::par::run_blocks(bufs_blocks, |k, dd| {
+                let mut o = Out::default();
+                if k == nb {
+                    let (ps, pw) = (0..b.nbonds_solute, b.nbonds_solute..b.bonds.len());
+                    o.bonded[0] = b.bond(ps, x, dd);
+                    o.bonded[1] = b.bond(pw, x, dd);
+                    let (ps, pw) = (0..b.nangles_solute, b.nangles_solute..b.angles.len());
+                    o.bonded[2] = b.angle(ps.clone(), x, dd);
+                    o.bonded[3] = b.angle(pw.clone(), x, dd);
+                    if b.ff_type == FF_CHARMM {
+                        o.bonded[2] += b.urey_bradley(ps, x, dd);
+                        o.bonded[3] += b.urey_bradley(pw, x, dd);
                     }
+                    o.bonded[4] = b.torsion(0..b.ntors_solute, x, dd);
+                    o.bonded[5] = b.torsion(b.ntors_solute..b.torsions.len(), x, dd);
+                    o.bonded[6] = b.improper(0..b.nimps_solute, x, dd);
+                    o.bonded[7] = b.improper(b.nimps_solute..b.impropers.len(), x, dd);
+                    return o;
                 }
-            } else {
-                o.pw = sv.pw_energy_shifted(sp, pw, None, x, dd);
+                if k == nb + 1 {
+                    if let Some(lrf) = lrf {
+                        o.lrf = lrf.energy(sp, x, dd);
+                    }
+                    return o;
+                }
+                o.pp = sp.energy_shifted(&pairs[block(pairs.len(), k)], None, x, dd);
                 if let Some(qp) = q {
-                    o.qw = sv.qw_energy(sp, qp, qw, None, lambdas, x, dd);
+                    o.q = vec![QEnergies::default(); ns];
+                    let list = &qp_list[block(qp_list.len(), k)];
+                    qp.qp_energy(sp, list, None, lambdas, x, dd, &mut o.q);
                 }
-                o.ww = sv.ww_energy_range(sp, ww, None, wwb[k], x, dd);
-            }
-            o
-        });
+                if sv.nwat == 0 && !sp.geometric {
+                    return o;
+                }
+                let pw = &pw[block(pw.len(), k)];
+                let qw = &qw_list[block(qw_list.len(), k)];
+                if sp.geometric {
+                    o.pw = sv.pw_energy_geometric(sp, pw, None, x, dd);
+                    if sv.nwat > 0 {
+                        o.ww = sv.ww_geometric_range(sp, ww, three_atom, None, wwb[k], x, dd);
+                        if let Some(qp) = q {
+                            o.qw = sv
+                                .qw_energy_geometric(sp, qp, qw, three_atom, None, lambdas, x, dd);
+                        }
+                    }
+                } else {
+                    o.pw = sv.pw_energy_shifted(sp, pw, None, x, dd);
+                    if let Some(qp) = q {
+                        o.qw = sv.qw_energy(sp, qp, qw, None, lambdas, x, dd);
+                    }
+                    o.ww = sv.ww_energy_range(sp, ww, None, wwb[k], x, dd);
+                }
+                o
+            })
+        };
+        let outs = if crate::par::threads() > 1 {
+            rayon::join(blocks, || rest(&mut bufs_rest[0], &mut er)).0
+        } else {
+            let outs = blocks();
+            rest(&mut bufs_rest[0], &mut er);
+            outs
+        };
         crate::par::reduce_blocks(&bufs, d);
         self.par.fast_bufs = bufs;
         for o in &outs[..nb] {
@@ -1112,6 +1148,12 @@ impl System {
             e.w_improper,
         ] = outs[nb].bonded;
         e.lrf = outs[nb + 1].lrf;
+        (e.fix, e.shell, e.radial, e.water_pol) = (er.fix, er.shell, er.radial, er.water_pol);
+        e.restraints = er.restraints;
+        e.q_bonded = er.q_bonded;
+        for (a, v) in e.q.iter_mut().zip(&er.q) {
+            (a.qq_el, a.qq_vdw) = (v.qq_el, v.qq_vdw);
+        }
     }
 
     /// The end of `pot_energy`: restraints and the Q-atom terms.

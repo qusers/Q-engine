@@ -72,7 +72,12 @@ where
         f(k, b)
     };
     if threads() > 1 {
-        bufs.par_iter_mut().enumerate().map(task).collect()
+        // One task per job: coarser pieces leave threads idle at the end.
+        bufs.par_iter_mut()
+            .enumerate()
+            .with_max_len(1)
+            .map(task)
+            .collect()
     } else {
         bufs.iter_mut().enumerate().map(task).collect()
     }
