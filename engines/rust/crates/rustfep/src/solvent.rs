@@ -32,7 +32,7 @@ use crate::pbc::PbcBox;
 use crate::qnonbonded::QPairs;
 use crate::topology::Topology;
 
-/// Bounds for the no-switching-atom solute–water test in a sphere.
+/// Bounds for a solute charge group in a sphere without switching atoms.
 /// Each component gap is bounded by that component of every finite atom
 /// distance. Squaring and adding in Q's order preserves that lower bound
 /// even at a rounded cut-off.
@@ -70,6 +70,102 @@ pub struct Solvent {
     /// Q's `crg_ow`, `crg_hw` (scaled, default `REAL`).
     pub crg_ow: f32,
     pub crg_hw: f32,
+}
+
+/// Ordered solute–water neighbours for a sphere rebuild. Each group has one
+/// mask pair per 64 waters. The force list and both field targets share the same
+/// distance decision, including Q's last-atom distance without switching.
+pub(crate) struct PwShells {
+    rows: Vec<Vec<PwMask>>,
+}
+#[derive(Clone, Copy, Default)]
+struct PwMask {
+    near: u64,
+    field: u64,
+}
+
+impl PwShells {
+    pub(crate) fn new(sp: &SolutePairs, sv: &Solvent, x: &[f64], rc: f64, lrf: f64) -> Self {
+        use rayon::prelude::*;
+        let rc2 = rc * rc;
+        let lrf2 = lrf * lrf;
+        let rows = sp.groups[..sp.ncgp_solute]
+            .par_iter()
+            .map(|(s, atoms)| {
+                let mut row = vec![PwMask::default(); sv.nwat.div_ceil(64)];
+                if sp.excl[*s] {
+                    return row;
+                }
+                let bounds = (!sp.switch_atoms).then(|| GroupBox::new(atoms, x));
+                for w in 0..sv.nwat {
+                    let o = sv.nat_solute + 3 * w;
+                    if sp.excl[o] {
+                        continue;
+                    }
+                    let r2 = if sp.switch_atoms {
+                        Solvent::d2(x, *s, o)
+                    } else if bounds
+                        .as_ref()
+                        .is_some_and(|b| b.beyond(&x[3 * o..3 * o + 3], rc2))
+                    {
+                        atoms.last().map_or(f64::NAN, |&a| Solvent::d2(x, a, o))
+                    } else {
+                        let mut last = f64::NAN;
+                        for &i in atoms {
+                            last = Solvent::d2(x, i, o);
+                            if last <= rc2 {
+                                break;
+                            }
+                        }
+                        last
+                    };
+                    let bit = 1 << (w % 64);
+                    if r2 <= rc2 || (sp.switch_atoms && r2.is_nan()) {
+                        row[w / 64].near |= bit;
+                    } else if !(r2 > lrf2 || r2.is_nan()) {
+                        row[w / 64].field |= bit;
+                    }
+                }
+                row
+            })
+            .collect();
+        Self { rows }
+    }
+
+    fn waters(&self, g: usize, field: bool) -> impl Iterator<Item = usize> + '_ {
+        self.rows[g]
+            .iter()
+            .enumerate()
+            .flat_map(move |(chunk, mask)| {
+                let mut bits = if field { mask.field } else { mask.near };
+                std::iter::from_fn(move || {
+                    if bits == 0 {
+                        return None;
+                    }
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    Some(chunk * 64 + bit)
+                })
+            })
+    }
+    pub(crate) fn field_waters(&self, g: usize) -> impl Iterator<Item = usize> + '_ {
+        self.waters(g, true)
+    }
+    pub(crate) fn has_field(&self, g: usize, w: usize) -> bool {
+        self.rows[g][w / 64].field & (1 << (w % 64)) != 0
+    }
+
+    pub(crate) fn pairs(&self, sp: &SolutePairs, sv: &Solvent) -> Vec<Pair> {
+        let mut pairs = Vec::new();
+        let mut cgp = 0;
+        for (g, (_, atoms)) in sp.groups[..sp.ncgp_solute].iter().enumerate() {
+            for w in self.waters(g, false) {
+                Solvent::push_pw_pairs(sp, atoms, sv.nat_solute + 3 * w, cgp, &mut pairs);
+                cgp += 1;
+            }
+        }
+        pairs
+    }
 }
 
 impl Solvent {
@@ -143,28 +239,38 @@ impl Solvent {
                 };
                 cgps.push((reference, o));
                 let cgp = cgps.len() - 1;
-                for &i in members {
-                    if sp.is_q[i] {
-                        continue;
-                    }
-                    for j in o..o + 3 {
-                        let code = sp.ljcod[sp.iac[i]][sp.iac[j]];
-                        if sp.switch_atoms {
-                            let c = (code - 1) as usize;
-                            let (ti, tj) = (sp.iac[i], sp.iac[j]);
-                            if sp.crg[i] * sp.crg[j] == 0.0
-                                && sp.avdw[ti][c] * sp.avdw[tj][c] == 0.0
-                                && sp.bvdw[ti][c] * sp.bvdw[tj][c] == 0.0
-                            {
-                                continue;
-                            }
-                        }
-                        out.push(Pair::new(i, j, code, cgp));
-                    }
-                }
+                Self::push_pw_pairs(sp, members, o, cgp, &mut out);
             }
         }
         (out, cgps)
+    }
+
+    fn push_pw_pairs(
+        sp: &SolutePairs,
+        members: &[usize],
+        o: usize,
+        cgp: usize,
+        out: &mut Vec<Pair>,
+    ) {
+        for &i in members {
+            if sp.is_q[i] {
+                continue;
+            }
+            for j in o..o + 3 {
+                let code = sp.ljcod[sp.iac[i]][sp.iac[j]];
+                if sp.switch_atoms {
+                    let c = (code - 1) as usize;
+                    let (ti, tj) = (sp.iac[i], sp.iac[j]);
+                    if sp.crg[i] * sp.crg[j] == 0.0
+                        && sp.avdw[ti][c] * sp.avdw[tj][c] == 0.0
+                        && sp.bvdw[ti][c] * sp.bvdw[tj][c] == 0.0
+                    {
+                        continue;
+                    }
+                }
+                out.push(Pair::new(i, j, code, cgp));
+            }
+        }
     }
 
     /// `nbwwlist`: partner oxygens per water, each list ended by `None`.
@@ -1171,5 +1277,31 @@ mod group_box_tests {
         let point = GroupBox::new(&[0], &[0.0; 3]);
         assert!(!point.beyond(&[1e-200, 0.0, 0.0], 0.0));
         assert!(!point.beyond(&[1e200, 0.0, 0.0], f64::INFINITY));
+    }
+}
+
+#[cfg(test)]
+mod pw_shell_tests {
+    use super::*;
+    use crate::{reference::fixture, topology};
+
+    #[test]
+    fn cached_force_pairs_match_the_ordered_solute_water_list() {
+        let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+        let mut sp = SolutePairs::new(&top, &[0]);
+        let sv = Solvent::new(&top);
+        let mut x = top.xtop;
+        // A NaN switching distance belongs to the force list only in
+        // switching mode. Cross a 64-water mask boundary in both modes.
+        assert!(sv.nwat > 64);
+        let o = sv.nat_solute + 3 * 64;
+        x[3 * o] = f64::NAN;
+        sp.excl[o] = false;
+        for switching in [false, true] {
+            sp.switch_atoms = switching;
+            let shells = PwShells::new(&sp, &sv, &x, 10., 99.);
+            assert_eq!(shells.pairs(&sp, &sv), sv.pw_list(&sp, &x, 10.));
+            assert!((0..sp.ncgp_solute).all(|g| !shells.has_field(g, 64)));
+        }
     }
 }

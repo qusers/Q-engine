@@ -606,10 +606,16 @@ impl System {
         let (rcpp, rcpw, rcww, rc_lrf) = (self.rcpp, self.rcpw, self.rcww, self.rc_lrf);
         // The fast mode needs no accumulation rows.
         let rows = on && !self.par.fast;
+        let pw_shells = rc_lrf
+            .filter(|_| on)
+            .map(|rc| crate::solvent::PwShells::new(sp, sv, x, rcpw, rc));
         let lists = || {
             let pairs = sp.list(x, rcpp);
             let pp_rows = rows.then(|| sp.rows(&pairs));
-            let pw = sv.pw_list(sp, x, rcpw);
+            let pw = match &pw_shells {
+                Some(shells) => shells.pairs(sp, sv),
+                None => sv.pw_list(sp, x, rcpw),
+            };
             let ww = sv.ww_list(sp, x, rcww);
             let solvent_rows = (rows && !sp.geometric).then(|| {
                 let pw_rows = Solvent::sequential_rows(natom, &pw);
@@ -623,9 +629,9 @@ impl System {
         };
         let fields = || {
             let t_lrf = std::time::Instant::now();
-            let lrf = rc_lrf.map(|rc| {
-                let build = if on { Lrf::build_par } else { Lrf::build };
-                build(sp, sv, x, rcpp, rcpw, rcww, rc)
+            let lrf = rc_lrf.map(|rc| match &pw_shells {
+                Some(shells) => Lrf::build_with_pw(sp, sv, x, rcpp, rcww, rc, shells),
+                None => Lrf::build(sp, sv, x, rcpp, rcpw, rcww, rc),
             });
             crate::par::profile::add(1, t_lrf);
             lrf

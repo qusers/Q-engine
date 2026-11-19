@@ -19,7 +19,7 @@
 
 use crate::nonbonded::SolutePairs;
 use crate::pbc::PbcBox;
-use crate::solvent::Solvent;
+use crate::solvent::{PwShells, Solvent};
 
 /// One group's expansion: `[phi0, phi1(3), phi2(9), phi3(27)]`.
 pub type Phi = [f64; 40];
@@ -142,9 +142,8 @@ impl Lrf {
 
     /// [`Lrf::build`] (sphere) on the thread pool, bit-identical: each
     /// target group's expansion is formed by one task, which finds the
-    /// group's sources itself in the order Q's three list loops reach them
-    /// (no shared job list; a visited pair's distance is evaluated once per
-    /// side).
+    /// group's sources in the order Q's three list loops reach them. Both
+    /// targets of a solute–water pair use its cached cutoff decision.
     #[allow(clippy::too_many_arguments)]
     pub fn build_par(
         sp: &SolutePairs,
@@ -154,6 +153,19 @@ impl Lrf {
         rcpw: f64,
         rcww: f64,
         rclrf: f64,
+    ) -> Lrf {
+        let pw = PwShells::new(sp, sv, x, rcpw, rclrf);
+        Self::build_with_pw(sp, sv, x, rcpp, rcww, rclrf, &pw)
+    }
+
+    pub(crate) fn build_with_pw(
+        sp: &SolutePairs,
+        sv: &Solvent,
+        x: &[f64],
+        rcpp: f64,
+        rcww: f64,
+        rclrf: f64,
+        pw: &PwShells,
     ) -> Lrf {
         use rayon::prelude::*;
         let excl = |a: usize| sp.excl[a];
@@ -190,7 +202,7 @@ impl Lrf {
         };
         let far = |r2: f64, rc2: f64| !(r2 <= rc2 || r2 > lrf2 || r2.is_nan());
         // The solute loop's distance for the visited pair (ig, jg).
-        let (pp2, pw2, ww2) = (rcpp * rcpp, rcpw * rcpw, rcww * rcww);
+        let (pp2, ww2) = (rcpp * rcpp, rcww * rcww);
         let r2_pp = |ig: usize, jg: usize| {
             let (si, ref mi) = sp.groups[ig];
             let (sj, ref mj) = sp.groups[jg];
@@ -209,26 +221,6 @@ impl Lrf {
                 mi.last()
                     .zip(mj.last())
                     .map_or(f64::NAN, |(&a, &b)| d2(a, b))
-            }
-        };
-        // The solute–water loop's distance for group `ig` and oxygen `o`.
-        let r2_pw = |ig: usize, o: usize| {
-            let (si, ref mi) = sp.groups[ig];
-            if sp.switch_atoms {
-                d2(si, o)
-            } else if boxes.as_ref().unwrap()[ig].beyond(&x[3 * o..3 * o + 3], pw2) {
-                // Every inside test fails. Q compares the last member's
-                // actual distance (which can be NaN) against the LRF cutoff.
-                mi.last().map_or(f64::NAN, |&a| d2(a, o))
-            } else {
-                let mut last = f64::NAN;
-                for &a in mi {
-                    last = d2(a, o);
-                    if last <= pw2 {
-                        break;
-                    }
-                }
-                last
             }
         };
         // Each water is its own charge group.
@@ -282,11 +274,9 @@ impl Lrf {
                         group(ig);
                     }
                 }
-                for w in 0..sv.nwat {
+                for w in pw.field_waters(g) {
                     let o = oxygen(w);
-                    if !excl(o) && far(r2_pw(g, o), pw2) {
-                        out.extend_from_slice(&atoms[o..o + 3]);
-                    }
+                    out.extend_from_slice(&atoms[o..o + 3]);
                 }
                 return;
             }
@@ -296,7 +286,7 @@ impl Lrf {
             }
             let o = oxygen(w);
             for ig in 0..sp.ncgp_solute {
-                if !excl(sp.groups[ig].0) && far(r2_pw(ig, o), pw2) {
+                if pw.has_field(ig, w) {
                     group(ig);
                 }
             }
