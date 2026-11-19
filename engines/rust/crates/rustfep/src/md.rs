@@ -603,6 +603,7 @@ impl System {
             let pairs = self.sv.ww_pairs(&self.sp, &self.ww);
             self.par.ww = Some((Solvent::sequential_rows(self.natom, &pairs), pairs));
         }
+        let t_lrf = std::time::Instant::now();
         if let Some(rc) = self.rc_lrf {
             let build = if self.par.on {
                 Lrf::build_par
@@ -613,6 +614,7 @@ impl System {
                 &self.sp, &self.sv, x, self.rcpp, self.rcpw, self.rcww, rc,
             ));
         }
+        crate::par::profile::add(1, t_lrf);
         if let Some((qp, _)) = &self.q {
             // nbqplist/nbqwlist are built once when rcq exceeds the
             // exclusion radius.
@@ -918,11 +920,14 @@ impl System {
         };
         // Q main: bonded-only minimisation skips nonbonds, restraints and Q-Q.
         let full = !self.min_bonded_only;
+        let t = std::time::Instant::now();
         let deferred = if full {
             self.nonbonded_forces(x, &mut d, &mut e)
         } else {
             Deferred::default()
         };
+        crate::par::profile::add(2, t);
+        let t = std::time::Instant::now();
         // The ordinary bonded terms (Q's order, after the nonbonded
         // gradient) run while the threaded kernels' energy sums are replayed.
         let mut be = [0.0f64; 8];
@@ -955,6 +960,8 @@ impl System {
             e.improper,
             e.w_improper,
         ] = be;
+        crate::par::profile::add(3, t);
+        let t = std::time::Instant::now();
         // Q: fix_shell, restrain_solvent and watpol only without PBC.
         if full {
             if self.pbc.is_none() {
@@ -976,6 +983,7 @@ impl System {
                 e.q_bonded.push(qb.state(s, l, x, &mut d, &mut self.morse));
             }
         }
+        crate::par::profile::add(4, t);
         (e, d)
     }
 
@@ -1121,12 +1129,15 @@ impl System {
         x: &mut [f64],
         v: &mut [f64],
     ) -> Result<(Energies, Temperatures), String> {
+        use crate::par::profile;
+        let t = std::time::Instant::now();
         if istep.is_multiple_of(self.nb_cycle) {
             if self.pbc.is_some() && (self.pbc_opts.put_solute || self.pbc_opts.put_solvent) {
                 self.put_back_in_box(x);
             }
             self.make_pair_lists(x);
         }
+        profile::add(0, t);
         let (mut e, d) = self.pot_energy(istep, x);
         // Q main NEQ work integral over steps 2 to nsteps − 2.
         if let Some(neq) = self.neq
@@ -1137,7 +1148,9 @@ impl System {
         }
         e.offd = self.offdiag(x);
         self.last_grms = grms(&d);
+        let t0 = std::time::Instant::now();
         let (_, t) = self.integrate(x, v, &d)?;
+        profile::add(5, t0);
         Ok((e, t))
     }
 

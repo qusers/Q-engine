@@ -303,6 +303,9 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
     if let Some(mut out) = ene {
         out.flush().map_err(|e| err("energy file", e))?;
     }
+    if crate::par::profile::enabled() {
+        eprint!("{}", crate::par::profile::report(nsteps));
+    }
     qgpu_log::md_loop(log, start.elapsed().as_secs_f64() * 1000.0, nsteps).map_err(logerr)?;
     sys.make_pair_lists(&x);
     let (e, d) = sys.pot_energy(nsteps, &x);

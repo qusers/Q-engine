@@ -204,3 +204,44 @@ pub struct Buffers<E> {
     pub terms: Vec<E>,
     pub dv: Vec<f64>,
 }
+
+/// Wall-clock phase timers, reported when `RUSTFEP_PROFILE` is set (for
+/// performance work; they do not affect results).
+pub mod profile {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    pub const NAMES: [&str; 8] = [
+        "pair lists and LRF fields",
+        "  of which LRF fields",
+        "nonbonded forces",
+        "energy sums and bonded terms",
+        "restraints and Q terms",
+        "integration and temperature",
+        "outputs",
+        "other",
+    ];
+    static NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+    pub fn enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("RUSTFEP_PROFILE").is_some())
+    }
+
+    /// Adds the time since `t` to phase `k` (when enabled).
+    pub fn add(k: usize, t: Instant) {
+        if enabled() {
+            NS[k].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        }
+    }
+
+    /// Per-phase milliseconds per step over `steps` steps.
+    pub fn report(steps: usize) -> String {
+        let mut s = String::from("Phase times (ms/step):\n");
+        for (k, n) in NAMES.iter().enumerate() {
+            let ms = NS[k].load(Relaxed) as f64 / 1e6 / steps.max(1) as f64;
+            s.push_str(&format!("  {n:<30} {ms:8.2}\n"));
+        }
+        s
+    }
+}
