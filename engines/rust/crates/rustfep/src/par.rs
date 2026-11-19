@@ -35,9 +35,22 @@ pub fn threads() -> usize {
             .unwrap_or(1);
         if n > 1 {
             // Ignore an already-built pool (tests may initialise it first).
-            let _ = rayon::ThreadPoolBuilder::new()
-                .num_threads(n)
-                .build_global();
+            let mut pool = rayon::ThreadPoolBuilder::new().num_threads(n);
+            // Linux: one worker per allowed CPU, as `mpirun` binds its
+            // processes. Unpinned workers can share a core for long
+            // stretches when the allowed CPUs span sockets (measured on a
+            // two-socket node: runs of 16 or 25 ms/step at random).
+            // `RUSTFEP_PIN=0` leaves placement to the scheduler. Scheduling
+            // only; results are unaffected.
+            if cfg!(target_os = "linux")
+                && std::env::var("RUSTFEP_PIN").as_deref() != Ok("0")
+                && let Some(cpus) = core_affinity::get_core_ids().filter(|c| c.len() >= n)
+            {
+                pool = pool.start_handler(move |i| {
+                    core_affinity::set_for_current(cpus[i % cpus.len()]);
+                });
+            }
+            let _ = pool.build_global();
         }
         n
     })

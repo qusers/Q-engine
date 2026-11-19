@@ -47,8 +47,8 @@ def command(config):
         exe = str(WORK / "bin" / label / "rustfep") if label else RUSTFEP
         fast = "1" if config.startswith("rustfep_f") else "0"
         env = {"RUSTFEP_THREADS": threads, "RUSTFEP_FAST": fast}
-        # `+name` sets RUSTFEP_NAME=1 (experimental switches in controls).
-        env.update({f"RUSTFEP_{f.upper()}": "1" for f in flags})
+        # `+name` sets RUSTFEP_NAME=1, `+name=0` RUSTFEP_NAME=0 (switches in controls).
+        env.update({f"RUSTFEP_{f.partition('=')[0].upper()}": f.partition("=")[2] or "1" for f in flags})
         return [exe, "qdyn", "run.inp"], env
     return EXE[config], {}
 
@@ -65,7 +65,7 @@ def prepare(directory, steps):
 
 
 def timed(config, steps):
-    d = WORK / f"{config.replace('@', '_').replace('+', '_')}_{steps}"
+    d = WORK / f"{config.replace('@', '_').replace('+', '_').replace('=', '')}_{steps}"
     prepare(d, steps)
     cmd, env = command(config)
     start = time.perf_counter()
