@@ -77,6 +77,13 @@ pub struct QPairs {
     pub nat_solute: usize,
     pub qq: Vec<Vec<QQPair>>,
     xpcent: [f64; 3],
+    /// Kernel tables derived from the fields above at construction:
+    /// `(charge, type)` of Q atom `q` in state `s` at `q * nstates + s`, and
+    /// for the arithmetic rule with Q-atom LJ types, per (Q type, atom type,
+    /// LJ code) Q's intermediates `[(b·a)·a, (2·b)·a]` (as
+    /// `SolutePairs::lj_entry`; a type-2 pair uses the Q type's first column).
+    qstate: Vec<(f32, u32)>,
+    qlj: Vec<[f64; 2]>,
 }
 
 impl QPairs {
@@ -218,7 +225,9 @@ impl QPairs {
             Boundary::Sphere { xpcent, .. } => *xpcent,
             Boundary::Periodic { .. } => [0.0; 3],
         };
-        QPairs {
+        let mut qp = QPairs {
+            qstate: Vec::new(),
+            qlj: Vec::new(),
             nstates,
             qcrg: fep
                 .qcrg
@@ -241,7 +250,29 @@ impl QPairs {
             qq,
             iqseq,
             xpcent,
+        };
+        for (crg, typ) in qp.qcrg.iter().zip(&qp.qiac) {
+            for s in 0..qp.nstates {
+                qp.qstate.push((crg[s], typ[s] as u32));
+            }
         }
+        if !geometric && qp.qvdw_flag {
+            for qt in 0..qp.qavdw.len() {
+                for tj in 0..qp.natyps {
+                    for lj in 0..3 {
+                        let col = if lj == 1 { 0 } else { lj };
+                        let mut a = qp.qavdw[qt][col];
+                        let mut b = qp.qbvdw[qt][col];
+                        a += sp.avdw[tj][lj];
+                        b *= sp.bvdw[tj][lj];
+                        a *= a;
+                        a = a * a * a;
+                        qp.qlj.push([b * a * a, 2.0 * b * a]);
+                    }
+                }
+            }
+        }
+        qp
     }
 
     fn qconn(&self, s: usize, a: usize, q: usize) -> u8 {
@@ -376,6 +407,24 @@ impl QPairs {
         s: usize,
         lambdas: &[f64],
     ) -> (f64, f64, f64, f64) {
+        if VARIANT == 2 && self.qvdw_flag {
+            // `nonbon2_qp` with Q-atom LJ types, from the tables.
+            let r6_hc = rr * rr * rr;
+            let r2 = 1.0 / rr;
+            let r = r2.sqrt();
+            let lj = (p.ljcod - 1) as usize;
+            let (qc, qt) = self.qstate[p.iq * self.nstates + s];
+            let pj = sp.atoms[p.j];
+            let e = &self.qlj[(qt as usize * self.natyps + pj.typ as usize) * 3 + lj];
+            let r6 = 1.0 / (r6_hc + self.sc(p.iq, pj.typ as usize, s));
+            let mut v = f64::from(qc * pj.crg) * r;
+            if p.ljcod == 3 {
+                v *= sp.el14_scale;
+            }
+            let (vel, va, vb) = (v, e[0] * r6 * r6, e[1] * r6);
+            let dv = r2 * (-vel - (12.0 * va - 6.0 * vb) * r6 * r6_hc) * lambdas[s];
+            return (dv, vel, va, vb);
+        }
         let lj = (p.ljcod - 1) as usize;
         let tj = sp.iac[p.j];
         let el14 = p.ljcod == 3;
