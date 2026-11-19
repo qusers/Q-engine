@@ -387,6 +387,7 @@ impl Rows {
             parts.push((w[0] as usize, head));
             rest = tail;
         }
+        let x3 = x.as_chunks::<3>().0;
         parts.into_par_iter().for_each(|(first, chunk)| {
             for (k, dout) in chunk.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                 let a = first + k;
@@ -394,13 +395,12 @@ impl Rows {
                 if lo == hi {
                     continue;
                 }
-                let xa = [x[3 * a], x[3 * a + 1], x[3 * a + 2]];
+                let xa = x3[a];
                 // The running sum stays in registers (one store per atom).
                 let mut da = *dout;
                 for (&o, &u) in self.other[lo..hi].iter().zip(&self.unit[lo..hi]) {
                     let v = dv[u as usize];
-                    let o = o as usize;
-                    let xo: &[f64; 3] = x[3 * o..3 * o + 3].try_into().unwrap();
+                    let xo = &x3[o as usize];
                     da[0] += v * (xa[0] - xo[0]);
                     da[1] += v * (xa[1] - xo[1]);
                     da[2] += v * (xa[2] - xo[2]);

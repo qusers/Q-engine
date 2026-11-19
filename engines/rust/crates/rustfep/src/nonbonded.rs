@@ -57,6 +57,13 @@ impl Pair {
     }
 }
 
+/// An atom's charge and type side by side (one load in the pair kernels).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AtomParams {
+    pub crg: f32,
+    pub typ: u32,
+}
+
 /// Static data for solute–solute pairs after qdyn's preparation.
 #[derive(Debug, Clone)]
 pub struct SolutePairs {
@@ -80,6 +87,10 @@ pub struct SolutePairs {
     pub excl: Vec<bool>,
     /// Q atoms are excluded from these lists.
     pub is_q: Vec<bool>,
+    /// Kernel tables derived from the fields above at construction (see
+    /// [`Self::lj_entry`] and [`AtomParams`]).
+    pub(crate) atoms: Vec<AtomParams>,
+    pub(crate) lj: Vec<[f64; 4]>,
     list14: Vec<[bool; MAX_NBR_RANGE]>,
     listex: Vec<[bool; MAX_NBR_RANGE]>,
     /// Long-range 1-4 and exclusion pairs, normalised to `(lo, hi)` and
@@ -146,7 +157,9 @@ impl SolutePairs {
         for &a in q_atoms {
             is_q[a] = true;
         }
-        SolutePairs {
+        let mut sp = SolutePairs {
+            atoms: Vec::new(),
+            lj: Vec::new(),
             crg: top
                 .crg
                 .iter()
@@ -197,7 +210,44 @@ impl SolutePairs {
                     .iter()
                     .map(|&(a, b)| (a as usize - 1, b as usize - 1)),
             ),
+        };
+        sp.atoms = (sp.crg.iter().zip(&sp.iac))
+            .map(|(&crg, &t)| AtomParams { crg, typ: t as u32 })
+            .collect();
+        // Per (type, type, LJ code): what the pair kernels need of the LJ
+        // parameters, in Q's operation order. Arithmetic rule: with
+        // `a = ((A_i + A_j)²)³` and `b = B_i·B_j`, Q's `b*a*a*r6*r6` is
+        // `((b·a)·a)·r6·r6` and `2*b*a*r6` is `((2·b)·a)·r6`, so `(b·a)·a`
+        // and `(2·b)·a` are stored (the same intermediate values).
+        // Geometric rule: `r6*r6*A_i*A_j` multiplies the distance first, so
+        // the four parameters are stored as they are.
+        for ti in 0..ntypes {
+            for tj in 0..ntypes {
+                for c in 0..3 {
+                    let (ai, aj) = (sp.avdw[ti][c], sp.avdw[tj][c]);
+                    let (bi, bj) = (sp.bvdw[ti][c], sp.bvdw[tj][c]);
+                    sp.lj.push(if geometric {
+                        [ai, aj, bi, bj]
+                    } else {
+                        let mut a = ai + aj;
+                        let b = bi * bj;
+                        a *= a;
+                        a = a * a * a;
+                        [b * a * a, 2.0 * b * a, 0.0, 0.0]
+                    });
+                }
+            }
         }
+        sp
+    }
+
+    /// The LJ table entry of atom types `ti`, `tj` and LJ code `code`
+    /// (1 to 3): arithmetic rule `[(b·a)·a, (2·b)·a, 0, 0]`, geometric rule
+    /// `[A_i, A_j, B_i, B_j]`.
+    #[inline(always)]
+    pub(crate) fn lj_entry(&self, ti: u32, tj: u32, code: u8) -> &[f64; 4] {
+        let nt = self.avdw.len();
+        &self.lj[(ti as usize * nt + tj as usize) * 3 + (code - 1) as usize]
     }
 
     /// `get_fep`'s special exclusions: a FEP `[excluded_pairs]` entry
@@ -449,8 +499,9 @@ impl SolutePairs {
         x: &[f64],
         shifts: &[[f64; 3]],
     ) -> ([f64; 3], f64, f64, f64, f64) {
-        let xi: &[f64; 3] = x[3 * p.i()..3 * p.i() + 3].try_into().unwrap();
-        let xj: &[f64; 3] = x[3 * p.j()..3 * p.j() + 3].try_into().unwrap();
+        let x3 = x.as_chunks::<3>().0;
+        let (xi, xj) = (&x3[p.i()], &x3[p.j()]);
+        let (pi, pj) = (self.atoms[p.i()], self.atoms[p.j()]);
         let mut dx = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
         if SHIFT {
             let s = shifts[p.cgp()];
@@ -459,23 +510,15 @@ impl SolutePairs {
         let r2 = 1.0 / (dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2]);
         let r = r2.sqrt();
         let r6 = r2 * r2 * r2;
-        let mut vel = f64::from(self.crg[p.i()] * self.crg[p.j()]) * r;
+        let mut vel = f64::from(pi.crg * pj.crg) * r;
         if p.ljcod == 3 {
             vel *= self.el14_scale;
         }
-        let c = (p.ljcod - 1) as usize;
-        let (ti, tj) = (self.iac[p.i()], self.iac[p.j()]);
+        let e = self.lj_entry(pi.typ, pj.typ, p.ljcod);
         let (va, vb) = if GEOMETRIC {
-            (
-                r6 * r6 * self.avdw[ti][c] * self.avdw[tj][c],
-                r6 * self.bvdw[ti][c] * self.bvdw[tj][c],
-            )
+            (r6 * r6 * e[0] * e[1], r6 * e[2] * e[3])
         } else {
-            let mut a = self.avdw[ti][c] + self.avdw[tj][c];
-            let b = self.bvdw[ti][c] * self.bvdw[tj][c];
-            a *= a;
-            a = a * a * a;
-            (b * a * a * r6 * r6, 2.0 * b * a * r6)
+            (e[0] * r6 * r6, e[1] * r6)
         };
         let dv = r2 * (-vel - 12.0 * va + 6.0 * vb);
         (dx, vel, va, vb, dv)
@@ -638,17 +681,27 @@ impl SolutePairs {
     ) -> (f64, f64) {
         let (mut el, mut vdw) = (0.0, 0.0);
         let (twos, rest) = pairs.as_chunks::<2>();
+        // Whole atoms at a time (one bounds check each). Per component an
+        // atom still receives pair a's update before pair b's, and the `i`
+        // updates before the `j` updates, as in Q's loop.
+        let d = d.as_chunks_mut::<3>().0;
+        let sub = |d: &mut [f64; 3], dv: f64, dx: &[f64; 3]| {
+            for c in 0..3 {
+                d[c] -= dv * dx[c];
+            }
+        };
+        let add = |d: &mut [f64; 3], dv: f64, dx: &[f64; 3]| {
+            for c in 0..3 {
+                d[c] += dv * dx[c];
+            }
+        };
         for [pa, pb] in twos {
             let (dxa, vela, vaa, vba, dva) = self.pair_at::<GEOMETRIC, SHIFT>(pa, x, shifts);
             let (dxb, velb, vab, vbb, dvb) = self.pair_at::<GEOMETRIC, SHIFT>(pb, x, shifts);
-            for c in 0..3 {
-                d[3 * pa.i() + c] -= dva * dxa[c];
-                d[3 * pb.i() + c] -= dvb * dxb[c];
-            }
-            for c in 0..3 {
-                d[3 * pa.j() + c] += dva * dxa[c];
-                d[3 * pb.j() + c] += dvb * dxb[c];
-            }
+            sub(&mut d[pa.i()], dva, &dxa);
+            sub(&mut d[pb.i()], dvb, &dxb);
+            add(&mut d[pa.j()], dva, &dxa);
+            add(&mut d[pb.j()], dvb, &dxb);
             el = el + vela + velb;
             vdw = if GEOMETRIC {
                 vdw + vaa + vab - vba - vbb
@@ -658,12 +711,8 @@ impl SolutePairs {
         }
         if let [pa] = rest {
             let (dxa, vela, vaa, vba, dva) = self.pair_at::<GEOMETRIC, SHIFT>(pa, x, shifts);
-            for c in 0..3 {
-                d[3 * pa.i() + c] -= dva * dxa[c];
-            }
-            for c in 0..3 {
-                d[3 * pa.j() + c] += dva * dxa[c];
-            }
+            sub(&mut d[pa.i()], dva, &dxa);
+            add(&mut d[pa.j()], dva, &dxa);
             el += vela;
             vdw = vdw + vaa - vba;
         }

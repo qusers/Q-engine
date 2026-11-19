@@ -381,12 +381,14 @@ impl Solvent {
         vdw: &mut f64,
     ) {
         let (dx, dv, vel, va, vb) = Self::pair2_terms::<SHIFT>(sp, i, j, code, shift, x);
-        let (i3, j3) = (3 * i, 3 * j);
+        let d = d.as_chunks_mut::<3>().0;
+        let di = &mut d[i];
         for k in 0..3 {
-            d[i3 + k] -= dv * dx[k];
+            di[k] -= dv * dx[k];
         }
+        let dj = &mut d[j];
         for k in 0..3 {
-            d[j3 + k] += dv * dx[k];
+            dj[k] += dv * dx[k];
         }
         *el += vel;
         *vdw = *vdw + va - vb;
@@ -402,15 +404,11 @@ impl Solvent {
         shift: [f64; 3],
         x: &[f64],
     ) -> ([f64; 3], f64, f64, f64, f64) {
-        let c = (code - 1) as usize;
-        let (ti, tj) = (sp.iac[i], sp.iac[j]);
-        let mut a = sp.avdw[ti][c] + sp.avdw[tj][c];
-        let b = sp.bvdw[ti][c] * sp.bvdw[tj][c];
-        a *= a;
-        a = a * a * a;
-        let (i3, j3) = (3 * i, 3 * j);
-        let xi: &[f64; 3] = x[i3..i3 + 3].try_into().unwrap();
-        let xj: &[f64; 3] = x[j3..j3 + 3].try_into().unwrap();
+        // `e = [(b·a)·a, (2·b)·a, ..]` (see `SolutePairs::lj_entry`).
+        let (pi, pj) = (sp.atoms[i], sp.atoms[j]);
+        let e = sp.lj_entry(pi.typ, pj.typ, code);
+        let x3 = x.as_chunks::<3>().0;
+        let (xi, xj) = (&x3[i], &x3[j]);
         let mut dx = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
         if SHIFT {
             dx = [dx[0] - shift[0], dx[1] - shift[1], dx[2] - shift[2]];
@@ -419,9 +417,9 @@ impl Solvent {
         let r = r2.sqrt();
         let r6 = r2 * r2 * r2;
         let r12 = r6 * r6;
-        let vel = f64::from(sp.crg[i] * sp.crg[j]) * r;
-        let va = b * a * a * r12;
-        let vb = 2.0 * b * a * r6;
+        let vel = f64::from(pi.crg * pj.crg) * r;
+        let va = e[0] * r12;
+        let vb = e[1] * r6;
         let dv = r2 * (-vel - 12.0 * va + 6.0 * vb);
         (dx, dv, vel, va, vb)
     }
