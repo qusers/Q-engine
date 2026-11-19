@@ -140,6 +140,7 @@ impl Lrf {
         const WATER: u32 = 1 << 31;
         // (target group, source) in Q's visiting order.
         let mut jobs: Vec<(u32, u32)> = Vec::new();
+        let bounds = (!sp.switch_atoms).then(|| sp.cgp_bounds(x));
 
         let rc2 = rcpp * rcpp;
         for ig in 0..sp.ncgp_solute {
@@ -158,6 +159,11 @@ impl Lrf {
                 }
                 let r2 = if sp.switch_atoms {
                     d2(si, sj)
+                } else if let Some(b) = &bounds
+                    && SolutePairs::cgp_far(b, ig, jg, rcpp)
+                {
+                    // Q main's pre-filter: the last atom pair's distance.
+                    d2(*mi.last().unwrap(), *mj.last().unwrap())
                 } else {
                     let mut last = f64::NAN;
                     'search: for &a in mi {
@@ -329,7 +335,9 @@ impl Lrf {
         };
         let lrf2 = rclrf * rclrf;
 
-        // Solute-solute groups.
+        // Solute-solute groups (Q main's bounding-sphere pre-filter in the
+        // sphere `nbpplis2_lrf`).
+        let bounds = (!sp.switch_atoms && pbc.is_none()).then(|| sp.cgp_bounds(x));
         let rc2 = rcpp * rcpp;
         for ig in 0..sp.ncgp_solute {
             let (si, ref mi) = sp.groups[ig];
@@ -347,6 +355,11 @@ impl Lrf {
                 }
                 let r2 = if sp.switch_atoms {
                     d2(si, sj)
+                } else if let Some(b) = &bounds
+                    && SolutePairs::cgp_far(b, ig, jg, rcpp)
+                {
+                    // Q main's pre-filter: the last atom pair's distance.
+                    d2(*mi.last().unwrap(), *mj.last().unwrap())
                 } else {
                     let mut last = f64::NAN;
                     'search: for &a in mi {

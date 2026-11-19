@@ -260,6 +260,45 @@ impl SolutePairs {
         self.neighbour(&self.list14, &self.list14long, i, j)
     }
 
+    /// Q main's `compute_cgp_bounds` (used without switching atoms): per
+    /// solute group the centroid (sum over members, divided by the
+    /// default-`REAL` member count) and the largest member distance from it.
+    pub fn cgp_bounds(&self, x: &[f64]) -> Vec<([f64; 3], f64)> {
+        self.groups[..self.ncgp_solute]
+            .iter()
+            .map(|(_, m)| {
+                let mut c = [0.0; 3];
+                for &a in m {
+                    for k in 0..3 {
+                        c[k] += x[3 * a + k];
+                    }
+                }
+                let n = f64::from(m.len() as f32);
+                let c = [c[0] / n, c[1] / n, c[2] / n];
+                let mut max_dr2 = 0.0;
+                for &a in m {
+                    let (dx, dy, dz) = (x[3 * a] - c[0], x[3 * a + 1] - c[1], x[3 * a + 2] - c[2]);
+                    let dr2 = dx * dx + dy * dy + dz * dz;
+                    if dr2 > max_dr2 {
+                        max_dr2 = dr2;
+                    }
+                }
+                (c, f64::sqrt(max_dr2))
+            })
+            .collect()
+    }
+
+    /// Q main's pre-filter: `true` when the bounding spheres of groups `ig`
+    /// and `jg` are farther apart than `rc` (no atom pair can be inside).
+    #[inline]
+    pub fn cgp_far(bounds: &[([f64; 3], f64)], ig: usize, jg: usize, rc: f64) -> bool {
+        let ((ci, ri), (cj, rj)) = (bounds[ig], bounds[jg]);
+        let (dx, dy, dz) = (ci[0] - cj[0], ci[1] - cj[1], ci[2] - cj[2]);
+        let r2 = dx * dx + dy * dy + dz * dz;
+        let lim = rc + ri + rj;
+        r2 > lim * lim
+    }
+
     /// `nbpplist` / `nbpplis2` with cut-off `rcpp` at positions `x`.
     pub fn list(&self, x: &[f64], rcpp: f64) -> Vec<Pair> {
         self.list_pbc(x, rcpp, None).0
@@ -286,6 +325,8 @@ impl SolutePairs {
         };
         let mut pairs = Vec::new();
         let mut cgps = Vec::new();
+        // Q main's bounding-sphere pre-filter (sphere `nbpplis2`).
+        let bounds = (!self.switch_atoms && pbc.is_none()).then(|| self.cgp_bounds(x));
         for ig in 0..self.ncgp_solute {
             let (si, ref mi) = self.groups[ig];
             if self.excl[si] {
@@ -303,6 +344,11 @@ impl SolutePairs {
                 }
                 // nbpplist skips when `r2 > rcut2` (a NaN distance is kept);
                 // nbpplis2 accepts when `r2 <= rcut2` (a NaN distance is not).
+                if let Some(b) = &bounds
+                    && Self::cgp_far(b, ig, jg, rcpp)
+                {
+                    continue;
+                }
                 let reference = if self.switch_atoms {
                     let r2 = d2(si, sj);
                     (r2 <= rcut2 || r2.is_nan()).then_some((si, sj))
