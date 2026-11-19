@@ -170,6 +170,36 @@ impl Rows {
             });
     }
 
+    /// Phase 1 with units handled two at a time (`f2(u)` gives units `u` and
+    /// `u + 1`; `f(u)` the last unit when their number is odd). Each unit's
+    /// values are the same as from `f`; only the loop shape differs.
+    pub fn compute2<E, F, F2>(&self, terms: &mut Vec<E>, dv: &mut Vec<f64>, f: F, f2: F2)
+    where
+        E: Send + Copy + Default,
+        F: Fn(usize) -> (f64, E) + Sync,
+        F2: Fn(usize) -> ([f64; 2], [E; 2]) + Sync,
+    {
+        let n = self.nunits;
+        terms.resize(n, E::default());
+        dv.resize(n, 0.0);
+        const CHUNK: usize = 2048;
+        terms[..n]
+            .par_chunks_mut(CHUNK)
+            .zip(dv[..n].par_chunks_mut(CHUNK))
+            .enumerate()
+            .for_each(|(c, (tc, vc))| {
+                let base = c * CHUNK;
+                let (t2, trest) = tc.as_chunks_mut::<2>();
+                let (v2, vrest) = vc.as_chunks_mut::<2>();
+                for (k, (t, v)) in t2.iter_mut().zip(v2.iter_mut()).enumerate() {
+                    (*v, *t) = f2(base + 2 * k);
+                }
+                if let ([t], [v]) = (trest, vrest) {
+                    (*v, *t) = f(base + 2 * t2.len());
+                }
+            });
+    }
+
     /// Phase 2: adds `dv·(x_a − x_o)` to each atom's gradient in row order
     /// (see the module notes); rows run in parallel.
     pub fn apply(&self, dv: &[f64], x: &[f64], d: &mut [f64]) {

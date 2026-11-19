@@ -493,16 +493,33 @@ impl SolutePairs {
         d: &mut [f64],
     ) {
         if self.geometric {
-            rows.forces(buf, x, d, |k| {
-                let (_, vel, va, vb, dv) = self.pair_at::<true, false>(&pairs[k], x, &[]);
-                (dv, [vel, va, vb])
-            });
+            self.forces_par_at::<true>(pairs, rows, buf, x, d)
         } else {
-            rows.forces(buf, x, d, |k| {
-                let (_, vel, va, vb, dv) = self.pair_at::<false, false>(&pairs[k], x, &[]);
-                (dv, [vel, va, vb])
-            });
+            self.forces_par_at::<false>(pairs, rows, buf, x, d)
         }
+    }
+
+    fn forces_par_at<const GEOMETRIC: bool>(
+        &self,
+        pairs: &[Pair],
+        rows: &Rows,
+        buf: &mut Buffers<[f64; 3]>,
+        x: &[f64],
+        d: &mut [f64],
+    ) {
+        let one = |k: usize| {
+            let (_, vel, va, vb, dv) = self.pair_at::<GEOMETRIC, false>(&pairs[k], x, &[]);
+            (dv, [vel, va, vb])
+        };
+        // Two pairs per iteration, as Q's loop (better instruction overlap).
+        let two = |k: usize| {
+            let (_, vela, vaa, vba, dva) = self.pair_at::<GEOMETRIC, false>(&pairs[k], x, &[]);
+            let (_, velb, vab, vbb, dvb) = self.pair_at::<GEOMETRIC, false>(&pairs[k + 1], x, &[]);
+            ([dva, dvb], [[vela, vaa, vba], [velb, vab, vbb]])
+        };
+        rows.compute2(&mut buf.terms, &mut buf.dv, one, two);
+        rows.apply(&buf.dv, x, d);
+        buf.terms.truncate(rows.units());
     }
 
     /// `E%pp%el` in Q's order (two pairs per step of the loop).
