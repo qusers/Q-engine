@@ -518,6 +518,26 @@ impl SolutePairs {
         el
     }
 
+    /// `(E%pp%el, E%pp%vdw)` in Q's order in one pass (two independent
+    /// dependency chains, which one core runs side by side).
+    pub fn pp_sums(&self, terms: &[[f64; 3]]) -> (f64, f64) {
+        let (mut el, mut vdw) = (0.0, 0.0);
+        let (twos, rest) = terms.as_chunks::<2>();
+        for [a, b] in twos {
+            el = el + a[0] + b[0];
+            vdw = if self.geometric {
+                vdw + a[1] + b[1] - a[2] - b[2]
+            } else {
+                vdw + a[1] - a[2] + b[1] - b[2]
+            };
+        }
+        if let [a] = rest {
+            el += a[0];
+            vdw = vdw + a[1] - a[2];
+        }
+        (el, vdw)
+    }
+
     /// `E%pp%vdw` in Q's order (the two rules group the terms differently).
     pub fn pp_vdw(&self, terms: &[[f64; 3]]) -> f64 {
         let mut vdw = 0.0;

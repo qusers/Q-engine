@@ -325,6 +325,27 @@ impl Solvent {
         });
     }
 
+    /// `(el, vdw)` of those kernels in Q's order in one pass.
+    pub fn arith_sums(terms: &[[f64; 3]]) -> (f64, f64) {
+        let (mut el, mut vdw) = (0.0, 0.0);
+        for t in terms {
+            el += t[0];
+            vdw = vdw + t[1] - t[2];
+        }
+        (el, vdw)
+    }
+
+    /// Per state `(el, vdw)` of `nonbon2_qw` in Q's order in one pass.
+    pub fn qw_sums(terms: &[[f64; 9]], ns: usize) -> Vec<(f64, f64)> {
+        let mut acc = vec![(0.0, 0.0); ns];
+        for (k, t) in terms.iter().enumerate() {
+            let a = &mut acc[k % ns];
+            a.0 = a.0 + t[0] + t[1] + t[2];
+            a.1 = a.1 + t[3] + t[4] + t[5] - t[6] - t[7] - t[8];
+        }
+        acc
+    }
+
     /// Electrostatic sum of those kernels in Q's order.
     pub fn arith_el(terms: &[[f64; 3]]) -> f64 {
         let mut el = 0.0;

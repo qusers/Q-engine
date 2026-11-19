@@ -822,41 +822,36 @@ impl System {
         let ns = self.lambdas.len();
         let mut qsum = vec![[0.0f64; 2]; ns];
         let start: Vec<[f64; 2]> = e.q.iter().map(|q| [q.qp_el, q.qp_vdw]).collect();
-        let (mut pp_el, mut pp_vdw, mut pw_el, mut pw_vdw, mut ww_el, mut ww_vdw) =
-            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
         let (sp, q) = (&self.sp, self.q.as_ref().map(|(qp, _)| qp));
+        let (mut ppr, mut pwr, mut wwr) = ((0.0, 0.0), (0.0, 0.0), (0.0, 0.0));
         rayon::scope(|sc| {
             if deferred.pp {
-                sc.spawn(|_| pp_el = SolutePairs::pp_el(pp));
-                let out = &mut pp_vdw;
-                sc.spawn(move |_| *out = sp.pp_vdw(pp));
+                sc.spawn(|_| ppr = sp.pp_sums(pp));
             }
             if deferred.pw {
-                sc.spawn(|_| pw_el = Solvent::arith_el(pw));
-                sc.spawn(|_| pw_vdw = Solvent::arith_vdw(pw));
+                sc.spawn(|_| pwr = Solvent::arith_sums(pw));
             }
             if deferred.ww {
-                sc.spawn(|_| ww_el = Solvent::arith_el(ww));
-                sc.spawn(|_| ww_vdw = Solvent::arith_vdw(ww));
+                sc.spawn(|_| wwr = Solvent::arith_sums(ww));
             }
             if deferred.qp
                 && let Some(qp) = q
             {
-                for (s, (slot, st)) in qsum.iter_mut().zip(&start).enumerate() {
-                    let [el, vdw] = slot;
-                    sc.spawn(move |_| *el = qp.qp_sum(qpt, s, false, st[0]));
-                    sc.spawn(move |_| *vdw = qp.qp_sum(qpt, s, true, st[1]));
-                }
+                let (out, st) = (&mut qsum, &start);
+                sc.spawn(move |_| *out = qp.qp_sums(qpt, st));
             }
             if deferred.qw {
-                for (s, slot) in qwsum.iter_mut().enumerate() {
-                    let [el, vdw] = slot;
-                    sc.spawn(move |_| *el = Solvent::qw_sum(qwt, ns, s, false));
-                    sc.spawn(move |_| *vdw = Solvent::qw_sum(qwt, ns, s, true));
-                }
+                let out = &mut qwsum;
+                sc.spawn(move |_| {
+                    *out = Solvent::qw_sums(qwt, ns)
+                        .into_iter()
+                        .map(|(a, b)| [a, b])
+                        .collect()
+                });
             }
             meanwhile();
         });
+        let ((pp_el, pp_vdw), (pw_el, pw_vdw), (ww_el, ww_vdw)) = (ppr, pwr, wwr);
         if deferred.pp {
             (e.pp_el, e.pp_vdw) = (pp_el, pp_vdw);
         }

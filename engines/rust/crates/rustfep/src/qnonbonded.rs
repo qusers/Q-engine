@@ -523,6 +523,19 @@ impl QPairs {
         buf.terms.truncate(rows.units());
     }
 
+    /// Per state `(EQ(s)%qp%el, %vdw)` in Q's order in one pass, from
+    /// `start`, over the terms of [`Self::qp_forces`].
+    pub fn qp_sums(&self, terms: &[[f64; 3]], start: &[[f64; 2]]) -> Vec<[f64; 2]> {
+        let ns = self.nstates;
+        let mut acc = start.to_vec();
+        for (k, t) in terms.iter().enumerate() {
+            let a = &mut acc[k % ns];
+            a[0] += t[0];
+            a[1] = a[1] + t[1] - t[2];
+        }
+        acc
+    }
+
     /// `EQ(s)%qp%el` (`vdw` false) or `%vdw` (true) in Q's order, from
     /// `start`, over the terms of [`Self::qp_forces`].
     pub fn qp_sum(&self, terms: &[[f64; 3]], s: usize, vdw: bool, start: f64) -> f64 {
