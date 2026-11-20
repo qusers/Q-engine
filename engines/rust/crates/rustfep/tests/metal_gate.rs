@@ -436,7 +436,12 @@ fn metal_relaxed_replicas() {
             0.0
         }
     };
-    // One run: (intervals outside, largest excursion, run means).
+    // One run: (intervals outside, largest excursion, run means, and for
+    // S2 the block means of `tfree_solute`).
+    let solute = observables
+        .iter()
+        .position(|o| o == "tfree_solute")
+        .unwrap();
     let run = |metal: bool, seed: u64| {
         let (mut sys, mut x, mut v) = thrombin();
         if metal {
@@ -484,6 +489,9 @@ fn metal_relaxed_replicas() {
             }
         }
         let means: Vec<f64> = (0..no).map(|o| mean(&series, o)).collect();
+        let solute_blocks: Vec<f64> = (0..nb)
+            .map(|b| mean(&series[b * block..(b + 1) * block], solute))
+            .collect();
         for (o, obs) in observables.iter().enumerate() {
             let qs: Vec<f64> = q_runs.iter().map(|r| r[o].as_f64().unwrap()).collect();
             let e = excursion(obs, means[o], &qs);
@@ -498,12 +506,13 @@ fn metal_relaxed_replicas() {
             if metal { "metal" } else { "fast " },
             (nb + 1) * no
         );
-        (outside, worst, means)
+        (outside, worst, means, solute_blocks)
     };
     let fast: Vec<_> = (1..=RUNS).map(|s| run(false, s)).collect();
     let metal: Vec<_> = (1..=RUNS).map(|s| run(true, s)).collect();
-    let failing = |runs: &[(usize, f64, Vec<f64>)]| runs.iter().filter(|r| r.0 > 0).count();
-    let stats = |runs: &[(usize, f64, Vec<f64>)], o: usize| {
+    type Run = (usize, f64, Vec<f64>, Vec<f64>);
+    let failing = |runs: &[Run]| runs.iter().filter(|r| r.0 > 0).count();
+    let stats = |runs: &[Run], o: usize| {
         let n = runs.len() as f64;
         let m = runs.iter().map(|r| r.2[o]).sum::<f64>() / n;
         let var = runs.iter().map(|r| (r.2[o] - m).powi(2)).sum::<f64>() / (n - 1.0);
@@ -531,5 +540,46 @@ fn metal_relaxed_replicas() {
     assert!(
         ok,
         "S1: the Metal path differs systematically from the fast mode"
+    );
+    // S2: the solute temperature block by block (block 9 is the interval
+    // that failed criterion (e)).
+    let block_stats = |runs: &[Run], b: usize| {
+        let n = runs.len() as f64;
+        let m = runs.iter().map(|r| r.3[b]).sum::<f64>() / n;
+        let var = runs.iter().map(|r| (r.3[b] - m).powi(2)).sum::<f64>() / (n - 1.0);
+        (m, var.sqrt())
+    };
+    for (name, runs) in [("fast ", &fast), ("metal", &metal)] {
+        let values: Vec<String> = runs.iter().map(|r| format!("{:.3}", r.3[9])).collect();
+        println!(
+            "S2 block 9 tfree_solute, {name} seeds 1-8: {}",
+            values.join(" ")
+        );
+    }
+    let mut shifted = Vec::new();
+    for b in 0..nb {
+        let ((mf, sf), (mm, sm)) = (block_stats(&fast, b), block_stats(&metal, b));
+        let bound = 3.0 * (sf * sf / RUNS as f64 + sm * sm / RUNS as f64).sqrt();
+        let qs: Vec<f64> = q_blocks
+            .iter()
+            .map(|r| r[b][solute].as_f64().unwrap())
+            .collect();
+        let qm = qs.iter().sum::<f64>() / qs.len() as f64;
+        let shift = (mm - mf).abs() > bound;
+        if shift {
+            shifted.push(b);
+        }
+        println!(
+            "S2 block {b:2} tfree_solute: fast {mf:.3} ± {sf:.3}, metal {mm:.3} ± {sm:.3}, Q {qm:.3}; \
+             |diff| {:.3} vs {bound:.3}{}",
+            (mm - mf).abs(),
+            if shift { "  SHIFT" } else { "" }
+        );
+    }
+    let late = shifted.iter().filter(|&&b| b >= 3).count();
+    println!("S2 blocks with a shift: {shifted:?}; of the decorrelated blocks 3-19: {late}");
+    assert!(
+        !shifted.contains(&9) && late <= 1,
+        "S2: block-level shift of the solute temperature"
     );
 }

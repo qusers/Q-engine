@@ -61,7 +61,7 @@ the default build contains none of it:
 cargo build --release --features metal -p rustfep-cli
 RUSTFEP_METAL=1 RUSTFEP_THREADS=4 rustfep qdyn run.inp   # pair forces of sphere runs on the GPU (the log says "Metal mode")
 cargo test --release --features metal -p rustfep --test metal_gate   # static and trajectory bounds, repeatability
-RUSTFEP_THREADS=4 cargo test --release --features metal -p rustfep --test metal_gate -- --ignored --nocapture   # drift vs CPU spread (~10 min)
+RUSTFEP_THREADS=4 cargo test --release --features metal -p rustfep --test metal_gate -- --ignored --nocapture   # drift vs CPU spread, relaxed-gate replicas (~25 min)
 RUSTFEP_METAL=1 RUSTFEP_THREADS=4 cargo test --release --features metal -p rustfep --test relaxed_gate -- --ignored --nocapture
 python3 scripts/bench/metal_check.py                     # run-to-run and thread-count identity (feature build)
 python3 scripts/bench/thrombin_bench.py --rounds 7 --configs rustfep_f4,rustfep_m4 --label metal   # feature build

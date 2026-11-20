@@ -323,3 +323,351 @@ with a local `#[allow(unsafe_code)]` and a justification per block.
   decorrelated blocks (3–19) does. Block 9 was chosen after seeing it
   fail (and seed 2 is one of the 8 runs), so a pass removes the
   suspicion only in part; a fail would confirm it.
+  **Result: no block-level shift** (same command as S1, 15 min;
+  `build/s2.log`). Block 9, `tfree_solute` (K), seeds 1–8: fast mode
+  297.962, 298.114, 297.960, 298.155, 297.868, 297.813, 298.065, 297.939
+  (mean 297.984 ± 0.119); Metal 297.933, 298.450, 297.859, 298.177,
+  298.101, 297.920, 297.834, 298.227 (mean 298.063 ± 0.214); Q's 17 runs
+  average 298.051. Difference 0.078 against a bound of 0.260. No block
+  of the 20 exceeds its bound (largest: block 19, 0.185 against 0.274).
+  Both modes reach below Q's lowest block-9 value (297.931), so Q's
+  range in that block is narrow for either; Metal's eight values are
+  more spread there than the fast mode's (SD 0.21 against 0.12), which
+  other blocks show in both directions (block 4: 0.05 against 0.15).
+  What remains is one high value among Metal's nine runs in a block
+  whose reference range is narrow.
+
+## Results (2026-11-19 and 20)
+
+Machine: Apple M4 (10-core GPU, Metal 4), macOS 26.7, **on battery in Low
+Power Mode for every timing** (the user was away; see Limitations). All
+numbers are for the final kernel (`db238da`, no FMA contraction; see
+Corrections) unless marked "earlier kernel" (`606b776`). Q reference
+`ebb00769`. No criterion was changed after it was written.
+
+| Criterion | Outcome on the final kernel |
+| --- | --- |
+| (a) static bounds | met (largest ratio to any bound 0.07) |
+| (b) bounds along a trajectory | met (largest ratio 0.10) |
+| (c) determinism | met (this machine) |
+| (d) drift against the CPU spread | met |
+| (e) relaxed-run statistics | **not met as written**: 1 of 210 intervals outside; replica analyses S1 and S2 find no systematic shift |
+| (f) ΔG, 12 replicas | met (BAR −0.34 ± 0.84 against Q −0.34 ± 1.29) |
+| (f) extended, 40 seeds | **not run** (battery; untested limitation) |
+| (g) CPU modes untouched | met |
+| (h) speed against `rustfep_f4` | met: 7.89 against 11.80 ms/step, ranges apart |
+
+**(a) Static** (`cargo test --release --features metal -p rustfep --test
+metal_gate -- --nocapture`), Metal against the fast mode at the first force
+call:
+
+| System | pp / pw / ww pair terms | Largest ratio to a bound | Largest \|Δg\| (kcal/mol/Å) | ‖Δg‖₂/‖g‖₂ |
+| --- | --- | ---: | ---: | ---: |
+| thrombin (arithmetic rule) | 1,055,236 / 465,933 / 335,421 | 0.071 | 4.0e-5 | 2.3e-7 |
+| `na_water_geometric_cut` (SPC kernels) | 36 / 4,788 / 529,740 | 0.032 | 3.3e-5 | 4.5e-7 |
+| `na_water_3atom` (extra, three-atom solvent) | 36 / 40,860 / 5,791,905 | 0.019 | 3.3e-5 | 5.9e-7 |
+
+Thrombin energies, Metal − fast (kcal/mol): `E_pp` el +1.7e-5, vdW
+−7.2e-7; `E_pw` el −2.0e-4, vdW +4.1e-5; `E_ww` el −4.8e-4, vdW +7.6e-5
+(energies of 150 to 8,700 with sums of absolute terms up to 5.3e6). The
+summed GPU gradient is 7e-12, 0 and 2e-11 kcal/mol/Å on the three systems
+(bound 1e-6), every CPU-computed energy is bit-identical to the fast
+mode's, and the f64 evaluation of the neighbour table equals Q's kernels
+on the lists. Two observations, both inside the bounds:
+
+- The geometric fixtures' `E_ww` electrostatic energy differs by 1.6e-3
+  (SPC) and 7.7e-3 (three-atom) at Q's frame 0; the earlier kernel gave
+  2.2e-2 and 2.4e-2, 0.3% of the bound but more than independent rounding
+  predicts (about 1e-3). Cause: that frame's coordinates are the
+  topology's, rounded to 3 decimals, so f32 rounding errors repeat across
+  pairs while the sum cancels from 8e6 (3.5e7) to about 100 kcal/mol.
+  After 10 steps of dynamics the difference was 1e-4 to 1e-3 (earlier
+  kernel, scratch test, not kept). Thrombin's relaxed coordinates do not
+  show it.
+- The LJ energies carry an offset of order 1e-4 kcal/mol with the same
+  sign at every step: the f32 rounding of the per-type-pair coefficients
+  (at most 6e-8 relative), correlated across pairs as the error analysis
+  anticipated. It is constant, so it does not act on the forces beyond
+  bound 2.
+
+Earlier kernel: largest ratios 0.070, 0.031 and 0.029; relative RMS
+errors 2.1e-7, 6.2e-7 and 8.0e-7.
+
+**(b) Trajectory** (same test): steps 0, 1, 24, 25, 26, 50 and 59 of a
+60-step Metal run within (a) 1–4 against Q's kernels on the same positions
+and lists (largest ratio 0.104, largest |Δg| 6.0e-5), and the step's own
+GPU energies are bit-identical to the checked call's.
+
+**(c) Determinism:** repeated calls and a second system give the same
+bits (test). `python3 scripts/bench/metal_check.py`: 600 steps, `final.re`,
+`run.en` and the log byte-identical between two runs on 4 threads and a
+run on 1 thread; "met".
+
+**(d) Drift** (`metal_gate metal_drift -- --ignored`, 5,000 steps without
+thermostat; slope of `E_pot + E_kin`, kcal/mol/ps). CPU fast mode, seeds
+1–8: 491.6, 488.4, 483.1, 465.9, 444.1, 469.6, 428.8, 464.7 (range
+428.8–491.6; allowed 366.1–554.3). Metal: 464.7 (unperturbed), 466.1 and
+479.1 (seeds 1 and 2), all inside even the unwidened CPU range (earlier
+kernel: 439.5, 439.6, 482.6). Every run heats from 300 to 341–349 K in
+5 ps: that is Q's truncation scheme without a thermostat, the same on
+both paths.
+
+**(e) Relaxed statistics: not met as written.**
+`RUSTFEP_METAL=1 RUSTFEP_THREADS=4 cargo test --release --features metal
+-p rustfep --test relaxed_gate -- --ignored --nocapture` prints "mode:
+Metal GPU path" and fails: 210 intervals, **1 outside**. Block 9 (steps
+2,250–2,499), `tfree_solute`: 298.439 K against Q's 297.931–298.157 with
+a margin of 0.235, i.e. 0.047 K beyond the allowed interval (excursion
+1.20 of the margin). The earlier kernel passed (0 outside, largest
+excursion 0.32). The criterion is not relaxed. Evidence on what the
+failure means (details under "Supplementary analyses"):
+
+- Q's own 17 runs never fail the rule against each other (leave-one-out:
+  0 of 17, largest excursion 0.86).
+- S1, 8 perturbed runs per mode through the same rule: 1 of 8 fast-mode
+  runs and 1 of 8 Metal runs have an interval outside; the run means of
+  all ten observables agree between the modes within 3 combined standard
+  errors. By the rule fixed beforehand: no systematic shift.
+- The failing Metal replica (seed 2) fails in the same interval as the
+  prescribed run, again on the high side (excursion 1.25); no fast-mode
+  run fails there.
+- S2, the solute temperature block by block over the same runs: no
+  block differs between the modes by more than 3 combined standard
+  errors; in block 9 Metal averages 298.063 ± 0.214, the fast mode
+  297.984 ± 0.119 and Q 298.051. Both modes also fall below Q's range
+  there: the 17 Q runs happen to be close together in that block.
+
+Reading: the evidence points to an unlucky block rather than a shift,
+but the criterion as written is failed, and nine Metal runs cannot
+exclude a small effect on the spread.
+
+**(f) Free energy: met** (`python3 scripts/reference/thrombin_dg.py
+metal`, then `metal-report`; `docs/results/thrombin_dg_metal.json`, which
+names commit `c302581`: same code and binary as `db238da`). Twelve Metal
+replicas on 4 CPU threads, seeds 2001–2012, about 3.3–4.2 min each;
+kcal/mol, mean ± SD:
+
+| Estimator | Metal (12) | Q (10 recorded) | \|diff\| ≤ bound | SD ratio | CPU fast (12 recorded) | \|diff\| ≤ bound | SD ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| BAR | −0.341 ± 0.841 | −0.340 ± 1.290 | 0.001 ≤ 1.424 | 0.65 | −0.018 ± 0.494 | 0.324 ≤ 0.845 | 1.70 |
+| Zwanzig | −0.568 ± 0.844 | −0.403 ± 1.300 | 0.166 ≤ 1.433 | 0.65 | −0.356 ± 0.613 | 0.212 ≤ 0.904 | 1.38 |
+| TI (reported) | 0.254 ± 1.488 | −0.116 ± 2.411 | 0.369 ≤ 2.625 | 0.62 | 0.644 ± 1.195 | 0.391 ≤ 1.653 | 1.24 |
+| Overlap sampling (reported) | −0.362 ± 0.840 | −0.351 ± 1.303 | 0.011 ≤ 1.435 | 0.64 | −0.074 ± 0.529 | 0.288 ≤ 0.860 | 1.59 |
+
+All SD ratios are inside [1/3, 3]. Metal's spread (0.84) is the one the 40
+habrok replicas gave for the CPU modes (0.78–0.89, T9.5); the recorded 10
+Q and 12 fast-mode sets are wider and narrower than that by chance, as
+T9.5 found. Supplementary, not gated: the run with the earlier kernel was
+stopped after 4 replicas (seeds 2001–2004, `build/t76_k0`): BAR −0.627,
+−1.286, 0.068, −0.213 (mean −0.51); Zwanzig −0.984, −1.055, −0.173,
+0.084 (mean −0.53). **The extended gate (seeds 3001–3040 against the
+habrok replicas) was not run:** the machine stayed on battery.
+
+**(g) CPU modes untouched.** Default build of the final code: `cargo test
+--release` passes with `RUSTFEP_THREADS=1` and `=4`;
+`python3 scripts/bench/fast_mode_check.py` prints "met" (fast mode
+identical on 1, 2, 4, 10 threads; exact mode identical to Q), also with
+the feature binary; the default binary refuses `RUSTFEP_METAL=1` with
+exit code 1. As a smoke test the whole suite was also run with
+`RUSTFEP_METAL=1` on the feature build (earlier kernel): no crash or GPU
+error in any system (vacuum, FEP, EVB, restraints, Q-atom options); the
+exact-identity oracles fail there at their comparisons, as mixed
+precision must. Peak memory of a 2,100-step run: 935 MB with Metal against
+880 MB for the fast mode, not growing with the number of steps.
+
+**(h) Speed** (`python3 scripts/bench/thrombin_bench.py --rounds 7
+--configs rustfep_f4,rustfep_m4,rustfep_f1,rustfep_m1,q_mpi4 --label
+metal`; `docs/results/bench_metal.json`; ms/step, median and range):
+
+| Configuration | Final kernel | Earlier kernel (`bench_metal_k0.json`) |
+| --- | ---: | ---: |
+| CPU fast mode, 4 threads (`rustfep_f4`) | 11.80 (11.58–12.37) | 12.25 (11.73–12.85) |
+| **Metal, 4 CPU threads (`rustfep_m4`)** | **7.89 (7.82–8.11)** | 8.05 (7.90–8.19) |
+| CPU fast mode, 1 thread | 31.36 (30.94–31.93) | 31.25 (30.34–32.39) |
+| Metal, 1 CPU thread | 19.71 (19.34–19.78) | 19.85 (19.35–20.54) |
+| Q MPI, 4 processes | 14.87 (14.71–15.90) | 15.92 (15.76–17.22) |
+
+Metal on 4 threads needs 33% less time per step than the CPU fast mode
+(1.50× the speed), with ranges far apart; criterion (h) is met. In this
+power state every program is slower than on mains power (the fast mode
+measured 7.0–7.5 ms/step there, T9.4), and the ratio between CPU and GPU
+may differ on mains; that measurement is still owed.
+
+Breakdown (`RUSTFEP_PROFILE=1`, 600 steps, 4 threads, ms/step; one run
+per column):
+
+| Phase | CPU fast | Metal |
+| --- | ---: | ---: |
+| pair lists and LRF fields | 2.14 | 2.47 |
+| – of which neighbour table (7.2 ms per rebuild) | – | 0.29 |
+| force region (wall) | 9.04 | 4.83 |
+| – GPU kernel (`GPUEndTime − GPUStartTime`) | – | 1.88 |
+| – upload and commit; read-back | – | 0.06; 0.03 |
+| – blocked waiting for the GPU | – | 0.00 |
+| integration, SHAKE, temperature | 0.39 | 0.36 |
+
+The GPU evaluates 3.04 M atom entries and 75,000 water entries (0.68 M
+atom pairs) per step, 3.7 M pair terms in 1.9 ms, and is idle for more
+than half of each step: **the step is bounded by what stays on the CPU.**
+An instrumented run (earlier kernel, not committed) gave the CPU time of
+the fast mode's terms on one thread, in CPU-ms per step: solute–solute
+6.5, solute–water and water–water 5.1 (these 11.6 are what the GPU took
+over), **Q–solute 6.2 and Q–water 3.4**, bonded terms 2.2, LRF energy 0.1,
+restraints and Q–Q 0.3. This FEP file has 104 Q atoms with `q_atom`
+cut-off 99 Å, so the Q-atom pair kernels (two states, soft-core) are 45%
+of all pair work, and they define the FEP energies. On 4 threads the
+remaining 12.2 CPU-ms take about 4.6 ms of wall time, after which the
+list and LRF build (2.1–2.5) is the next largest part.
+
+What would make it faster (none done; these are estimates from the
+numbers above, and each would need its own criteria):
+
+1. Q–water pairs on the GPU: the CPU remainder would fall to about
+   8.8 CPU-ms (about 3.3 ms of wall time) and the GPU kernel would grow to
+   about 2.6 ms, so the force region would shrink by a good millisecond,
+   roughly 15% of the step. Moving Q–solute pairs as well would make the
+   GPU the limit (about 3.6 ms) unless its kernel is restructured. Either
+   puts FEP energies into f32 pair arithmetic (errors of order 1e-4
+   kcal/mol per energy by the analysis above), which changes what the
+   energy file contains. That is a scientific decision for the user, so
+   it was not taken here.
+2. The LRF field build (2.1 ms/step) is the largest remaining single
+   item; its multipole sums were left in f64 on the CPU.
+3. System size: the GPU kernel uses 1.9 ms of a 4.8 ms force region, so
+   it could take roughly twice the present number of ordinary pairs
+   before it, rather than the CPU, bounds the step. A system with fewer Q
+   atoms per ordinary atom gains more than this one.
+
+## Corrections and deviations
+
+The criteria (a)–(h) and the precision scheme were not changed. A
+read-only review (codex, 2026-11-19, after the first evaluation) found no
+memory-safety defect and no defect in the table build, but three
+statements of the design and analysis above needed correcting:
+
+1. **Kernel without FMA contraction.** `MTLMathModeSafe` forbids
+   reassociation but lets the compiler fuse a multiply and an add. The
+   first validated kernel (`606b776`) was contracting: adding
+   `#pragma clang fp contract(off)` changes the result bits. Its two
+   evaluations of every pair still rounded alike (summed GPU gradient
+   3e-12), but only by the compiler's choice. The final kernel
+   (`db238da`) disables contraction, so every f32 operation rounds once
+   and the antisymmetry holds by construction. This was decided before
+   any ΔG value was read; every criterion was evaluated again on the
+   final kernel, and the earlier kernel's results are listed beside it.
+2. **Absolute term in the pair vector.** The split `hi + lo` represents a
+   coordinate to `2⁻⁴⁸·|x|` (2e-13 Å within 64 Å of the origin), so the
+   error of `dx_c` is `2u·|dx_c|` plus that absolute term, and a pair
+   with a very small component has no relative bound in that component.
+   The term adds about `15·Σ|dv|·2e-13`, of order 1e-10 kcal/mol/Å, to a
+   gradient component here. That is inside the 1e-9 floor of (a) 1, which
+   was written for another reason. It grows with the distance from the
+   origin: a sphere of several hundred Å would need a larger floor or a
+   finer split.
+3. **Low word of the compensated sums.** It is a plain f32 sum of the
+   exact rounding errors, so its own error is about `N·2⁻⁴⁸` relative to
+   the largest partial sum (2⁻³⁸ for a thousand terms), not 2⁻⁴⁰. Still
+   six orders of magnitude below `100·u`.
+
+Also after the review: a neighbour table can only be produced by
+`NeighbourTable::build`, which checks every index, and `set_lists`
+accepts it only for its own system (the GPU kernel reads it unchecked).
+
+Additions beyond the policy: a third static system (`na_water_3atom`,
+same bounds), the portable `neighbours.rs` module with unit tests, the
+smoke run of the whole suite under `RUSTFEP_METAL=1`, and analysis S1.
+
+## Limitations (untested or known)
+
+- **Timings on battery in Low Power Mode only.** (h) and the P controls
+  must be repeated on mains power; the CPU/GPU ratio may differ there.
+- **The extended ΔG gate (40 seeds against the habrok replicas) was not
+  run**; the 12-replica gate resolves a mean shift of about 1 kcal/mol
+  and says little about the spread (T9.5's lesson).
+- Determinism is established for this machine, GPU and OS build only;
+  the shader is compiled by the system at start-up.
+- Sphere runs only; a periodic box runs the CPU kernels (as the fast
+  mode) and the log says so. No fixture with a solvent other than
+  three-site water exists.
+- `E_pp`, `E_pw`, `E_ww` in the log are accurate to about 1e-4 kcal/mol
+  (f32 terms), not to Q's last digits; the FEP energies are f64 as before.
+- f32 range: a pair closer than about 0.002 Å overflows `r⁻¹²` on the
+  GPU (the CPU's f64 does not); such states are unphysical.
+- One Metal run at a time was measured. Several replicas sharing the one
+  GPU of a laptop were not; the CPU fast mode is the choice for the HPC
+  (Linux builds contain no Metal code).
+- Outside this task, seen in passing and not investigated: peak memory
+  is 221 MB for a 100-step Metal run but 0.84–0.94 GB for runs of 1,100
+  and 2,100 steps in every mode (exact, fast and Metal), without further
+  growth.
+
+## Handoff (2026-11-20)
+
+**State.** Branch `metal` (worktree `rustFEP-metal`), commits `b21dac2`
+(policy) to the one containing this section; not pushed, not merged;
+`docs/startup-handoff.md` and `docs/goal.md` untouched. The Metal path is
+implemented behind the cargo feature `metal` and `RUSTFEP_METAL=1`
+(README, "Metal GPU path"). Final kernel: `db238da`.
+
+**Passed** (final kernel): (a), (b), (c), (d), (f) with 12 replicas, (g),
+(h) on battery in Low Power Mode (7.89 against 11.80 ms/step).
+
+**Failed or open:**
+
+- (e) is **not met as written**: one of 210 intervals outside (block 9,
+  solute temperature, 0.047 K beyond the margin). S1 finds no systematic
+  shift; S2 finds no block-level shift either. Whether the Metal path may count as passing the
+  relaxed gate on that evidence is the user's call.
+- (f) extended (40 seeds) not run; (h) not measured on mains power.
+- P1 was not kept; P2 is kept on its profile, with a wall-clock gain
+  inside the benchmark's noise.
+
+**Rebase pending.** `main` has moved since the branch point `8406804`
+(kernel tables for the geometric and Q-atom kernels, SHAKE and
+integration on threads). Nothing here was rebased or merged; every
+result above is for this branch's base. Files of this branch that touch
+code changed on `main`:
+
+- `crates/rustfep/src/md.rs` (both sides edit it): the Metal hooks are
+  the `gpu` field and its construction in `System::new`, `new_gpu`, the
+  table build at the end of `make_pair_lists`, `submit`/`finish` and the
+  `on_gpu` guards in `fast_terms`, `set_fast`/`set_metal`/`metal`/
+  `metal_report`, `metal_check`, and the `no_metal` stand-in.
+- `crates/rustfep/src/par.rs`: `par::metal()` only.
+- `crates/rustfep/src/metal.rs` reads `SolutePairs` (`atoms`, `lj_entry`,
+  `ljcod`, `crg`, `iac`, `el14_scale`) and `Solvent` (`crg_ow`, `crg_hw`);
+  `System::metal_check` calls the serial kernels of `nonbonded.rs` and
+  `solvent.rs` (`energy_shifted`, `pw_energy_shifted`,
+  `pw_energy_geometric`, `ww_energy_pbc`, `ww_energy_geometric`). If
+  `main` changed these tables or signatures, the GPU tables in
+  `MetalPairs::new` must follow; `metal_gate` (a) catches any mismatch.
+- `qnonbonded.rs` is not touched; `docs/overnight-plan.md` is edited on
+  both sides (T10 row and results here).
+
+After the rebase every gate must be run again, because the fast mode is
+the reference: `metal_gate` (with `--ignored` for drift and S1/S2),
+`metal_check.py`, `fast_mode_check.py` for both builds, the default suite
+on 1 and 4 threads, `relaxed_gate` with `RUSTFEP_METAL=1`, the benchmark,
+and `thrombin_dg.py metal` if the Metal results change by a bit.
+
+**Next actions, in order:**
+
+1. Rebase on `main` and repeat the gates (above).
+2. On mains power without Low Power Mode: `python3
+   scripts/bench/thrombin_bench.py --rounds 7 --configs
+   rustfep_f4,rustfep_m4,rustfep_f1,rustfep_m1,q_mpi4 --label
+   metal_mains` with a `--features metal` binary.
+3. The extended ΔG gate: `python3 scripts/reference/thrombin_dg.py metal
+   --seeds 3001-3040` (about 2.5 h at this session's speed), then
+   `metal-hpc-report`.
+4. Decisions for the user: whether (e) is accepted on the S1/S2
+   evidence; whether Q-atom pairs may go to the GPU (FEP energies in f32
+   pair arithmetic), which is what bounds the speed-up now.
+
+Practical notes: heavy commands go through `scripts/bench/locked.py`;
+`cargo build --release` without the feature replaces
+`target/release/rustfep` by the default binary, so rebuild with
+`--features metal -p rustfep-cli` before Metal runs (the scripts fail
+loudly otherwise). Run data of this session is under `build/`
+(git-ignored): `t76` (ΔG replicas), `t76_k0` (earlier kernel),
+`validate_final_a.log`, `s1.log`, `s2.log`, `codex_review.log`.
