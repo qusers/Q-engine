@@ -5,7 +5,7 @@
 
 use rustfep::md::{Minimize, System};
 use rustfep::reference::fixture;
-use rustfep::{fep, input, topology};
+use rustfep::{fep, input, qdyn, topology};
 use serde_json::Value;
 
 /// Runs the minimisation and 101 MD steps; returns the shell averages
@@ -100,4 +100,64 @@ fn key_is_off_by_default_and_checked() {
     assert!(!input::parse(text).unwrap().min_reset_wpol);
     let bad = text.replacen("[MD]\n", "[MD]\nminimize_reset_polarisation maybe\n", 1);
     assert!(input::parse(&bad).is_err());
+}
+
+/// End to end through `qdyn::run` (the place where the reset is called):
+/// the driver input with 300 minimiser iterations and 101 MD steps, key
+/// off and on. Returns the log's reset line count and the largest
+/// water-polarisation energy printed.
+fn driver(reset: bool) -> (usize, f64) {
+    let case = "na_water_minimize";
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "watpol_minimize_{}",
+        if reset { "on" } else { "off" }
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    for ext in ["top", "fep"] {
+        std::fs::copy(
+            fixture(&format!("sphere/{case}.{ext}")),
+            dir.join(format!("system.{ext}")),
+        )
+        .unwrap();
+    }
+    let mut text = std::fs::read_to_string(fixture(&format!("sphere/{case}_driver.inp"))).unwrap();
+    for (old, new) in [
+        (
+            "max_minimize_steps        8",
+            "max_minimize_steps        300",
+        ),
+        (
+            "steps                     30",
+            "steps                     101",
+        ),
+    ] {
+        assert!(text.contains(old), "driver input changed: {old}");
+        text = text.replacen(old, new, 1);
+    }
+    if reset {
+        text = text.replacen("[MD]\n", "[MD]\nminimize_reset_polarisation on\n", 1);
+    }
+    let mut log = Vec::new();
+    qdyn::run(&text, &dir, &mut log).unwrap();
+    let log = String::from_utf8(log).unwrap();
+    let lines = log
+        .lines()
+        .filter(|l| l.starts_with("Water polarisation averages reset"))
+        .count();
+    let worst = log
+        .lines()
+        .filter_map(|l| l.strip_prefix("Upolx\t"))
+        .map(|v| v.trim().parse::<f64>().unwrap())
+        .fold(0.0, f64::max);
+    (lines, worst)
+}
+
+#[test]
+fn qdyn_applies_the_reset_after_the_minimisation() {
+    let (off_lines, off_worst) = driver(false);
+    let (on_lines, on_worst) = driver(true);
+    println!("largest water polarisation energy in the log: Q {off_worst:.2}, reset {on_worst:.2}");
+    assert_eq!((off_lines, on_lines), (0, 1));
+    assert!(off_worst > 10_000.0, "Q's bookkeeping: {off_worst}");
+    assert!(on_worst < 100.0, "with the reset: {on_worst}");
 }

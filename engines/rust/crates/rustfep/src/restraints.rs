@@ -342,7 +342,8 @@ impl SphereRestraints {
     /// meaningless (shell angles of about 1000 degrees after 1,000 calls).
     /// Called after the minimisation when `minimize_reset_polarisation` is
     /// on, the first average covers exactly the 100 MD steps. `theta_corr`
-    /// is not touched: the minimiser never updates it.
+    /// is not touched: the minimiser never updates it. `qdyn::run` calls
+    /// this; code that calls `System::minimize` directly must do so itself.
     pub fn reset_polarisation_history(&mut self) {
         for s in &mut self.shells {
             s.avtheta = 0.0;

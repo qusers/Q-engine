@@ -17,8 +17,8 @@ average and the target, and clears the sums.
 phase calls `pot_energy`, and with it `watpol`, once per iteration, all at
 step 0. Those calls add to the sums and nothing clears them. With the
 default 1,000 iterations the first "average" at MD step 100 is the sum of
-about 1,100 values divided by 100: shell angles near 1000° and more waters
-in a shell than the system has. `theta_corr` is set from that, and the
+about 1,100 values divided by 100: shell angles near 1000° and about
+eleven times each shell's real number of waters. `theta_corr` is set from that, and the
 restraint energy jumps (thrombin 1a→1c water leg: 37.94 kcal/mol at step
 95, 1,786,893.59 at step 100). `theta_corr` is written to the restart
 file, so the next stage inherits it. Water positions are frozen during the
@@ -38,9 +38,14 @@ The log prints `Water polarisation averages reset after the minimization.`
 - rustFEP: `SphereRestraints::reset_polarisation_history`, called in
   `qdyn.rs` after `System::minimize`.
 - Q: [`reference/q6/minimize-reset-polarisation.patch`](../reference/q6/minimize-reset-polarisation.patch)
-  (same key, same log line; 20 added lines in `md.f90`). Unpatched Q
-  ignores the key silently, so an input with the key is only safe with a
-  patched Q.
+  (same key, same log line; 18 added lines in `md.f90`). **Unpatched Q
+  ignores the key silently and keeps its old behaviour without any
+  message, so an input with the key is only safe with a patched Q.**
+
+With `minimize off` the key is read and does nothing, in both programs.
+Library callers of `System::minimize` must call
+`reset_polarisation_history` themselves; `qdyn::run` does it, and
+`tests/watpol_minimize.rs` checks that path end to end.
 
 ## Evidence
 
