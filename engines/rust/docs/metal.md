@@ -385,7 +385,81 @@ unchanged:
   that range are descriptive; the paired Metal–fast comparison is the
   test.
 
+## Results of the re-evaluation, and the user's decision (2026-11-20)
+
+Code: `510e886` (rebased on `main` `7be2619`, review fixes), then merged
+with `main` `6856b56` (PR #1: one kernel per pair type, `md/` split) as
+`93bb0bd`. Apple M4, macOS 26.7; (e), S3 and (h) on AC power without Low
+Power Mode. Figure: [metal_assessment.png](results/metal_assessment.png)
+(`scripts/reference/metal_figure/`).
+
+**Correction of the plan's premise.** The plan above says the rebased
+binary's results differ in bits from the pre-rebase binary. That
+comparison was faulty: the pre-rebase runs had not executed (a wrong path
+to `locked.py`). Repeated correctly (pre-rebase binary built from `git
+archive` of `bf47528`): `final.re` and `run.en` of the 600-step
+`metal_check.py` input are **byte-identical** between the two binaries in
+the CPU fast mode and in the Metal path. After the merge of PR #1 the
+same holds again: every output of `fast_mode_check.py` and
+`metal_check.py` (exact, fast on 1/2/4/10 threads, Metal on 1 and 4
+threads) is byte-equal to `510e886`'s, and the `metal_gate` ratios are
+unchanged. So every result below holds for `93bb0bd`. The plan's rules
+were applied unchanged.
+
+| Criterion | Rebased and merged code |
+| --- | --- |
+| (a) static | met: largest ratios 0.071, 0.032, 0.019; type-2 pairs 0.120 |
+| (b) trajectory | met (0.104), independent oracle |
+| (c) determinism | met |
+| (d) drift | met: 464.7, 466.1, 479.1 kcal/mol/ps within 366.1–554.3 |
+| (e) relaxed statistics | **not met as written; shortfall accepted by the user** (below) |
+| S1, S2 | identical to before; no shift |
+| S3 (Q's 16 starts, paired) | all three rules hold: no shift detected |
+| (f) 12 replicas | met (BAR −0.341 ± 0.841); 120 output files byte-identical to the pre-rebase replicas |
+| (f) extended, 40 seeds | **not met as written** (one SD ratio 0.62 against 0.63); **shortfall accepted by the user** |
+| (g) CPU modes | met: suites on 1 and 4 threads, default and feature build; `fast_mode_check.py` met with both binaries |
+| (h) speed, AC power | met: 4.83 (4.66–6.38) against 6.26 (5.37–9.54) ms/step; ranges overlap |
+
+**(e).** `relaxed_gate` with `RUSTFEP_METAL=1` gives the pre-rebase
+result to the last bit: 1 of 210 intervals outside, block 9
+`tfree_solute` 298.4386710657543 K, 0.047 K above the allowed 298.391.
+**S3** (`metal_gate metal_relaxed_matched_starts`, 16 starts per mode):
+runs with an interval outside, fast 1 (start 8: **block 9 `tfree_solute`,
+excursion 1.09, the interval Metal failed**) and Metal 1 (start 14, block
+16 `gap`, 1.19); paired run-mean
+differences, Metal − fast, all within 3 SE (largest fraction of the bound:
+gap 0.56, `tfree_solute` 0.43); `tfree_solute` per block: no shift in
+any block (block 9: +0.012 K against a bound of 0.114).
+
+**(f) extended** (`thrombin_dg.py metal --seeds 3001-3040`,
+`metal-hpc-report`, exit 1; `thrombin_dg_metal_hpc.json`, 40 replicas,
+provenance: `2d66280`, one executable). Metal BAR −0.416 ± 0.557,
+Zwanzig −0.537 ± 0.650 kcal/mol. All four mean comparisons pass (largest
+difference 0.256 against a bound of 0.497). Seven of the eight SD ratios
+pass (0.64–0.81); BAR against the exact mode is **0.62**, below the lower
+limit 0.63: Metal's spread is *narrower* than the reference's. Reported,
+not gated (chosen after the result): the later 40-replica fast-mode set
+on `main` (`thrombin_dg_hpc2.json`, BAR SD 0.73) gives 0.77.
+
+**(h).** `bench_metal_mains.json`, 7 rounds: Metal on 4 threads 4.83,
+CPU fast on 4 threads 6.26, Q MPI-4 7.18, Metal on 1 thread 9.78, CPU
+fast on 1 thread 15.80 ms/step (medians). Metal needs 23% less time per
+step than the fast mode, 33% less than Q MPI-4. The fast mode's range is
+wide (one slow round at 9.54); the medians separate, the ranges touch.
+
+**Decision (user, 2026-11-20).** After the figure above, the user
+accepted both shortfalls, (e) and the extended (f) SD ratio, as the
+goal's shortfall clause requires: the free energies agree with Q and the
+CPU code, no shift of the Metal path against the CPU fast mode was found,
+and both misses are marginal (0.047 K beyond a narrow reference range;
+an SD ratio 0.01 below its limit on the narrow side). The Metal path is
+merged into `main` on that basis.
+
 ## Results (2026-11-19 and 20)
+
+*First evaluation, on the branch's original base. The numbers hold
+unchanged for the merged code except the timings (battery); see the
+re-evaluation above.*
 
 Machine: Apple M4 (10-core GPU, Metal 4), macOS 26.7, **on battery in Low
 Power Mode for every timing** (the user was away; see Limitations). All
@@ -625,13 +699,76 @@ Additions beyond the policy: a third static system (`na_water_3atom`,
 same bounds), the portable `neighbours.rs` module with unit tests, the
 smoke run of the whole suite under `RUSTFEP_METAL=1`, and analysis S1.
 
+Corrections after the two reviews (2026-11-20):
+
+4. **Low-word error bound (review finding 6).** Correction 3's `N·2⁻⁴⁸` is an
+   estimate, not a bound: the reviewers built a row of 1,000 terms whose
+   reconstructed error is 125 times larger (4.4e-10 against 3.6e-12; GPU and
+   scalar arithmetic agree). A worst-case bound: each two-sum residual
+   satisfies `|e_k| ≤ u·|s_k|` (s_k the running high word), and the low word
+   is an f32 sum of n residuals, so its error is at most
+   `γ_n·Σ|e_k| ≤ γ_n·u·Σ_k|s_k| ≤ n·γ_n·u·Σ|t|`, where `Σ|t|` is the row's
+   sum of absolute terms and `γ_n = nu/(1−nu)`. Relative to the policy's
+   per-component bound `100·u·S_k` (with `S_k ≥ Σ|t|` for that component)
+   this is `n²u/100` at most: 0.7% for the longest row of the fixtures
+   (3,402 water–water terms) and 100% at about 41,000 terms per atom row.
+   The kernel does not bound row length, so systems with rows beyond some
+   10,000 terms (very long cut-offs) would need a renormalised or blocked
+   reduction before the policy's bound can be claimed for them. The
+   measured fixture errors are unchanged and within their bounds.
+5. **"Independence" (a) 2 is an error screen.** The norm bound limits the
+   magnitude of the error vector; a small common bias of many pairs also
+   passes it. It is not a test for bias. Bias was examined by the signed
+   statistics of (d), (e), S1–S3 and, in the verification review, by the
+   signed work of the force differences along block 9.
+6. **The LJ offset is not constant.** The f32 rounding of a per-type-pair
+   coefficient is shared by every pair of those types, so it gives a small
+   systematic, distance-dependent perturbation of energy and force
+   (relative 6e-8 at most). "Constant, so it does not act on the forces"
+   above is wrong; its force effect is inside the static bounds.
+7. **What "CPU modes untouched" means.** Without the feature no Objective-C
+   or Metal code or dependency is compiled. The portable `neighbours`
+   module, the `gpu_table` field of the CPU parallel state and the reading
+   of `RUSTFEP_METAL` are compiled in every build; the CPU kernels and their
+   order of summation are unchanged ((g) checks the bits).
+8. **Review fixes** (`e17f1b3`, `1dec7b8`; findings of
+   `docs/results/review_metal_branch.md` and `review_metal_verification.md`):
+   - Table invariants (1): `NeighbourTable::validate` checks endpoint roles,
+     LJ codes 1–3 and water owners before the table changes; a failed build
+     leaves the previous table. `MetalPairs` checks every type index against
+     its table width.
+   - Enabling between rebuilds, stale parameters (2): `set_metal` uploads the
+     current lists first; charges, types, LJ tables and the 1-4 scale are
+     recomputed from `sp`/`sv` before every force call and written to the GPU
+     when they change.
+   - Close contacts (4): `finish` reports a nonfinite gradient or energy; the
+     step then evaluates the three terms with Q's serial f64 kernels on the
+     same lists and positions, and the profile counts such calls. The f32
+     range limitation below no longer yields wrong forces; it costs speed.
+   - Tests (5): the trajectory oracle is a separate system (production is not
+     touched between steps); with scheduled rebuilds disabled the test now
+     fails at step 25 (control run, not kept), where it passed before. New:
+     type-2 pairs (63,667 listed, distinct coefficients, energy change 4,684
+     kcal/mol against a bound of 0.07), enabling between rebuilds, a changed
+     1-4 scale, a 0.0005 Å contact, a short gradient buffer.
+   - macOS before 15 (7): a clear initialisation error.
+   - Threading (8): `MetalPairs` is `Send` (justified in the code; the
+     command buffer is used only through `&mut self`), so `System` is `Send`
+     in every build (`tests/send.rs`). `System` was not `Sync` before.
+   - ΔG provenance (9): `done.json` records the executable's digest and
+     source revision, protocol and input hashes and output hashes; resume and
+     the Metal reports check them, the report names the replicas' producer,
+     and a failed criterion exits 1.
+   - `finish` checks the gradient length (10).
+   - From the verification: qdyn reports a GPU set-up error as an error
+     (`System::try_new`) instead of panicking; `relaxed_gate` and S1–S3 count
+     a nonfinite observable as outside; the log's exact-repeat hint names
+     `RUSTFEP_METAL=0` when Metal is active.
+
 ## Limitations (untested or known)
 
-- **Timings on battery in Low Power Mode only.** (h) and the P controls
-  must be repeated on mains power; the CPU/GPU ratio may differ there.
-- **The extended ΔG gate (40 seeds against the habrok replicas) was not
-  run**; the 12-replica gate resolves a mean shift of about 1 kcal/mol
-  and says little about the spread (T9.5's lesson).
+- (h) was repeated on AC power (above); the P1/P2 controls were measured on
+  battery only.
 - Determinism is established for this machine, GPU and OS build only;
   the shader is compiled by the system at start-up.
 - Sphere runs only; a periodic box runs the CPU kernels (as the fast
@@ -639,8 +776,11 @@ smoke run of the whole suite under `RUSTFEP_METAL=1`, and analysis S1.
   three-site water exists.
 - `E_pp`, `E_pw`, `E_ww` in the log are accurate to about 1e-4 kcal/mol
   (f32 terms), not to Q's last digits; the FEP energies are f64 as before.
-- f32 range: a pair closer than about 0.002 Å overflows `r⁻¹²` on the
-  GPU (the CPU's f64 does not); such states are unphysical.
+- f32 range: a contact closer than about 0.002 Å overflows on the GPU; the
+  step then uses the f64 CPU kernels for these terms (counted in the
+  `RUSTFEP_PROFILE` report).
+- Row length: the precision bound of (a) is shown for rows up to some
+  10,000 terms per atom (correction 4).
 - One Metal run at a time was measured. Several replicas sharing the one
   GPU of a laptop were not; the CPU fast mode is the choice for the HPC
   (Linux builds contain no Metal code).
@@ -649,73 +789,16 @@ smoke run of the whole suite under `RUSTFEP_METAL=1`, and analysis S1.
   and 2,100 steps in every mode (exact, fast and Metal), without further
   growth.
 
-## Handoff (2026-11-20)
+## Handoff (2026-11-20, at the merge)
 
-**State.** Branch `metal` (worktree `rustFEP-metal`), commits `b21dac2`
-(policy) to the one containing this section; not pushed, not merged;
-`docs/startup-handoff.md` and `docs/goal.md` untouched. The Metal path is
-implemented behind the cargo feature `metal` and `RUSTFEP_METAL=1`
-(README, "Metal GPU path"). Final kernel: `db238da`.
+Merged into `main` with the review fixes, the merge of PR #1, the
+re-evaluation and the user's acceptance of the (e) and extended-(f)
+shortfalls (above). Every result holds for the merged code (byte-identical
+outputs). Open, not started:
 
-**Passed** (final kernel): (a), (b), (c), (d), (f) with 12 replicas, (g),
-(h) on battery in Low Power Mode (7.89 against 11.80 ms/step).
-
-**Failed or open:**
-
-- (e) is **not met as written**: one of 210 intervals outside (block 9,
-  solute temperature, 0.047 K beyond the margin). S1 finds no systematic
-  shift; S2 finds no block-level shift either. Whether the Metal path may count as passing the
-  relaxed gate on that evidence is the user's call.
-- (f) extended (40 seeds) not run; (h) not measured on mains power.
-- P1 was not kept; P2 is kept on its profile, with a wall-clock gain
-  inside the benchmark's noise.
-
-**Rebase pending.** `main` has moved since the branch point `8406804`
-(kernel tables for the geometric and Q-atom kernels, SHAKE and
-integration on threads). Nothing here was rebased or merged; every
-result above is for this branch's base. Files of this branch that touch
-code changed on `main`:
-
-- `crates/rustfep/src/md.rs` (both sides edit it): the Metal hooks are
-  the `gpu` field and its construction in `System::new`, `new_gpu`, the
-  table build at the end of `make_pair_lists`, `submit`/`finish` and the
-  `on_gpu` guards in `fast_terms`, `set_fast`/`set_metal`/`metal`/
-  `metal_report`, `metal_check`, and the `no_metal` stand-in.
-- `crates/rustfep/src/par.rs`: `par::metal()` only.
-- `crates/rustfep/src/metal.rs` reads `SolutePairs` (`atoms`, `lj_entry`,
-  `ljcod`, `crg`, `iac`, `el14_scale`) and `Solvent` (`crg_ow`, `crg_hw`);
-  `System::metal_check` calls the serial kernels of `nonbonded.rs` and
-  `solvent.rs` (`energy_shifted`, `pw_energy_shifted`,
-  `pw_energy_geometric`, `ww_energy_pbc`, `ww_energy_geometric`). If
-  `main` changed these tables or signatures, the GPU tables in
-  `MetalPairs::new` must follow; `metal_gate` (a) catches any mismatch.
-- `qnonbonded.rs` is not touched; `docs/overnight-plan.md` is edited on
-  both sides (T10 row and results here).
-
-After the rebase every gate must be run again, because the fast mode is
-the reference: `metal_gate` (with `--ignored` for drift and S1/S2),
-`metal_check.py`, `fast_mode_check.py` for both builds, the default suite
-on 1 and 4 threads, `relaxed_gate` with `RUSTFEP_METAL=1`, the benchmark,
-and `thrombin_dg.py metal` if the Metal results change by a bit.
-
-**Next actions, in order:**
-
-1. Rebase on `main` and repeat the gates (above).
-2. On mains power without Low Power Mode: `python3
-   scripts/bench/thrombin_bench.py --rounds 7 --configs
-   rustfep_f4,rustfep_m4,rustfep_f1,rustfep_m1,q_mpi4 --label
-   metal_mains` with a `--features metal` binary.
-3. The extended ΔG gate: `python3 scripts/reference/thrombin_dg.py metal
-   --seeds 3001-3040` (about 2.5 h at this session's speed), then
-   `metal-hpc-report`.
-4. Decisions for the user: whether (e) is accepted on the S1/S2
-   evidence; whether Q-atom pairs may go to the GPU (FEP energies in f32
-   pair arithmetic), which is what bounds the speed-up now.
-
-Practical notes: heavy commands go through `scripts/bench/locked.py`;
-`cargo build --release` without the feature replaces
-`target/release/rustfep` by the default binary, so rebuild with
-`--features metal -p rustfep-cli` before Metal runs (the scripts fail
-loudly otherwise). Run data of this session is under `build/`
-(git-ignored): `t76` (ΔG replicas), `t76_k0` (earlier kernel),
-`validate_final_a.log`, `s1.log`, `s2.log`, `codex_review.log`.
+- Q-atom pairs on the GPU (the next speed limit: the CPU remainder bounds
+  the step); this puts FEP energies into f32 pair arithmetic and is the
+  user's scientific decision.
+- A blocked or renormalised low-word reduction if systems with very long
+  rows are targeted (correction 4).
+- Several replicas sharing one GPU; determinism across GPUs or OS versions.
