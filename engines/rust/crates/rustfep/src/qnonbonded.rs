@@ -310,7 +310,7 @@ impl QPairs {
                         let ([a, b], sc) = if qp.qvdw_flag {
                             (qp.q_lj(state.typ, tj, code), qp.sc(iq, tj as usize, s))
                         } else {
-                            (sp.mixed_entry(ti, tj, code), 0.0)
+                            (sp.mixed(ti, tj, code), 0.0)
                         };
                         [a, b, sc]
                     });
@@ -483,7 +483,7 @@ impl QPairs {
         } else if self.qvdw_flag {
             self.q_lj(state.typ, pj.typ, p.ljcod)
         } else {
-            sp.mixed_entry(state.typ, pj.typ, p.ljcod)
+            sp.mixed(state.typ, pj.typ, p.ljcod)
         };
         let r2 = 1.0 / rr;
         let r = r2.sqrt();
@@ -698,7 +698,7 @@ impl QPairs {
                     (qi.crg, qj.unwrap_or(pj).crg)
                 };
                 let [a, b] = if !self.qvdw_flag {
-                    sp.mixed_entry(qi.typ, pj.typ, p.ljcod)
+                    sp.mixed(qi.typ, pj.typ, p.ljcod)
                 } else if let Some(qu) = qj {
                     self.qq_lj[(qi.typ as usize * self.qavdw.len() + qu.typ as usize) * 3
                         + usize::from(p.ljcod - 1)]

@@ -63,7 +63,7 @@ fn vacuum_pairs_match_q_bit_for_bit() {
                 assert_eq!(ours, q, "{case}: pair list");
             }
             let mut d = vec![0.0; x.len()];
-            let (el, vdw) = sp.energy(&pairs, &x, &mut d);
+            let (el, vdw) = sp.energy(&pairs, None, &x, &mut d);
             let e = &frame["energies"];
             assert!(
                 same(el, floats(&e["pp_el"])[0]),
@@ -132,7 +132,7 @@ fn thrombin_pairs_match_q() {
         let b = &all[k * per..(k + 1) * per];
         let x = &b[..n];
         let mut d = vec![0.0; n];
-        let (el, vdw) = sp.energy(&pairs, x, &mut d);
+        let (el, vdw) = sp.energy(&pairs, None, x, &mut d);
         let e = &frame["energies"];
         assert!(
             same(el, e["pp_el"].as_f64().unwrap()),
@@ -198,7 +198,7 @@ fn finite_differences(
     atoms: &[usize],
 ) -> f64 {
     let mut g = vec![0.0; x.len()];
-    sp.energy(pairs, x, &mut g);
+    sp.energy(pairs, None, x, &mut g);
     let mut worst: f64 = 0.0;
     for &a in atoms {
         let local: Vec<_> = pairs
@@ -212,7 +212,7 @@ fn finite_differences(
                 let mut y = x.to_vec();
                 y[k] += s * 1e-4;
                 let mut d = vec![0.0; y.len()];
-                let (el, vdw) = sp.energy(&local, &y, &mut d);
+                let (el, vdw) = sp.energy(&local, None, &y, &mut d);
                 el + vdw
             };
             let fd = (at(-2.0) - 8.0 * at(-1.0) + 8.0 * at(1.0) - at(2.0)) / (12.0 * 1e-4);

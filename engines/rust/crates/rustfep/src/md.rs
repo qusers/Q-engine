@@ -205,8 +205,6 @@ pub struct System {
     pp_refs: Vec<(usize, usize)>,
     pw_refs: Vec<(usize, usize)>,
     qp_refs: Vec<usize>,
-    /// Topology `solvent_type` (0 SPC-type, 1 three-atom).
-    pub solvent_type: i32,
     /// FEP `[off_diagonals]`: states i, j; Q atoms k, l (topology atoms,
     /// 0-based); A, mu.
     off_diagonals: Vec<(i32, i32, usize, usize, f64, f64)>,
@@ -286,6 +284,111 @@ struct Deferred {
     qw: bool,
 }
 
+/// The pair kernels of `pot_energy_nonbonds` (`md.f90`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairKernel {
+    /// Solute–solute.
+    Pp,
+    /// Solute–solvent.
+    Pw,
+    /// Q-atom–ordinary atom.
+    Qp,
+    /// Solvent–solvent.
+    Ww,
+    /// Q-atom–solvent.
+    Qw,
+}
+
+impl PairKernel {
+    /// Q's call order, which fixes the gradient's summation order.
+    fn q_order(geometric: bool) -> [PairKernel; 5] {
+        use PairKernel::*;
+        if geometric {
+            [Pp, Pw, Qp, Ww, Qw]
+        } else {
+            [Pp, Qp, Pw, Qw, Ww]
+        }
+    }
+
+    /// The order within one block of the fast mode (any fixed order gives
+    /// thread-count invariance; this one keeps the results of earlier
+    /// versions).
+    fn fast_order(geometric: bool) -> [PairKernel; 5] {
+        use PairKernel::*;
+        if geometric {
+            [Pp, Qp, Pw, Ww, Qw]
+        } else {
+            [Pp, Qp, Pw, Qw, Ww]
+        }
+    }
+}
+
+/// The lists (or one fast-mode block of them) the pair kernels run over,
+/// and the periodic box with this call's group shifts (pp, pw, qp).
+struct PairWork<'a> {
+    pp: &'a [Pair],
+    pw: &'a [Pair],
+    qp: &'a [QPPair],
+    qw: &'a [usize],
+    /// The whole `nbwwlist`; the kernel covers `ww_block` (see
+    /// `Solvent::ww_blocks`).
+    ww: &'a [Option<usize>],
+    ww_block: (usize, usize, usize),
+    pbc: Option<&'a PbcBox>,
+    /// FEP `[PBC] switching_atom` (0-based), the Q lists' centre in a box.
+    qswitch: usize,
+    shifts: Option<&'a [Vec<[f64; 3]>; 3]>,
+}
+
+/// What the pair kernels read; each kernel serves both combination rules
+/// (and SPC or three-atom solvent) and the sphere or a box.
+#[derive(Clone, Copy)]
+struct PairKernels<'a> {
+    sp: &'a SolutePairs,
+    sv: &'a Solvent,
+    qp: Option<&'a QPairs>,
+    lambdas: &'a [f64],
+}
+
+impl PairKernels<'_> {
+    /// Whether kernel `k` applies: Q-atom kernels need an FEP file, the
+    /// solvent kernels water.
+    fn runs(&self, k: PairKernel) -> bool {
+        let water = self.sv.nwat > 0;
+        match k {
+            PairKernel::Pp => true,
+            PairKernel::Qp => self.qp.is_some(),
+            PairKernel::Pw | PairKernel::Ww => water,
+            PairKernel::Qw => water && self.qp.is_some(),
+        }
+    }
+
+    /// Kernel `k` over `w` with Q's serial loop: adds the gradient to `d`
+    /// and its energies to `e` (`e.q` must have one entry per state).
+    fn run(&self, k: PairKernel, w: &PairWork, x: &[f64], d: &mut [f64], e: &mut Energies) {
+        let (sp, sv, lambdas) = (self.sp, self.sv, self.lambdas);
+        let shift = |i: usize| w.shifts.map(|s| s[i].as_slice());
+        match k {
+            PairKernel::Pp => (e.pp_el, e.pp_vdw) = sp.energy(w.pp, shift(0), x, d),
+            PairKernel::Pw => (e.pw_el, e.pw_vdw) = sv.pw_energy(sp, w.pw, shift(1), x, d),
+            PairKernel::Ww => {
+                (e.ww_el, e.ww_vdw) = sv.ww_energy_range(sp, w.ww, w.pbc, w.ww_block, x, d)
+            }
+            PairKernel::Qp => {
+                if let Some(qp) = self.qp {
+                    qp.qp_energy(sp, w.qp, shift(2), lambdas, x, d, &mut e.q);
+                }
+            }
+            PairKernel::Qw => {
+                if let Some(qp) = self.qp {
+                    let qbox = w.pbc.map(|b| (b, w.qswitch));
+                    e.qw = sv.qw_energy(sp, qp, w.qw, qbox, lambdas, x, d);
+                }
+            }
+        }
+    }
+}
+
 /// State of the threaded kernels: whether threads are used, the
 /// accumulation order of each list (rebuilt with the lists) and buffers.
 #[derive(Debug, Default)]
@@ -298,8 +401,8 @@ struct ParState {
     ww_blocks: Vec<(usize, usize, usize)>,
     pp: Option<crate::par::Rows>,
     pp_buf: std::cell::RefCell<crate::par::Buffers<[f64; 3]>>,
-    /// Arithmetic-rule solute–water and water–water (sphere): rows, and the
-    /// water–water pairs in Q's loop order.
+    /// Solute–water, and arithmetic-rule water–water (sphere): rows, and
+    /// the water–water pairs in Q's loop order.
     pw: Option<crate::par::Rows>,
     ww: Option<(crate::par::Rows, Vec<Pair>)>,
     /// Q–ordinary pairs (sphere).
@@ -508,7 +611,6 @@ impl System {
             pw_refs: Vec::new(),
             qp_refs: Vec::new(),
             off_diagonals,
-            solvent_type: top.solvent_type,
             excluded_thermostat,
             tscale_excl: 1.0,
             nexats,
@@ -616,15 +718,15 @@ impl System {
                 None => sv.pw_list(sp, x, rcpw),
             };
             let ww = sv.ww_list(sp, x, rcww);
-            let solvent_rows = (rows && !sp.geometric).then(|| {
-                let pw_rows = Solvent::sequential_rows(natom, &pw);
+            // Solute–water: one kernel for both rules. Water–water: the
+            // arithmetic `nonbon2_ww` only (the geometric kernels go per
+            // water molecule).
+            let pw_rows = rows.then(|| Solvent::sequential_rows(natom, &pw));
+            let ww_rows = (rows && !sp.geometric).then(|| {
                 let ww_pairs = sv.ww_pairs(sp, &ww);
-                (
-                    pw_rows,
-                    (Solvent::sequential_rows(natom, &ww_pairs), ww_pairs),
-                )
+                (Solvent::sequential_rows(natom, &ww_pairs), ww_pairs)
             });
-            (pairs, pp_rows, pw, ww, solvent_rows)
+            (pairs, pp_rows, pw, ww, (pw_rows, ww_rows))
         };
         let fields = || {
             let t_lrf = std::time::Instant::now();
@@ -644,9 +746,7 @@ impl System {
         if self.par.fast {
             self.par.ww_blocks = self.sv.ww_blocks(&self.ww);
         }
-        if let Some((pw_rows, ww)) = solvent_rows {
-            (self.par.pw, self.par.ww) = (Some(pw_rows), Some(ww));
-        }
+        (self.par.pw, self.par.ww) = solvent_rows;
         if self.rc_lrf.is_some() {
             self.lrf = lrf;
         }
@@ -689,147 +789,95 @@ impl System {
     }
 
     /// The nonbonded part of `pot_energy` without the energy sums of the
-    /// threaded kernels (see [`Self::deferred_energies`]).
+    /// threaded kernels (see [`Self::deferred_energies`]): the pair kernels
+    /// in Q's order, each threaded when it can be, then LRF.
     fn nonbonded_forces(&self, x: &[f64], d: &mut [f64], e: &mut Energies) -> Deferred {
         // Box: per-call group shifts (`nb*_cgp%x/y/z`) and Q-list centres.
-        let (pp_sh, pw_sh, qp_sh) = match &self.pbc {
-            Some(b) => {
-                let qs = self.pbc_opts.qswitch;
-                let qp_pairs: Vec<(usize, usize)> = self.qp_refs.iter().map(|&a| (qs, a)).collect();
-                (
-                    Some(b.group_shifts(x, &self.pp_refs)),
-                    Some(b.group_shifts(x, &self.pw_refs)),
-                    Some(b.group_shifts(x, &qp_pairs)),
-                )
-            }
-            None => (None, None, None),
+        let shifts = self.pbc.as_ref().map(|b| {
+            let qs = self.pbc_opts.qswitch;
+            let qp_pairs: Vec<(usize, usize)> = self.qp_refs.iter().map(|&a| (qs, a)).collect();
+            [
+                b.group_shifts(x, &self.pp_refs),
+                b.group_shifts(x, &self.pw_refs),
+                b.group_shifts(x, &qp_pairs),
+            ]
+        });
+        let work = PairWork {
+            pp: &self.pairs,
+            pw: &self.pw,
+            qp: &self.qp_list,
+            qw: &self.qw_list,
+            ww: &self.ww,
+            ww_block: (0, self.sv.nwat, 0),
+            pbc: self.pbc.as_ref(),
+            qswitch: self.pbc_opts.qswitch,
+            shifts: shifts.as_ref(),
         };
-        let qbox = self.pbc.as_ref().map(|b| (b, self.pbc_opts.qswitch));
+        let kernels = self.kernels();
         // Threaded kernels apply their gradients here and leave their energy
         // terms in their buffers; the sums are replayed at the end, together.
         let mut deferred = Deferred::default();
-        if let (Some(sc), None) = (&self.par.pp, &pp_sh) {
-            self.sp
-                .forces_par(&self.pairs, sc, &mut self.par.pp_buf.borrow_mut(), x, d);
-            deferred.pp = true;
-        } else {
-            (e.pp_el, e.pp_vdw) = self.sp.energy_shifted(&self.pairs, pp_sh.as_deref(), x, d);
-        }
-        if self.sp.geometric {
-            (e.pw_el, e.pw_vdw) =
-                self.sv
-                    .pw_energy_geometric(&self.sp, &self.pw, pw_sh.as_deref(), x, d);
-            if let Some((qp, _)) = &self.q {
-                if let (Some(rows), None) = (&self.par.qp, &qp_sh) {
-                    let mut buf = self.par.qp_buf.borrow_mut();
-                    qp.qp_forces(&self.sp, &self.qp_list, rows, &mut buf, &self.lambdas, x, d);
-                    deferred.qp = true;
-                } else {
-                    qp.qp_energy(
-                        &self.sp,
-                        &self.qp_list,
-                        qp_sh.as_deref(),
-                        &self.lambdas,
-                        x,
-                        d,
-                        &mut e.q,
-                    );
-                }
-            }
-            if self.sv.nwat > 0 {
-                // nonbond_ww_spc + nonbond_qw_spc, or the three-atom kernels.
-                let three_atom = self.solvent_type == 1;
-                (e.ww_el, e.ww_vdw) = self.sv.ww_energy_geometric(
-                    &self.sp,
-                    &self.ww,
-                    three_atom,
-                    self.pbc.as_ref(),
-                    x,
-                    d,
-                );
-                if let Some((qp, _)) = &self.q {
-                    e.qw = self.sv.qw_energy_geometric(
-                        &self.sp,
-                        qp,
-                        &self.qw_list,
-                        three_atom,
-                        qbox,
-                        &self.lambdas,
-                        x,
-                        d,
-                    );
-                }
-            }
-        } else {
-            if let Some((qp, _)) = &self.q {
-                if let (Some(rows), None) = (&self.par.qp, &qp_sh) {
-                    let mut buf = self.par.qp_buf.borrow_mut();
-                    qp.qp_forces(&self.sp, &self.qp_list, rows, &mut buf, &self.lambdas, x, d);
-                    deferred.qp = true;
-                } else {
-                    qp.qp_energy(
-                        &self.sp,
-                        &self.qp_list,
-                        qp_sh.as_deref(),
-                        &self.lambdas,
-                        x,
-                        d,
-                        &mut e.q,
-                    );
-                }
-            }
-            if self.sv.nwat > 0 {
-                (e.pw_el, e.pw_vdw) = if let (Some(rows), None) = (&self.par.pw, &pw_sh) {
-                    let mut buf = self.par.pw_buf.borrow_mut();
-                    Solvent::arithmetic_forces(&self.sp, &self.pw, rows, &mut buf, x, d);
-                    deferred.pw = true;
-                    (0.0, 0.0)
-                } else {
-                    self.sv
-                        .pw_energy_shifted(&self.sp, &self.pw, pw_sh.as_deref(), x, d)
-                };
-                if let Some((qp, _)) = &self.q {
-                    if let (Some(rows), None) = (&self.par.qw, &qbox) {
-                        let mut buf = self.par.qw_buf.borrow_mut();
-                        self.sv.qw_forces(
-                            &self.sp,
-                            qp,
-                            &self.qw_list,
-                            rows,
-                            &mut buf,
-                            &self.lambdas,
-                            x,
-                            d,
-                        );
-                        deferred.qw = true;
-                    } else {
-                        e.qw = self.sv.qw_energy(
-                            &self.sp,
-                            qp,
-                            &self.qw_list,
-                            qbox,
-                            &self.lambdas,
-                            x,
-                            d,
-                        );
-                    }
-                }
-                (e.ww_el, e.ww_vdw) = if let (Some((rows, pairs)), None) = (&self.par.ww, &self.pbc)
-                {
-                    let mut buf = self.par.ww_buf.borrow_mut();
-                    Solvent::arithmetic_forces(&self.sp, pairs, rows, &mut buf, x, d);
-                    deferred.ww = true;
-                    (0.0, 0.0)
-                } else {
-                    self.sv
-                        .ww_energy_pbc(&self.sp, &self.ww, self.pbc.as_ref(), x, d)
-                };
+        for k in PairKernel::q_order(self.sp.geometric) {
+            if kernels.runs(k) && !self.threaded_kernel(k, x, d, &mut deferred) {
+                kernels.run(k, &work, x, d, e);
             }
         }
         if let Some(lrf) = &self.lrf {
             e.lrf = lrf.energy(&self.sp, x, d);
         }
         deferred
+    }
+
+    /// The pair kernels with the data they read, borrowed apart from the
+    /// rest of the system.
+    fn kernels(&self) -> PairKernels<'_> {
+        PairKernels {
+            sp: &self.sp,
+            sv: &self.sv,
+            qp: self.q.as_ref().map(|(qp, _)| qp),
+            lambdas: &self.lambdas,
+        }
+    }
+
+    /// Kernel `k` on the thread pool, bit-identical to Q's serial loop
+    /// (`par`), when its accumulation rows exist (threads, default mode,
+    /// sphere): applies the gradient, leaves the energy terms for
+    /// [`Self::deferred_energies`] and returns `true`.
+    fn threaded_kernel(&self, k: PairKernel, x: &[f64], d: &mut [f64], deferred: &mut Deferred) -> bool {
+        if self.pbc.is_some() {
+            return false;
+        }
+        let (sp, par) = (&self.sp, &self.par);
+        let qp = self.q.as_ref().map(|(qp, _)| qp);
+        match (k, qp) {
+            (PairKernel::Pp, _) if let Some(rows) = &par.pp => {
+                sp.forces_par(&self.pairs, rows, &mut par.pp_buf.borrow_mut(), x, d);
+                deferred.pp = true;
+            }
+            (PairKernel::Pw, _) if let Some(rows) = &par.pw => {
+                let mut buf = par.pw_buf.borrow_mut();
+                Solvent::pair_forces(sp, &self.pw, rows, &mut buf, x, d);
+                deferred.pw = true;
+            }
+            (PairKernel::Ww, _) if let Some((rows, pairs)) = &par.ww => {
+                let mut buf = par.ww_buf.borrow_mut();
+                Solvent::pair_forces(sp, pairs, rows, &mut buf, x, d);
+                deferred.ww = true;
+            }
+            (PairKernel::Qp, Some(qp)) if let Some(rows) = &par.qp => {
+                let mut buf = par.qp_buf.borrow_mut();
+                qp.qp_forces(sp, &self.qp_list, rows, &mut buf, &self.lambdas, x, d);
+                deferred.qp = true;
+            }
+            (PairKernel::Qw, Some(qp)) if let Some(rows) = &par.qw => {
+                let mut buf = par.qw_buf.borrow_mut();
+                self.sv
+                    .qw_forces(qp, &self.qw_list, rows, &mut buf, &self.lambdas, x, d);
+                deferred.qw = true;
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// The energy sums of the threaded kernels, each replayed in Q's order;
@@ -864,10 +912,10 @@ impl System {
                 sc.spawn(|_| ppr = sp.pp_sums(pp));
             }
             if deferred.pw {
-                sc.spawn(|_| pwr = Solvent::arith_sums(pw));
+                sc.spawn(|_| pwr = Solvent::pair_sums(pw));
             }
             if deferred.ww {
-                sc.spawn(|_| wwr = Solvent::arith_sums(ww));
+                sc.spawn(|_| wwr = Solvent::pair_sums(ww));
             }
             if deferred.qp
                 && let Some(qp) = q
@@ -1012,13 +1060,9 @@ impl System {
     fn fast_terms(&mut self, istep: usize, x: &[f64], d: &mut [f64], e: &mut Energies) {
         #[derive(Default)]
         struct Out {
-            pp: (f64, f64),
-            pw: (f64, f64),
-            ww: (f64, f64),
-            q: Vec<QEnergies>,
-            qw: Vec<(f64, f64)>,
+            /// Pair-kernel energies and LRF.
+            e: Energies,
             bonded: [f64; 8],
-            lrf: f64,
         }
         let nb = crate::par::blocks();
         let mut bufs = std::mem::take(&mut self.par.fast_bufs);
@@ -1027,10 +1071,16 @@ impl System {
             b.resize(x.len(), 0.0);
         }
         let (sp, sv, b, lambdas) = (&self.sp, &self.sv, &self.bonded, &self.lambdas);
+        // Field by field: the restraints below borrow other fields mutably.
+        let kernels = PairKernels {
+            sp,
+            sv,
+            qp: self.q.as_ref().map(|(qp, _)| qp),
+            lambdas,
+        };
         let (pairs, pw, ww, wwb) = (&self.pairs, &self.pw, &self.ww, &self.par.ww_blocks);
         let (qp_list, qw_list, lrf) = (&self.qp_list, &self.qw_list, &self.lrf);
-        let q = self.q.as_ref().map(|(qp, _)| qp);
-        let three_atom = self.solvent_type == 1;
+        let order = PairKernel::fast_order(sp.geometric);
         let ns = lambdas.len();
         let block = crate::par::block_range;
         let (bufs_blocks, bufs_rest) = bufs.split_at_mut(nb);
@@ -1082,34 +1132,27 @@ impl System {
                 o.bonded[6] = b.improper(piece(0..b.nimps_solute), x, dd);
                 o.bonded[7] = b.improper(piece(b.nimps_solute..b.impropers.len()), x, dd);
                 if let Some(lrf) = lrf {
-                    o.lrf = lrf.energy_range(sp, piece(0..x.len() / 3), x, dd);
+                    o.e.lrf = lrf.energy_range(sp, piece(0..x.len() / 3), x, dd);
                 }
-                o.pp = sp.energy_shifted(&pairs[block(pairs.len(), k)], None, x, dd);
-                if let Some(qp) = q {
-                    o.q = vec![QEnergies::default(); ns];
-                    let list = &qp_list[block(qp_list.len(), k)];
-                    qp.qp_energy(sp, list, None, lambdas, x, dd, &mut o.q);
+                // Block `k` of every pair list.
+                let work = PairWork {
+                    pp: &pairs[block(pairs.len(), k)],
+                    pw: &pw[block(pw.len(), k)],
+                    qp: &qp_list[block(qp_list.len(), k)],
+                    qw: &qw_list[block(qw_list.len(), k)],
+                    ww,
+                    ww_block: wwb[k],
+                    pbc: None,
+                    qswitch: 0,
+                    shifts: None,
+                };
+                if kernels.qp.is_some() {
+                    o.e.q = vec![QEnergies::default(); ns];
                 }
-                if sv.nwat == 0 && !sp.geometric {
-                    return o;
-                }
-                let pw = &pw[block(pw.len(), k)];
-                let qw = &qw_list[block(qw_list.len(), k)];
-                if sp.geometric {
-                    o.pw = sv.pw_energy_geometric(sp, pw, None, x, dd);
-                    if sv.nwat > 0 {
-                        o.ww = sv.ww_geometric_range(sp, ww, three_atom, None, wwb[k], x, dd);
-                        if let Some(qp) = q {
-                            o.qw = sv
-                                .qw_energy_geometric(sp, qp, qw, three_atom, None, lambdas, x, dd);
-                        }
+                for kernel in order {
+                    if kernels.runs(kernel) {
+                        kernels.run(kernel, &work, x, dd, &mut o.e);
                     }
-                } else {
-                    o.pw = sv.pw_energy_shifted(sp, pw, None, x, dd);
-                    if let Some(qp) = q {
-                        o.qw = sv.qw_energy(sp, qp, qw, None, lambdas, x, dd);
-                    }
-                    o.ww = sv.ww_energy_range(sp, ww, None, wwb[k], x, dd);
                 }
                 o
             })
@@ -1128,23 +1171,21 @@ impl System {
             for (a, v) in bonded.iter_mut().zip(o.bonded) {
                 *a += v;
             }
+            let o = &o.e;
             e.lrf += o.lrf;
-            let add = |a: &mut (f64, f64), v: (f64, f64)| {
-                a.0 += v.0;
-                a.1 += v.1;
-            };
-            e.pp_el += o.pp.0;
-            e.pp_vdw += o.pp.1;
-            e.pw_el += o.pw.0;
-            e.pw_vdw += o.pw.1;
-            e.ww_el += o.ww.0;
-            e.ww_vdw += o.ww.1;
+            e.pp_el += o.pp_el;
+            e.pp_vdw += o.pp_vdw;
+            e.pw_el += o.pw_el;
+            e.pw_vdw += o.pw_vdw;
+            e.ww_el += o.ww_el;
+            e.ww_vdw += o.ww_vdw;
             for (a, v) in e.q.iter_mut().zip(&o.q) {
                 a.qp_el += v.qp_el;
                 a.qp_vdw += v.qp_vdw;
             }
             for (a, v) in e.qw.iter_mut().zip(&o.qw) {
-                add(a, *v);
+                a.0 += v.0;
+                a.1 += v.1;
             }
         }
         [

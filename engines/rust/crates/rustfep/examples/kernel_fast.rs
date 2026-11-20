@@ -34,7 +34,7 @@ fn main() {
         let mut d = vec![0.0; n];
         for _ in 0..reps {
             if which == "scalar" {
-                sp.energy_shifted(&pairs, None, &x, &mut d);
+                sp.energy(&pairs, None, &x, &mut d);
             }
         }
         println!("{} pairs x {reps}", pairs.len());
@@ -44,7 +44,7 @@ fn main() {
     let mut e = (0.0, 0.0);
     let ms = best(15, || {
         d.fill(0.0);
-        e = sp.energy_shifted(&pairs, None, &x, &mut d);
+        e = sp.energy(&pairs, None, &x, &mut d);
     });
     let h = d.iter().fold(0u64, |h, v| h.rotate_left(5) ^ v.to_bits());
     println!(

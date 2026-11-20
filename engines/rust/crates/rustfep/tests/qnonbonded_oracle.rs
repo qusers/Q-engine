@@ -128,7 +128,7 @@ fn check_families(dir: &str, families: &[(&str, &str)]) -> usize {
                 let mut eq = vec![QEnergies::default(); lambdas.len()];
                 let mut d = vec![0.0; n];
                 let pairs = sp.list(&x, 99.0);
-                sp.energy(&pairs, &x, &mut d);
+                sp.energy(&pairs, None, &x, &mut d);
                 qp.qp_energy(&sp, &qp_list, None, &lambdas, &x, &mut d, &mut eq);
                 if k == 0 {
                     check_all(

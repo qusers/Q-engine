@@ -64,8 +64,11 @@ pub(crate) struct AtomParams {
     pub typ: u32,
 }
 
-/// Distance-independent factors for Q kernels which mix the parameters
-/// first. Arithmetic Q uses ((b*a)*a) and ((2*b)*a), with a = (Ai+Aj)^6.
+/// The mixed LJ factors `[a, b]` (`V_a = a·r⁻¹²`, `V_b = b·r⁻⁶`) as Q's
+/// kernels form them. Geometric: `[A_i·A_j, B_i·B_j]`. Arithmetic: Q's
+/// `b*a*a*r6*r6` is `((b·a)·a)·r6·r6` and `2*b*a*r6` is `((2·b)·a)·r6`,
+/// with `a = ((A_i + A_j)²)³` and `b = B_i·B_j`, so `(b·a)·a` and `(2·b)·a`
+/// are the same intermediate values.
 pub(crate) fn mixed_lj(geometric: bool, ai: f64, aj: f64, bi: f64, bj: f64) -> [f64; 2] {
     let b = bi * bj;
     if geometric {
@@ -102,11 +105,12 @@ pub struct SolutePairs {
     /// Q atoms are excluded from these lists.
     pub is_q: Vec<bool>,
     /// Kernel tables derived from the fields above at construction (see
-    /// [`Self::lj_entry`] and [`AtomParams`]).
+    /// [`Self::mixed`], [`Self::factors`] and [`AtomParams`]).
     pub(crate) atoms: Vec<AtomParams>,
-    pub(crate) lj: Vec<[f64; 4]>,
-    // nonbond_pw and nonbond_qp multiply the two parameters first.
-    geometric_products: Vec<[f64; 2]>,
+    /// Per (type, type, LJ code): the pair's mixed LJ factors (both rules).
+    mixed: Vec<[f64; 2]>,
+    /// Geometric rule only: the four per-atom factors (see [`Self::factors`]).
+    factors: Vec<[f64; 4]>,
     list14: Vec<[bool; MAX_NBR_RANGE]>,
     listex: Vec<[bool; MAX_NBR_RANGE]>,
     /// Long-range 1-4 and exclusion pairs, normalised to `(lo, hi)` and
@@ -175,8 +179,8 @@ impl SolutePairs {
         }
         let mut sp = SolutePairs {
             atoms: Vec::new(),
-            lj: Vec::new(),
-            geometric_products: Vec::new(),
+            mixed: Vec::new(),
+            factors: Vec::new(),
             crg: top
                 .crg
                 .iter()
@@ -231,53 +235,43 @@ impl SolutePairs {
         sp.atoms = (sp.crg.iter().zip(&sp.iac))
             .map(|(&crg, &t)| AtomParams { crg, typ: t as u32 })
             .collect();
-        // Per (type, type, LJ code): what the pair kernels need of the LJ
-        // parameters, in Q's operation order. Arithmetic rule: with
-        // `a = ((A_i + A_j)²)³` and `b = B_i·B_j`, Q's `b*a*a*r6*r6` is
-        // `((b·a)·a)·r6·r6` and `2*b*a*r6` is `((2·b)·a)·r6`, so `(b·a)·a`
-        // and `(2·b)·a` are stored (the same intermediate values).
-        // Geometric rule: `r6*r6*A_i*A_j` multiplies the distance first, so
-        // the four parameters are stored as they are.
+        // Per (type, type, LJ code) in Q's operation order (see
+        // [`mixed_lj`]); the geometric `nonbond_pp` also needs the factors.
         for ti in 0..ntypes {
             for tj in 0..ntypes {
                 for c in 0..3 {
                     let (ai, aj) = (sp.avdw[ti][c], sp.avdw[tj][c]);
                     let (bi, bj) = (sp.bvdw[ti][c], sp.bvdw[tj][c]);
-                    sp.lj.push(if geometric {
-                        sp.geometric_products.push([ai * aj, bi * bj]);
-                        [ai, aj, bi, bj]
-                    } else {
-                        let [a, b] = mixed_lj(false, ai, aj, bi, bj);
-                        [a, b, 0.0, 0.0]
-                    });
+                    sp.mixed.push(mixed_lj(geometric, ai, aj, bi, bj));
+                    if geometric {
+                        sp.factors.push([ai, aj, bi, bj]);
+                    }
                 }
             }
         }
         sp
     }
 
-    /// The LJ table entry of atom types `ti`, `tj` and LJ code `code`
-    /// (1 to 3): arithmetic rule `[(b·a)·a, (2·b)·a, 0, 0]`, geometric rule
-    /// `[A_i, A_j, B_i, B_j]`.
     #[inline(always)]
-    pub(crate) fn lj_entry(&self, ti: u32, tj: u32, code: u8) -> &[f64; 4] {
-        let nt = self.avdw.len();
-        &self.lj[(ti as usize * nt + tj as usize) * 3 + (code - 1) as usize]
+    fn lj_index(&self, ti: u32, tj: u32, code: u8) -> usize {
+        (ti as usize * self.avdw.len() + tj as usize) * 3 + usize::from(code - 1)
     }
 
-    #[inline]
-    pub(crate) fn geometric_lj(&self, ti: u32, tj: u32, code: u8) -> [f64; 2] {
-        self.geometric_products
-            [(ti as usize * self.avdw.len() + tj as usize) * 3 + usize::from(code - 1)]
+    /// The mixed LJ factors `[a, b]` of atom types `ti`, `tj` and LJ code
+    /// `code` (1 to 3), with `V_a = a·r⁻¹²` and `V_b = b·r⁻⁶`: geometric
+    /// rule `[A_i·A_j, B_i·B_j]`, arithmetic rule `[(b·a)·a, (2·b)·a]` with
+    /// `a = (A_i + A_j)⁶`, `b = B_i·B_j` (Q's intermediate values).
+    #[inline(always)]
+    pub(crate) fn mixed(&self, ti: u32, tj: u32, code: u8) -> [f64; 2] {
+        self.mixed[self.lj_index(ti, tj, code)]
     }
 
-    pub(crate) fn mixed_entry(&self, ti: u32, tj: u32, code: u8) -> [f64; 2] {
-        if self.geometric {
-            self.geometric_lj(ti, tj, code)
-        } else {
-            let [a, b, _, _] = *self.lj_entry(ti, tj, code);
-            [a, b]
-        }
+    /// Geometric rule: `[A_i, A_j, B_i, B_j]`. Q's `nonbond_pp` multiplies
+    /// the distance first (`r6*r6*A_i*A_j`), which rounds differently from
+    /// the mixed factors.
+    #[inline(always)]
+    fn factors(&self, ti: u32, tj: u32, code: u8) -> &[f64; 4] {
+        &self.factors[self.lj_index(ti, tj, code)]
     }
 
     /// `get_fep`'s special exclusions: a FEP `[excluded_pairs]` entry
@@ -548,25 +542,10 @@ impl SolutePairs {
         }
     }
 
-    /// One pair's terms: `(dx, Vel, V_a, V_b, dv)` in Q's arithmetic.
-    #[inline]
-    fn pair(
-        &self,
-        p: &Pair,
-        x: &[f64],
-        shifts: Option<&[[f64; 3]]>,
-    ) -> ([f64; 3], f64, f64, f64, f64) {
-        match (self.geometric, shifts) {
-            (true, None) => self.pair_at::<true, false>(p, x, &[]),
-            (true, Some(sh)) => self.pair_at::<true, true>(p, x, sh),
-            (false, None) => self.pair_at::<false, false>(p, x, &[]),
-            (false, Some(sh)) => self.pair_at::<false, true>(p, x, sh),
-        }
-    }
-
-    /// [`Self::pair`] specialised on the combination rule and on the box
-    /// shift (without a box no shift is subtracted; `v − 0.0 == v` exactly,
-    /// so the result is the same).
+    /// One pair's terms `(dx, Vel, V_a, V_b, dv)` in Q's arithmetic, for
+    /// either combination rule and with or without the box shift (without
+    /// a box no shift is subtracted; `v − 0.0 == v` exactly, so the result
+    /// is the same).
     #[inline(always)]
     fn pair_at<const GEOMETRIC: bool, const SHIFT: bool>(
         &self,
@@ -589,11 +568,12 @@ impl SolutePairs {
         if p.ljcod == 3 {
             vel *= self.el14_scale;
         }
-        let e = self.lj_entry(pi.typ, pj.typ, p.ljcod);
         let (va, vb) = if GEOMETRIC {
+            let e = self.factors(pi.typ, pj.typ, p.ljcod);
             (r6 * r6 * e[0] * e[1], r6 * e[2] * e[3])
         } else {
-            (e[0] * r6 * r6, e[1] * r6)
+            let [a, b] = self.mixed(pi.typ, pj.typ, p.ljcod);
+            (a * r6 * r6, b * r6)
         };
         let dv = r2 * (-vel - 12.0 * va + 6.0 * vb);
         (dx, vel, va, vb, dv)
@@ -605,7 +585,11 @@ impl SolutePairs {
         let mut sum = vec![0.0; x.len()];
         let mut count = vec![0; x.len()];
         for p in pairs {
-            let (dx, _, _, _, dv) = self.pair(p, x, None);
+            let (dx, _, _, _, dv) = if self.geometric {
+                self.pair_at::<true, false>(p, x, &[])
+            } else {
+                self.pair_at::<false, false>(p, x, &[])
+            };
             for c in 0..3 {
                 for a in [p.i(), p.j()] {
                     sum[3 * a + c] += (dv * dx[c]).abs();
@@ -616,14 +600,9 @@ impl SolutePairs {
         (sum, count)
     }
 
-    /// `nonbond_pp` / `nonbon2_pp`: returns `(el, vdw)` and adds the
-    /// gradient to `d`.
-    pub fn energy(&self, pairs: &[Pair], x: &[f64], d: &mut [f64]) -> (f64, f64) {
-        self.energy_shifted(pairs, None, x, d)
-    }
-
-    /// `nonbond_pp`/`nonbon2_pp`, or with group shifts their `_box` forms.
-    pub fn energy_shifted(
+    /// `nonbond_pp` / `nonbon2_pp`, or with group shifts their `_box`
+    /// forms: returns `(el, vdw)` and adds the gradient to `d`.
+    pub fn energy(
         &self,
         pairs: &[Pair],
         shifts: Option<&[[f64; 3]]>,
@@ -638,27 +617,15 @@ impl SolutePairs {
         }
     }
 
-    /// One pair's `(dv, [Vel, V_a, V_b])` without a box (used by the
-    /// threaded kernel and for timing).
-    pub fn pair_terms(&self, p: &Pair, x: &[f64]) -> (f64, [f64; 3]) {
-        let (_, vel, va, vb, dv) = if self.geometric {
-            self.pair_at::<true, false>(p, x, &[])
-        } else {
-            self.pair_at::<false, false>(p, x, &[])
-        };
-        (dv, [vel, va, vb])
-    }
-
-    /// Q's gradient update order in [`Self::energy_shifted`]: per block of
+    /// Q's gradient update order in [`Self::energy`]: per block of
     /// two pairs, the two `i` atoms, then the two `j` atoms.
     pub fn rows(&self, pairs: &[Pair]) -> Rows {
         Rows::from_pairs::<2>(self.iac.len(), pairs)
     }
 
-    /// The gradient part of [`Self::energy_shifted`] without a box shift
-    /// on the thread pool, bit-identical to the serial loop (`par`); the
-    /// terms `(Vel, V_a, V_b)` stay in `buf.terms` for [`Self::pp_el`] and
-    /// [`Self::pp_vdw`].
+    /// The gradient part of [`Self::energy`] without a box shift on the
+    /// thread pool, bit-identical to the serial loop (`par`); the terms
+    /// `(Vel, V_a, V_b)` stay in `buf.terms` for [`Self::pp_sums`].
     pub fn forces_par(
         &self,
         pairs: &[Pair],
@@ -697,19 +664,6 @@ impl SolutePairs {
         buf.terms.truncate(rows.units());
     }
 
-    /// `E%pp%el` in Q's order (two pairs per step of the loop).
-    pub fn pp_el(terms: &[[f64; 3]]) -> f64 {
-        let mut el = 0.0;
-        let (twos, rest) = terms.as_chunks::<2>();
-        for [a, b] in twos {
-            el = el + a[0] + b[0];
-        }
-        if let [a] = rest {
-            el += a[0];
-        }
-        el
-    }
-
     /// `(E%pp%el, E%pp%vdw)` in Q's order in one pass (two independent
     /// dependency chains, which one core runs side by side).
     pub fn pp_sums(&self, terms: &[[f64; 3]]) -> (f64, f64) {
@@ -728,23 +682,6 @@ impl SolutePairs {
             vdw = vdw + a[1] - a[2];
         }
         (el, vdw)
-    }
-
-    /// `E%pp%vdw` in Q's order (the two rules group the terms differently).
-    pub fn pp_vdw(&self, terms: &[[f64; 3]]) -> f64 {
-        let mut vdw = 0.0;
-        let (twos, rest) = terms.as_chunks::<2>();
-        for [a, b] in twos {
-            vdw = if self.geometric {
-                vdw + a[1] + b[1] - a[2] - b[2]
-            } else {
-                vdw + a[1] - a[2] + b[1] - b[2]
-            };
-        }
-        if let [a] = rest {
-            vdw = vdw + a[1] - a[2];
-        }
-        vdw
     }
 
     fn energy_at<const GEOMETRIC: bool, const SHIFT: bool>(
