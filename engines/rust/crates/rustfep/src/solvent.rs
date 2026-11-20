@@ -287,31 +287,46 @@ impl Solvent {
         pbc: Option<&PbcBox>,
     ) -> Vec<Option<usize>> {
         let rcut2 = rcww * rcww;
-        let mut out = Vec::new();
-        for iw in 0..self.nwat {
-            let ia = self.nat_solute + 3 * iw;
-            if !sp.excl[ia] {
-                for jw in 0..self.nwat {
-                    let ja = self.nat_solute + 3 * jw;
-                    if sp.excl[ja] {
-                        continue;
-                    }
-                    let (a, b) = (iw + 1, jw + 1);
-                    if (a > b && (a + b) % 2 == 0) || (a < b && (a + b) % 2 == 1) || a == b {
-                        continue;
-                    }
-                    let r2 = match pbc {
-                        Some(b0) => b0.d2(x, ia, ja),
-                        None => Self::d2(x, ia, ja),
-                    };
-                    if r2 <= rcut2 {
-                        out.push(Some(ja));
+        // Waters `iws` of Q's outer loop. Q's parity rule admits, in
+        // increasing order, the lower waters of the other parity and the
+        // higher waters of the same parity; only those are visited.
+        let range = |iws: std::ops::Range<usize>| {
+            let mut out = Vec::new();
+            for iw in iws {
+                let ia = self.nat_solute + 3 * iw;
+                if !sp.excl[ia] {
+                    let lower = ((iw + 1) % 2..iw).step_by(2);
+                    let higher = (iw + 2..self.nwat).step_by(2);
+                    for jw in lower.chain(higher) {
+                        let ja = self.nat_solute + 3 * jw;
+                        if sp.excl[ja] {
+                            continue;
+                        }
+                        let r2 = match pbc {
+                            Some(b0) => b0.d2(x, ia, ja),
+                            None => Self::d2(x, ia, ja),
+                        };
+                        if r2 <= rcut2 {
+                            out.push(Some(ja));
+                        }
                     }
                 }
+                out.push(None);
             }
-            out.push(None);
+            out
+        };
+        // Sphere with threads: chunks of waters on the pool, joined in
+        // Q's order.
+        if pbc.is_none() && crate::par::threads() > 1 && self.nwat >= 256 {
+            use rayon::prelude::*;
+            const CHUNK: usize = 32;
+            let parts: Vec<Vec<Option<usize>>> = (0..self.nwat.div_ceil(CHUNK))
+                .into_par_iter()
+                .map(|c| range(c * CHUNK..((c + 1) * CHUNK).min(self.nwat)))
+                .collect();
+            return parts.concat();
         }
-        out
+        range(0..self.nwat)
     }
 
     /// `nbqwlist`: water oxygens within `rcq` of the sphere centre.

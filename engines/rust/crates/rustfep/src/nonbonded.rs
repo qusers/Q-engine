@@ -431,12 +431,58 @@ impl SolutePairs {
             let (dx, dy, dz) = (x[a3] - x[b3], x[a3 + 1] - x[b3 + 1], x[a3 + 2] - x[b3 + 2]);
             dx * dx + dy * dy + dz * dz
         };
-        let mut pairs = Vec::new();
-        let mut cgps = Vec::new();
         // Q main's bounding-sphere pre-filter (sphere `nbpplis2`).
         let bounds = (!self.switch_atoms && pbc.is_none()).then(|| self.cgp_bounds(x));
         let boxes = bounds.as_ref().map(|_| self.group_boxes(x));
-        for ig in 0..self.ncgp_solute {
+        // The outer groups `igs` of Q's loop; `cgp` indices count from the
+        // range's first group pair.
+        let range = |igs: std::ops::Range<usize>| {
+            let mut pairs = Vec::new();
+            let mut cgps = Vec::new();
+            self.list_groups(
+                igs, rcut2, rcpp, &bounds, &boxes, x, &d2, &mut pairs, &mut cgps,
+            );
+            (pairs, cgps)
+        };
+        // Sphere with threads: chunks of outer groups on the pool, joined in
+        // Q's order (the lists are the serial loop's).
+        if pbc.is_none() && crate::par::threads() > 1 && self.ncgp_solute >= 256 {
+            use rayon::prelude::*;
+            const CHUNK: usize = 16;
+            let parts: Vec<_> = (0..self.ncgp_solute.div_ceil(CHUNK))
+                .into_par_iter()
+                .map(|c| range(c * CHUNK..((c + 1) * CHUNK).min(self.ncgp_solute)))
+                .collect();
+            let mut pairs = Vec::with_capacity(parts.iter().map(|p| p.0.len()).sum());
+            let mut cgps = Vec::with_capacity(parts.iter().map(|p| p.1.len()).sum());
+            for (ps, cs) in parts {
+                let base = cgps.len() as u32;
+                pairs.extend(ps.into_iter().map(|mut p| {
+                    p.cgp += base;
+                    p
+                }));
+                cgps.extend(cs);
+            }
+            return (pairs, cgps);
+        }
+        range(0..self.ncgp_solute)
+    }
+
+    /// The body of [`Self::list_pbc`] for the outer groups `igs`.
+    #[allow(clippy::too_many_arguments)]
+    fn list_groups(
+        &self,
+        igs: std::ops::Range<usize>,
+        rcut2: f64,
+        rcpp: f64,
+        bounds: &Option<Vec<([f64; 3], f64)>>,
+        boxes: &Option<Vec<crate::solvent::GroupBox>>,
+        x: &[f64],
+        d2: &impl Fn(usize, usize) -> f64,
+        pairs: &mut Vec<Pair>,
+        cgps: &mut Vec<(usize, usize)>,
+    ) {
+        for ig in igs {
             let (si, ref mi) = self.groups[ig];
             if self.excl[si] {
                 continue;
@@ -453,7 +499,7 @@ impl SolutePairs {
                 }
                 // nbpplist skips when `r2 > rcut2` (a NaN distance is kept);
                 // nbpplis2 accepts when `r2 <= rcut2` (a NaN distance is not).
-                if let Some(b) = &bounds
+                if let Some(b) = bounds
                     && Self::cgp_far(b, ig, jg, rcpp)
                 {
                     continue;
@@ -500,7 +546,6 @@ impl SolutePairs {
                 }
             }
         }
-        (pairs, cgps)
     }
 
     /// One pair's terms: `(dx, Vel, V_a, V_b, dv)` in Q's arithmetic.
