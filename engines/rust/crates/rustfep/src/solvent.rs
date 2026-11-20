@@ -900,6 +900,9 @@ impl Solvent {
     }
 
     /// `nonbond_ww_spc` or `nonbond_3atomsolvent`.
+    // Kept out of line: inlined into `ww_energy_range` the hot loop costs
+    // about 4% more instructions (docs/refactor-simplify.md, S3).
+    #[inline(never)]
     fn ww_geometric_range(
         &self,
         sp: &SolutePairs,
