@@ -196,7 +196,10 @@ impl System {
             // Solute–water: one kernel for both rules. Water–water: the
             // arithmetic `nonbon2_ww` only (the geometric kernels go per
             // water molecule).
-            let pw_rows = rows.then(|| Solvent::sequential_rows(natom, &pw));
+            // Threaded for the arithmetic rule only, as on `main`: with the
+            // geometric rule a short list cost about 3% on 4 threads
+            // (docs/refactor-simplify.md, review follow-up).
+            let pw_rows = (rows && !sp.geometric).then(|| Solvent::sequential_rows(natom, &pw));
             let ww_rows = (rows && !sp.geometric).then(|| {
                 let ww_pairs = sv.ww_pairs(sp, &ww);
                 (Solvent::sequential_rows(natom, &ww_pairs), ww_pairs)
