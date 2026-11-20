@@ -76,6 +76,71 @@ impl NeighbourTable {
         self.build_with(crate::par::threads(), natom, nat_solute, pairs, pw, ww);
     }
 
+    /// The invariants the GPU kernel reads the table under: solute–solute
+    /// pairs join two solute atoms, solute–water pairs a solute atom (`i`)
+    /// and a water atom (`j`), every LJ code is 1, 2 or 3 (two bits of an
+    /// entry), and every `nbwwlist` entry and owner is the first atom of a
+    /// complete water. The kernel's segment layout depends on these roles
+    /// (a water atom's segment B holds molecules, a solute atom's atoms).
+    pub fn validate(
+        natom: usize,
+        nat_solute: usize,
+        pairs: &[Pair],
+        pw: &[Pair],
+        ww: &[Option<usize>],
+    ) -> Result<(), String> {
+        let ns = nat_solute;
+        if natom > ATOM_MASK as usize {
+            return Err(format!("{natom} atoms exceed the table's index range"));
+        }
+        if ns > natom || !(natom - ns).is_multiple_of(3) {
+            return Err(format!(
+                "{natom} atoms with {ns} solute atoms is not whole waters"
+            ));
+        }
+        let code = |p: &Pair| (1..=3).contains(&p.ljcod);
+        if let Some(p) = pairs
+            .iter()
+            .find(|p| !(p.i() < ns && p.j() < ns && code(p)))
+        {
+            return Err(format!(
+                "solute-solute pair ({}, {}) with LJ code {} is not two solute atoms with code 1-3",
+                p.i(),
+                p.j(),
+                p.ljcod
+            ));
+        }
+        if let Some(p) = pw
+            .iter()
+            .find(|p| !(p.i() < ns && p.j() >= ns && p.j() < natom && code(p)))
+        {
+            return Err(format!(
+                "solute-water pair ({}, {}) with LJ code {} is not (solute atom, water atom) with code 1-3",
+                p.i(),
+                p.j(),
+                p.ljcod
+            ));
+        }
+        let nwat = (natom - ns) / 3;
+        let mut iw = 0;
+        for e in ww {
+            match e {
+                Some(o) => {
+                    if iw >= nwat {
+                        return Err(format!("nbwwlist has entries for more than {nwat} waters"));
+                    }
+                    if !(*o >= ns && (*o - ns).is_multiple_of(3) && *o + 3 <= natom) {
+                        return Err(format!(
+                            "nbwwlist entry {o} is not the first atom of a water"
+                        ));
+                    }
+                }
+                None => iw += 1,
+            }
+        }
+        Ok(())
+    }
+
     /// [`Self::build`] in `tasks` pieces: the counts per piece of each
     /// list, the fill per range of destination atoms (each range owns a
     /// contiguous part of `entries`, and scans the lists in order, so
@@ -89,8 +154,12 @@ impl NeighbourTable {
         pw: &[Pair],
         ww: &[Option<usize>],
     ) {
-        assert!(natom <= ATOM_MASK as usize, "too many atoms for the table");
-        assert!(nat_solute <= natom && (natom - nat_solute).is_multiple_of(3));
+        // Every invariant the GPU kernel relies on is checked here, before
+        // the table changes: a failed (panicking) build leaves the previous
+        // table as it was.
+        if let Err(e) = Self::validate(natom, nat_solute, pairs, pw, ww) {
+            panic!("neighbour table: {e}");
+        }
         (self.natom, self.nat_solute) = (natom, nat_solute);
         let ns = nat_solute;
         let tasks = tasks.max(1);
@@ -134,17 +203,11 @@ impl NeighbourTable {
                 }
             }
         }
-        // Atom indices of `pairs` and `pw` are checked by the indexing
-        // above and below (a wrong one panics). A water entry stands for
-        // three atoms, so it must be the first atom of a water.
+        // Indices, roles and codes were checked by `validate`.
         let (mut iw, mut water_pairs) = (0, 0);
         for e in ww {
             match e {
                 Some(o) => {
-                    assert!(
-                        *o >= ns && (*o - ns).is_multiple_of(3) && *o + 3 <= natom,
-                        "nbwwlist entry {o} is not the first atom of a water"
-                    );
                     count[ns + 3 * iw][1] += 1;
                     count[*o][1] += 1;
                     water_pairs += 1;
@@ -282,6 +345,78 @@ mod tests {
         // Rebuilding with other lists reuses the storage.
         t.build(8, 2, &[], &[], &[None, None]);
         assert!(t.entries.is_empty() && t.offsets.iter().all(|o| o == &[0; 4]));
+    }
+
+    /// Lists that break the kernel's role invariants are refused before
+    /// the table changes (review of the metal branch, finding 1).
+    #[test]
+    fn malformed_lists_are_refused_and_the_old_table_is_kept() {
+        let (natom, ns) = (8, 2);
+        let ok_pw = [Pair::new(0, 2, 1, 0)];
+        type Case = (&'static str, Vec<Pair>, Vec<Pair>, Vec<Option<usize>>);
+        let bad: [Case; 7] = [
+            (
+                "pp with a water atom",
+                vec![Pair::new(0, 2, 1, 0)],
+                vec![],
+                vec![None, None],
+            ),
+            (
+                "pp code 0",
+                vec![Pair::new(0, 1, 0, 0)],
+                vec![],
+                vec![None, None],
+            ),
+            (
+                "pp code 4",
+                vec![Pair::new(0, 1, 4, 0)],
+                vec![],
+                vec![None, None],
+            ),
+            (
+                "pw with a solute j",
+                vec![],
+                vec![Pair::new(0, 1, 1, 0)],
+                vec![None, None],
+            ),
+            (
+                "pw with a water i",
+                vec![],
+                vec![Pair::new(5, 2, 1, 0)],
+                vec![None, None],
+            ),
+            (
+                "ww entry not a first atom",
+                vec![],
+                vec![],
+                vec![Some(6), None, None],
+            ),
+            (
+                "ww owner beyond the waters",
+                vec![],
+                vec![],
+                vec![None, None, Some(5)],
+            ),
+        ];
+        let mut t = NeighbourTable::default();
+        t.build(natom, ns, &[], &ok_pw, &[None, None]);
+        let before = (t.offsets.clone(), t.entries.clone(), t.sizes);
+        for (what, pp, pw, ww) in bad {
+            assert!(
+                NeighbourTable::validate(natom, ns, &pp, &pw, &ww).is_err(),
+                "{what} accepted"
+            );
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                t.build(natom, ns, &pp, &pw, &ww)
+            }));
+            assert!(r.is_err(), "{what} built");
+            assert_eq!(
+                (t.offsets.clone(), t.entries.clone(), t.sizes),
+                before,
+                "{what}"
+            );
+        }
+        assert!(NeighbourTable::validate(natom, ns, &[], &ok_pw, &[None, None]).is_ok());
     }
 
     /// The table is the same in any number of pieces (pseudo-random lists

@@ -162,7 +162,7 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
             .map_err(|e| err(&format!("cannot read {}", inp.fep_file), e))?;
         Some(fep::load(&text, &top).map_err(|e| err(&format!("FEP file {}", inp.fep_file), e))?)
     };
-    let mut sys = System::new(&top, fep.as_ref(), inp);
+    let mut sys = System::try_new(&top, fep.as_ref(), inp)?;
     let natom = top.nat_pro;
     let (mut x, mut v) = if inp.restart {
         let name = inp.restart_file.as_deref().unwrap_or_default();
@@ -194,7 +194,12 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
         writeln!(
             log,
             "Fast mode: block-ordered sums, identical on any number of threads; \
-             RUSTFEP_FAST=0 selects sums in serial Q's order (bit-identical to Q)"
+             {} selects sums in serial Q's order (bit-identical to Q)",
+            if sys.metal() {
+                "RUSTFEP_FAST=0 with RUSTFEP_METAL=0"
+            } else {
+                "RUSTFEP_FAST=0"
+            }
         )
         .map_err(logerr)?;
     }

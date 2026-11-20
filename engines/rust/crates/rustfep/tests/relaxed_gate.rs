@@ -82,6 +82,11 @@ fn relaxed_thrombin_is_exchangeable_with_q() {
         ];
         row.extend(sys.restraints.shells.iter().map(|s| s.n_insh as f64));
         assert_eq!(row.len(), no);
+        // A NaN would pass both comparisons of the intervals below.
+        assert!(
+            row.iter().all(|v| v.is_finite()),
+            "step {istep}: nonfinite observable {row:?}"
+        );
         series.push(row);
     }
     // (b) Reported: equality with Q's unperturbed run, step by step.
@@ -117,7 +122,8 @@ fn relaxed_thrombin_is_exchangeable_with_q() {
         };
         worst = worst.max(excursion);
         checks += 1;
-        if ours < lo - half || ours > hi + half {
+        let finite = ours.is_finite() && half.is_finite() && qs.iter().all(|q| q.is_finite());
+        if !finite || ours < lo - half || ours > hi + half {
             fails.push(format!(
                 "{label} {obs}: {ours} outside [{lo}, {hi}] ± {half}"
             ));

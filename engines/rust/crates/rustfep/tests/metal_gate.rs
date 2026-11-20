@@ -272,31 +272,37 @@ fn metal_three_atom_solvent_within_the_policy() {
 }
 
 /// (b): the GPU terms along a Metal trajectory against Q's kernels on the
-/// same positions and lists.
+/// same positions and lists. The production run is not touched between
+/// its steps (no diagnostic list build or force call on it, which could
+/// hide a skipped rebuild or upload); a separate system rebuilds the lists
+/// at the scheduled steps from the recorded positions and evaluates the
+/// same positions (review of the metal branch, finding 5).
 #[test]
 fn metal_terms_along_a_trajectory_within_the_policy() {
     let (mut sys, mut x, mut v) = thrombin();
+    let (mut oracle, _, _) = thrombin();
     sys.set_metal(true).unwrap();
+    oracle.set_metal(true).unwrap();
     sys.begin_md_run(&mut v);
     sys.temperature(&mut v);
     let nb = sys.nb_cycle;
     let (mut worst, mut worst_abs) = (0.0f64, 0.0f64);
     let mut checked = Vec::new();
     for istep in 0..60 {
-        let check = [0, 1, 24, 25, 26, 50, 59].contains(&istep).then(|| {
-            if istep % nb == 0 {
-                // The lists the step is about to build (the same again).
-                sys.make_pair_lists(&x);
-            }
-            sys.metal_check(&x).unwrap()
-        });
+        let check = [0, 1, 24, 25, 26, 50, 59].contains(&istep);
+        // The oracle's lists are built where the schedule builds them.
+        if istep % nb == 0 {
+            oracle.make_pair_lists(&x);
+        }
+        let x_before = x.clone();
         let (e, _) = sys.step(istep, &mut x, &mut v).unwrap();
-        if let Some(c) = check {
+        if check {
+            let c = oracle.metal_check(&x_before).unwrap();
             let label = format!("thrombin step {istep}");
             let (w, a) = within_policy(&label, &c.gpu, c.gpu_energies, &c.cpu, c.cpu_energies, &c);
             worst = worst.max(w);
             worst_abs = worst_abs.max(a);
-            // The step itself evaluated these positions and lists.
+            // The production step evaluated these positions and lists.
             assert_eq!(
                 gpu_energies(&e).map(f64::to_bits),
                 c.gpu_energies.map(f64::to_bits),
@@ -309,6 +315,198 @@ fn metal_terms_along_a_trajectory_within_the_policy() {
         "thrombin trajectory: steps {checked:?} within the policy; worst ratio to a bound \
          {worst:.4}; largest |dg| {worst_abs:.3e} kcal/mol/A"
     );
+}
+
+/// Type-2 LJ pairs (code 2, `[lj2]`): none of the fixtures declares one,
+/// so thrombin is given one for its most common solute type pair, with
+/// type-2 coefficients distinct from the normal ones. The GPU must stay
+/// within the policy, and the change of the CPU energy must be far above
+/// the bound (so using the code-1 coefficients would fail). Review of the
+/// metal branch, finding 5.
+#[test]
+fn metal_type2_pairs_within_the_policy() {
+    let build = |type2: bool| {
+        let meta: Value = serde_json::from_str(
+            &std::fs::read_to_string(fixture("solvated/thrombin_relaxed.json")).unwrap(),
+        )
+        .unwrap();
+        let mut top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+        let fep = fep::load(
+            &std::fs::read_to_string(fixture("solvated/thrombin_mid.fep")).unwrap(),
+            &top,
+        )
+        .unwrap();
+        // The most common solute type.
+        let mut counts = std::collections::HashMap::new();
+        for &t in &top.iac[..top.nat_solute] {
+            *counts.entry(t).or_insert(0usize) += 1;
+        }
+        let (&t, _) = counts.iter().max_by_key(|&(t, n)| (*n, -*t)).unwrap();
+        if type2 {
+            top.lj2.push((t, t));
+            let a = &mut top.atom_types[t as usize - 1];
+            a.avdw[1] = 1.3 * a.avdw[0].max(0.5);
+            a.bvdw[1] = 0.7 * a.bvdw[0].max(0.05);
+        }
+        let inp = input::parse(meta["input"].as_str().unwrap()).unwrap();
+        let sys = System::new(&top, Some(&fep), &inp);
+        let data = std::fs::read(fixture("solvated/thrombin_relaxed.re")).unwrap();
+        let r = restart::Restart::read(&data, top.nat_pro, false).unwrap();
+        (sys, r.x)
+    };
+    let (mut plain, x) = build(false);
+    let (mut sys, _) = build(true);
+    plain.set_metal(true).unwrap();
+    sys.set_metal(true).unwrap();
+    plain.make_pair_lists(&x);
+    sys.make_pair_lists(&x);
+    let (pp, pw, _) = sys.pair_lists();
+    let n2 = pp.iter().chain(pw).filter(|p| p.ljcod == 2).count();
+    assert!(n2 > 100, "only {n2} type-2 pairs listed");
+    let c = sys.metal_check(&x).unwrap();
+    let c0 = plain.metal_check(&x).unwrap();
+    let (worst, _) = within_policy(
+        "thrombin type 2",
+        &c.gpu,
+        c.gpu_energies,
+        &c.cpu,
+        c.cpu_energies,
+        &c,
+    );
+    // The type-2 coefficients change the energy far beyond the policy's
+    // energy bound for pp vdW.
+    let shift = (c.cpu_energies[1] - c0.cpu_energies[1]).abs();
+    let bound = 80.0 * U * c.reference.energy_abs[1];
+    assert!(
+        shift > 1e3 * bound,
+        "type-2 change {shift} not above 1000x the bound {bound}"
+    );
+    println!(
+        "thrombin with type-2 pairs: {n2} listed; worst ratio to a bound {worst:.4}; \
+         pp vdW change {shift:.3} kcal/mol against a bound of {bound:.2e}"
+    );
+}
+
+/// Enabling the Metal path between list rebuilds keeps every pair term
+/// (the current lists are uploaded first), and a parameter changed
+/// through the public fields reaches the GPU at the next force call.
+/// Review of the metal branch, finding 2.
+#[test]
+fn metal_enabled_between_rebuilds_and_after_a_parameter_change() {
+    let (mut sys, mut x, mut v) = thrombin();
+    let (mut cpu, mut xc, mut vc) = thrombin();
+    sys.set_metal(false).unwrap();
+    sys.set_fast(true);
+    cpu.set_metal(false).unwrap();
+    cpu.set_fast(true);
+    sys.begin_md_run(&mut v);
+    sys.temperature(&mut v);
+    cpu.begin_md_run(&mut vc);
+    cpu.temperature(&mut vc);
+    sys.step(0, &mut x, &mut v).unwrap();
+    cpu.step(0, &mut xc, &mut vc).unwrap();
+    assert_eq!(x, xc);
+    // Step 1 reuses the lists of step 0.
+    sys.set_metal(true).unwrap();
+    assert!(sys.metal());
+    let c = sys.metal_check(&x).unwrap();
+    within_policy(
+        "enabled at step 1",
+        &c.gpu,
+        c.gpu_energies,
+        &c.cpu,
+        c.cpu_energies,
+        &c,
+    );
+    let (em, _) = sys.step(1, &mut x, &mut v).unwrap();
+    let (ef, _) = cpu.step(1, &mut xc, &mut vc).unwrap();
+    for k in 0..6 {
+        let (a, b) = (gpu_energies(&em)[k], gpu_energies(&ef)[k]);
+        assert!(
+            b != 0.0 && (a - b).abs() <= 1e-2,
+            "{}: metal {a} cpu {b}",
+            ENERGY_NAMES[k]
+        );
+    }
+    // The 1-4 scale changed through the public field, without a rebuild.
+    sys.sp.el14_scale = 0.0;
+    let c = sys.metal_check(&x).unwrap();
+    within_policy(
+        "1-4 scale 0",
+        &c.gpu,
+        c.gpu_energies,
+        &c.cpu,
+        c.cpu_energies,
+        &c,
+    );
+    let before = em.pp_el;
+    assert!(
+        (c.cpu_energies[0] - before).abs() > 100.0,
+        "the 1-4 change had no effect"
+    );
+}
+
+/// A contact so close that the f32 pair term overflows (0.0005 Å): the
+/// GPU result is not finite, and the step uses Q's f64 kernels on the
+/// same lists instead, as the CPU fast mode would. Review of the metal
+/// branch, finding 4.
+#[test]
+fn metal_close_contact_falls_back_to_f64() {
+    let (mut sys, mut x, _) = thrombin();
+    let (mut fast, _, _) = thrombin();
+    sys.set_metal(true).unwrap();
+    fast.set_metal(false).unwrap();
+    fast.set_fast(true);
+    sys.make_pair_lists(&x);
+    let p = sys.pair_lists().0[0];
+    let (i, j) = (p.i(), p.j());
+    for c in 0..3 {
+        x[3 * j + c] = x[3 * i + c] + if c == 0 { 5e-4 } else { 0.0 };
+    }
+    // Same lists for both (built before the move), no rebuild at step 1.
+    sys.make_pair_lists(&x);
+    fast.make_pair_lists(&x);
+    let (em, dm) = sys.pot_energy(1, &x);
+    let (ef, df) = fast.pot_energy(1, &x);
+    let (_, report) = sys.metal_report().unwrap();
+    assert!(
+        report.contains("recomputed in f64 on the CPU: 1"),
+        "no fallback recorded:\n{report}"
+    );
+    assert!(dm.iter().all(|g| g.is_finite()), "nonfinite gradient");
+    for k in 0..6 {
+        let (a, b) = (gpu_energies(&em)[k], gpu_energies(&ef)[k]);
+        assert!(
+            (a - b).abs() <= 1e-9 * (1.0 + b.abs()),
+            "{}: {a} against {b}",
+            ENERGY_NAMES[k]
+        );
+    }
+    for k in 0..x.len() {
+        assert!(
+            (dm[k] - df[k]).abs() <= 1e-9 * (1.0 + df[k].abs()),
+            "gradient {k}: {} against {}",
+            dm[k],
+            df[k]
+        );
+    }
+    println!(
+        "close contact {i}-{j} at 5e-4 A: f64 fallback; pp vdW {:.6e} kcal/mol, |g_x({i})| {:.3e}",
+        em.pp_vdw,
+        dm[3 * i].abs()
+    );
+}
+
+/// `finish` refuses a gradient buffer of the wrong length instead of
+/// returning partial sums. Review of the metal branch, finding 10.
+#[test]
+#[should_panic(expected = "gradient of the wrong length")]
+fn metal_finish_refuses_a_short_gradient() {
+    let (sys, x, _) = thrombin();
+    let mut gpu = rustfep::metal::MetalPairs::new(&sys.sp, &sys.sv, false, [0.0; 3]).unwrap();
+    gpu.submit(&x);
+    let mut d = vec![0.0; x.len() - 3];
+    gpu.finish(&mut d);
 }
 
 /// Uniform noise of ±`size` on every coordinate (replica `seed`).

@@ -68,7 +68,14 @@ mod no_metal {
         pub fn submit(&mut self, _: &[f64]) {
             match *self {}
         }
-        pub fn finish(&mut self, _: &mut [f64]) -> [f64; 6] {
+        pub fn sync(
+            &mut self,
+            _: &crate::nonbonded::SolutePairs,
+            _: &crate::solvent::Solvent,
+        ) -> Result<(), String> {
+            match *self {}
+        }
+        pub fn finish(&mut self, _: &mut [f64]) -> Option<[f64; 6]> {
             match *self {}
         }
         pub fn report(&self) -> String {
@@ -295,30 +302,44 @@ impl System {
     pub fn metal_check(&mut self, x: &[f64]) -> Option<MetalCheck> {
         let gpu = self.gpu.as_mut()?;
         let mut g = vec![0.0; x.len()];
+        gpu.sync(&self.sp, &self.sv)
+            .unwrap_or_else(|e| panic!("{e}"));
         gpu.submit(x);
-        let gpu_energies = gpu.finish(&mut g);
+        let gpu_energies = gpu.finish(&mut g).unwrap_or([f64::NAN; 6]);
         let reference = gpu.reference(x);
-        let (sp, sv) = (&self.sp, &self.sv);
         let mut d = vec![0.0; x.len()];
-        let pp = sp.energy_shifted(&self.pairs, None, x, &mut d);
-        let three_atom = self.solvent_type == 1;
-        let (mut pw, mut ww) = ((0.0, 0.0), (0.0, 0.0));
-        if sp.geometric {
-            pw = sv.pw_energy_geometric(sp, &self.pw, None, x, &mut d);
-            if sv.nwat > 0 {
-                ww = sv.ww_energy_geometric(sp, &self.ww, three_atom, None, x, &mut d);
-            }
-        } else if sv.nwat > 0 {
-            pw = sv.pw_energy_shifted(sp, &self.pw, None, x, &mut d);
-            ww = sv.ww_energy_pbc(sp, &self.ww, None, x, &mut d);
-        }
+        let cpu_energies = self.cpu_pair_terms(x, &mut d);
         Some(MetalCheck {
             gpu: g,
             gpu_energies,
             cpu: d,
-            cpu_energies: [pp.0, pp.1, pw.0, pw.1, ww.0, ww.1],
+            cpu_energies,
             reference,
         })
+    }
+}
+
+impl System {
+    /// The terms the Metal path computes (`E_pp`, `E_pw`, `E_ww` as
+    /// `(el, vdw)`), with Q's serial f64 kernels on the current lists; the
+    /// gradient is added to `d`. The fallback for a nonfinite GPU result,
+    /// and the oracle of [`System::metal_check`].
+    #[cfg_attr(not(all(feature = "metal", target_os = "macos")), allow(dead_code))]
+    fn cpu_pair_terms(&self, x: &[f64], d: &mut [f64]) -> [f64; 6] {
+        let (sp, sv) = (&self.sp, &self.sv);
+        let pp = sp.energy_shifted(&self.pairs, None, x, d);
+        let three_atom = self.solvent_type == 1;
+        let (mut pw, mut ww) = ((0.0, 0.0), (0.0, 0.0));
+        if sp.geometric {
+            pw = sv.pw_energy_geometric(sp, &self.pw, None, x, d);
+            if sv.nwat > 0 {
+                ww = sv.ww_energy_geometric(sp, &self.ww, three_atom, None, x, d);
+            }
+        } else if sv.nwat > 0 {
+            pw = sv.pw_energy_shifted(sp, &self.pw, None, x, d);
+            ww = sv.ww_energy_pbc(sp, &self.ww, None, x, d);
+        }
+        [pp.0, pp.1, pw.0, pw.1, ww.0, ww.1]
     }
 }
 
@@ -475,7 +496,26 @@ impl ExcludedThermostat {
 }
 
 impl System {
+    /// [`Self::try_new`], panicking if the requested Metal path cannot be
+    /// set up.
     pub fn new(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> System {
+        Self::try_new(top, fep, inp).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// The system of a topology, FEP file and qdyn input. With
+    /// `RUSTFEP_METAL` set (sphere only) it fails if the Metal path cannot
+    /// be set up (no Metal support in the build, no GPU, an old macOS).
+    pub fn try_new(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> Result<System, String> {
+        let mut sys = Self::new_cpu(top, fep, inp);
+        // The Metal path (opt-in) is the fast mode with three pair kernels
+        // on the GPU; a periodic box runs the CPU kernels in every mode.
+        if crate::par::metal() && sys.pbc.is_none() {
+            sys.set_metal(true)?;
+        }
+        Ok(sys)
+    }
+
+    fn new_cpu(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> System {
         let q_atoms: Vec<usize> = fep.map_or(Vec::new(), |f| {
             f.iqseq.iter().map(|&a| a as usize - 1).collect()
         });
@@ -555,15 +595,6 @@ impl System {
             }
         }
         let nexats = sp.excl.iter().filter(|&&e| e).count();
-        // The Metal path (opt-in) is the fast mode with three pair kernels
-        // on the GPU; a periodic box runs the CPU kernels in every mode.
-        let gpu = if crate::par::metal() && pbc.is_none() {
-            Self::new_gpu(&sp, &sv, top.solvent_type, xpcent)
-                .map(Some)
-                .unwrap_or_else(|e| panic!("{e}"))
-        } else {
-            None
-        };
         let off_diagonals = fep.map_or(Vec::new(), |f| {
             f.off_diagonals
                 .iter()
@@ -616,10 +647,10 @@ impl System {
             min_bonded_only: false,
             par: ParState {
                 on: crate::par::threads() > 1,
-                fast: crate::par::fast() || gpu.is_some(),
+                fast: crate::par::fast(),
                 ..ParState::default()
             },
-            gpu,
+            gpu: None,
             neq: inp.lambda_scaling.as_ref().map(|l| Neq {
                 sigmoidal: l.sigmoidal(),
                 l_sigmoid: l.l_sigmoid,
@@ -1152,6 +1183,8 @@ impl System {
         // terms into one more buffer, the last of the reduction.
         let on_gpu = self.gpu.is_some();
         if let Some(gpu) = &mut self.gpu {
+            gpu.sync(&self.sp, &self.sv)
+                .unwrap_or_else(|e| panic!("{e}"));
             gpu.submit(x);
         }
         bufs.resize(nb + 1 + usize::from(on_gpu), Vec::new());
@@ -1264,6 +1297,15 @@ impl System {
             outs
         };
         let gpu_energies = self.gpu.as_mut().map(|gpu| gpu.finish(&mut bufs[nb + 1]));
+        // A nonfinite GPU result (f32 overflow at a very close contact):
+        // the same terms on the same lists in f64 with Q's serial kernels.
+        let gpu_energies = gpu_energies.map(|g| {
+            g.unwrap_or_else(|| {
+                let buf = &mut bufs[nb + 1];
+                buf.iter_mut().for_each(|v| *v = 0.0);
+                self.cpu_pair_terms(x, buf)
+            })
+        });
         crate::par::reduce_blocks(&bufs, d);
         self.par.fast_bufs = bufs;
         let mut bonded = [0.0f64; 8];
@@ -1337,6 +1379,13 @@ impl System {
             }
         }
         crate::par::profile::add(4, t);
+    }
+
+    /// The current pair lists: solute–solute and solute–water pairs, and
+    /// `nbwwlist` (per water its partners' first atoms, each list ended by
+    /// `None`). Read-only, for diagnostics and validation.
+    pub fn pair_lists(&self) -> (&[Pair], &[Pair], &[Option<usize>]) {
+        (&self.pairs, &self.pw, &self.ww)
     }
 
     /// Diagnostics of the last fast-mode force call, for error bounds: per
@@ -1418,12 +1467,22 @@ impl System {
             return Err("the Metal path covers sphere runs only".into());
         }
         if self.gpu.is_none() {
-            self.gpu = Some(Self::new_gpu(
-                &self.sp,
-                &self.sv,
-                self.solvent_type,
-                self.xpcent,
-            )?);
+            let mut gpu = Self::new_gpu(&self.sp, &self.sv, self.solvent_type, self.xpcent)?;
+            // The current lists go to the GPU before it takes over, so a
+            // step before the next rebuild has all its pair terms (before
+            // the first rebuild the lists are empty, as the table is).
+            let table = &mut self.par.gpu_table;
+            let t = std::time::Instant::now();
+            crate::neighbours::NeighbourTable::validate(
+                self.natom,
+                self.nat_solute,
+                &self.pairs,
+                &self.pw,
+                &self.ww,
+            )?;
+            table.build(self.natom, self.nat_solute, &self.pairs, &self.pw, &self.ww);
+            gpu.set_lists(table, t);
+            self.gpu = Some(gpu);
         }
         self.par.fast = true;
         Ok(())

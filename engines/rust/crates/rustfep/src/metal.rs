@@ -33,7 +33,7 @@ use crate::neighbours::{ATOM_MASK, NeighbourTable};
 use crate::nonbonded::SolutePairs;
 use crate::solvent::Solvent;
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
@@ -192,7 +192,7 @@ struct AtomRecord {
 
 /// The shader's `Uniforms` (padded to 32 bytes).
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Uniforms {
     natom: u32,
     nat_solute: u32,
@@ -272,6 +272,8 @@ pub struct Stats {
     /// Directed neighbour entries (atom entries, water entries) of the
     /// current table.
     pub entries: (usize, usize),
+    /// Force calls with a nonfinite GPU result, recomputed on the CPU.
+    pub nonfinite: usize,
 }
 
 /// GPU pair kernels for one system. See the module documentation.
@@ -296,9 +298,20 @@ pub struct MetalPairs {
     lj64: Vec<[f64; 2]>,
     uni: Uniforms,
     el14: f64,
+    three_atom: bool,
     width: usize,
     pub stats: Stats,
 }
+
+// SAFETY: `MetalPairs` may move to another thread. Apple documents
+// `MTLDevice`, `MTLCommandQueue`, `MTLBuffer` and `MTLComputePipelineState`
+// as thread-safe objects; a `MTLCommandBuffer` is not safe for concurrent
+// use, but moving it is: the pending command buffer is only touched
+// through `&mut self` (`submit`, `finish`), so one thread at a time uses
+// it. The shared buffer memory is accessed only through `Shared`, under
+// the rules stated there. `Sync` is not implemented.
+#[allow(unsafe_code)]
+unsafe impl Send for MetalPairs {}
 
 impl std::fmt::Debug for MetalPairs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -326,51 +339,27 @@ pub struct Reference {
     pub energy_abs: [f64; 6],
 }
 
-impl MetalPairs {
-    /// Compiles the kernel and stores the static data: charges, types and
-    /// LJ tables of `sp` and the water parameters Q's kernels use
-    /// (`three_atom`: `solvent_type 1` with the geometric rule). `origin`
-    /// is the local origin of the f32 positions (the sphere centre).
-    pub fn new(
-        sp: &SolutePairs,
-        sv: &Solvent,
-        three_atom: bool,
-        origin: [f64; 3],
-    ) -> Result<MetalPairs, String> {
-        let device = MTLCreateSystemDefaultDevice().ok_or("Metal: no GPU device available")?;
-        let queue = device
-            .newCommandQueue()
-            .ok_or("Metal: cannot create a command queue")?;
-        let options = MTLCompileOptions::new();
-        // IEEE semantics: the compensated sums and the exact antisymmetry
-        // of the two evaluations of a pair depend on them.
-        options.setMathMode(MTLMathMode::Safe);
-        options.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Precise);
-        let library = device
-            .newLibraryWithSource_options_error(&NSString::from_str(SHADER), Some(&options))
-            .map_err(|e| {
-                format!(
-                    "Metal: shader compilation failed: {}",
-                    e.localizedDescription()
-                )
-            })?;
-        let function = library
-            .newFunctionWithName(&NSString::from_str("pair_forces"))
-            .ok_or("Metal: kernel function not found")?;
-        let pipeline = device
-            .newComputePipelineStateWithFunction_error(&function)
-            .map_err(|e| {
-                format!(
-                    "Metal: pipeline creation failed: {}",
-                    e.localizedDescription()
-                )
-            })?;
-        let width = pipeline.threadExecutionWidth().max(1);
+/// The data [`MetalPairs`] copies from the system: per atom charge and
+/// type (main and water–water table), the f64 LJ tables and the uniforms.
+/// Rebuilt from `sp` and `sv` before every force call
+/// ([`MetalPairs::sync`]), so the GPU never uses stale parameters.
+#[derive(Debug, Clone, PartialEq)]
+struct Tables {
+    params: Vec<[(f32, u32); 2]>,
+    lj64: Vec<[f64; 2]>,
+    uni: Uniforms,
+    el14: f64,
+}
 
+impl Tables {
+    fn new(sp: &SolutePairs, sv: &Solvent, three_atom: bool) -> Result<Tables, String> {
         let natom = sp.iac.len();
         let ns = sv.nat_solute;
         // The kernel's 32-bit index arithmetic (16 output words per atom).
         assert!(natom < 1 << 27, "Metal: too many atoms");
+        if sp.crg.len() != natom || sp.atoms.len() != natom || ns > natom {
+            return Err("Metal: inconsistent per-atom tables".into());
+        }
         let nt = sp.avdw.len();
         // Main table: per (type, type, LJ code) the coefficients of
         // `V_a = c12·r⁻¹²`, `V_b = c6·r⁻⁶` as the CPU kernels form them.
@@ -441,6 +430,86 @@ impl MetalPairs {
             el14: sp.el14_scale as f32,
             pad: [0; 2],
         };
+        // The kernel indexes the LJ table by these types without checks.
+        if let Some(i) = (0..natom).find(|&i| params[i][0].1 as usize >= nt) {
+            return Err(format!(
+                "Metal: atom {i} has type {} beyond the {nt} types",
+                params[i][0].1
+            ));
+        }
+        if let Some(i) = (ns..natom).find(|&i| params[i][1].1 as usize >= ww_nt) {
+            return Err(format!(
+                "Metal: water atom {i} has a water type beyond {ww_nt}"
+            ));
+        }
+        Ok(Tables {
+            params,
+            lj64,
+            uni,
+            el14: sp.el14_scale,
+        })
+    }
+}
+
+impl MetalPairs {
+    /// Compiles the kernel and stores the static data: charges, types and
+    /// LJ tables of `sp` and the water parameters Q's kernels use
+    /// (`three_atom`: `solvent_type 1` with the geometric rule). `origin`
+    /// is the local origin of the f32 positions (the sphere centre).
+    pub fn new(
+        sp: &SolutePairs,
+        sv: &Solvent,
+        three_atom: bool,
+        origin: [f64; 3],
+    ) -> Result<MetalPairs, String> {
+        let device = MTLCreateSystemDefaultDevice().ok_or("Metal: no GPU device available")?;
+        let queue = device
+            .newCommandQueue()
+            .ok_or("Metal: cannot create a command queue")?;
+        let options = MTLCompileOptions::new();
+        // `mathMode` and `mathFloatingPointFunctions` exist from macOS 15 on;
+        // without them IEEE semantics cannot be requested, so refuse.
+        if !options.respondsToSelector(objc2::sel!(setMathMode:))
+            || !options.respondsToSelector(objc2::sel!(setMathFloatingPointFunctions:))
+        {
+            return Err(
+                "Metal: this macOS has no MTLCompileOptions.mathMode (needs macOS 15 \
+                        or later); the Metal path cannot disable fast math here"
+                    .into(),
+            );
+        }
+        // IEEE semantics: the compensated sums and the exact antisymmetry
+        // of the two evaluations of a pair depend on them.
+        options.setMathMode(MTLMathMode::Safe);
+        options.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Precise);
+        let library = device
+            .newLibraryWithSource_options_error(&NSString::from_str(SHADER), Some(&options))
+            .map_err(|e| {
+                format!(
+                    "Metal: shader compilation failed: {}",
+                    e.localizedDescription()
+                )
+            })?;
+        let function = library
+            .newFunctionWithName(&NSString::from_str("pair_forces"))
+            .ok_or("Metal: kernel function not found")?;
+        let pipeline = device
+            .newComputePipelineStateWithFunction_error(&function)
+            .map_err(|e| {
+                format!(
+                    "Metal: pipeline creation failed: {}",
+                    e.localizedDescription()
+                )
+            })?;
+        let width = pipeline.threadExecutionWidth().max(1);
+
+        let Tables {
+            params,
+            lj64,
+            uni,
+            el14,
+        } = Tables::new(sp, sv, three_atom)?;
+        let (natom, ns) = (uni.natom as usize, uni.nat_solute as usize);
         let mut lj = Shared::<[f32; 2]>::new(&device, lj64.len())?;
         for (o, e) in lj.as_mut_slice().iter_mut().zip(&lj64) {
             *o = [e[0] as f32, e[1] as f32];
@@ -464,10 +533,39 @@ impl MetalPairs {
             params,
             lj64,
             uni,
-            el14: sp.el14_scale,
+            el14,
+            three_atom,
             width,
             stats: Stats::default(),
         })
+    }
+
+    /// Refreshes the charges, types, LJ tables and 1-4 scale from `sp` and
+    /// `sv` (called before every force call, so that a parameter changed
+    /// through the library's public fields reaches the GPU as it reaches
+    /// the CPU kernels). Writes the GPU buffers only if something changed.
+    pub fn sync(&mut self, sp: &SolutePairs, sv: &Solvent) -> Result<(), String> {
+        assert!(
+            self.pending.is_none(),
+            "Metal: parameters changed during a force call"
+        );
+        let t = Tables::new(sp, sv, self.three_atom)?;
+        if t.uni.natom != self.uni.natom || t.uni.nat_solute != self.uni.nat_solute {
+            return Err("Metal: the system's atom counts changed".into());
+        }
+        if t.lj64 != self.lj64 || t.uni != self.uni {
+            if self.lj.len != t.lj64.len() {
+                self.lj = Shared::new(&self.device, t.lj64.len())?;
+            }
+            for (o, e) in self.lj.as_mut_slice().iter_mut().zip(&t.lj64) {
+                *o = [e[0] as f32, e[1] as f32];
+            }
+            self.uniforms.as_mut_slice()[0] = t.uni;
+            (self.lj64, self.uni) = (t.lj64, t.uni);
+        }
+        // Charges and types go to the GPU with the positions (`submit`).
+        (self.params, self.el14) = (t.params, t.el14);
+        Ok(())
     }
 
     /// Name of the GPU.
@@ -576,8 +674,16 @@ impl MetalPairs {
     /// Waits for the kernel started by [`Self::submit`], writes the GPU
     /// terms' gradient to `d` (f64 from the compensated f32 sums) and
     /// returns `E_pp`, `E_pw`, `E_ww` as `(el, vdw)` each, summed over the
-    /// atoms in f64 in atom order.
-    pub fn finish(&mut self, d: &mut [f64]) -> [f64; 6] {
+    /// atoms in f64 in atom order. `None` if any gradient component or
+    /// energy is not finite (an f32 overflow at a very close contact, where
+    /// the f64 CPU kernels stay finite): the caller must then evaluate these
+    /// terms on the CPU; `d` is unspecified.
+    pub fn finish(&mut self, d: &mut [f64]) -> Option<[f64; 6]> {
+        assert_eq!(
+            d.len(),
+            3 * self.natom,
+            "Metal: gradient of the wrong length"
+        );
         let (command, committed) = self.pending.take().expect("Metal: submit first");
         let t = Instant::now();
         command.waitUntilCompleted();
@@ -613,15 +719,21 @@ impl MetalPairs {
             }
         }
         self.stats.calls += 1;
-        self.stats.read += t.elapsed().as_secs_f64();
-        [
+        let e = [
             0.5 * pp[0],
             0.5 * pp[1],
             0.5 * pw[0],
             0.5 * pw[1],
             0.5 * ww[0],
             0.5 * ww[1],
-        ]
+        ];
+        let finite = e.iter().chain(d.iter()).all(|v| v.is_finite());
+        self.stats.read += t.elapsed().as_secs_f64();
+        if !finite {
+            self.stats.nonfinite += 1;
+            return None;
+        }
+        Some(e)
     }
 
     /// The table's terms in f64 at `x`, with the absolute sums of the
@@ -706,7 +818,8 @@ impl MetalPairs {
             "Metal ({}): {} force calls, {} list rebuilds\n  \
              per call (ms): upload and commit {:.3}, GPU kernel {:.3}, commit to completion {:.3}, \
              of which blocked in wait {:.3}, read-back {:.3}\n  \
-             per neighbour-table build and upload (ms): {:.3}; entries: {} atom, {} water\n",
+             per neighbour-table build and upload (ms): {:.3}; entries: {} atom, {} water\n  \
+             force calls with a nonfinite GPU result, recomputed in f64 on the CPU: {}\n",
             self.device_name(),
             s.calls,
             s.rebuilds,
@@ -718,6 +831,7 @@ impl MetalPairs {
             per(s.lists, s.rebuilds),
             s.entries.0,
             s.entries.1,
+            s.nonfinite,
         )
     }
 }
