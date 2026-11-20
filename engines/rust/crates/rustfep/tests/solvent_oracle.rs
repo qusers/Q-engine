@@ -91,13 +91,13 @@ fn thrombin_cutoff_lists_and_solvent_terms_match_q() {
             }
             let e = &frame["energies"];
             let mut d = vec![0.0; n];
-            let (el, vdw) = sp.energy(&pp, x, &mut d);
+            let (el, vdw) = sp.energy(&pp, None, x, &mut d);
             assert!(
                 same(el, e["pp_el"].as_f64().unwrap()) && same(vdw, e["pp_vdw"].as_f64().unwrap()),
                 "{case} frame {k} pp"
             );
             let mut dpw = vec![0.0; n];
-            let (el, vdw) = sv.pw_energy(&sp, &pw, x, &mut dpw);
+            let (el, vdw) = sv.pw_energy(&sp, &pw, None, x, &mut dpw);
             assert!(
                 same(el, e["pw_el"].as_f64().unwrap()),
                 "{case} frame {k} pw_el {el:e} vs {}",
@@ -110,7 +110,7 @@ fn thrombin_cutoff_lists_and_solvent_terms_match_q() {
             );
             check_all(&format!("{case} frame {k} DPW"), &dpw, &b[2 * n..3 * n]);
             let mut dww = vec![0.0; n];
-            let (el, vdw) = sv.ww_energy(&sp, &ww, x, &mut dww);
+            let (el, vdw) = sv.ww_energy(&sp, &ww, None, x, &mut dww);
             assert!(
                 same(el, e["ww_el"].as_f64().unwrap()),
                 "{case} frame {k} ww_el {el:e} vs {}",

@@ -78,7 +78,7 @@ fn thrombin_lrf_matches_q() {
             assert_eq!(pw.len() as u64, c["nbpw"].as_u64().unwrap());
             assert_eq!(ww.len() as u64, c["nbww"].as_u64().unwrap());
             let mut dpw = vec![0.0; n];
-            let (el, vdw) = sv.pw_energy(&sp, &pw, x, &mut dpw);
+            let (el, vdw) = sv.pw_energy(&sp, &pw, None, x, &mut dpw);
             let e = &frame["energies"];
             assert!(
                 same(el, e["pw_el"].as_f64().unwrap()) && same(vdw, e["pw_vdw"].as_f64().unwrap())
@@ -88,7 +88,7 @@ fn thrombin_lrf_matches_q() {
                 "{case} frame {k} DPW"
             );
             let mut dww = vec![0.0; n];
-            let (el, vdw) = sv.ww_energy(&sp, &ww, x, &mut dww);
+            let (el, vdw) = sv.ww_energy(&sp, &ww, None, x, &mut dww);
             assert!(
                 same(el, e["ww_el"].as_f64().unwrap()) && same(vdw, e["ww_vdw"].as_f64().unwrap())
             );

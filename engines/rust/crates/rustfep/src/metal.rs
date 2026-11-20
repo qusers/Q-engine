@@ -363,14 +363,7 @@ impl Tables {
         let nt = sp.avdw.len();
         // Main table: per (type, type, LJ code) the coefficients of
         // `V_a = c12·r⁻¹²`, `V_b = c6·r⁻⁶` as the CPU kernels form them.
-        let entry = |ti: usize, tj: usize, code: u8| {
-            let e = sp.lj_entry(ti as u32, tj as u32, code);
-            if sp.geometric {
-                [e[0] * e[1], e[2] * e[3]]
-            } else {
-                [e[0], e[1]]
-            }
-        };
+        let entry = |ti: usize, tj: usize, code: u8| sp.mixed(ti as u32, tj as u32, code);
         let mut lj64 = Vec::with_capacity(3 * nt * nt + nt * nt);
         for ti in 0..nt {
             for tj in 0..nt {

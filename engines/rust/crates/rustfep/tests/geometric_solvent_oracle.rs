@@ -94,7 +94,6 @@ fn static_terms(case: &str, rc: f64) {
         Boundary::Sphere { xpcent, .. } => *xpcent,
         Boundary::Periodic { .. } => unreachable!(),
     };
-    let three_atom = c.top.solvent_type == 1;
     let mut sys = System::new(&c.top, Some(&c.fep), &c.inp);
     for (k, frame) in frames.iter().enumerate() {
         let b = &c.all[k * per..(k + 1) * per];
@@ -126,12 +125,12 @@ fn static_terms(case: &str, rc: f64) {
         // Solute-water and water-water terms alone.
         let e = &frame["energies"];
         let mut dpw = vec![0.0; n];
-        let (el, vdw) = sv.pw_energy_geometric(&sp, &pw, None, x, &mut dpw);
+        let (el, vdw) = sv.pw_energy(&sp, &pw, None, x, &mut dpw);
         check_value(&format!("{tag} pw_el"), el, &e["pw_el"]);
         check_value(&format!("{tag} pw_vdw"), vdw, &e["pw_vdw"]);
         check(&format!("{tag} DPW"), &dpw, dpw_q);
         let mut dww = vec![0.0; n];
-        let (el, vdw) = sv.ww_energy_geometric(&sp, &ww, three_atom, None, x, &mut dww);
+        let (el, vdw) = sv.ww_energy(&sp, &ww, None, x, &mut dww);
         check_value(&format!("{tag} ww_el"), el, &e["ww_el"]);
         check_value(&format!("{tag} ww_vdw"), vdw, &e["ww_vdw"]);
         check(&format!("{tag} DWW"), &dww, dww_q);

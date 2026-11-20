@@ -310,7 +310,7 @@ impl QPairs {
                         let ([a, b], sc) = if qp.qvdw_flag {
                             (qp.q_lj(state.typ, tj, code), qp.sc(iq, tj as usize, s))
                         } else {
-                            (sp.mixed_entry(ti, tj, code), 0.0)
+                            (sp.mixed(ti, tj, code), 0.0)
                         };
                         [a, b, sc]
                     });
@@ -483,7 +483,7 @@ impl QPairs {
         } else if self.qvdw_flag {
             self.q_lj(state.typ, pj.typ, p.ljcod)
         } else {
-            sp.mixed_entry(state.typ, pj.typ, p.ljcod)
+            sp.mixed(state.typ, pj.typ, p.ljcod)
         };
         let r2 = 1.0 / rr;
         let r = r2.sqrt();
@@ -543,7 +543,7 @@ impl QPairs {
 
     /// The gradient part of [`Self::qp_energy`] without a box shift on the
     /// thread pool, bit-identical to the serial loop (`par`); the terms
-    /// stay in `buf.terms` for [`Self::qp_sum`].
+    /// stay in `buf.terms` for [`Self::qp_sums`].
     #[allow(clippy::too_many_arguments)]
     pub fn qp_forces(
         &self,
@@ -619,17 +619,6 @@ impl QPairs {
         acc
     }
 
-    /// `EQ(s)%qp%el` (`vdw` false) or `%vdw` (true) in Q's order, from
-    /// `start`, over the terms of [`Self::qp_forces`].
-    pub fn qp_sum(&self, terms: &[[f64; 3]], s: usize, vdw: bool, start: f64) -> f64 {
-        let ns = self.nstates;
-        let mut acc = start;
-        for t in terms.iter().skip(s).step_by(ns) {
-            acc = if vdw { acc + t[1] - t[2] } else { acc + t[0] };
-        }
-        acc
-    }
-
     /// [`Self::qp_energy`] for one kernel variant (0: geometric with
     /// library LJ, 1: geometric with Q-atom LJ, 2: arithmetic) and box
     /// shift (none in a sphere; `v − 0.0 == v`, so the result is the same).
@@ -698,7 +687,7 @@ impl QPairs {
                     (qi.crg, qj.unwrap_or(pj).crg)
                 };
                 let [a, b] = if !self.qvdw_flag {
-                    sp.mixed_entry(qi.typ, pj.typ, p.ljcod)
+                    sp.mixed(qi.typ, pj.typ, p.ljcod)
                 } else if let Some(qu) = qj {
                     self.qq_lj[(qi.typ as usize * self.qavdw.len() + qu.typ as usize) * 3
                         + usize::from(p.ljcod - 1)]

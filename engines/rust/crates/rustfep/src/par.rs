@@ -322,29 +322,6 @@ impl Rows {
         self.other.is_empty()
     }
 
-    /// Phase 1: for every unit `u`, `(dv, e) = f(u)` into `dv[u]` and
-    /// `terms[u]`. Units run in parallel; each thread writes its own
-    /// contiguous slots (no shared cache lines).
-    pub fn compute<E, F>(&self, terms: &mut Vec<E>, dv: &mut Vec<f64>, f: F)
-    where
-        E: Send + Copy + Default,
-        F: Fn(usize) -> (f64, E) + Sync,
-    {
-        let n = self.nunits;
-        terms.resize(n, E::default());
-        dv.resize(n, 0.0);
-        const CHUNK: usize = 2048;
-        terms[..n]
-            .par_chunks_mut(CHUNK)
-            .zip(dv[..n].par_chunks_mut(CHUNK))
-            .enumerate()
-            .for_each(|(c, (tc, vc))| {
-                for (k, (t, v)) in tc.iter_mut().zip(vc.iter_mut()).enumerate() {
-                    (*v, *t) = f(c * CHUNK + k);
-                }
-            });
-    }
-
     /// Phase 1 for kernels whose units come in groups of `g` consecutive
     /// units sharing work (a pair in all its FEP states): `f(group, terms,
     /// dv)` fills the group's `g` slots. Groups run in parallel.
@@ -441,20 +418,6 @@ impl Rows {
                 *dout = da;
             }
         });
-    }
-
-    /// Phases 1–2: `f` gives each unit's `dv` and energy terms; the
-    /// gradient rows are applied and the terms are left in `buf.terms` for
-    /// the kernel's energy replay (phase 3), which callers run later so the
-    /// replays of all kernels can proceed concurrently.
-    pub fn forces<E, F>(&self, buf: &mut Buffers<E>, x: &[f64], d: &mut [f64], f: F)
-    where
-        E: Send + Sync + Copy + Default,
-        F: Fn(usize) -> (f64, E) + Sync,
-    {
-        self.compute(&mut buf.terms, &mut buf.dv, f);
-        self.apply(&buf.dv, x, d);
-        buf.terms.truncate(self.nunits);
     }
 }
 
