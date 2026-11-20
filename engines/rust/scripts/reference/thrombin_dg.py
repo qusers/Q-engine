@@ -21,6 +21,7 @@ Runs live in build/t76/<engine>_<seed>/w<k>/; the summary is written to
 docs/results/thrombin_dg.json.
 """
 import argparse
+import hashlib
 import concurrent.futures as cf
 import json
 import math
@@ -83,11 +84,62 @@ def window_input(k, seed):
     return text
 
 
+def sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def provenance(engine, seed):
+    """What produced a replica: the executable's digest and source revision,
+    the effective protocol (every window's input) and the input files.
+    Recorded in done.json and checked on resume and in the Metal reports
+    (review of the metal branch, finding 9). The Q engine records qdyn's
+    digest; its revision is the pinned Q reference."""
+    exe = QDYN if engine == "q" else RUSTFEP
+    git = lambda *a: subprocess.run(["git", "-C", str(ROOT), *a], capture_output=True, text=True).stdout.strip()
+    inputs = {name: sha256(SOLVATED / name) for name in ("thrombin.top", "thrombin_mid.fep", "thrombin_relaxed.re")}
+    protocol = hashlib.sha256("\0".join(window_input(k, seed) for k in range(len(WINDOWS))).encode()).hexdigest()
+    return {"executable": str(exe), "executable_sha256": sha256(exe),
+            "source": REVISION if engine == "q" else git("describe", "--always", "--dirty", "--abbrev=12"),
+            "protocol_sha256": protocol, "inputs_sha256": inputs}
+
+
+def outputs(root):
+    return {f"w{k}/{name}": sha256(root / f"w{k}" / name)
+            for k in range(len(WINDOWS)) for name in ("run.en", "final.re")}
+
+
+def checked_manifest(engine, seed, expected=None):
+    """The done.json of a finished replica, after checking that its outputs
+    are the recorded ones and, with `expected`, that the same executable,
+    protocol and inputs produced it."""
+    root = WORK / f"{engine}_{seed}"
+    info = json.loads((root / "done.json").read_text())
+    if "provenance" not in info:
+        raise SystemExit(f"{root}: no provenance record (made before it was kept); "
+                         "move the directory aside and run the replica again")
+    if info["outputs_sha256"] != outputs(root):
+        raise SystemExit(f"{root}: outputs differ from those recorded when it finished")
+    if expected is not None and info["provenance"] != expected:
+        diff = {k: (info["provenance"].get(k), v) for k, v in expected.items() if info["provenance"].get(k) != v}
+        raise SystemExit(f"{root}: produced by another executable, protocol or input: {diff}; "
+                         "move the directory aside to run it again")
+    return info
+
+
 def run_replica(engine, seed):
     root = WORK / f"{engine}_{seed}"
     done = root / "done.json"
+    prov = provenance(engine, seed)
     if done.exists():
-        return json.loads(done.read_text())
+        info = json.loads(done.read_text())
+        if "provenance" not in info and engine != "rustfep_metal":
+            # Replicas of the earlier gates were recorded without it.
+            print(f"warning: {root} has no provenance record; reused as before", file=sys.stderr)
+            return info
+        return checked_manifest(engine, seed, prov)
+    if engine != "q" and prov["source"].endswith("-dirty"):
+        raise RuntimeError(f"{engine} seed {seed}: the checkout has uncommitted changes; commit first "
+                           "so that the replica names the source of its executable")
     start = time.time()
     for k in range(len(WINDOWS)):
         d = root / f"w{k}"
@@ -112,8 +164,11 @@ def run_replica(engine, seed):
             raise RuntimeError(f"{engine} seed {seed} window {k} failed (see {d / 'run.log'})")
         if engine == "rustfep_metal" and "Metal mode:" not in (d / "run.log").read_text():
             raise RuntimeError(f"{engine} seed {seed} window {k}: the Metal path was not active")
-    info = {"engine": engine, "seed": seed, "seconds": time.time() - start}
-    done.write_text(json.dumps(info) + "\n")
+    if provenance(engine, seed) != prov:
+        raise RuntimeError(f"{engine} seed {seed}: the executable or inputs changed during the run")
+    info = {"engine": engine, "seed": seed, "seconds": time.time() - start, "provenance": prov,
+            "outputs_sha256": outputs(root)}
+    done.write_text(json.dumps(info, indent=1) + "\n")
     return info
 
 
@@ -238,13 +293,21 @@ def metal_report(hpc=False):
     thrombin_dg_hpc.json with T9.5's SD bounds [0.63, 1.59]. The reference
     values are the recorded ones (their runs are not repeated here)."""
     seeds = METAL_HPC_SEEDS if hpc else METAL_SEEDS
-    rows = []
+    rows, producers = [], set()
     for seed in seeds:
         done = WORK / f"rustfep_metal_{seed}" / "done.json"
         if not done.exists():
             raise SystemExit(f"replica rustfep_metal_{seed} is not finished")
+        info = checked_manifest("rustfep_metal", seed)
+        p = info["provenance"]
+        producers.add((p["source"], p["executable_sha256"]))
         rows.append({"engine": "rustfep_metal", "seed": seed, **qfep("rustfep_metal", seed),
-                     "minutes": json.loads(done.read_text())["seconds"] / 60})
+                     "minutes": info["seconds"] / 60, "source": p["source"]})
+    # The report names the producer of the replicas, not the checkout it
+    # runs in; one gate is one executable.
+    if len(producers) != 1:
+        raise SystemExit(f"the replicas come from {len(producers)} executables: {sorted(producers)}")
+    (source, digest), = producers
     if hpc:
         recorded = json.loads(HPC_RESULT.read_text())["replicas"]
         refs = {"exact_hpc": [r for r in recorded if r["engine"] == "rustfep"],
@@ -261,8 +324,8 @@ def metal_report(hpc=False):
     summary = {"criterion": "T10 (f) extended: Metal path against the habrok replicas (docs/metal.md)" if hpc
                else "T10 (f): Metal path, 4 CPU threads (docs/metal.md)",
                "q_revision": REVISION, "platform": platform.platform(),
-               "rustfep_commit": subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
-                                                capture_output=True, text=True).stdout.strip(),
+               "rustfep_commit": source, "executable_sha256": digest,
+               "qfep_sha256": sha256(QFEP),
                "windows": WINDOWS, "steps_per_window": STEPS, "energy_interval": ENERGY, "kT": KT, "skip": SKIP,
                "replicas": rows, "references": {k: [{"seed": r["seed"], "bar": r["bar"], "zwanzig": r["zwanzig"]} for r in v]
                                                 for k, v in refs.items()},
@@ -276,6 +339,7 @@ def metal_report(hpc=False):
             print(f"{key:8s} vs {name:9s} Metal {s['metal_mean']:.3f} ± {s['metal_sd']:.3f}  ref {s['ref_mean']:.3f} ± {s['ref_sd']:.3f}"
                   f"  |diff| {abs(s['difference']):.3f} <= {s['bound']:.3f}: {s['mean_ok']}  sd ratio {s['sd_ratio']:.2f}: {s['sd_ok']}")
     print(f"T10 (f){' extended' if hpc else ''} met: {met}")
+    return met
 
 
 def seed_list(text, default):
@@ -294,10 +358,11 @@ def main():
     a = parser.parse_args()
     if a.command == "metal":
         return run(1, [("rustfep_metal", s) for s in seed_list(a.seeds, METAL_SEEDS)])
+    # A failed comparison is a failed command.
     if a.command == "metal-report":
-        return metal_report()
+        sys.exit(0 if metal_report() else 1)
     if a.command == "metal-hpc-report":
-        return metal_report(hpc=True)
+        sys.exit(0 if metal_report(hpc=True) else 1)
     if a.command == "run":
         run(a.jobs)
     elif a.command == "cross":
