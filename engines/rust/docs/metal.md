@@ -288,3 +288,38 @@ with a local `#[allow(unsafe_code)]` and a justification per block.
   holds, the failure of (e) is attributed to chance with that evidence
   stated; if not, the Metal path has a statistical defect and is
   reported as failing.
+  **Result: the rule holds** (`RUSTFEP_THREADS=4 cargo test --release
+  --features metal -p rustfep --test metal_gate metal_relaxed_replicas --
+  --ignored --nocapture`, 13 min). Runs with an interval outside: fast
+  mode 1 of 8 (seed 6: block 0 `shell_2`, excursion 1.45, and block 2
+  `gap`, 2.83; both in the early blocks where Q's runs have not yet
+  separated), Metal 1 of 8 (seed 2: block 9 `tfree_solute`, 1.25); the
+  other 14 runs have largest excursions of 0.39–0.85. Run means, fast /
+  Metal / Q's 17 runs, with the difference against its bound:
+  potential −2290.7 ± 14.6 / −2286.5 ± 12.7 / −2283.9 (4.2 ≤ 20.5); gap
+  −0.91 ± 0.36 / −0.94 ± 0.76 / −0.81 (0.04 ≤ 0.89); `tfree` 298.271 ±
+  0.008 / 298.268 ± 0.014 / 298.267 (0.003 ≤ 0.017); `tfree_solute`
+  298.004 ± 0.012 / 297.994 ± 0.005 / 298.002 (0.010 ≤ 0.013);
+  `tfree_solvent` 298.702 ± 0.029 / 298.713 ± 0.037 / 298.697 (0.010 ≤
+  0.050); LRF −2.1 ± 16.0 / −7.9 ± 14.0 / 0.7 (5.8 ≤ 22.6); water
+  polarisation 75.3 ± 1.6 / 76.3 ± 1.7 / 76.1 (1.0 ≤ 2.5); shells 103.7 /
+  102.8, 154.4 / 155.7, 181.3 / 181.0 (0.9 ≤ 2.8, 1.2 ≤ 2.9, 0.4 ≤ 4.0).
+  By the rule fixed beforehand the failure of (e) is attributed to
+  chance. **What the rule does not cover, stated plainly:** the Metal
+  replica that fails does so in the very interval of the prescribed run
+  (block 9, `tfree_solute`, again on the high side), and no fast-mode run
+  fails there. Two exceedances of one interval in nine Metal runs are
+  unlikely if the runs are independent there, although the solute
+  temperature's run mean is not higher on Metal (297.994 against
+  298.004, the closest of the ten comparisons at 77% of its bound).
+  Hence S2.
+- **S2, the interval that failed** (2026-11-20, written before its run).
+  The S1 runs again (deterministic, same seeds), recording
+  `tfree_solute` per block. Reported: each run's block-9 mean, and per
+  block the mean and SD over the 8 runs of each mode. A block shows a
+  shift if `|mean_metal − mean_fast| > 3·sqrt(s_m²/8 + s_f²/8)`. Rule:
+  the Metal path is reported as having a block-level shift of the solute
+  temperature if block 9 shows one, or if more than 1 of the 17
+  decorrelated blocks (3–19) does. Block 9 was chosen after seeing it
+  fail (and seed 2 is one of the 8 runs), so a pass removes the
+  suspicion only in part; a fail would confirm it.

@@ -1,5 +1,5 @@
-//! Criterion T10 (a), (b), (c1) and (d) (docs/metal.md, written before the
-//! kernels): the opt-in Metal GPU path against the CPU fast mode, which is
+//! Criterion T10 (a), (b), (c1) and (d), and the supplementary analysis S1
+//! (docs/metal.md, written before the kernels, S1 before its run): the opt-in Metal GPU path against the CPU fast mode, which is
 //! within policy A of the exact mode (bit-identical to Q `ebb00769`).
 //! (c2), (e), (f), (g) and (h) are checked by `scripts/bench/metal_check.py`,
 //! `relaxed_gate`, `thrombin_dg.py metal` and the benchmark.
@@ -9,6 +9,7 @@
 //!       -- --ignored --nocapture        # (d), about ten minutes
 #![cfg(all(feature = "metal", target_os = "macos"))]
 
+use rustfep::energy_file::q_state_energies;
 use rustfep::md::{Energies, MetalCheck, System};
 use rustfep::reference::fixture;
 use rustfep::{fep, input, restart, topology};
@@ -390,4 +391,145 @@ fn metal_drift() {
             "Metal slope {m} outside the CPU range"
         );
     }
+}
+
+/// S1 (docs/metal.md): the relaxed gate's rule (`tests/relaxed_gate.rs`)
+/// applied to 8 perturbed starts of the CPU fast mode and 8 of the Metal
+/// path; the Metal path must show no systematic shift against the fast
+/// mode.
+#[test]
+#[ignore = "long: RUSTFEP_THREADS=4 cargo test --release --features metal --test metal_gate metal_relaxed_replicas -- --ignored --nocapture"]
+fn metal_relaxed_replicas() {
+    const BOLTZ_KT: f64 = 0.001986 * 298.0;
+    const RUNS: u64 = 8;
+    let meta: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture("solvated/thrombin_relaxed.json")).unwrap(),
+    )
+    .unwrap();
+    let steps = meta["steps"].as_u64().unwrap() as usize;
+    let block = meta["block"].as_u64().unwrap() as usize;
+    let observables: Vec<String> = meta["observables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o.as_str().unwrap().to_string())
+        .collect();
+    let no = observables.len();
+    let nb = steps / block;
+    let q_blocks = meta["block_means"].as_array().unwrap();
+    let q_runs = meta["run_means"].as_array().unwrap();
+    let floor = |obs: &str, mean: f64| match obs {
+        "tfree" | "tfree_solute" | "tfree_solvent" => 3e-5 * mean.abs(),
+        o if o.starts_with("shell") => 0.02,
+        _ => 0.1 * BOLTZ_KT,
+    };
+    // Excursion beyond Q's range in units of the allowed margin (> 1 fails).
+    let excursion = |obs: &str, ours: f64, qs: &[f64]| {
+        let lo = qs.iter().cloned().fold(f64::INFINITY, f64::min);
+        let hi = qs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let half = (hi - lo) + floor(obs, ours);
+        if ours < lo {
+            (lo - ours) / half
+        } else if ours > hi {
+            (ours - hi) / half
+        } else {
+            0.0
+        }
+    };
+    // One run: (intervals outside, largest excursion, run means).
+    let run = |metal: bool, seed: u64| {
+        let (mut sys, mut x, mut v) = thrombin();
+        if metal {
+            sys.set_metal(true).unwrap();
+        } else {
+            sys.set_metal(false).unwrap();
+            sys.set_fast(true);
+        }
+        assert_eq!(sys.metal(), metal);
+        perturb(&mut x, seed, 1e-6);
+        sys.begin_md_run(&mut v);
+        sys.temperature(&mut v);
+        let mut series = Vec::with_capacity(steps);
+        for istep in 0..steps {
+            let (e, t) = sys.step(istep, &mut x, &mut v).unwrap();
+            let tot = e.totals(&sys.lambdas);
+            let eq = q_state_energies(&e, &sys.lambdas);
+            let mut row = vec![
+                tot.potential,
+                eq[1].total - eq[0].total,
+                t.tfree,
+                t.tfree_solute,
+                t.tfree_solvent,
+                e.lrf,
+                e.water_pol,
+            ];
+            row.extend(sys.restraints.shells.iter().map(|s| s.n_insh as f64));
+            assert_eq!(row.len(), no);
+            series.push(row);
+        }
+        let mean = |rows: &[Vec<f64>], o: usize| {
+            rows.iter().map(|r| r[o]).sum::<f64>() / rows.len() as f64
+        };
+        let (mut outside, mut worst, mut where_) = (0usize, 0.0f64, String::new());
+        for b in 0..nb {
+            let rows = &series[b * block..(b + 1) * block];
+            for (o, obs) in observables.iter().enumerate() {
+                let qs: Vec<f64> = q_blocks.iter().map(|r| r[b][o].as_f64().unwrap()).collect();
+                let e = excursion(obs, mean(rows, o), &qs);
+                if e > 1.0 {
+                    outside += 1;
+                    where_.push_str(&format!(" block {b} {obs} ({e:.2})"));
+                }
+                worst = worst.max(e);
+            }
+        }
+        let means: Vec<f64> = (0..no).map(|o| mean(&series, o)).collect();
+        for (o, obs) in observables.iter().enumerate() {
+            let qs: Vec<f64> = q_runs.iter().map(|r| r[o].as_f64().unwrap()).collect();
+            let e = excursion(obs, means[o], &qs);
+            if e > 1.0 {
+                outside += 1;
+                where_.push_str(&format!(" whole run {obs} ({e:.2})"));
+            }
+            worst = worst.max(e);
+        }
+        println!(
+            "{} seed {seed}: {outside} of {} intervals outside; largest excursion {worst:.3};{where_}",
+            if metal { "metal" } else { "fast " },
+            (nb + 1) * no
+        );
+        (outside, worst, means)
+    };
+    let fast: Vec<_> = (1..=RUNS).map(|s| run(false, s)).collect();
+    let metal: Vec<_> = (1..=RUNS).map(|s| run(true, s)).collect();
+    let failing = |runs: &[(usize, f64, Vec<f64>)]| runs.iter().filter(|r| r.0 > 0).count();
+    let stats = |runs: &[(usize, f64, Vec<f64>)], o: usize| {
+        let n = runs.len() as f64;
+        let m = runs.iter().map(|r| r.2[o]).sum::<f64>() / n;
+        let var = runs.iter().map(|r| (r.2[o] - m).powi(2)).sum::<f64>() / (n - 1.0);
+        (m, var.sqrt())
+    };
+    println!(
+        "runs with an interval outside: fast {} of {RUNS}, metal {} of {RUNS}",
+        failing(&fast),
+        failing(&metal)
+    );
+    let mut ok = failing(&metal) <= failing(&fast) + 2;
+    for (o, obs) in observables.iter().enumerate() {
+        let ((mf, sf), (mm, sm)) = (stats(&fast, o), stats(&metal, o));
+        let bound = 3.0 * (sf * sf / RUNS as f64 + sm * sm / RUNS as f64).sqrt();
+        let pass = (mm - mf).abs() <= bound;
+        ok &= pass;
+        let qs: Vec<f64> = q_runs.iter().map(|r| r[o].as_f64().unwrap()).collect();
+        let qm = qs.iter().sum::<f64>() / qs.len() as f64;
+        println!(
+            "{obs:14} run means: fast {mf:.4} ± {sf:.4}, metal {mm:.4} ± {sm:.4}, Q {qm:.4}; \
+             |diff| {:.4} <= {bound:.4}: {pass}",
+            (mm - mf).abs()
+        );
+    }
+    assert!(
+        ok,
+        "S1: the Metal path differs systematically from the fast mode"
+    );
 }
