@@ -181,13 +181,15 @@ impl System {
         let (rcpp, rcpw, rcww, rc_lrf) = (self.rcpp, self.rcpw, self.rcww, self.rc_lrf);
         // The fast mode needs no accumulation rows.
         let rows = on && !self.par.fast;
-        // Also on one thread (the tiled field build is the faster one).
-        let pw_shells = rc_lrf.map(|rc| crate::solvent::PwShells::new(sp, sv, x, rcpw, rc));
+        // With LRF, one solute–water distance pass serves the force list and
+        // the field sources (also on one thread: the tiled field build is
+        // the faster one).
+        let pw_shells = rc_lrf.map(|rc| (rc, crate::solvent::PwShells::new(sp, sv, x, rcpw, rc)));
         let lists = || {
             let pairs = sp.list(x, rcpp);
             let pp_rows = rows.then(|| sp.rows(&pairs));
             let pw = match &pw_shells {
-                Some(shells) => shells.pairs(sp, sv),
+                Some((_, shells)) => shells.pairs(sp, sv),
                 None => sv.pw_list(sp, x, rcpw),
             };
             let ww = sv.ww_list(sp, x, rcww);
@@ -203,10 +205,8 @@ impl System {
         };
         let fields = || {
             let t_lrf = std::time::Instant::now();
-            let lrf = rc_lrf.map(|rc| match &pw_shells {
-                Some(shells) => Lrf::build_with_pw(sp, sv, x, rcpp, rcww, rc, shells),
-                None => Lrf::build(sp, sv, x, rcpp, rcpw, rcww, rc),
-            });
+            let lrf = (pw_shells.as_ref())
+                .map(|(rc, shells)| Lrf::build_with_pw(sp, sv, x, rcpp, rcww, *rc, shells));
             crate::par::profile::add(1, t_lrf);
             lrf
         };

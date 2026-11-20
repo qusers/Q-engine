@@ -543,7 +543,7 @@ impl QPairs {
 
     /// The gradient part of [`Self::qp_energy`] without a box shift on the
     /// thread pool, bit-identical to the serial loop (`par`); the terms
-    /// stay in `buf.terms` for [`Self::qp_sum`].
+    /// stay in `buf.terms` for [`Self::qp_sums`].
     #[allow(clippy::too_many_arguments)]
     pub fn qp_forces(
         &self,
@@ -615,17 +615,6 @@ impl QPairs {
             let a = &mut acc[k % ns];
             a[0] += t[0];
             a[1] = a[1] + t[1] - t[2];
-        }
-        acc
-    }
-
-    /// `EQ(s)%qp%el` (`vdw` false) or `%vdw` (true) in Q's order, from
-    /// `start`, over the terms of [`Self::qp_forces`].
-    pub fn qp_sum(&self, terms: &[[f64; 3]], s: usize, vdw: bool, start: f64) -> f64 {
-        let ns = self.nstates;
-        let mut acc = start;
-        for t in terms.iter().skip(s).step_by(ns) {
-            acc = if vdw { acc + t[1] - t[2] } else { acc + t[0] };
         }
         acc
     }
