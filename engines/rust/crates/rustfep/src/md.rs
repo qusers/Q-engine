@@ -1484,6 +1484,7 @@ impl System {
         d: &[f64],
     ) -> Result<(usize, Temperatures), String> {
         let (tsu, tsw) = self.tscale;
+        let t_upd = std::time::Instant::now();
         let xx = x.to_vec();
         // Q main: excluded atoms use their own factor unless legacy.
         let split_excl = self.nexats > 0 && self.excluded_thermostat != ExcludedThermostat::Legacy;
@@ -1529,11 +1530,13 @@ impl System {
                 .enumerate()
                 .for_each(update);
         }
+        crate::par::profile::add(8, t_upd);
         let mut iterations = 0;
         if self.shake.constraints() > 0 {
             let ts = std::time::Instant::now();
             iterations = self.shake.shake(&xx, x)?;
             crate::par::profile::add(7, ts);
+            let t_vel = std::time::Instant::now();
             if threaded {
                 use rayon::prelude::*;
                 (v.par_chunks_mut(3 * LEAP))
@@ -1549,8 +1552,11 @@ impl System {
                     v[k] = (x[k] - xx[k]) / dt;
                 }
             }
+            crate::par::profile::add(8, t_vel);
         }
+        let t_temp = std::time::Instant::now();
         let t = self.temperature(v);
+        crate::par::profile::add(9, t_temp);
         Ok((iterations, t))
     }
 }

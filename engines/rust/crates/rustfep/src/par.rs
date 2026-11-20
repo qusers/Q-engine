@@ -464,7 +464,7 @@ pub mod profile {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::time::Instant;
 
-    pub const NAMES: [&str; 8] = [
+    pub const NAMES: [&str; 10] = [
         "pair lists and LRF fields",
         "  of which LRF fields",
         "nonbonded forces",
@@ -473,8 +473,10 @@ pub mod profile {
         "integration and temperature",
         "outputs",
         "  of integration: SHAKE",
+        "  of integration: updates",
+        "  of integration: temperature",
     ];
-    static NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    static NS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
     pub fn enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
