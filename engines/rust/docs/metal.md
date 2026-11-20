@@ -337,6 +337,54 @@ with a local `#[allow(unsafe_code)]` and a justification per block.
   What remains is one high value among Metal's nine runs in a block
   whose reference range is narrow.
 
+## Re-evaluation after the review and the rebase (written 2026-11-20, before its runs)
+
+Two reviews of the branch (`docs/results/review_metal_branch.md` and
+`review_metal_verification.md` on `main`) confirmed ten findings. The fixes
+(commits `e17f1b3`, `1dec7b8`) are listed under "Corrections and
+deviations". The branch was then rebased onto `main` `7be2619` (kernel
+tables, SHAKE and integration, parallel lists). **The rebased binary's
+CPU fast mode and Metal path both differ in bits from the pre-rebase
+binary** (600-step `metal_check.py` input: `final.re` and `run.en` differ
+in both modes), so every result above is for the old base, and every
+gate is evaluated again on the rebased code, with the criteria (a)–(h)
+unchanged:
+
+- (a)–(d), (g): the commands of "Results"; (b) with the strengthened
+  trajectory test (below).
+- **(e): the prescribed command is run once on the rebased code, and its
+  outcome stands.** If it passes, (e) is met for the rebased code and the
+  report says that the pre-rebase kernel failed it once (block 9,
+  0.047 K) and that one run is one draw. If it fails, (e) is not met and
+  accepting the shortfall is the user's decision (goal.md); S3 is the
+  evidence offered for that decision. It is not run again to obtain a
+  pass.
+- (f): the 12 replicas (seeds 2001–2012) again with the rebased binary
+  (provenance recorded by `thrombin_dg.py`), and **the extended gate
+  (seeds 3001–3040 against `thrombin_dg_hpc.json`)**, both by the rules of
+  (f).
+- (h): on mains power without Low Power Mode, the command of (h) with
+  label `metal_mains`; the battery result stays on record.
+
+- **S3, Q's own starts** (supplementary; rule fixed now). The reviewers
+  noted that S1/S2 perturb positions while Q's reference runs perturb
+  velocities, and reused S1's eight starts. S3 uses the 16 perturbed
+  starts of Q's reference runs (`build/qdyn/runs/relaxed_starts/
+  run1..16.re`, relative normal velocity noise 1e-6, made by
+  `qdyn_reference.py`), each run by the CPU fast mode and the Metal path
+  (order alternating by start), 5,000 steps, through the gate's rule
+  (`metal_gate metal_relaxed_matched_starts`). Paired by start: (i) Metal
+  runs with an interval outside ≤ fast-mode runs with one + 2; (ii) for
+  each of the 10 observables the mean paired difference of run means
+  `|d̄| ≤ 3·s_d/√16`; (iii) `tfree_solute` per block with the same paired
+  rule, a shift in block 9 or in more than 1 of blocks 3–19 being a
+  block-level shift. All three hold: no shift of the Metal path against
+  the CPU fast mode is detected on Q's starts. Any fails: the Metal path
+  is reported as shifted. Note: Q's 17 runs define the reference range
+  and 16 of them start from these files, so exceedance counts against
+  that range are descriptive; the paired Metal–fast comparison is the
+  test.
+
 ## Results (2026-11-19 and 20)
 
 Machine: Apple M4 (10-core GPU, Metal 4), macOS 26.7, **on battery in Low
