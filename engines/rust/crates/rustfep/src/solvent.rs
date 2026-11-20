@@ -70,6 +70,9 @@ pub struct Solvent {
     /// Q's `crg_ow`, `crg_hw` (scaled, default `REAL`).
     pub crg_ow: f32,
     pub crg_hw: f32,
+    /// Topology `solvent_type 1`: three-atom solvent (geometric rule:
+    /// `nonbond_3atomsolvent`, `nonbond_qw_3atom`); otherwise SPC-type.
+    pub three_atom: bool,
 }
 
 /// Ordered solute–water neighbours for a sphere rebuild. Each group has one
@@ -183,6 +186,7 @@ impl Solvent {
             nwat,
             crg_ow: (f64::from(ow) * scale) as f32,
             crg_hw: (f64::from(hw) * scale) as f32,
+            three_atom: top.solvent_type == 1,
         }
     }
 
@@ -378,7 +382,8 @@ impl Solvent {
             .collect()
     }
 
-    /// One arithmetic-rule pair (`nonbon2_pw`/`nonbon2_ww` body). The energy
+    /// One pair of `nonbond_pw` / `nonbon2_pw` (both rules: the same
+    /// operations on the mixed LJ factors) or `nonbon2_ww`. The energy
     /// accumulators are passed separately to keep Q's addition order.
     /// The shift is optional at compile time (without a box `v − 0.0 == v`,
     /// so skipping it gives the same result).
@@ -419,9 +424,8 @@ impl Solvent {
         shift: [f64; 3],
         x: &[f64],
     ) -> ([f64; 3], f64, f64, f64, f64) {
-        // `e = [(b·a)·a, (2·b)·a, ..]` (see `SolutePairs::lj_entry`).
         let (pi, pj) = (sp.atoms[i], sp.atoms[j]);
-        let e = sp.lj_entry(pi.typ, pj.typ, code);
+        let e = sp.mixed(pi.typ, pj.typ, code);
         let x3 = x.as_chunks::<3>().0;
         let (xi, xj) = (&x3[i], &x3[j]);
         let mut dx = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
@@ -445,11 +449,11 @@ impl Solvent {
         Rows::from_pairs::<1>(natom, pairs)
     }
 
-    /// The gradient part of `nonbon2_pw` or `nonbon2_ww` (arithmetic rule,
-    /// no box) on the thread pool over a pair list in Q's loop order,
-    /// bit-identical to the serial loops (`par`); the terms stay in
-    /// `buf.terms` for [`Self::arith_el`] and [`Self::arith_vdw`].
-    pub fn arithmetic_forces(
+    /// The gradient part of [`Self::pw_energy`] or of the arithmetic
+    /// `nonbon2_ww` (no box) on the thread pool over a pair list in Q's loop
+    /// order, bit-identical to the serial loops (`par`); the terms stay in
+    /// `buf.terms` for [`Self::pair_sums`].
+    pub fn pair_forces(
         sp: &SolutePairs,
         pairs: &[Pair],
         rows: &Rows,
@@ -477,8 +481,8 @@ impl Solvent {
         buf.terms.truncate(rows.units());
     }
 
-    /// `(el, vdw)` of those kernels in Q's order in one pass.
-    pub fn arith_sums(terms: &[[f64; 3]]) -> (f64, f64) {
+    /// `(el, vdw)` of [`Self::pair_forces`] in Q's order in one pass.
+    pub fn pair_sums(terms: &[[f64; 3]]) -> (f64, f64) {
         let (mut el, mut vdw) = (0.0, 0.0);
         for t in terms {
             el += t[0];
@@ -508,26 +512,8 @@ impl Solvent {
         acc
     }
 
-    /// Electrostatic sum of those kernels in Q's order.
-    pub fn arith_el(terms: &[[f64; 3]]) -> f64 {
-        let mut el = 0.0;
-        for t in terms {
-            el += t[0];
-        }
-        el
-    }
-
-    /// Van der Waals sum of those kernels in Q's order.
-    pub fn arith_vdw(terms: &[[f64; 3]]) -> f64 {
-        let mut vdw = 0.0;
-        for t in terms {
-            vdw = vdw + t[1] - t[2];
-        }
-        vdw
-    }
-
     /// The pairs of `nonbon2_ww` in its loop order (each water's three atoms
-    /// against the listed waters' three atoms), for [`Self::arithmetic_forces`].
+    /// against the listed waters' three atoms), for [`Self::pair_forces`].
     pub fn ww_pairs(&self, sp: &SolutePairs, list: &[Option<usize>]) -> Vec<Pair> {
         let mut out = Vec::new();
         let mut start = 0;
@@ -548,19 +534,9 @@ impl Solvent {
         out
     }
 
-    /// `nonbon2_pw`: returns `(el, vdw)`.
+    /// `nonbond_pw` / `nonbon2_pw`, or with group shifts their `_box`
+    /// forms: returns `(el, vdw)`.
     pub fn pw_energy(
-        &self,
-        sp: &SolutePairs,
-        list: &[Pair],
-        x: &[f64],
-        d: &mut [f64],
-    ) -> (f64, f64) {
-        self.pw_energy_shifted(sp, list, None, x, d)
-    }
-
-    /// `nonbon2_pw`, or with group shifts `nonbon2_pw_box`.
-    pub fn pw_energy_shifted(
         &self,
         sp: &SolutePairs,
         list: &[Pair],
@@ -595,20 +571,10 @@ impl Solvent {
         (el, vdw)
     }
 
-    /// `nonbon2_ww`: returns `(el, vdw)`.
+    /// Solvent–solvent pairs, or in a box their `_box` forms: returns
+    /// `(el, vdw)`. Arithmetic rule `nonbon2_ww`; geometric rule
+    /// `nonbond_ww_spc` or `nonbond_3atomsolvent`.
     pub fn ww_energy(
-        &self,
-        sp: &SolutePairs,
-        list: &[Option<usize>],
-        x: &[f64],
-        d: &mut [f64],
-    ) -> (f64, f64) {
-        self.ww_energy_pbc(sp, list, None, x, d)
-    }
-
-    /// `nonbon2_ww`, or `nonbon2_ww_box`: each partner atom is shifted by
-    /// its own image of `x_j − x_O(iw)`.
-    pub fn ww_energy_pbc(
         &self,
         sp: &SolutePairs,
         list: &[Option<usize>],
@@ -619,9 +585,27 @@ impl Solvent {
         self.ww_energy_range(sp, list, pbc, (0, self.nwat, 0), x, d)
     }
 
-    /// [`Self::ww_energy_pbc`] over waters `block.0..block.1`, whose lists
+    /// [`Self::ww_energy`] over waters `block.0..block.1`, whose lists
     /// start at `list[block.2]` (see [`Self::ww_blocks`]).
     pub fn ww_energy_range(
+        &self,
+        sp: &SolutePairs,
+        list: &[Option<usize>],
+        pbc: Option<&PbcBox>,
+        block: (usize, usize, usize),
+        x: &[f64],
+        d: &mut [f64],
+    ) -> (f64, f64) {
+        if sp.geometric {
+            self.ww_geometric_range(sp, list, pbc, block, x, d)
+        } else {
+            self.ww_arithmetic_range(sp, list, pbc, block, x, d)
+        }
+    }
+
+    /// `nonbon2_ww` (each partner atom is shifted by its own image of
+    /// `x_j − x_O(iw)` in a box).
+    fn ww_arithmetic_range(
         &self,
         sp: &SolutePairs,
         list: &[Option<usize>],
@@ -767,11 +751,10 @@ impl Solvent {
 
     /// The gradient part of [`Self::qw_energy`] (no box) on the thread pool,
     /// bit-identical (`par`); the per-state terms stay in `buf.terms`
-    /// (index `pair · nstates + s`) for [`Self::qw_sum`].
+    /// (index `pair · nstates + s`) for [`Self::qw_sums`].
     #[allow(clippy::too_many_arguments)]
     pub fn qw_forces(
         &self,
-        _sp: &SolutePairs,
         qp: &QPairs,
         list: &[usize],
         rows: &Rows,
@@ -800,25 +783,30 @@ impl Solvent {
         buf.terms.truncate(npairs * ns);
     }
 
-    /// `EQ(s)%qw%el` (`vdw` false) or `%vdw` (true) in Q's order over the
-    /// terms of [`Self::qw_forces`].
-    pub fn qw_sum(terms: &[[f64; 9]], ns: usize, s: usize, vdw: bool) -> f64 {
-        let mut acc = 0.0;
-        for t in terms.iter().skip(s).step_by(ns) {
-            acc = if vdw {
-                acc + t[3] + t[4] + t[5] - t[6] - t[7] - t[8]
-            } else {
-                acc + t[0] + t[1] + t[2]
-            };
-        }
-        acc
-    }
-
-    /// `nonbon2_qw` (or `nonbon2_qw_box` with `qbox`): per-state `(el, vdw)`.
+    /// Q–solvent pairs, or with `qbox` their `_box` forms: per-state
+    /// `(el, vdw)` (Q's `EQ%qw`). Arithmetic rule `nonbon2_qw`; geometric
+    /// rule `nonbond_qw_spc` or `nonbond_qw_3atom`.
     #[allow(clippy::too_many_arguments)]
     pub fn qw_energy(
         &self,
-        _sp: &SolutePairs,
+        sp: &SolutePairs,
+        qp: &QPairs,
+        list: &[usize],
+        qbox: Option<(&PbcBox, usize)>,
+        lambdas: &[f64],
+        x: &[f64],
+        d: &mut [f64],
+    ) -> Vec<(f64, f64)> {
+        if sp.geometric {
+            self.qw_geometric(sp, qp, list, qbox, lambdas, x, d)
+        } else {
+            self.qw_arithmetic(qp, list, qbox, lambdas, x, d)
+        }
+    }
+
+    /// `nonbon2_qw`.
+    fn qw_arithmetic(
+        &self,
         qp: &QPairs,
         list: &[usize],
         qbox: Option<(&PbcBox, usize)>,
@@ -841,49 +829,6 @@ impl Solvent {
             }
         }
         eq
-    }
-
-    /// `nonbond_pw` (geometric rule): returns `(el, vdw)`.
-    pub fn pw_energy_geometric(
-        &self,
-        sp: &SolutePairs,
-        list: &[Pair],
-        shifts: Option<&[[f64; 3]]>,
-        x: &[f64],
-        d: &mut [f64],
-    ) -> (f64, f64) {
-        let (mut el, mut vdw) = (0.0, 0.0);
-        let x = x.as_chunks::<3>().0;
-        let d = d.as_chunks_mut::<3>().0;
-        for p in list {
-            let (i, j) = (p.i(), p.j());
-            let (pi, pj) = (sp.atoms[i], sp.atoms[j]);
-            let [alj, blj] = sp.geometric_lj(pi.typ, pj.typ, p.ljcod);
-            let (xi, xj) = (x[i], x[j]);
-            let mut dx = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
-            if let Some(sh) = shifts {
-                let s = sh[p.cgp()];
-                dx = [dx[0] - s[0], dx[1] - s[1], dx[2] - s[2]];
-            }
-            let mut r2 = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
-            r2 = 1.0 / r2;
-            let r = r2.sqrt();
-            let r6 = r2 * r2 * r2;
-            let r12 = r6 * r6;
-            let vel = f64::from(pi.crg * pj.crg) * r;
-            let va = alj * r12;
-            let vb = blj * r6;
-            let dv = r2 * (-vel - 12.0 * va + 6.0 * vb);
-            for k in 0..3 {
-                d[i][k] -= dv * dx[k];
-            }
-            for k in 0..3 {
-                d[j][k] += dv * dx[k];
-            }
-            el += vel;
-            vdw = vdw + va - vb;
-        }
-        (el, vdw)
     }
 
     /// One site against three partner sites, in Q's order. SPC uses LJ
@@ -930,20 +875,6 @@ impl Solvent {
         }
     }
 
-    /// `nonbond_ww_spc` (`three_atom` false) or `nonbond_3atomsolvent`
-    /// (true): returns `(el, vdw)`.
-    pub fn ww_energy_geometric(
-        &self,
-        sp: &SolutePairs,
-        list: &[Option<usize>],
-        three_atom: bool,
-        pbc: Option<&PbcBox>,
-        x: &[f64],
-        d: &mut [f64],
-    ) -> (f64, f64) {
-        self.ww_geometric_range(sp, list, three_atom, pbc, (0, self.nwat, 0), x, d)
-    }
-
     /// The water blocks of the fast threaded mode for a `nbwwlist`: block
     /// `b` is `(first water, end water, list offset of the first water)`,
     /// with about equal numbers of listed partners per block.
@@ -968,20 +899,21 @@ impl Solvent {
         out
     }
 
-    /// [`Self::ww_energy_geometric`] over the waters of one block (as
-    /// [`Self::ww_energy_range`]).
-    #[allow(clippy::too_many_arguments)]
-    pub fn ww_geometric_range(
+    /// `nonbond_ww_spc` or `nonbond_3atomsolvent`.
+    // Kept out of line: inlined into `ww_energy_range` the hot loop costs
+    // about 4% more instructions (docs/refactor-simplify.md, S3).
+    #[inline(never)]
+    fn ww_geometric_range(
         &self,
         sp: &SolutePairs,
         list: &[Option<usize>],
-        three_atom: bool,
         pbc: Option<&PbcBox>,
         block: (usize, usize, usize),
         x: &[f64],
         d: &mut [f64],
     ) -> (f64, f64) {
         let ns = self.nat_solute;
+        let three_atom = self.three_atom;
         let t = [sp.iac[ns], sp.iac[ns + 1], sp.iac[ns + 2]];
         let q = if three_atom {
             [sp.crg[ns], sp.crg[ns + 1], sp.crg[ns + 2]]
@@ -994,7 +926,7 @@ impl Solvent {
             std::array::from_fn(|b| {
                 // Q uses A12 for (2,1) too, even for asymmetric code tables.
                 let (ti, tj) = (t[a.min(b)], t[a.max(b)]);
-                sp.geometric_lj(ti as u32, tj as u32, sp.ljcod[ti][tj])
+                sp.mixed(ti as u32, tj as u32, sp.ljcod[ti][tj])
             })
         });
         let waters = x.as_chunks::<3>().0[ns..].as_chunks::<3>().0;
@@ -1065,15 +997,13 @@ impl Solvent {
         (el, vdw)
     }
 
-    /// `nonbond_qw_spc` (`three_atom` false) or `nonbond_qw_3atom` (true),
-    /// standard soft-core path: per-state `(el, vdw)` (Q's `EQ%qw`).
+    /// `nonbond_qw_spc` or `nonbond_qw_3atom`, standard soft-core path.
     #[allow(clippy::too_many_arguments)]
-    pub fn qw_energy_geometric(
+    fn qw_geometric(
         &self,
         sp: &SolutePairs,
         qp: &QPairs,
         list: &[usize],
-        three_atom: bool,
         qbox: Option<(&PbcBox, usize)>,
         lambdas: &[f64],
         x: &[f64],
@@ -1081,6 +1011,7 @@ impl Solvent {
     ) -> Vec<(f64, f64)> {
         let mut eq = vec![(0.0, 0.0); lambdas.len()];
         let ns = self.nat_solute;
+        let three_atom = self.three_atom;
         let x = x.as_chunks::<3>().0;
         let d = d.as_chunks_mut::<3>().0;
         // SPC: only the oxygen carries LJ (aO, bO); three-atom: a1..a3.
