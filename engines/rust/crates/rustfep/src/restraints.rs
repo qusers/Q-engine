@@ -332,6 +332,24 @@ impl SphereRestraints {
         (rmu, rm, rcu, rc, scp)
     }
 
+    /// Clears the running shell averages (`avtheta`, `avn_insh`).
+    ///
+    /// Q's `watpol` adds to them at every force call and, at every 100th
+    /// MD step, divides by 100 and moves `theta_corr` by the result. The
+    /// minimiser's phase-2 force calls (all at step 0) are added as well,
+    /// so after a minimisation of `n` calls the first average is
+    /// `(n + 100)/100` times too large and the correction it sets is
+    /// meaningless (shell angles of about 1000 degrees after 1,000 calls).
+    /// Called after the minimisation when `minimize_reset_polarisation` is
+    /// on, the first average covers exactly the 100 MD steps. `theta_corr`
+    /// is not touched: the minimiser never updates it.
+    pub fn reset_polarisation_history(&mut self) {
+        for s in &mut self.shells {
+            s.avtheta = 0.0;
+            s.avn_insh = 0.0;
+        }
+    }
+
     /// `watpol` at step `istep`: updates the shell state as Q does and
     /// returns `E%restraint%water_pol`.
     pub fn watpol(&mut self, istep: usize, x: &[f64], d: &mut [f64]) -> f64 {
