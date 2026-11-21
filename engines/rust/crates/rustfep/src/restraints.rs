@@ -62,6 +62,11 @@ pub struct SphereRestraints {
     pub solvent_switch: Vec<usize>,
     pub shells: Vec<Shell>,
     pub ndegfree: i64,
+    /// Q branch `polarization_adaptation off`: `theta_corr` stays fixed.
+    pub wpol_frozen: bool,
+    /// Q branch `foreign_hamiltonian_evaluation`: a direct foreign
+    /// evaluation leaves the shell statistics alone.
+    pub foreign: bool,
 }
 
 /// Restraint settings from the qdyn input (`None` = Q's -1 "default").
@@ -78,6 +83,8 @@ pub struct SphereSettings {
     pub wpol_born: bool,
     /// `crgQtot` before the Born switch (λ-weighted Q charge, unscaled).
     pub crg_q_tot: f64,
+    /// `polarization_adaptation off` (Q branch).
+    pub wpol_frozen: bool,
 }
 
 impl SphereRestraints {
@@ -193,6 +200,8 @@ impl SphereRestraints {
             solvent_switch: sp.groups[sp.ncgp_solute..].iter().map(|g| g.0).collect(),
             shells,
             ndegfree: 3 * top.nat_pro as i64 - 3 * nexats as i64,
+            wpol_frozen: s.wpol_frozen,
+            foreign: false,
         }
     }
 
@@ -219,6 +228,8 @@ impl SphereRestraints {
             solvent_switch: Vec::new(),
             shells: Vec::new(),
             ndegfree: 3 * top.nat_pro as i64,
+            wpol_frozen: false,
+            foreign: false,
         }
     }
 
@@ -393,12 +404,14 @@ impl SphereRestraints {
                 tdum[jmin] = 99999.0;
             }
         }
-        if istep != 0 && istep.is_multiple_of(100) {
+        if !self.foreign && istep != 0 && istep.is_multiple_of(100) {
             for s in &mut self.shells {
                 s.avtheta /= 100.0f32;
                 s.avn_insh /= 100.0f32;
                 // All default REAL in Q, including acos of the f32 cstb.
-                s.theta_corr = s.theta_corr + s.avtheta - s.cstb.acos();
+                if !self.wpol_frozen {
+                    s.theta_corr = s.theta_corr + s.avtheta - s.cstb.acos();
+                }
                 s.avtheta = 0.0;
                 s.avn_insh = 0.0;
             }
@@ -443,6 +456,9 @@ impl SphereRestraints {
                 for c in 0..3 {
                     d[i3 + 6 + c] += f0 * g[c];
                 }
+            }
+            if self.foreign {
+                continue;
             }
             let s = &mut self.shells[is];
             s.avtheta = (f64::from(s.avtheta) + avtdum / f64::from(s.n_insh as f32)) as f32;

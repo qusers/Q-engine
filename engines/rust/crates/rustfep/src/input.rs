@@ -144,6 +144,18 @@ pub struct QdynInput {
     pub wpol_restr: bool,
     pub wpol_born: bool,
     pub fkwpol: Option<f64>,
+    /// Q branch `feature/softcore-charge-changing` (`998f7498a4`),
+    /// `[solvent] polarization_adaptation off`: frozen polarisation offsets.
+    pub wpol_frozen: bool,
+    /// `[solvent] polarization_zero_offsets on`: restart offsets set to zero.
+    pub wpol_zero_offsets: bool,
+    /// `[solvent] perstate_born_correction`, `born_dielectric` (default 80).
+    pub perstate_born: bool,
+    pub born_eps: Option<f64>,
+    /// `[MD] foreign_hamiltonian_mode` and `[foreign_lambdas]` (target
+    /// state-2 weights) of the same branch.
+    pub foreign_mode: ForeignMode,
+    pub foreign_lambdas: Vec<f64>,
     pub nb_cycle: i32,
     pub iout_cycle: i32,
     pub itemp_cycle: i32,
@@ -183,6 +195,16 @@ pub struct QdynInput {
     pub angle_restraints: Vec<AngleRestraint>,
     /// `None` for periodic systems (not read).
     pub wall_restraints: Option<Vec<WallRestraint>>,
+}
+
+/// `foreign_hamiltonian_mode`: correction-only work (default), direct
+/// target-Hamiltonian re-evaluation, or both with a framewise check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ForeignMode {
+    #[default]
+    Correction,
+    Direct,
+    Validate,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -335,6 +357,14 @@ pub fn parse(text: &str) -> R<QdynInput> {
     ) {
         return err("excluded_thermostat must be separate, none, frozen or legacy");
     }
+    if let Some(mode) = prm.string_by_key("foreign_hamiltonian_mode", 200) {
+        q.foreign_mode = match mode.trim().to_ascii_uppercase().as_str() {
+            "CORRECTION" => ForeignMode::Correction,
+            "DIRECT" => ForeignMode::Direct,
+            "VALIDATE" => ForeignMode::Validate,
+            m => return err(format!("unknown foreign_hamiltonian_mode: {m}")),
+        };
+    }
     q.iseed = prm.integer_by_key("random_seed").map_or(1, |v| v as i32);
     match prm.real8_by_key("initial_temperature") {
         Some(t) => q.tmaxw = t,
@@ -410,6 +440,20 @@ pub fn parse(text: &str) -> R<QdynInput> {
             };
             if q.wpol_born && !q.wpol_restr {
                 return err("charge_correction on requires polarization on (section solvent)");
+            }
+            q.wpol_frozen = !flag(&mut prm, "polarization_adaptation", true, true)?;
+            q.wpol_zero_offsets = flag(&mut prm, "polarization_zero_offsets", false, true)?;
+            if q.wpol_zero_offsets && !q.wpol_frozen {
+                return err("polarization_zero_offsets on requires polarization_adaptation off");
+            }
+            if q.wpol_zero_offsets && !q.wpol_restr {
+                return err("polarization_zero_offsets on requires polarization on");
+            }
+            q.perstate_born = flag(&mut prm, "perstate_born_correction", false, false)?;
+            let eps = prm.real8_by_key("born_dielectric").unwrap_or(80.0);
+            q.born_eps = Some(eps);
+            if q.perstate_born && eps <= 1.0 {
+                return err("born_dielectric must be > 1 for perstate_born_correction");
             }
             q.fkwpol = Some(prm.real8_by_key("polarization_force").unwrap_or(-1.0));
             q.dwmz = Some(prm.real8_by_key("morse_depth").unwrap_or(-1.0));
@@ -517,6 +561,25 @@ pub fn parse(text: &str) -> R<QdynInput> {
     }
     if !q.lambdas.is_empty() && q.fep_file.is_empty() {
         return err("FEP file required to use lambdas");
+    }
+    let n_foreign = prm.count("foreign_lambdas");
+    if n_foreign > 0 {
+        if q.iene_cycle < 0 {
+            return err("[foreign_lambdas] requires energy output in [intervals]/[files]");
+        }
+        for i in 1..=n_foreign {
+            let line = fstr(&prm.get_line().unwrap_or_default(), 200);
+            let v = Records::single(&line)
+                .list_upto(1)
+                .ok()
+                .and_then(|v| v.first().and_then(|f| fortran::real8(f).ok()))
+                .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+                .ok_or_else(|| InputError(format!("invalid [foreign_lambdas] entry {i}")))?;
+            if q.foreign_lambdas.iter().any(|&f| (f - v).abs() < 1.0e-12) {
+                return err(format!("duplicate [foreign_lambdas] entry {i}"));
+            }
+            q.foreign_lambdas.push(v);
+        }
     }
 
     for _ in 0..prm.count("sequence_restraints") {

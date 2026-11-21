@@ -50,10 +50,12 @@ use crate::topology::{Boundary, Topology};
 
 mod forces;
 mod minimize;
+mod nonlinear;
 mod periodic;
 
 use forces::ParState;
 pub use minimize::Minimize;
+pub use nonlinear::{Foreign, ForeignRow};
 use periodic::PbcOptions;
 pub use periodic::{Npt, VolumeMove};
 
@@ -130,6 +132,11 @@ pub struct Energies {
     /// `offdiag` (Q's `offd`): EVB off-diagonal elements for the energy
     /// file, from the positions of this force call.
     pub offd: Vec<crate::energy_file::OffDiagonal>,
+    /// Q branch `perstate_born_correction`: `born_self_state` per state
+    /// (empty when off), in `EQ%total` and λ-weighted in `E%potential`.
+    pub born: Vec<f64>,
+    /// Q branch foreign-Hamiltonian work of an energy step (`.fhe` row).
+    pub foreign: Option<ForeignRow>,
 }
 
 /// The λ-weighted totals `pot_energy` forms at its end (`E%q`, `E%qx`,
@@ -188,6 +195,14 @@ impl Energies {
             + t.qx.1
             + t.restraint
             + self.lrf;
+        if !self.born.is_empty() {
+            // dot_product(EQ%lambda, born_self_state)
+            let dot = lambdas
+                .iter()
+                .zip(&self.born)
+                .fold(0.0, |a, (&l, &b)| a + l * b);
+            t.potential += dot;
+        }
         t
     }
 }
@@ -280,6 +295,10 @@ pub struct System {
     pub work: f64,
     /// RMS of the last step's gradient (`force_rms`).
     pub last_grms: f64,
+    /// Q branch per-state exterior Born energies (empty when off).
+    pub born: Vec<f64>,
+    /// Q branch foreign-Hamiltonian targets (`[foreign_lambdas]`).
+    pub foreign: Option<Foreign>,
     /// The opt-in Metal path (`docs/metal.md`): the solute–solute,
     /// solute–water and water–water kernels of the fast mode on the GPU.
     gpu: Option<MetalPairs>,
@@ -420,6 +439,7 @@ impl System {
     /// `RUSTFEP_METAL` set (sphere only) it fails if the Metal path cannot
     /// be set up (no Metal support in the build, no GPU, an old macOS).
     pub fn try_new(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> Result<System, String> {
+        nonlinear::check(top, fep, inp)?;
         let mut sys = Self::new_cpu(top, fep, inp);
         // The Metal path (opt-in) is the fast mode with three pair kernels
         // on the GPU; a periodic box runs the CPU kernels in every mode.
@@ -443,17 +463,33 @@ impl System {
             hydrogens: inp.shake_hydrogens,
         };
         let shake = Shake::new(top, fep, &inp.lambdas, flags, &sp.excl);
-        let bonded = BondedTerms::with_shake(
+        let mut bonded = BondedTerms::with_shake(
             top,
             fep,
             inp.exclude_bonded,
             &shake.removed_bonds,
             &shake.cleared_angles,
         );
-        let q = fep.map(|f| (QPairs::new(top, f, &sp), QBonded::new(f, top.ff_type)));
+        bonded.qgpu_singularity = fep.is_some_and(|f| f.softcore_method.nonlinear());
+        let mut q = fep.map(|f| (QPairs::new(top, f, &sp), QBonded::new(f, top.ff_type)));
+        if let (Some((qp, _)), Some(f)) = (&mut q, fep)
+            && f.softcore_method.nonlinear()
+        {
+            let nl = crate::softcore::Nonlinear::new(f, qp, &sp, &inp.lambdas, top.coulomb_constant);
+            qp.nonlinear = Some(Box::new(nl));
+        }
+        // Nonlinear soft-core inputs follow Q branch 998f7498a4 throughout,
+        // including its bonded singularity handling (1ba96fe8).
+        let branch = fep.is_some_and(|f| f.softcore_method.nonlinear());
+        if let Some((_, qb)) = &mut q {
+            qb.qgpu_singularity = branch;
+        }
         let nqb = q.as_ref().map_or(0, |(_, b)| b.bonds.len());
+        let (born, born_crg_q_tot) = nonlinear::born(top, fep, &sp.excl, inp);
         let mut crg_q_tot = 0.0;
-        if let Some(f) = fep {
+        if let Some(c) = born_crg_q_tot {
+            crg_q_tot = c;
+        } else if let Some(f) = fep {
             for row in &f.qcrg {
                 for (s, &c) in row.iter().enumerate() {
                     crg_q_tot += f64::from(c) * inp.lambdas[s];
@@ -471,6 +507,7 @@ impl System {
             wpol_restr: inp.wpol_restr,
             wpol_born: inp.wpol_born,
             crg_q_tot,
+            wpol_frozen: inp.wpol_frozen,
         };
         let restraints = if matches!(top.boundary, Boundary::Periodic { .. }) {
             SphereRestraints::periodic(top)
@@ -568,6 +605,12 @@ impl System {
                 sigmoidal: l.sigmoidal(),
                 l_sigmoid: l.l_sigmoid,
                 nsteps: inp.nsteps.max(0) as usize,
+            }),
+            born,
+            foreign: (!inp.foreign_lambdas.is_empty()).then(|| Foreign {
+                mode: inp.foreign_mode,
+                targets: inp.foreign_lambdas.clone(),
+                iene_cycle: inp.iene_cycle.max(1) as usize,
             }),
             dlambda: 0.0,
             du_dlambda: 0.0,
@@ -771,6 +814,13 @@ impl System {
         }
         profile::add(0, t);
         let (mut e, d) = self.pot_energy(istep, x);
+        // Q branch: foreign works before the coordinates advance.
+        if let Some(fw) = &self.foreign
+            && istep.is_multiple_of(fw.iene_cycle)
+            && istep > 0
+        {
+            e.foreign = Some(self.foreign_row(istep, x, &e)?);
+        }
         // Q main NEQ work integral over steps 2 to nsteps − 2.
         if let Some(neq) = self.neq
             && istep >= 2

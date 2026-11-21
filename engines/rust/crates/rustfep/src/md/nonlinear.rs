@@ -1,0 +1,321 @@
+//! The `System` side of Q branch `feature/softcore-charge-changing`
+//! (`998f7498a4`): the `get_fep` checks of the nonlinear soft-core
+//! methods, the per-state exterior Born term (`wat_sphere`,
+//! `init_perstate_born`) and the foreign-Hamiltonian work
+//! (`write_foreign_hamiltonians`). See `docs/softcore-nonlinear.md`.
+
+use super::*;
+use crate::input::ForeignMode;
+
+/// `born_ke` (kcal Å / (mol e²)).
+const BORN_KE: f64 = 332.0637;
+
+/// Foreign-Hamiltonian targets of a nonlinear soft-core run.
+#[derive(Debug, Clone)]
+pub struct Foreign {
+    pub mode: ForeignMode,
+    /// Target state-2 weights (`foreign_lambda`).
+    pub targets: Vec<f64>,
+    pub iene_cycle: usize,
+}
+
+/// One `.fhe` row: the source weights and the source→target works, with
+/// the validate mode's largest correction/direct difference.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForeignRow {
+    pub source: [f64; 2],
+    pub work: Vec<f64>,
+    pub max_difference: Option<f64>,
+}
+
+/// The `get_fep` and `prep_sim` refusals of the nonlinear methods, the
+/// foreign targets and the Born term (Q dies; rustFEP returns the message).
+pub(super) fn check(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> Result<(), String> {
+    let nonlinear = fep.is_some_and(|f| f.softcore_method.nonlinear());
+    let periodic = matches!(top.boundary, Boundary::Periodic { .. });
+    let nwat = (top.nat_pro - top.nat_solute) / 3;
+    if inp.perstate_born && !periodic && nwat == 0 {
+        return Err("per-state exterior Born correction requires explicit solvent".into());
+    }
+    if inp.perstate_born && periodic {
+        // Q leaves the Born energies unallocated in a box.
+        return Err("perstate_born_correction requires a spherical boundary".into());
+    }
+    let Some(f) = fep.filter(|_| nonlinear) else {
+        if !inp.foreign_lambdas.is_empty() {
+            return Err("[foreign_lambdas] currently requires nonlinear softcore".into());
+        }
+        return Ok(());
+    };
+    let lam = &inp.lambdas;
+    if f.nstates != 2 || lam.len() != 2 {
+        return Err("nonlinear softcore requires two FEP states and two lambda weights".into());
+    }
+    if !lam.iter().all(|l| l.is_finite()) {
+        return Err("nonlinear softcore requires finite lambda weights".into());
+    }
+    if lam.iter().any(|&l| !(0.0..=1.0).contains(&l)) || ((lam[0] + lam[1]) - 1.0).abs() > 1.0e-12
+    {
+        return Err("nonlinear softcore lambda weights must be in [0,1] and sum to one".into());
+    }
+    if !f.qvdw_flag {
+        return Err("nonlinear softcore requires [atom_types] and [change_atoms]".into());
+    }
+    if periodic {
+        return Err("nonlinear softcore does not yet support periodic boundaries".into());
+    }
+    if inp.lambda_scaling.is_some() {
+        return Err("nonlinear softcore does not yet support NEQ lambda scaling".into());
+    }
+    if !f.off_diagonals.is_empty() {
+        return Err("nonlinear softcore does not yet support EVB off-diagonal elements".into());
+    }
+    if f.monitor_group_pairs > 0 {
+        return Err("nonlinear softcore does not yet support nonbonded monitor groups".into());
+    }
+    // sum(qcrg(:,s)) over default-REAL charges, in single precision.
+    let sum = |s: usize| f.qcrg.iter().fold(0.0f32, |a, row| a + row[s]);
+    if f64::from((sum(0) - sum(1)).abs()) > 1.0e-2 {
+        if inp.wpol_born {
+            return Err("charge-changing nonlinear softcore requires charge_correction off".into());
+        }
+        if !inp.perstate_born {
+            return Err(
+                "charge-changing nonlinear softcore requires perstate_born_correction on".into(),
+            );
+        }
+    }
+    if inp.iene_cycle > 0 && inp.foreign_lambdas.is_empty() {
+        return Err("nonlinear softcore production energy output requires [foreign_lambdas] \
+                    direct-H targets"
+            .into());
+    }
+    if !inp.foreign_lambdas.is_empty()
+        && !inp.foreign_lambdas.iter().any(|&t| (t - lam[1]).abs() < 1.0e-12)
+    {
+        return Err("nonlinear softcore [foreign_lambdas] must include the source state-2 weight".into());
+    }
+    if f.qq_use_library_charges {
+        return Err("nonlinear softcore does not yet support qq_use_library_charges".into());
+    }
+    let enabled = f.softcore_enabled();
+    if !enabled.iter().flatten().any(|&e| e) {
+        return Err("nonlinear softcore requested but no [softcore] activation flags are set".into());
+    }
+    // qbvdw after get_fep's sqrt for the arithmetic rule (LJ set 1).
+    let geometric = top.ivdw_rule == 1;
+    let lj = |q: usize, s: usize| {
+        let t = &f.atom_types[f.qiac[q][s] as usize - 1];
+        let b = if geometric { t.bvdw[0] } else { t.bvdw[0].sqrt() };
+        (t.avdw[0], b)
+    };
+    for (q, on) in enabled.iter().enumerate() {
+        let tiny = 1.0e-12;
+        let dum = |s: usize| {
+            let (a, b) = lj(q, s);
+            a.abs() < tiny && b.abs() < tiny && f64::from(f.qcrg[q][s]).abs() < tiny
+        };
+        let wall = |s: usize| {
+            let (a, b) = lj(q, s);
+            a.abs() >= tiny && b.abs() >= tiny
+        };
+        if dum(0) && on[0] {
+            return Err("nonlinear softcore [softcore] incorrectly enables a state-1 DUM atom".into());
+        }
+        if dum(1) && on[1] {
+            return Err("nonlinear softcore [softcore] incorrectly enables a state-2 DUM atom".into());
+        }
+        if !dum(0) && dum(1) && !on[0] {
+            return Err("nonlinear softcore missing real-state activation for a real->DUM atom".into());
+        }
+        if dum(0) && !dum(1) && !on[1] {
+            return Err("nonlinear softcore missing real-state activation for a DUM->real atom".into());
+        }
+        if wall(0) && !wall(1) && !on[0] {
+            return Err("nonlinear softcore missing state-1 activation for an atom whose LJ \
+                        vanishes in state 2"
+                .into());
+        }
+        if wall(1) && !wall(0) && !on[1] {
+            return Err("nonlinear softcore missing state-2 activation for an atom whose LJ \
+                        vanishes in state 1"
+                .into());
+        }
+    }
+    Ok(())
+}
+
+/// `wat_sphere` and `init_perstate_born`: the pure-state Q-region charges
+/// and Born self-energies, and `crgQtot` in the summation order Q uses
+/// with the Born term on (`dot_product` of the state charges and λ).
+pub(super) fn born(
+    top: &Topology,
+    fep: Option<&Fep>,
+    excl: &[bool],
+    inp: &QdynInput,
+) -> (Vec<f64>, Option<f64>) {
+    let (Some(f), true) = (fep, inp.perstate_born) else {
+        return (Vec::new(), None);
+    };
+    let Boundary::Sphere { rwat, .. } = &top.boundary else {
+        return (Vec::new(), None);
+    };
+    let rwat = match inp.rwat_in {
+        Some(r) if r > 0.0 => r,
+        _ => *rwat,
+    };
+    let mut is_q = vec![false; top.nat_solute];
+    for &a in &f.iqseq {
+        is_q[a as usize - 1] = true;
+    }
+    let mut env = 0.0f64;
+    for i in 0..top.nat_solute {
+        if !excl[i] && !is_q[i] {
+            env += f64::from(top.crg[i]);
+        }
+    }
+    let region: Vec<f64> = (0..f.nstates)
+        .map(|s| f.qcrg.iter().fold(0.0f64, |a, row| a + f64::from(row[s])))
+        .collect();
+    let eps = inp.born_eps.unwrap_or(80.0);
+    let c = BORN_KE * (1.0 - 1.0 / eps) / (2.0 * rwat);
+    let born = region.iter().map(|&q| {
+        let qs = env + q;
+        -c * qs * qs
+    });
+    let crg_q_tot = region
+        .iter()
+        .zip(&inp.lambdas)
+        .fold(0.0, |a, (&q, &l)| a + q * l);
+    (born.collect(), Some(crg_q_tot))
+}
+
+impl System {
+    /// `write_foreign_hamiltonians` at an energy step: the source→target
+    /// works from the positions and energies of this step's `pot_energy`.
+    pub(super) fn foreign_row(
+        &mut self,
+        istep: usize,
+        x: &[f64],
+        e: &Energies,
+    ) -> Result<ForeignRow, String> {
+        let fw = self.foreign.clone().expect("foreign targets");
+        let source = [self.lambdas[0], self.lambdas[1]];
+        let source_h = e.totals(&self.lambdas).potential;
+        let correction = || -> Vec<f64> {
+            let (qp, _) = self.q.as_ref().expect("Q atoms");
+            let nl = qp.nonlinear.as_ref().expect("nonlinear softcore");
+            let totals: Vec<f64> = crate::energy_file::q_state_energies(e, &self.lambdas)
+                .iter()
+                .map(|s| s.total)
+                .collect();
+            nl.correction_work(
+                qp,
+                &self.sp,
+                &self.sv,
+                &self.qp_list,
+                &self.qw_list,
+                &self.lambdas,
+                &totals,
+                &fw.targets,
+                x,
+            )
+        };
+        let (work, max_difference) = match fw.mode {
+            ForeignMode::Correction => (correction(), None),
+            ForeignMode::Direct => (self.direct_work(istep, x, source_h, &fw.targets), None),
+            ForeignMode::Validate => {
+                let c = correction();
+                let d = self.direct_work(istep, x, source_h, &fw.targets);
+                if !c.iter().chain(&d).all(|v| v.is_finite()) {
+                    return Err("non-finite foreign Hamiltonian work during validation".into());
+                }
+                let max = c
+                    .iter()
+                    .zip(&d)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(f64::NEG_INFINITY, f64::max);
+                for (k, (a, b)) in c.iter().zip(&d).enumerate() {
+                    if (a - b).abs() > 1.0e-7 * (1.0 + b.abs()) {
+                        return Err(format!(
+                            "nonlinear softcore correction/direct foreign work mismatch for \
+                             target {}: {a:e} {b:e}",
+                            k + 1
+                        ));
+                    }
+                }
+                (c, Some(max))
+            }
+        };
+        if !work.iter().all(|v| v.is_finite()) {
+            return Err("non-finite foreign Hamiltonian work".into());
+        }
+        Ok(ForeignRow {
+            source,
+            work,
+            max_difference,
+        })
+    }
+
+    /// `evaluate_direct_foreign_work`: `pot_energy` at each target's λ with
+    /// the general radius path and frozen polarisation statistics.
+    fn direct_work(&mut self, istep: usize, x: &[f64], source_h: f64, targets: &[f64]) -> Vec<f64> {
+        let saved = self.lambdas.clone();
+        self.set_foreign_evaluation(true);
+        let work = targets
+            .iter()
+            .map(|&t| {
+                self.lambdas = vec![1.0 - t, t];
+                let (e, _) = self.pot_energy_at(istep, x);
+                e.totals(&self.lambdas).potential - source_h
+            })
+            .collect();
+        self.set_foreign_evaluation(false);
+        self.lambdas = saved;
+        work
+    }
+
+    fn set_foreign_evaluation(&mut self, on: bool) {
+        self.restraints.foreign = on;
+        if let Some((qp, _)) = &mut self.q
+            && let Some(nl) = &mut qp.nonlinear
+        {
+            nl.general = on;
+        }
+    }
+}
+
+/// One unit-weight Q term: its gradient and `(el, vdw)` of that state.
+pub type UnitTerm = (Vec<f64>, (f64, f64));
+
+impl System {
+    /// Validation: the Q–Q, Q–ordinary and Q–water kernels with the state
+    /// weights set to each state's unit vector (as the reference dump's
+    /// DQQ, DQP, DQW; the Q–ordinary energies include the Q–solute entries
+    /// of the Q–Q list, which the dump does not reset in between).
+    pub fn q_unit_terms(&self, x: &[f64]) -> (Vec<UnitTerm>, Vec<UnitTerm>, Vec<UnitTerm>) {
+        let (qp, _) = self.q.as_ref().expect("Q atoms");
+        let ns = self.lambdas.len();
+        let (mut qq, mut qpo, mut qw) = (Vec::new(), Vec::new(), Vec::new());
+        for s in 0..ns {
+            let mut unit = vec![0.0; ns];
+            unit[s] = 1.0;
+            let mut eq = vec![QEnergies::default(); ns];
+            let mut d = vec![0.0; x.len()];
+            qp.qq_energy(&self.sp, &unit, x, &mut d, &mut eq);
+            qq.push((d, (eq[s].qq_el, eq[s].qq_vdw)));
+            let mut d = vec![0.0; x.len()];
+            qp.qp_energy(&self.sp, &self.qp_list, None, &unit, x, &mut d, &mut eq);
+            qpo.push((d, (eq[s].qp_el, eq[s].qp_vdw)));
+            let mut d = vec![0.0; x.len()];
+            let w = if self.sv.nwat > 0 {
+                self.sv
+                    .qw_energy(&self.sp, qp, &self.qw_list, None, &unit, x, &mut d)[s]
+            } else {
+                (0.0, 0.0)
+            };
+            qw.push((d, w));
+        }
+        (qq, qpo, qw)
+    }
+}

@@ -797,6 +797,10 @@ impl Solvent {
         x: &[f64],
         d: &mut [f64],
     ) -> Vec<(f64, f64)> {
+        if let Some(nl) = &qp.nonlinear {
+            assert!(qbox.is_none(), "nonlinear softcore is sphere-only");
+            return nl.qw_energy(qp, sp, self, list, lambdas, x, d);
+        }
         if sp.geometric {
             self.qw_geometric(sp, qp, list, qbox, lambdas, x, d)
         } else {

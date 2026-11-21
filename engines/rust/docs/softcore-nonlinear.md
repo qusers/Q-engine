@@ -46,13 +46,23 @@ Taken (commits `ebb00769..998f7498`, `src/q6`):
   `[foreign_lambdas]`; the `<energy file>.fhe` sidecar
   (`Q_FOREIGN_WORKS_V2`) written at energy steps, before the update.
 - qfep: refuses an energy file with a `.fhe` sidecar (`d632d38e`).
+- Bonded singularity handling (`1ba96fe8`, QGPU's): angle cosines clamped
+  at ±0.999 for the energy, and torsions, periodic impropers and Q
+  torsions with |sin φ| < 1e-6 use the analytic limit of −dU/dφ / sin φ.
+  Found during evaluation: the fixtures' frame 0 has an exactly planar
+  benzene ring, so its torsions take the limit path and Q main's
+  `-1/sin φ` gradient differs (by up to 1e-6 kcal/mol/Å). rustFEP applies
+  it **only with the nonlinear methods** (`BondedTerms::qgpu_singularity`,
+  `QBonded::qgpu_singularity`), so nonlinear inputs follow the branch
+  throughout and every STANDARD input keeps Q main's bonded forces.
 
 Not taken (other ports, or outside `src/q6` physics):
 
 - LINCS, SETTLE, stricter SHAKE convergence, FIRE (and `7d2342bc`, which
-  keeps FIRE out of the polarisation statistics), `frozen` removal, QGPU
-  bonded singularity handling, qfep `energies.csv` and BAR iteration cap:
-  other agents' branches.
+  keeps FIRE out of the polarisation statistics), `frozen` removal, qfep
+  `energies.csv` and BAR iteration cap: other agents' branches. The
+  fixtures use no constraints, no minimisation and no frozen atoms, so
+  these do not enter the comparison.
 - Foreign-work BAR analysis (`analyze_fhe.py`, `qligfep_fhe_analyze`,
   qresfep integration): **decision — stays in Python tooling.** It is a
   QligFEP analysis of the `.fhe` sidecar, not part of qfep; rustFEP writes
@@ -86,15 +96,22 @@ indexing when Q `main` takes the branch.
 `reference/q6/qdyn-softcore.patch` is the BENDFEP_DUMP of
 `reference/q6/qdyn.patch` ported to the branch (dispatch as the branch's
 `pot_energy`, per-state DQW added, no dump during foreign evaluation, no
-SHAKE record). System and cases are listed in the script's docstring:
-benzene in a 20 Å SPC water sphere with the branch's own engine-test
-perturbation (4 atoms annihilated, plus a 0 → -1 e charge-changing
-variant), {Gapsys, Beutler} × {arithmetic, geometric} × state-2 weight
-{0, 0.5, 1}, charge-changing at 0.5, 20 steps dumped every 10; six 50-step
-driver runs (energy every 5 steps, foreign targets 0, 1e-4, 0.5, 0.9999,
-1) covering the three foreign modes; a STANDARD arithmetic case with
-nonzero alphas from both the branch and Q main; and a grid of the
-`qsoftcore` functions (`scripts/reference/softcore_grid.f90`).
+SHAKE record; the signal handlers declared as subroutines so the branch
+builds with gfortran 15). System and cases are listed in the script's
+docstring: Na+ and benzene in a 20 Å SPC water sphere (`Na-benzene-water.top`;
+Na+ gives Q–ordinary pairs outside the Q–Q list) with the branch's own
+engine-test perturbation (4 benzene atoms annihilated, plus a 0 → −1 e
+charge-changing variant with the Born solvent settings), {Gapsys,
+Beutler} × {arithmetic, geometric} × state-2 weight {0, 0.5, 1},
+charge-changing at 0.5, a three-atom-solvent variant (water H with LJ) at
+0.5, 20 steps dumped every 10; six 50-step driver runs (energy every 5
+steps, foreign targets 0, 1e-4, 0.5, 0.9999, 1) covering the three
+foreign modes and both charge-changing rules; a STANDARD arithmetic case
+with maximum-potential alphas (and Q hydrogens with LJ, so a Q-solute
+pair's lookup column changes the energy) from both the branch and Q main;
+and a grid of the `qsoftcore` functions
+(`scripts/reference/softcore_grid.f90`). Hashes are in
+`reference/fixtures.sha256`.
 
 ## Acceptance criteria (written before evaluation)
 

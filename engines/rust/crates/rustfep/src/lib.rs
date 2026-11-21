@@ -27,6 +27,7 @@ pub mod reference;
 pub mod restart;
 pub mod restraints;
 pub mod shake;
+pub mod softcore;
 pub mod solvent;
 pub mod topology;
 pub mod trajectory;

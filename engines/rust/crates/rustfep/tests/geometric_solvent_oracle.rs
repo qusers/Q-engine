@@ -250,16 +250,19 @@ fn geometric_water_dynamics_match_q() {
     }
 }
 
-/// Q main's `softcore_method`: STANDARD is accepted (any case), the methods
-/// not ported yet and unknown names are refused.
+/// `softcore_method`: STANDARD and the nonlinear GAPSYS/BEUTLER of Q branch
+/// `feature/softcore-charge-changing` are read (any case); Q main's
+/// BEUTLER_COUL (unknown to that branch) and unknown names are refused.
 #[test]
 fn softcore_method_guard() {
     let top = topology::read(&fixture("solvent/na_water_geometric.top")).unwrap();
     let base = std::fs::read_to_string(fixture("solvent/na_water.fep")).unwrap();
     let with = |m: &str| base.replacen("states 2", &format!("states 2\nsoftcore_method {m}"), 1);
     assert!(base.contains("states 2"));
-    assert!(fep::load(&with("standard"), &top).is_ok());
-    for m in ["gapsys", "Beutler_Coul", "berendsen"] {
+    for m in ["standard", "gapsys", "Beutler"] {
+        assert!(fep::load(&with(m), &top).is_ok(), "{m} refused");
+    }
+    for m in ["Beutler_Coul", "berendsen"] {
         assert!(fep::load(&with(m), &top).is_err(), "{m} accepted");
     }
 }

@@ -37,7 +37,8 @@
 //! report.
 
 use crate::energy_file::{put_ene, q_state_energies};
-use crate::fep;
+use crate::fep::{self, SoftcoreMethod};
+use crate::fortran;
 use crate::input::{self, QdynInput};
 use crate::md::System;
 use crate::qgpu_log::{self, Block};
@@ -134,6 +135,65 @@ fn work_line(log: &mut impl Write, istep: usize, sys: &System) -> std::io::Resul
     )
 }
 
+/// One row of `write_foreign_hamiltonians` (`Q_FOREIGN_WORKS_V2`), with
+/// the header before the first.
+fn write_fhe_row(
+    out: &mut impl Write,
+    header: &mut bool,
+    sys: &System,
+    frame: usize,
+    row: &crate::md::ForeignRow,
+) -> std::io::Result<()> {
+    let es = |v: f64| format!(" {}", fortran::es_edit(24, 16, v));
+    if !*header {
+        writeln!(out, "# Q_FOREIGN_WORKS_V2")?;
+        writeln!(out, "# units kcal/mol")?;
+        let method = sys
+            .q
+            .as_ref()
+            .and_then(|(qp, _)| qp.nonlinear.as_ref())
+            .map(|nl| nl.method);
+        match method {
+            Some(SoftcoreMethod::Beutler { alpha_lj, alpha_c }) => {
+                writeln!(out, "# method beutler")?;
+                writeln!(out, "# softcore_parameters{}{}", es(alpha_lj), es(alpha_c))?;
+            }
+            Some(SoftcoreMethod::Gapsys {
+                alpha_lj,
+                alpha_q,
+                sigma_q,
+            }) => {
+                writeln!(out, "# method gapsys")?;
+                writeln!(
+                    out,
+                    "# softcore_parameters{}{}{}",
+                    es(alpha_lj),
+                    es(alpha_q),
+                    es(sigma_q)
+                )?;
+            }
+            _ => {}
+        }
+        let targets = sys.foreign.as_ref().map_or(&[][..], |f| &f.targets[..]);
+        let t: String = targets.iter().map(|&v| es(v)).collect();
+        writeln!(out, "# target_state2_weights{t}")?;
+        writeln!(
+            out,
+            "# columns frame source_lambda1 source_lambda2 W(source_to_target_1) ..."
+        )?;
+        *header = true;
+    }
+    let w: String = row.work.iter().map(|&v| es(v)).collect();
+    writeln!(
+        out,
+        "{}{}{}{w}",
+        fortran::i_edit(10, frame as i64),
+        es(row.source[0]),
+        es(row.source[1])
+    )?;
+    out.flush()
+}
+
 pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Summary, String> {
     let logerr = |e: std::io::Error| err("log", e);
     let path = |name: &str| -> PathBuf { dir.join(name) };
@@ -172,7 +232,8 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
         if let Some((len, center)) = r.periodic_box {
             sys.restart_box(len, center);
         }
-        if polarisation_state(&sys) {
+        // Q branch: polarization_zero_offsets overrides the restart offsets.
+        if polarisation_state(&sys) && !inp.wpol_zero_offsets {
             let n = sys.restraints.shells.len();
             if let Some(t) = r.theta_corr(n).map_err(|e| err(name, e.0))? {
                 for (s, t) in sys.restraints.shells.iter_mut().zip(t) {
@@ -244,6 +305,15 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
     } else {
         None
     };
+    // Q branch: the foreign-work sidecar `<energy file>.fhe`.
+    let mut fhe = match (&ene, &sys.foreign) {
+        (Some(_), Some(_)) => {
+            let name = format!("{}.fhe", inp.ene_file.as_deref().unwrap_or_default());
+            Some((create(&path(&name))?, false))
+        }
+        _ => None,
+    };
+    let mut foreign_frame = 0usize;
     let xfin = path(&inp.xfin_file);
     let mut summary = Summary {
         trajectory_atoms: trj.as_ref().map_or(0, |t| t.included()),
@@ -321,6 +391,18 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
             put_ene(out, &eq, &e.offd).map_err(|e| err("energy file", e))?;
             summary.energy_frames += 1;
         }
+        if let (Some((out, header)), Some(row)) = (&mut fhe, &e.foreign) {
+            if let Some(m) = row.max_difference {
+                writeln!(
+                    log,
+                    "Foreign correction/direct max abs work difference: {}",
+                    fortran::es_edit(12, 4, m)
+                )
+                .map_err(logerr)?;
+            }
+            foreign_frame += 1;
+            write_fhe_row(out, header, &sys, foreign_frame, row).map_err(|e| err("fhe file", e))?;
+        }
         if istep.is_multiple_of(1000) {
             write_restart(&xfin, &sys, &x, &v)?;
         }
@@ -336,6 +418,9 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
     }
     if let Some(mut out) = ene {
         out.flush().map_err(|e| err("energy file", e))?;
+    }
+    if let Some((mut out, _)) = fhe {
+        out.flush().map_err(|e| err("fhe file", e))?;
     }
     if crate::par::profile::enabled() {
         eprint!("{}", crate::par::profile::report(nsteps));

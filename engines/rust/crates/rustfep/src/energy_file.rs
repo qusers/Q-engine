@@ -85,7 +85,10 @@ pub fn q_state_energies(e: &Energies, lambdas: &[f64]) -> Vec<QStateEnergies> {
             let qw = e.qw.get(s).copied().unwrap_or((0.0, 0.0));
             let restraint = e.restraints.states.get(s).copied().unwrap_or(0.0);
             let qx = (qq.0 + qp.0 + qw.0, qq.1 + qp.1 + qw.1);
-            let total = q[0] + q[1] + q[2] + q[3] + qx.0 + qx.1 + restraint;
+            let mut total = q[0] + q[1] + q[2] + q[3] + qx.0 + qx.1 + restraint;
+            if let Some(b) = e.born.get(s) {
+                total += b;
+            }
             QStateEnergies {
                 lambda,
                 total,
