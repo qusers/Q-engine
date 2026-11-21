@@ -255,6 +255,29 @@ float64 values, compared as bits where NaN could occur).
   section before License), `scripts/reference/q_revision.py` (appended
   constants).
 
-## Results
+## Results (2026-11-21, Apple M4, shared machine)
 
-(Filled in after evaluation.)
+Evidence commands are in Install; logs were kept outside git
+(`build/python-evidence/`). Library sources (`crates/rustfep`) are those of
+`fb6611a` throughout; Python suite on `45390ac`.
+
+| Criterion | Status | Evidence |
+|---|---|---|
+| P1 CLI unchanged | met | `scripts/python/cli_identity.sh 82738c6 fb6611a`: `.en`, `.dcd`, restart files and logs (timing line removed) identical for vacuum seed, vacuum restart, thrombin (100 steps, polarisation, restraints) and the periodic NPT driver; `cargo test --release --workspace` green (75 passed, 15 ignored as before). The `--ignored` long oracles were not rerun; the thrombin and periodic CLI outputs are covered by the byte comparison. |
+| P2 One run | met | `test_single_run_matches_cli` (vacuum seed/restart, pbc NPT, thrombin): files and run log identical |
+| P3 Continuation | met | `test_continuation_matches_cli_chain` (vacuum, pbc NPT with MC volume moves carrying the box, thrombin carrying `theta_corr`): 3 runs with lambda and step changes = 3 chained CLI runs, all files identical |
+| P4 Energies in memory | met | `test_energies_equal_energy_file`, `test_energies_in_memory_without_file` |
+| P5 qfep from memory | met | `test_qfep_from_memory` (benzene arithmetic, Na softcore window sets): = `rustfep qfep` byte for byte and = Q's report |
+| P6 Restarts | met | `test_restart_write_and_load` |
+| P7 State access | met | `test_state_from_restart_file`, `test_state_round_trip_and_errors` |
+| P8 Current frame | met | `test_compute_equals_final_and_finite_differences` (bit-equal to `final_*`; 30 force components within the declared tolerance) |
+| P9 Threads | met | `test_thread_counts[fast, exact]`, `test_set_threads_errors`; the whole Python suite passes with `RUSTFEP_THREADS=1` (21 passed) and `=4` (21 passed) |
+| P10 Energy table | met | `test_run_result_fields`, `test_energy_table` (columns checked against the brief's list written out in the test) |
+| P11 Hygiene | met | `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` clean for the workspace and `crates/rustfep-py`; Rust suite green at `RUSTFEP_THREADS=1` and `=4`; Python suite green at both |
+
+A first Python run at 4 threads failed `test_example` only: the example
+called `set_threads(1)`, which `set_threads` refuses by design when
+`RUSTFEP_THREADS` sets another count; the example now defers to the
+variable (`45390ac`).
+
+No speed claim is made: timing on the shared machine is deferred.
