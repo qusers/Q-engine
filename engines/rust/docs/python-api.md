@@ -275,12 +275,22 @@ Evidence commands are in Install; logs were kept outside git
 | P7 State access | met | `test_state_from_restart_file`, `test_state_round_trip_and_errors` |
 | P8 Current frame | met | `test_compute_equals_final_and_finite_differences` (bit-equal to `final_*`; 30 force components within the declared tolerance) |
 | P9 Threads | met | `test_thread_counts[fast, exact]`, `test_set_threads_errors`; the whole Python suite passes with `RUSTFEP_THREADS=1` (21 passed) and `=4` (21 passed) |
-| P10 Energy table | met | `test_run_result_fields`, `test_energy_table` (columns checked against the brief's list written out in the test) |
+| P10 Energy table (revised) | met | `test_energy_table_equals_cli`: two appended runs through `rustfep qdyn --energy-table` and through `append_csv` give byte-identical files; `test_energy_table`: only the `.en` frames, columns as docs/energy-table.md (written out in the test), per-state columns = `.en` records bit for bit, exact reals, refusal of another header; `test_run_result_fields` |
 | P11 Hygiene | met | `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` clean for the workspace and `crates/rustfep-py`; Rust suite green at `RUSTFEP_THREADS=1` and `=4`; Python suite green at both |
 
 A first Python run at 4 threads failed `test_example` only: the example
 called `set_threads(1)`, which `set_threads` refuses by design when
 `RUSTFEP_THREADS` sets another count; the example now defers to the
 variable (`45390ac`).
+
+After merging PR #3 (`cb2a4b5`) and moving the table onto
+`rustfep::energy_table` (`5dd44d9`), everything was rerun on `5dd44d9`:
+`cargo test --release --workspace` 85 passed, 15 ignored at
+`RUSTFEP_THREADS=1` and `=4`; `scripts/python/cli_identity.sh 82738c6 HEAD`
+all 28 files identical; Python suite 22 passed at `RUSTFEP_THREADS=1` and
+`=4` (slow thrombin tests included); fmt and clippy `-D warnings` clean on
+both crates. P5 now also checks Q dev mode: `rustfep.qfep()` equals
+`rustfep qfep` and writes the same `energies.csv`, and with
+`energies_csv=False` equals `rustfep qfep --no-energies-csv` and Q's report.
 
 No speed claim is made: timing on the shared machine is deferred.
