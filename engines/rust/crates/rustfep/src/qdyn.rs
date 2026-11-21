@@ -272,6 +272,10 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
         };
         let mut lines = Vec::new();
         sys.minimize(&mut x, &m, |_, _, _| {}, &mut lines);
+        if inp.min_reset_wpol {
+            sys.restraints.reset_polarisation_history();
+            lines.push("Water polarisation averages reset after the minimization.".into());
+        }
         for line in lines {
             writeln!(log, "{line}").map_err(logerr)?;
         }

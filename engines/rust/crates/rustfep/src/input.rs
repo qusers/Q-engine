@@ -154,6 +154,11 @@ pub struct QdynInput {
     /// when it is on (`max_minimize_steps` 1000, `minimize_tolerance` 0.1,
     /// `minimize_step_size` 0.001 by default, as default-`REAL` literals).
     pub minimize: bool,
+    /// rustFEP extension, `[MD] minimize_reset_polarisation` (default off,
+    /// Q's behaviour): clear the water-polarisation running averages after
+    /// the minimisation, so its force calls do not enter the first
+    /// 100-step shell average (see `SphereRestraints::reset_polarisation_history`).
+    pub min_reset_wpol: bool,
     pub max_min_steps: Option<i32>,
     pub min_tol: Option<f64>,
     pub min_step: Option<f64>,
@@ -345,6 +350,7 @@ pub fn parse(text: &str) -> R<QdynInput> {
     q.use_lrf = flag(&mut prm, "lrf", false, false)?;
     q.force_rms = flag(&mut prm, "force_rms", false, false)?;
     q.minimize = flag(&mut prm, "minimize", false, false)?;
+    q.min_reset_wpol = flag(&mut prm, "minimize_reset_polarisation", false, true)?;
     if q.minimize {
         q.max_min_steps = Some(
             prm.integer_by_key("max_minimize_steps")
