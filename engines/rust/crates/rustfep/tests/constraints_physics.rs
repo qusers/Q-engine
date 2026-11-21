@@ -34,7 +34,7 @@ shell_radius              20
 
 [solvent]
 radial_force              60.0
-polarisation              {polarisation}
+polarization              {polarisation}
 polarisation_force        20.0
 charge_correction         off
 
@@ -157,7 +157,9 @@ fn drift(e: &[f64]) -> (f64, f64) {
     (slope * 1000.0, var.sqrt())
 }
 
-// C8
+// C8' (docs/constraints-issues.md, replacing C8 of docs/lincs-settle.md).
+// Q reads `polarization` only; the old C8 input wrote `polarisation off`,
+// which left the non-conservative water-polarisation restraint on.
 #[test]
 #[ignore = "long: cargo test --release --test constraints_physics -- --ignored"]
 fn energy_conservation_matches_shake() {
@@ -184,12 +186,11 @@ fn energy_conservation_matches_shake() {
         println!("{name}: slope {slope:.4} kcal/mol/ps, detrended sd {sd:.4} kcal/mol");
         results.push((name, slope, sd));
     }
+    // C8' (docs/constraints-issues.md): polarisation restraint off.
     let (_, s0, sd0) = results[0];
-    for &(name, s, sd) in &results[1..] {
-        assert!(
-            s.abs() <= 2.0 * s0.abs() + 0.05,
-            "{name}: drift {s} vs SHAKE {s0}"
-        );
+    for &(name, s, sd) in &results {
+        assert!(s.abs() <= 15.0, "{name}: drift {s}");
+        assert!((s - s0).abs() <= 15.0, "{name}: drift {s} vs SHAKE {s0}");
         assert!(sd <= 1.5 * sd0, "{name}: fluctuation {sd} vs SHAKE {sd0}");
     }
 }

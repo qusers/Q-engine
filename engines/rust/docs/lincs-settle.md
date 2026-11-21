@@ -234,12 +234,12 @@ starting from unequilibrated topology coordinates. Open question below.
   every mode; not exercised with `RUSTFEP_METAL`).
 - Long-run statistics (ΔG) with LINCS/SETTLE against Q dev replicas.
 
-### Open question
+### Open question (answered)
 
-- C8's baseline drift (all solvers, step-size independent) on the Na⁺
-  sphere started from topology coordinates: is it Q's model (would Q main
-  show the same)? A Q-side NVE run on an equilibrated start would settle
-  it; it does not affect the bit-identity results above.
+- C8's baseline drift came from Q's water-polarisation restraint, which
+  the C8 input left on by spelling the key `polarisation` (Q reads only
+  `polarization`); Q main drifts identically. C8 is replaced by C8′ with
+  the restraint off; see `docs/constraints-issues.md` (issue #11).
 
 ## Proposed goal.md rows
 
