@@ -275,11 +275,6 @@ impl Shake {
                 if ready[ic] {
                     continue;
                 }
-                // Q main: both atoms frozen (excluded_thermostat frozen).
-                if self.winv[c.i] + self.winv[c.j] == 0.0 {
-                    ready[ic] = true;
-                    continue;
-                }
                 let (i3, j3) = (3 * c.i, 3 * c.j);
                 let (a3, b3) = (i3 - 3 * first, j3 - 3 * first);
                 let xij = [x[a3] - x[b3], x[a3 + 1] - x[b3 + 1], x[a3 + 2] - x[b3 + 2]];

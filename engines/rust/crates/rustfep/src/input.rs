@@ -119,8 +119,9 @@ pub struct QdynInput {
     pub temp0: f64,
     pub tau_t: f64,
     pub separate_scaling: bool,
-    /// Q main's `excluded_thermostat` (lower case): `separate` (default),
-    /// `none`, `frozen` or `legacy`.
+    /// Q's `excluded_thermostat` (lower case): `separate` (default),
+    /// `none` or `legacy`. Q main also accepted `frozen`; Q dev `344d17cc`
+    /// removed it and rejects it, as rustFEP does (docs/fire-minimiser.md).
     pub excluded_thermostat: String,
     pub iseed: i32,
     pub tmaxw: f64,
@@ -331,9 +332,9 @@ pub fn parse(text: &str) -> R<QdynInput> {
         .to_ascii_lowercase();
     if !matches!(
         q.excluded_thermostat.as_str(),
-        "separate" | "none" | "frozen" | "legacy"
+        "separate" | "none" | "legacy"
     ) {
-        return err("excluded_thermostat must be separate, none, frozen or legacy");
+        return err("excluded_thermostat must be separate, none or legacy");
     }
     q.iseed = prm.integer_by_key("random_seed").map_or(1, |v| v as i32);
     match prm.real8_by_key("initial_temperature") {

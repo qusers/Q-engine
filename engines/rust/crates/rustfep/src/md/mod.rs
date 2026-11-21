@@ -21,8 +21,8 @@
 //! Q main (since `c783d270`): `temperature` zeroes the velocity of any atom
 //! whose kinetic energy exceeds `Ekinmax` (and takes it back out of the
 //! sums), and excluded atoms follow `[MD] excluded_thermostat`: `separate`
-//! (default, own Berendsen bath over `Ndegf − Ndegfree`), `none`, `frozen`
-//! (zero inverse mass and velocity; SHAKE skips frozen pairs) or `legacy`
+//! (default, own Berendsen bath over `Ndegf − Ndegfree`), `none` or `legacy`
+//! (Q dev `344d17cc` removed Q main's `frozen`; the input reader rejects it)
 //! (the free-atom factor, as before).
 //!
 //! Periodic boxes (T7.5): box lists and kernels, `put_back_in_box`, LRF,
@@ -392,8 +392,6 @@ pub enum ExcludedThermostat {
     Separate,
     /// Not velocity-scaled.
     None,
-    /// Fixed: zero inverse mass and zero velocity.
-    Frozen,
     /// Scaled with the free-atom factor (Q before `b746b594`).
     Legacy,
 }
@@ -402,7 +400,6 @@ impl ExcludedThermostat {
     pub fn parse(s: &str) -> ExcludedThermostat {
         match s {
             "none" => ExcludedThermostat::None,
-            "frozen" => ExcludedThermostat::Frozen,
             "legacy" => ExcludedThermostat::Legacy,
             _ => ExcludedThermostat::Separate,
         }
@@ -499,15 +496,6 @@ impl System {
         );
         let detail_temps = shake.ndegfree_solvent * shake.ndegfree_solute != 0;
         let excluded_thermostat = ExcludedThermostat::parse(&inp.excluded_thermostat);
-        let mut shake = shake;
-        if excluded_thermostat == ExcludedThermostat::Frozen {
-            // prep_sim: frozen excluded atoms get zero inverse mass.
-            for (w, &e) in shake.winv.iter_mut().zip(&sp.excl) {
-                if e {
-                    *w = 0.0;
-                }
-            }
-        }
         let nexats = sp.excl.iter().filter(|&&e| e).count();
         let off_diagonals = fep.map_or(Vec::new(), |f| {
             f.off_diagonals
@@ -616,17 +604,10 @@ impl System {
         }
     }
 
-    /// Start of `md_run` (Q main): with `excluded_thermostat frozen` the
-    /// excluded atoms' velocities are zeroed before the first temperature.
-    pub fn begin_md_run(&self, v: &mut [f64]) {
-        if self.excluded_thermostat == ExcludedThermostat::Frozen {
-            for i in 0..self.natom {
-                if self.sp.excl[i] {
-                    v[3 * i..3 * i + 3].fill(0.0);
-                }
-            }
-        }
-    }
+    /// Start of `md_run`. Q main zeroed the excluded atoms' velocities here
+    /// for `excluded_thermostat frozen`; Q dev `344d17cc` removed that
+    /// option, so nothing remains to do. Kept so callers need no change.
+    pub fn begin_md_run(&self, _v: &mut [f64]) {}
 
     /// `temperature`: Tfree and the Berendsen factors.
     /// `Ekinmax` as `md_run` sets it before the first `temperature` call:
