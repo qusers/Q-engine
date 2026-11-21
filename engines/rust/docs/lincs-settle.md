@@ -1,0 +1,161 @@
+# LINCS, SETTLE and strict SHAKE (Q `dev`)
+
+Branch `feat/lincs-settle`. rustFEP gains every constraint option of Q `dev`:
+LINCS (solute and/or solvent), SETTLE (rigid HOH solvent), their input keys
+and combinations with SHAKE, and `dev`'s stricter SHAKE convergence rule.
+
+## Reference
+
+- Q `dev` at `74f4739c2acb502dab698df8d50c74b91452438d` (pinned in
+  `scripts/reference/q_revision.py` as `DEV_REVISION`; `origin/dev` was at the
+  pin on 2026-11-21). Relevant commits: `b9338c28` (SETTLE), `a73b42e2`
+  (sparse LINCS), `2f6e1ca2` (adaptive LINCS refinement), `30c8714f`
+  (optimised/MPI LINCS), `8fd45975` (complete SHAKE convergence); sources
+  `lincs.f90`, `settle.f90`, `md.f90` (`init_constraints`, `init_lincs`,
+  `init_settle`, `init_shake`, `apply_constraints`, `initial_shaking`,
+  `shake`, `initialize`), `qdyn.f90`.
+- Reference binaries are built from `git archive` of that commit into
+  `build/` with the flags of the existing pipeline (serial qdyn, GNU Fortran,
+  `-O2 -fno-fast-math -ffp-contract=off ...`):
+  - **Q dev (patched)**: the pin with commit `1ba96fe8` ("adopt QGPU
+    singularity handling for bonded forces") reverted in `md.f90`
+    (`git diff 1ba96fe8^ 1ba96fe8 -- src/q6/md.f90`, applied with
+    `patch -R`). That commit changes the rounding of every angle, torsion,
+    improper and angle-restraint force; it is unrelated to constraints and
+    no rustFEP branch implements it, so it is reverted to isolate the
+    constraint code. Nothing else is changed.
+  - **Q dev (unpatched)**: the pin as is. It is used where `1ba96fe8` cannot
+    change results (a water-only system: no torsions or impropers, and water
+    angles far from the 0.999 cosine clamp).
+  - **Q main** `ebb00769` (existing pipeline) for the main-rule comparisons.
+
+## Semantics in rustFEP
+
+**Which rules apply.** rustFEP keeps Q `main`'s behaviour unless an input
+asks for Q `dev`'s constraint rules:
+
+- `[MD] constraint_rules dev|main` (rustFEP key; Q ignores it) selects them
+  explicitly.
+- Without that key, `dev` rules apply when the input uses any key that only
+  Q `dev` knows: `constrain_solvent`, `constrain_solute`,
+  `constrain_hydrogens` or `constraint_algorithm`. Otherwise `main` rules
+  apply. `constraint_rules main` together with a `dev`-only key is an error.
+
+Rationale: every existing input (all fixtures use `shake_*` keys or none)
+keeps reproducing Q `main` bit for bit, while an input written for Q `dev`'s
+new keys means what it means to Q `dev`. The deviation: an input with only
+legacy `shake_*` keys (or no constraint keys) needs `constraint_rules dev` to
+get Q `dev`'s strict SHAKE (or, with no keys, `dev`'s LINCS/SETTLE default).
+
+**Under `dev` rules** (all as in Q `dev`'s `initialize` and `init_constraints`):
+
+- `constrain_*` keys, with `shake_*` accepted as aliases (both spellings of
+  one key is an error); defaults solvent on, solute off, hydrogens off.
+- `constraint_algorithm <solute> <solvent>`, case-insensitive; solute
+  `SHAKE|LINCS`, solvent `SHAKE|SETTLE|LINCS`. Without it: `SHAKE SHAKE` if
+  any legacy `shake_*` key was given, else `LINCS SETTLE`.
+- LINCS claims its bonds first (expansion order 8, 2–8 nonlinear
+  corrections, relative tolerance 1e-6, failure above 1e-4), with FEP
+  `[shake_constraints]` overriding or appending (λ-weighted length); then
+  SETTLE claims every solvent bond (all solvent `HOH`, sequential O-H1-H2,
+  equal O-H lengths and H masses) and clears all solvent angles; then SHAKE
+  takes the remaining requested bonds and uses the strict convergence rule.
+- The initial LINCS projection (tightly converged, 1e-12) is applied to the
+  starting coordinates, also when they come from a restart.
+- Degrees of freedom as in `init_constraints` (separate scaling and detailed
+  temperatures are decided from the SHAKE set alone, as in Q `dev`).
+- `excluded_thermostat frozen` is rejected (Q `dev` removed it).
+- Energy minimisation is rejected under `dev` rules (Q `dev` minimises with
+  FIRE and projects onto the constraints; that belongs to the FIRE port).
+
+**Threads.** Q's MPI-distributed LINCS (`lincs_mpi.f90`, overlapping graph
+partitions) is replaced by a threaded path that performs exactly the serial
+algorithm's floating-point operations: per-constraint and per-row loops are
+independent, and the position update gathers, per atom, its constraints'
+corrections in increasing constraint order (the serial order). SETTLE runs
+per water and SHAKE per molecule in parallel. The result is bit-identical to
+serial Q `dev` on any thread count, in exact and fast mode (the constraint
+solvers have no fast-mode variant).
+
+## Acceptance criteria
+
+Written and committed before evaluation. "Identical" means byte-identical
+files. Fixtures: `scripts/reference/constraint_cases.py` writes
+`reference/system/constraints/` (hashes in `reference/fixtures.sha256`).
+Test system unless stated: Q test data `Na-benzene-water.top` (benzene, Na+,
+1135 SPC `HOH` in a 20 Å sphere, geometric LJ) with the synthetic Na+
+discharge FEP file and `[shake_constraints]` `1 2 1.39 1.45` (overrides the
+C1–C2 bond) and `7 10 4.30 4.40` (adds an H–H constraint), the frozen fixture
+`sphere/na_water_shake_constraints.{top,fep}`.
+
+- **C1 Input.** Under `dev` rules rustFEP resolves the same switches,
+  algorithms and solver constraint counts as Q `dev` for each input variant
+  of the case set (Q's echo lines `Constrain ... = on/off`, `Constraint
+  algorithms = X Y` and `Constraints by solver: LINCS = …, SETTLE = …,
+  SHAKE = …, total = …` are stored in the fixture and compared), and rejects
+  what Q `dev` rejects (both spellings of a key, a missing or unknown
+  algorithm, a non-`HOH` solvent for SETTLE) with an error, not a panic
+  (unit tests).
+- **C2 Main unchanged.** With `main` rules (every existing input), the full
+  default test suite passes and these Q `main` oracles stay identical:
+  `shake_oracle`, `sphere_oracle --include-ignored`, `qdyn_oracle
+  --include-ignored`, `dynamics_oracle --ignored`.
+- **C3 Strict SHAKE.** `constraint_rules dev` with the legacy keys
+  (`shake_solvent on`, `shake_solute on`; SHAKE/SHAKE): run.en, run.dcd and
+  final.re identical to patched Q `dev` at λ = (1,0), (0.5,0.5), (0,1).
+  Recorded alongside: whether Q `dev` and Q `main` differ on this input (if
+  they do, `main` rules match `main` and `dev` rules match `dev`).
+- **C4 SETTLE.** run.en, run.dcd, final.re identical to patched Q `dev` for
+  `constraint_algorithm SHAKE SETTLE` with `constrain_solute on` (SHAKE
+  solute including the FEP constraints, SETTLE water), at the three λ.
+  Water-only (`water.top`, 1141 HOH, `constrain_solvent on`): identical to
+  **unpatched** Q `dev` (and to patched).
+- **C5 LINCS.** Identical to patched Q `dev` for: `constrain_hydrogens on`
+  with no algorithm (dev default LINCS/SETTLE; LINCS takes the C–H bonds and
+  appends both FEP constraints) at the three λ; `constraint_algorithm LINCS
+  SETTLE` with `constrain_solute on` (all benzene bonds, C1–C2 overridden);
+  `constraint_algorithm lincs lincs` with `constrain_hydrogens on` (LINCS
+  water triangles, lower-case names); and a restart without new velocities
+  from the last case's final.re (initial LINCS projection of restart
+  coordinates).
+- **C6 Large system and threads.** Solvated thrombin (arithmetic LJ, 104
+  Q atoms, restraints; Q's `qdyn/thrombin_seed/final.re` as restart) with
+  `constrain_hydrogens on`, `constraint_algorithm LINCS SETTLE`: identical to
+  patched Q `dev` with `RUSTFEP_THREADS=1` and `=4` (exact mode); fast mode
+  gives identical files on 1, 2, 3 and 4 threads
+  (`scripts/bench/constraint_threads.py`, which also checks the Na+ LINCS
+  water and default cases in exact mode against Q on 1, 2, 3, 4 threads).
+  A unit test forces the threaded LINCS/SETTLE/SHAKE paths on small inputs
+  and requires bit equality with the serial paths.
+- **C7 Constraint satisfaction.** Over 500 steps of 1 fs (Na+ system, dev
+  rules) after every step: every LINCS constraint within relative error 1e-6
+  (Q's tolerance), every SETTLE distance within 1e-10 relative, every strict
+  SHAKE constraint within `|d² − d0²| < 1e-4·d0²`; SETTLE keeps each water's
+  centre of mass of the unconstrained update (unit test, 1e-12 Å).
+- **C8 Energy conservation.** Na+ system, polarisation off, `bath_coupling`
+  1e9 fs (effectively NVE), 99 Å cut-offs, 2000 steps of 1 fs from the same
+  start, with three solver sets for the same constraint set (all C–H bonds
+  and water): strict SHAKE/SHAKE, SHAKE(H)/SETTLE, LINCS(H)/SETTLE. For the
+  linear-fit slope of total energy, |slope| ≤ 2·|slope_SHAKE| + 0.05
+  kcal/mol/ps, and the detrended standard deviation ≤ 1.5× SHAKE's.
+  Justification: identical constraint set; LINCS (1e-6) and SETTLE (exact)
+  are at least as accurate as SHAKE (1e-4 on d²), so neither may degrade
+  conservation materially; the factor and floor absorb the chaotic
+  divergence of 2 ps samples.
+- **C9 Analytic unit tests** ported from Q `dev`'s `test_settle.f90` and
+  `test_lincs.f90`: SETTLE geometry and centre of mass, agreement with a
+  converged SHAKE, selected-water list, impossible displacement reported;
+  LINCS single constraint, pair and triple polynomials against the full
+  expansion, coupled chain, initial projection, rotation-domain failure,
+  adaptive refinement, non-finite candidate failure.
+- **C10 Suite.** `cargo fmt --check`, `cargo clippy --workspace
+  --all-targets -- -D warnings`, `cargo test --workspace` with
+  `RUSTFEP_THREADS=1` and `=4` all pass.
+
+## Results
+
+(Filled in after evaluation.)
+
+## Proposed goal.md rows
+
+(Filled in after evaluation.)
