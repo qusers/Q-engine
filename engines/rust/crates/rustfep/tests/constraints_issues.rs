@@ -259,9 +259,11 @@ fn shake(l: &Lincs, x_ref: &[f64], x: &mut [f64]) -> usize {
     usize::MAX
 }
 
+// I10.1: the failure is truncation of the LINCS series on a coupled
+// component with spectral radius near 1, not a defect: more expansion terms,
+// more corrections or SHAKE all satisfy the same constraints.
 #[test]
-#[ignore = "diagnostic: cargo test --release --test constraints_issues -- --ignored --nocapture"]
-fn lincs_hh_failure_diagnostics() {
+fn lincs_hh_failure_is_series_truncation() {
     let (sys, x, xx) = hh_projection();
     let lincs = sys.constraints.lincs.clone().unwrap();
     // Q's message: "LINCS failed for constraint 4; maximum relative error = 2.1605E-04".
@@ -337,19 +339,23 @@ fn lincs_hh_failure_diagnostics() {
             a[r][c] = sign * w[shared] * sp * sq * (dp[0] * dq[0] + dp[1] * dq[1] + dp[2] * dq[2]);
         }
     }
+    let xtop = sys_top_x();
     for (r, &p) in comp.iter().enumerate() {
         println!(
-            "  constraint {:>3}: atoms {:>3}-{:<3} masses {:.3}/{:.3} target {:.4} A; row of A: {:?}",
+            "  constraint {:>3}: atoms {:>3}-{:<3} masses {:.3}/{:.3} target {:.4} A \
+             (topology {:.4} A); row of A: {:?}",
             p + 1,
             lincs.atom_i[p] + 1,
             lincs.atom_j[p] + 1,
             1.0 / w[lincs.atom_i[p]],
             1.0 / w[lincs.atom_j[p]],
             lincs.target[p],
+            length(&xtop, lincs.atom_i[p], lincs.atom_j[p]),
             a[r].iter().map(|v| format!("{v:+.4}")).collect::<Vec<_>>()
         );
     }
     let rho = spectral_radius(a);
+    assert!(rho > 0.95 && rho < 1.0, "spectral radius {rho}");
     println!(
         "component of {n} constraints: spectral radius of A = {rho:.5}; truncation factor rho^9 = {:.4}, \
          rho^13 = {:.4}, rho^17 = {:.4}",
@@ -377,6 +383,11 @@ fn lincs_hh_failure_diagnostics() {
             Ok(e) => format!("passes Q's 1e-6 (error {e:.3e})"),
             Err(f) => format!("fails: {}", f.message()),
         };
+        assert_eq!(
+            outcome.starts_with("passes"),
+            order >= 32,
+            "order {order}: {outcome}"
+        );
         println!(
             "order {order:>2}: error after 1..8 corrections {:?}; {outcome}",
             errors
@@ -393,10 +404,16 @@ fn lincs_hh_failure_diagnostics() {
             Ok(e) => format!("passes (error {e:.3e})"),
             Err(f) => format!("fails: {}", f.message()),
         };
+        assert_eq!(
+            outcome.starts_with("passes"),
+            rot >= 32,
+            "{rot} corrections: {outcome}"
+        );
         println!("order 8 with up to {rot} corrections: {outcome}");
     }
     let mut y = xx.clone();
     let iterations = shake(&lincs, &x, &mut y);
+    assert!(iterations < 1000);
     println!(
         "SHAKE on the same constraints: {iterations} iterations to 1e-12 (error {:.2e})",
         relative_errors(&lincs, &y)
@@ -407,4 +424,135 @@ fn sys_top_x() -> Vec<f64> {
     topology::read(&fixture("constraints/default_h_hh/system.top"))
         .unwrap()
         .xtop
+}
+
+// ---------------------------------------------------------------------------
+// Issue #11 (I11.2): is the force the gradient of the reported potential?
+// Central differences of the total potential against the gradient `d` of
+// pot_energy, on the C8 system (no constraints, polarisation off) after
+// 201 steps of 0.5 fs, for every solute atom and a sample of water atoms.
+// Polarisation restraint off: it is updated during pot_energy every 100
+// steps and is not a function of x alone.
+
+/// The C8 input; `polkey` is `polarisation` (as C8 wrote it: ignored by Q,
+/// restraint on) or `polarization` (restraint off).
+fn c8_input(constraints: &str, steps: usize, stepsize: f64, polkey: &str) -> String {
+    format!(
+        "[MD]
+steps                     {steps}
+stepsize                  {stepsize}
+temperature               300.0
+bath_coupling             1.0e9
+random_seed               112
+initial_temperature       300.0
+{constraints}lrf                       off
+
+[cut-offs]
+solute_solvent            99.0
+solute_solute             99.0
+solvent_solvent           99.0
+q_atom                    99.0
+lrf                       99.0
+
+[sphere]
+shell_force               10.0
+shell_radius              20
+
+[solvent]
+radial_force              60.0
+{polkey:<26}off
+polarisation_force        20.0
+charge_correction         off
+
+[intervals]
+output                    1
+non_bond                  1
+
+[files]
+topology                  system.top
+final                     final.re
+"
+    )
+}
+
+#[test]
+#[ignore = "diagnostic: cargo test --release --test constraints_issues -- --ignored --nocapture"]
+fn drift_gradient_audit() {
+    let top = topology::read(&fixture("sphere/na_water_shake_constraints.top")).unwrap();
+    let inp = input::parse(&c8_input(
+        "shake_solvent             off\n",
+        201,
+        0.5,
+        "polarization",
+    ))
+    .unwrap();
+    let mut sys = System::try_new(&top, None, &inp).unwrap();
+    let mut x = top.xtop.clone();
+    let (mut v, _) = sys.startup(&mut x, inp.iseed, inp.tmaxw).unwrap();
+    sys.begin_md_run(&mut v);
+    sys.temperature(&mut v);
+    for istep in 0..201 {
+        sys.step(istep, &mut x, &mut v).unwrap();
+    }
+    sys.make_pair_lists(&x);
+    let (e0, d) = sys.pot_energy(201, &x);
+    println!(
+        "nat_solute {}, natom {}; energies: pp {:.3}/{:.3} pw {:.3}/{:.3} ww {:.3}/{:.3} radial {:.3} \
+         shell {:.3} pol {:.3} fix {:.3} bonded {:.3}/{:.3}/{:.3}/{:.3}",
+        top.nat_solute,
+        sys.natom,
+        e0.pp_el,
+        e0.pp_vdw,
+        e0.pw_el,
+        e0.pw_vdw,
+        e0.ww_el,
+        e0.ww_vdw,
+        e0.radial,
+        e0.shell,
+        e0.water_pol,
+        e0.fix,
+        e0.bond,
+        e0.angle,
+        e0.torsion,
+        e0.improper
+    );
+    let h = 1.0e-5;
+    let mut atoms: Vec<usize> = (0..top.nat_solute).collect();
+    // Waters sorted by distance from the origin of the sphere: innermost,
+    // middle and outermost.
+    let mut waters: Vec<(f64, usize)> = (top.nat_solute..sys.natom)
+        .step_by(3)
+        .map(|o| ((0..3).map(|c| x[3 * o + c].powi(2)).sum::<f64>().sqrt(), o))
+        .collect();
+    waters.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    let nw = waters.len();
+    for &k in &[0, 1, nw / 2, nw / 2 + 1, nw - 3, nw - 2, nw - 1] {
+        let o = waters[k].1;
+        atoms.extend([o, o + 1, o + 2]);
+    }
+    let mut worst = (0.0f64, 0usize);
+    for &i in &atoms {
+        let mut row = Vec::new();
+        for c in 0..3 {
+            let mut xp = x.clone();
+            xp[3 * i + c] += h;
+            let ep = sys.pot_energy(201, &xp).0.totals(&sys.lambdas).potential;
+            let mut xm = x.clone();
+            xm[3 * i + c] -= h;
+            let em = sys.pot_energy(201, &xm).0.totals(&sys.lambdas).potential;
+            let fd = (ep - em) / (2.0 * h);
+            let err = (fd - d[3 * i + c]).abs();
+            if err > worst.0 {
+                worst = (err, i);
+            }
+            row.push(format!("{:+.5}/{:+.5}", fd, d[3 * i + c]));
+        }
+        let r = (0..3).map(|c| x[3 * i + c].powi(2)).sum::<f64>().sqrt();
+        println!("atom {:>5} r {:6.2} A: FD/analytic {:?}", i + 1, r, row);
+    }
+    println!(
+        "largest |FD - analytic| = {:.3e} kcal/mol/A at atom {}",
+        worst.0,
+        worst.1 + 1
+    );
 }
