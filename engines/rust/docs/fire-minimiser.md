@@ -84,3 +84,24 @@ port). Mixed outcomes are stated as such; the conservative reading
 Command: `python3 scripts/reference/fire_analysis.py run` then
 `python3 scripts/reference/fire_analysis.py report` (results in
 `docs/results/fire-analysis.md`).
+
+## Part 2a: removal of `excluded_thermostat frozen` (criteria, written before the change)
+
+Q dev `344d17cc` drops the option: `initialize` prints
+`>>> ERROR: excluded_thermostat must be separate, none or legacy.` and
+stops, so an input that Q main accepted (`frozen`, any case) is now
+rejected; `separate`, `none`, `legacy` and the default are unchanged, and
+the frozen code paths (zero inverse mass, zeroed velocities, SHAKE skipping
+pairs of two frozen atoms) are gone. This changes the input contract, so it
+is ported.
+
+- **F1** rustFEP rejects `excluded_thermostat frozen` (any case) with
+  Q dev's message, checked against Q dev itself on the corpus input
+  `synthetic_excluded_thermostat_frozen_upper` (Q dev `74f4739c2a` prints
+  the message and terminates abnormally; verified 2026-11-21).
+- **F2** The input oracle (`tests/input_oracle.rs`, Q main's corpus) passes
+  with exactly one documented deviation from Q main: that corpus input,
+  which Q main accepts and Q dev rejects. Every other input is unchanged.
+- **F3** The full default suite passes and every existing oracle stays
+  bit-identical (no fixture uses `frozen`; the SHAKE skip was reachable
+  only with zero inverse masses).
