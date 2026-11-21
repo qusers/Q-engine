@@ -53,6 +53,39 @@ T5. With `--energy-table`, the `.en`, restart, trajectory and log outputs
 T6. Full test suite green at `RUSTFEP_THREADS=1` and `=4`; fmt and clippy
     clean.
 
-## Results
+## Results (2026-11-21, all met)
 
-(Filled in after evaluation.)
+Test: `cargo test --release --test energy_table` (about 25 s; Q's
+`qdyn/vacuum_seed` FEP run, 2,500 steps, and `qdyn/thrombin_seed`, 100
+steps of the solvated sphere with LRF).
+
+- T1 met: one row per `.en` frame in both runs; step, λ and all 14
+  per-state values equal the `.en` records bit for bit; `time_ps` is the
+  step times the input stepsize.
+- T2 met, with one refinement made before running it: QGPU's log prints
+  the temperature only as `Temp`/`Tfree` computed with QGPU's Boltzmann
+  constant (binary64 0.001986), while the table holds Q's own values
+  (`temperature` with Q's `REAL` boltz, the ones that drive the
+  thermostat). The test therefore converts the table's `Temp` and `Tfree`
+  to QGPU's constant and requires agreement with the log to its last
+  printed digit (5e-7), at every frame. All 27 system terms reproduce the
+  log lines exactly through the log's formatter, and `Utot = Upot + Ukin`.
+- T3 met: every real parses back to the identical `f64` (Rust's `{:?}`,
+  the shortest round-trip form, with an exponent only for extreme values).
+- T4 met: two runs append under one header; a label with a comma is
+  quoted; a three-state frame against the two-state file fails and leaves
+  the file byte-identical.
+- T5 met: `run.en`, `run.dcd`, `final.re` equal those without the table
+  and Q's fixtures; the log differs only in its wall-clock line (as any
+  two runs do).
+- T6 met: the full suite passes at `RUSTFEP_THREADS=1` and `=4`; fmt and
+  clippy are clean.
+
+Limitations: the table is appended when the run ends successfully (a
+failed run adds nothing; its `.en` keeps the frames written so far); the
+EVB off-diagonal elements of the `.en` file are not in the table;
+minimisation steps are not recorded (as in the `.en` file).
+
+## Proposed goal.md row
+
+| Energy table (`--energy-table`, user request 2026-11-21) | done | `energy_table` test |

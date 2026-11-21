@@ -34,11 +34,13 @@ cargo test --release --test pbc_oracle -- --include-ignored              # perio
 cargo test --release --test trajectory_oracle -- --include-ignored  # DCD trajectories vs Q
 cargo test --release --test qfep_oracle                   # qfep reports vs Q (byte for byte)
 cargo test --release --test qfep_dev_oracle               # qfep energies.csv vs Q dev
+cargo test --release --test energy_table                 # appendable energy table (docs/energy-table.md)
 cargo test --release --test qdyn_oracle -- --include-ignored  # qdyn driver + qdyn→qfep pipeline (~3 min)
 cargo test --release --test qgpu_log_oracle -- --include-ignored  # QGPU-format log vs QGPU
 cargo run --release -p rustfep-cli -- qdyn run.inp           # qdyn drop-in (Q's files, QGPU-format log)
 cargo run --release -p rustfep-cli -- qfep < run.qfep.inp   # qfep drop-in (Q dev: also writes energies.csv)
 # add --no-energies-csv for Q main's qfep output exactly
+cargo run --release -p rustfep-cli -- qdyn md.inp --energy-table all.csv [--run LABEL]  # append every energy frame to one CSV
 ```
 
 Threads and modes (environment variables of `rustfep qdyn`):
