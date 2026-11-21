@@ -393,6 +393,20 @@ pub fn f_edit(w: usize, d: usize, x: f64) -> String {
     }
 }
 
+/// gfortran `F0.d` output: the minimal width, no leading zero before the
+/// point (`.500000`, `-.000000` for a negative value that rounds to zero),
+/// the exact value rounded half to even. Non-finite values print as
+/// `NaN`, `Infinity` or `-Infinity` (no Q oracle covers them).
+pub fn f0_edit(d: usize, x: f64) -> String {
+    if !x.is_finite() {
+        return f_edit(9, d, x).trim().to_string();
+    }
+    let digits = format!("{:.*}", d, x.abs());
+    let digits = digits.strip_prefix('0').unwrap_or(&digits);
+    let sign = if x.is_sign_negative() { "-" } else { "" };
+    format!("{sign}{digits}")
+}
+
 /// gfortran `ESw.d` (scientific: one non-zero digit before the point)
 /// and `Ew.d` (`0.d…` mantissa) output of a finite binary64 value, with a
 /// two-digit exponent (`E±dd`, or `±ddd` without the `E` beyond 99), the

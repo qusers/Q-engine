@@ -58,6 +58,16 @@ pub struct Summary {
     pub final_tfree: f64,
     /// `MC_volume` attempts, in order.
     pub volume_moves: Vec<crate::md::VolumeMove>,
+    /// Energy-table frames at the `.en` steps (docs/energy-table.md), when
+    /// [`Options::energy_table`] is set.
+    pub energy_table: Vec<crate::energy_table::Frame>,
+}
+
+/// Optional outputs beyond Q's.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    /// Collect [`Summary::energy_table`].
+    pub energy_table: bool,
 }
 
 fn err(context: &str, e: impl std::fmt::Display) -> String {
@@ -77,8 +87,18 @@ fn create(path: &Path) -> Result<BufWriter<File>, String> {
 /// Runs the qdyn input `text`; file names resolve against `dir`, and the
 /// run log is written to `log`.
 pub fn run(text: &str, dir: &Path, log: &mut impl Write) -> Result<Summary, String> {
+    run_with(text, dir, log, Options::default())
+}
+
+/// [`run`] with optional outputs.
+pub fn run_with(
+    text: &str,
+    dir: &Path,
+    log: &mut impl Write,
+    opts: Options,
+) -> Result<Summary, String> {
     let inp = input::parse(text).map_err(|e| err("invalid input", e))?;
-    run_input(&inp, dir, log)
+    run_input_with(&inp, dir, log, opts)
 }
 
 fn polarisation_state(sys: &System) -> bool {
@@ -135,6 +155,16 @@ fn work_line(log: &mut impl Write, istep: usize, sys: &System) -> std::io::Resul
 }
 
 pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Summary, String> {
+    run_input_with(inp, dir, log, Options::default())
+}
+
+/// [`run_input`] with optional outputs.
+pub fn run_input_with(
+    inp: &QdynInput,
+    dir: &Path,
+    log: &mut impl Write,
+    opts: Options,
+) -> Result<Summary, String> {
     let logerr = |e: std::io::Error| err("log", e);
     let path = |name: &str| -> PathBuf { dir.join(name) };
     let mut top: Topology = topology::read(&path(&inp.top_file))
@@ -320,6 +350,21 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
         {
             put_ene(out, &eq, &e.offd).map_err(|e| err("energy file", e))?;
             summary.energy_frames += 1;
+        }
+        if opts.energy_table
+            && inp.iene_cycle > 0
+            && istep.is_multiple_of(inp.iene_cycle as usize)
+            && istep > 0
+        {
+            let time_ps = istep as f64 * (inp.dt / input::time_unit()) / 1000.0;
+            summary.energy_table.push(crate::energy_table::Frame::new(
+                istep,
+                time_ps,
+                &sys.lambdas,
+                &e,
+                &eq,
+                &t,
+            ));
         }
         if istep.is_multiple_of(1000) {
             write_restart(&xfin, &sys, &x, &v)?;

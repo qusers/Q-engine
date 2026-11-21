@@ -12,3 +12,8 @@ REVISION = "ebb00769cc91e6c1cb1c9eccf4be4adb97ce743a"
 # carries all of it, and every file present in both is byte-identical
 # (checked 2026-11-18). Data only: no code is taken from this revision.
 DATA_REVISION = "c783d27062f47e256edf3b82ba8d842290e5240e"
+
+# Q `dev` (branch tip fetched 2026-11-21): the reference for features ported
+# from dev only (docs/qfep-energies-csv.md and the parallel dev ports). Q main
+# stays the reference for everything else.
+DEV_REVISION = "74f4739c2acb502dab698df8d50c74b91452438d"
