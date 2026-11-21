@@ -328,7 +328,9 @@ impl NativeEngine {
         let periodic_box = match (self.inp.periodic, periodic_box) {
             (true, Some((l, c))) => {
                 let l: [f64; 3] = l.try_into().map_err(|_| invalid("box needs 3 lengths"))?;
-                let c: [f64; 3] = c.try_into().map_err(|_| invalid("box needs 3 centre coordinates"))?;
+                let c: [f64; 3] = c
+                    .try_into()
+                    .map_err(|_| invalid("box needs 3 centre coordinates"))?;
                 Some((l, c))
             }
             (true, None) => return Err(invalid("a periodic system needs a box")),
@@ -406,7 +408,10 @@ impl NativeEngine {
         let file = |on: bool, name: Option<&str>| on.then(|| dir.join(name.unwrap_or_default()));
         let outputs = Outputs {
             energy: file(write_energy && inp.iene_cycle > 0, inp.ene_file.as_deref()),
-            trajectory: file(write_trajectory && inp.itrj_cycle > 0, inp.trj_file.as_deref()),
+            trajectory: file(
+                write_trajectory && inp.itrj_cycle > 0,
+                inp.trj_file.as_deref(),
+            ),
             restart: file(write_restart, Some(&inp.xfin_file)),
         };
         let (loaded, state) = (&self.loaded, self.state.clone());
