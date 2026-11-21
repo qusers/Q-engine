@@ -28,7 +28,7 @@ import q_topology  # noqa: E402
 
 SETUP = Path("/Users/davidararipe/projects/tools/rustFEP/build/audit/sample/setup")
 LEGS = {"water": SETUP / "1.water/FEP_1a_1c/inputfiles", "protein": SETUP / "2.protein/FEP_1a_1c/inputfiles"}
-OUT = ROOT / "build/fire/analysis"
+OUT = Path(os.environ.get("FIRE_ANALYSIS_OUT", ROOT / "build/fire/analysis"))
 BIN = ROOT / "build/fire"
 QDEV = BIN / "qdev_trace/src/q6/qdyn"
 QMAIN = BIN / "qmain_trace/src/q6/qdyn"
@@ -111,7 +111,7 @@ def prepare(case, variant, steps):
     return d, engine, info
 
 
-def execute(d, engine):
+def execute(d, engine, lock=True):
     env = dict(os.environ)
     if engine == "rust":
         cmd = [str(RUST), "qdyn", "eq1.inp"]
@@ -120,23 +120,39 @@ def execute(d, engine):
         cmd = [str(QDEV if engine == "qdev" else QMAIN), "eq1.inp"]
         env["Q_TRACE"] = "trace.txt"
     with open(d / "eq1.log", "w") as log:
-        p = subprocess.run([sys.executable, str(ROOT / "scripts/bench/locked.py"), *cmd], cwd=d, env=env,
+        prefix = [sys.executable, str(ROOT / "scripts/bench/locked.py")] if lock else []
+        p = subprocess.run([*prefix, *cmd], cwd=d, env=env,
                            stdout=log, stderr=subprocess.STDOUT, timeout=7200)
     return p.returncode
 
 
 def run(args):
+    todo = []
     for case in CASES:
         if args.only and case not in args.only:
             continue
         for variant in VARIANTS:
             if args.variant and variant not in args.variant:
                 continue
-            d, engine, info = prepare(case, variant, args.steps)
-            rc = execute(d, engine)
-            (d / "meta.json").write_text(json.dumps({"rc": rc, "engine": engine, "stress": info,
-                                                     "steps": args.steps}))
-            print(f"{case:18s} {variant:14s} exit {rc}", flush=True)
+            meta = OUT / case / variant / "meta.json"
+            if args.skip_done and meta.exists() and json.loads(meta.read_text()).get("steps") == args.steps:
+                continue
+            todo.append((case, variant))
+
+    def one(item):
+        case, variant = item
+        d, engine, info = prepare(case, variant, args.steps)
+        rc = execute(d, engine, lock=not args.no_lock)
+        (d / "meta.json").write_text(json.dumps({"rc": rc, "engine": engine, "stress": info,
+                                                 "steps": args.steps}))
+        print(f"{case:18s} {variant:14s} exit {rc}", flush=True)
+
+    # --no-lock --jobs N: the caller holds the machine lock for the whole batch
+    # (python3 scripts/bench/locked.py python3 ... run --no-lock --jobs 4); each
+    # run is single-threaded, so N runs share the machine only while it is ours.
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        list(pool.map(one, todo))
 
 
 # ---------------------------------------------------------------- parsing
@@ -302,6 +318,9 @@ def main():
     r = sub.add_parser("run")
     r.add_argument("--only", nargs="*")
     r.add_argument("--variant", nargs="*")
+    r.add_argument("--skip-done", action="store_true", help="skip runs with a meta.json of the same --steps")
+    r.add_argument("--no-lock", action="store_true", help="caller holds scripts/bench/locked.py for the batch")
+    r.add_argument("--jobs", type=int, default=1)
     r.add_argument("--steps", type=int, default=5000)
     sub.add_parser("report")
     args = a.parse_args()
