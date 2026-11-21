@@ -48,12 +48,10 @@ use crate::shake::{Shake, ShakeFlags};
 use crate::solvent::Solvent;
 use crate::topology::{Boundary, Topology};
 
-mod fire;
 mod forces;
 mod minimize;
 mod periodic;
 
-pub use fire::{FS_TO_INTERNAL, Fire};
 use forces::ParState;
 pub use minimize::Minimize;
 use periodic::PbcOptions;
@@ -272,10 +270,6 @@ pub struct System {
     pub npt: Option<Npt>,
     /// Q main's `min_bonded_only` (phase 1 of the minimisation).
     min_bonded_only: bool,
-    /// Q dev's FIRE phase 1: `fix_shell` stays on with `min_bonded_only`.
-    fire_fix_shell: bool,
-    /// Q's `heavy` (FIRE's bonds to hydrogen).
-    heavy: Vec<bool>,
     /// Threaded kernels (`par`): accumulation orders and buffers.
     par: ParState,
     /// Q main's non-equilibrium switching (`[lambda_scaling]`), with the
@@ -552,8 +546,6 @@ impl System {
             hot_atoms: Vec::new(),
             randm: None,
             min_bonded_only: false,
-            fire_fix_shell: false,
-            heavy: top.heavy.clone(),
             par: ParState {
                 on: crate::par::threads() > 1,
                 fast: crate::par::fast(),
