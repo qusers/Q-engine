@@ -308,3 +308,104 @@ impl Shake {
         }
     }
 }
+
+/// Q dev's SHAKE (`shake` in `md.f90` at `74f4739c2a`, commit `8fd45975`),
+/// used only by the FIRE minimiser (`md/fire.rs`); the dynamics keep Q
+/// main's [`Shake::shake`]. Per molecule, a sweep corrects every
+/// constraint outside the tolerance (and skips the others), then a full
+/// check sweep accepts the molecule only if every constraint is within
+/// `SHAKE_TOL` at once. Differences from Q main's: the tolerance is the
+/// double literal `0.0001d0`, `winv(i)+winv(j)` is summed in f64, no
+/// correction is applied in the pass that finds a constraint converged,
+/// and invalid targets, non-finite bonds, a reference projection at or
+/// below `1e-6·d0²` and corrections with `|corr·winv| > 1` stop the run.
+/// `groups` are the constraint molecules in Q's order. Returns Q's
+/// iteration count (total over molecules, divided by their number).
+pub fn shake_q_dev<'a>(
+    groups: impl IntoIterator<Item = &'a [Constraint]>,
+    winv: &[f32],
+    xx: &[f64],
+    x: &mut [f64],
+) -> Result<usize, String> {
+    const TOL: f64 = 0.0001;
+    const MIN_PROJECTION: f64 = 1.0e-6;
+    const MAX_CORRECTION: f64 = 1.0;
+    let fail = |reason: &str, c: &Constraint| {
+        Err(format!(
+            "shake failure ({reason}, atoms {} {})",
+            c.i + 1,
+            c.j + 1
+        ))
+    };
+    let bond = |x: &[f64], c: &Constraint| {
+        let (i3, j3) = (3 * c.i, 3 * c.j);
+        [x[i3] - x[j3], x[i3 + 1] - x[j3 + 1], x[i3 + 2] - x[j3 + 2]]
+    };
+    let dot = |a: &[f64; 3], b: &[f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let mut total = 0usize;
+    let mut nmol = 0usize;
+    for m in groups {
+        nmol += 1;
+        if m.is_empty() {
+            continue;
+        }
+        let mut nits = 0usize;
+        loop {
+            let mut corrected = false;
+            for c in m {
+                let target2 = c.dist2;
+                let ims = f64::from(winv[c.i]) + f64::from(winv[c.j]);
+                if !target2.is_finite() || target2 <= 0.0 || !ims.is_finite() || ims <= 0.0 {
+                    return fail("invalid target or inverse mass", c);
+                }
+                let xij = bond(x, c);
+                let xij2 = dot(&xij, &xij);
+                let diff = target2 - xij2;
+                if !xij2.is_finite() || !diff.is_finite() {
+                    return fail("non-finite candidate bond", c);
+                }
+                if diff.abs() < TOL * target2 {
+                    continue;
+                }
+                let xxij = bond(xx, c);
+                let scp = dot(&xij, &xxij);
+                if !scp.is_finite() || scp <= MIN_PROJECTION * target2 {
+                    return fail("invalid reference projection", c);
+                }
+                let corr = diff / (2.0 * scp * ims);
+                let (wi, wj) = (f64::from(winv[c.i]), f64::from(winv[c.j]));
+                if !corr.is_finite()
+                    || (corr * wi).abs() > MAX_CORRECTION
+                    || (corr * wj).abs() > MAX_CORRECTION
+                {
+                    return fail("invalid or excessive correction", c);
+                }
+                let (i3, j3) = (3 * c.i, 3 * c.j);
+                for k in 0..3 {
+                    x[i3 + k] += xxij[k] * corr * wi;
+                }
+                for k in 0..3 {
+                    x[j3 + k] -= xxij[k] * corr * wj;
+                }
+                corrected = true;
+            }
+            nits += 1;
+            if !corrected {
+                break;
+            }
+            let converged = m.iter().all(|c| {
+                let xij = bond(x, c);
+                let xij2 = dot(&xij, &xij);
+                xij2.is_finite() && (c.dist2 - xij2).abs() < TOL * c.dist2
+            });
+            if converged {
+                break;
+            }
+            if nits >= SHAKE_MAX_ITER {
+                return Err("shake failure after maximum iterations".into());
+            }
+        }
+        total += nits;
+    }
+    Ok(total.checked_div(nmol).unwrap_or(0))
+}

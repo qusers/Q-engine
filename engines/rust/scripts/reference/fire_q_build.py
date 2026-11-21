@@ -5,6 +5,18 @@ qdyn_reference.py:
   build/fire/qdev/src/q6/qdyn          Q dev  (FIRE_REVISION), unmodified
   build/fire/qdev_trace/src/q6/qdyn    Q dev  + TRACE (below)
   build/fire/qmain_trace/src/q6/qdyn   Q main (REVISION)   + TRACE
+  build/fire/qdev_ref/src/q6/qdyn      Q dev with 1ba96fe8 reverted (FIRE port fixtures)
+
+1ba96fe8 ("adopt QGPU singularity handling for bonded forces") changes the
+angle and improper force arithmetic in Q dev; rustFEP follows Q main there
+and that change is not part of the FIRE port. Reverting it (the reverse of
+`git show 1ba96fe8 -- src/q6/md.f90`, applied to Q dev's md.f90) isolates
+FIRE, so the FIRE port can be bit-identical to Q dev on everything else.
+qdev_ref also gets DUMP: when the environment variable Q_FIRE_DUMP names a
+path prefix, x and v (3*natom f64 each, raw little-endian, stream access)
+are written to <prefix>.pre right before `call fire_minimize`, and x to
+<prefix>.post right after it. It only reads x and v; without Q_FIRE_DUMP it
+does nothing.
 
 TRACE adds one subroutine called at the end of `pot_energy` (master only).
 When the environment variable Q_TRACE names a file it writes, per call, the
@@ -13,7 +25,8 @@ gradient d (before FIRE's constraint projection) at full precision. Without
 Q_TRACE it does nothing, so results are unchanged; it adds no arithmetic to
 the simulation.
 
-  python3 scripts/reference/fire_q_build.py /path/to/Q
+  python3 scripts/reference/fire_q_build.py /path/to/Q        # all but qdev_ref
+  python3 scripts/reference/fire_q_build.py /path/to/Q ref    # qdev_ref only
 """
 import io
 import platform
@@ -58,7 +71,29 @@ end subroutine fire_analysis_trace
 """
 
 
-def build(q, rev, sources, dest, trace):
+REF_REVERT = "1ba96fe8"
+
+
+DUMP = """
+subroutine fire_port_dump(suffix, with_v)
+  ! FIRE port fixture (not part of upstream Q; scripts/reference/fire_q_build.py).
+  character(*), intent(in) :: suffix
+  logical, intent(in) :: with_v
+  character(len=4096) :: prefix
+  integer :: length, status
+  if (nodeid .ne. 0) return
+  call get_environment_variable('Q_FIRE_DUMP', prefix, length, status)
+  if (status .ne. 0 .or. length .eq. 0) return
+  open(unit=97, file=trim(prefix)//suffix, status='replace', access='stream', form='unformatted', &
+       action='write')
+  write(97) x(1:3*natom)
+  if (with_v) write(97) v(1:3*natom)
+  close(97)
+end subroutine fire_port_dump
+"""
+
+
+def build(q, rev, sources, dest, trace, revert=None):
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
@@ -66,6 +101,19 @@ def build(q, rev, sources, dest, trace):
     with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
         bundle.extractall(dest, filter="data")
     src = dest / "src/q6"
+    if revert:
+        diff = subprocess.run(["git", "-C", q, "show", revert, "--", "src/q6/md.f90"], check=True,
+                              capture_output=True, text=True).stdout
+        subprocess.run(["patch", "-R", "-p1"], input=diff, text=True, cwd=dest, check=True, capture_output=True)
+        md = src / "md.f90"
+        text = md.read_text()
+        call = "    call fire_minimize\n"
+        marker = "end subroutine pot_energy\n"
+        assert text.count(call) == 1 and text.count(marker) == 1
+        text = text.replace(call, "    call fire_port_dump('.pre', .true.)\n" + call
+                            + "    call fire_port_dump('.post', .false.)\n", 1)
+        text = text.replace(marker, marker + DUMP, 1)
+        md.write_text(text)
     if trace:
         md = src / "md.f90"
         text = md.read_text()
@@ -94,6 +142,9 @@ def build(q, rev, sources, dest, trace):
 def main():
     q = sys.argv[1]
     out = ROOT / "build/fire"
+    if sys.argv[2:] == ["ref"]:
+        build(q, FIRE_REVISION, DEV_SOURCES, out / "qdev_ref", False, revert=REF_REVERT)
+        return
     build(q, FIRE_REVISION, DEV_SOURCES, out / "qdev", False)
     build(q, FIRE_REVISION, DEV_SOURCES, out / "qdev_trace", True)
     build(q, REVISION, MAIN_SOURCES, out / "qmain_trace", True)

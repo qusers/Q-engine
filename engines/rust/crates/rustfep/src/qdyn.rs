@@ -32,6 +32,9 @@
 //!
 //! With `[MD] minimize`, Q main's steepest descent runs after the first
 //! temperature and before the dynamics, and its log lines are printed.
+//! With `minimize_method FIRE` it is Q dev's FIRE instead
+//! (docs/fire-minimiser.md); without `minimize_method` rustFEP keeps Q
+//! main's steepest descent (Q dev's default is FIRE) and says so in the log.
 //!
 //! Not covered: Q's own text log (`write_out`), including its volume-move
 //! report.
@@ -263,8 +266,33 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
     sys.begin_md_run(&mut v);
     let mut t = sys.temperature(&mut v);
     qgpu_log::temperature(log, &sys, &v, &t).map_err(logerr)?;
-    if inp.minimize {
+    if inp.minimize && inp.min_method == Some(crate::input::MinMethod::Fire) {
+        // Q dev: FIRE before the dynamics (velocities and water-polarisation
+        // state restored by fire_minimize); Q dev's log lines.
+        let f = crate::md::Fire::from_input(inp);
+        let mut lines = vec!["Minimizer            = FIRE".to_string()];
+        if f.freeze_qatoms {
+            lines.push("Q-atoms (ligands) held fixed during minimization.".into());
+        }
+        let r = sys.fire_minimize(&mut x, &mut v, &f, &mut lines);
+        if inp.min_reset_wpol {
+            // FIRE already restores the shell state; the rustFEP key is a
+            // no-op here and is reported as such.
+            lines.push("Water polarisation state restored after FIRE (minimize_reset_polarisation not needed).".into());
+        }
+        for line in lines {
+            writeln!(log, "{line}").map_err(logerr)?;
+        }
+        r?;
+    } else if inp.minimize {
         // Q main: steepest descent before the dynamics; Q's own log lines.
+        if inp.min_method.is_none() {
+            writeln!(
+                log,
+                "Minimizer            = steepest descent (Q main; minimize_method not given, Q dev would run FIRE)"
+            )
+            .map_err(logerr)?;
+        }
         let m = crate::md::Minimize {
             max_steps: inp.max_min_steps.unwrap_or(1000).max(0) as usize,
             tolerance: inp.min_tol.unwrap_or(f64::from(0.1f32)),
