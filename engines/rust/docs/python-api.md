@@ -89,8 +89,9 @@ r.q_energy                                 # (n_frames, n_states), exactly the .
 engine.update_config(lambdas=(0.6, 0.4), steps=5000, energy=10,
                      energy_file="", final_file="")   # "": in memory only
 r2 = engine.run()                          # continues from where r ended
-r2.append_csv("energies.csv", run="md_0600_0400")    # one table per campaign
+r2.append_csv("energy_table.csv", run="md_0600_0400")  # one table per campaign
 report = rustfep.qfep("qfep.inp", {"md_0500_0500.en": r, "md_0600_0400.en": r2})
+# like `rustfep qfep`: Q dev's report and energies.csv; energies_csv=False: Q main's
 
 frame = engine.compute()                   # energies and forces (n_atoms, 3) now
 s = engine.get_state()                     # coords, velocities, box, theta_corr
@@ -111,8 +112,8 @@ API summary:
 | `Engine.compute(istep=0)` | `FrameEnergies` (Q energies, terms, `upot`, `forces`) of the current coordinates |
 | `get_state`/`set_state`, `positions`, `velocities`, `box`, `theta_corr` | state access (QGPU's keys `coords`, `velocities`, `theta_corr`, plus `box`) |
 | `write_restart`, `load_restart`, `restart_bytes` | Q restart files |
-| `RunResult` | QGPU's fields (`lambdas, steps, q_energy, upot, ukin, utot, final_q, final_upot, final_ukin, final_utot`) plus `temperature, tfree, tfree_solute, tfree_solvent, q_terms, system_terms, final_*`, `energy_file_bytes()`, `append_csv`, `to_records`, `to_dataframe` |
-| `qfep(inp, energies, workdir=None)` | `rustfep qfep`'s output from `RunResult`s, bytes or files; `QfepError` on failure |
+| `RunResult` | QGPU's fields (`lambdas, steps, q_energy, upot, ukin, utot, final_q, final_upot, final_ukin, final_utot`) plus `time_ps, temperature, tfree, tfree_solute, tfree_solvent, q_terms, system_terms, final_*`, `energy_file_bytes()`, `append_csv`, `to_records`, `to_dataframe` |
+| `qfep(inp, energies, workdir=None, energies_csv=True)` | `rustfep qfep`'s output from `RunResult`s, bytes or files (Q dev, writing `energies.csv` into `workdir`; `energies_csv=False`: Q main, as `--no-energies-csv`); `QfepError` on failure |
 | `read_energy_file(path_or_bytes, n_states, n_offdiag=0)` | the `.en` records as arrays |
 | `set_threads`, `threads`, `set_fast`, `fast` | process-wide settings (environment variables take precedence) |
 
@@ -121,22 +122,23 @@ Units: Q's. Energies kcal/mol, coordinates Å, velocities Å per Q time unit
 
 ## Energy table
 
-`RunResult.append_csv(path, run=label)` appends one row per energy frame
-(the `.en` steps) and one for the final state (step = the run's steps, the
-values of qdyn's FINAL block, temperatures of the last step), with the
-columns of the energy-table brief: `run, step, time_ps, lambda_1..N, Utot,
-Upot, Ukin, T, Tfree, Tfree_solute, Tfree_solvent`, the 21 system terms and,
-per state `k`, `EQ_k` and the 11 Q terms. `T` is Q's `Temp` (all atoms);
-`time_ps` restarts at 0 in every run, like `step`. Reals are written with
-Rust's `Display` (`format!("{v}")`: shortest round trip, never an exponent),
-so `float(text)` is exactly the value. The header is written once; appending
-to a file with another header raises `ValueError` and writes nothing.
+The table is `rustfep::energy_table` (docs/energy-table.md, PR #3), the
+writer of `rustfep qdyn input.inp --energy-table FILE [--run LABEL]`.
+A run collects its frames through `qdyn::table_frame`, the constructor the
+CLI path uses, at the `.en` steps; `RunResult`'s per-frame arrays are those
+records, and `RunResult.append_csv(path, run=label)` calls
+`energy_table::append`. So the same runs give byte-identical tables from the
+CLI and from Python (tested over two appended runs). The table holds exactly
+the `.en` frames: the final state (`final_*`, qdyn's FINAL block) is in
+`RunResult` only. Columns and names are `energy_table.rs`'s (`Temp` is Q's
+temperature, all atoms); reals are Rust `{:?}`; the header is written once
+and a file with another header is refused (`ValueError`, file untouched).
+`time_ps` and `step` start at 0 in every run.
 
-The Rust side of the table (`crates/rustfep/src/energy_table.rs`,
-`rustfep qdyn --energy-table`) is the coordinator's (branch
-`feat/qfep-energies-csv`, PR #3) and did not exist when this branch was
-written; the Python table follows the brief's field list and should switch
-to that writer when it lands (see Open questions).
+`RunResult` array ↔ table columns: `utot, upot, ukin, temperature, tfree,
+tfree_solute, tfree_solvent` ↔ `Utot … Tfree_solvent`; `system_terms`
+(`system_term_names`) ↔ `p_Ubond … Urestr`; `q_terms[:, k]`
+(`q_term_names`) ↔ `SUM_k … qw_Uvdw_k`; `q_energy = q_terms[:, :, 0]`.
 
 ## Acceptance criteria (written before evaluation)
 
@@ -186,13 +188,18 @@ float64 values, compared as bits where NaN could occur).
   `rustfep.set_threads(4)`; in the fast (default) mode the files are
   identical between 1 and 4 threads; `set_threads` after the pool exists
   with another count raises.
-- **P10 Energy table.** `RunResult` has QGPU's fields with QGPU's names,
-  shapes and meanings plus the extras of the energy-table brief;
-  `append_csv(path, run=label)` writes the brief's columns in order,
-  writes the header once, refuses to append to a file with another
-  header, and every real parses back (`float(text)`) to the exact value;
-  its `EQ_k` columns equal the `.en` totals. The final state is the last
-  row (step = `steps`).
+- **P10 Energy table** (revised 2026-11-21 by the coordinator's follow-up,
+  before re-evaluation, once PR #3's `energy_table.rs` existed; the
+  original version asked for the brief's draft columns and a final-state
+  row). `RunResult` keeps QGPU's fields with QGPU's names, shapes and
+  meanings; its per-frame arrays and `append_csv` are built on
+  `rustfep::energy_table::Frame`, `header()` and `append()`. The same
+  input through `rustfep qdyn --energy-table` and through `append_csv`
+  gives byte-identical tables, including two appended runs. The table
+  holds exactly the `.en` frames (no final-state row); its columns are
+  `energy_table.rs`'s; its per-state columns equal the `.en` records bit
+  for bit; reals parse back exactly; the header is written once and a
+  file with another header is refused untouched.
 - **P11 Hygiene.** `cargo fmt --check`, `cargo clippy` (workspace and the
   Python crate) clean; the full test suite green at `RUSTFEP_THREADS=1`
   and `=4`; the Python suite green.
@@ -214,8 +221,7 @@ float64 values, compared as bits where NaN could occur).
   effect when the run returns.
 - Threads and the fast/exact mode are process-wide and fixed by the first
   run (as in the library); one process cannot mix thread counts.
-- The energy table's Rust writer (PR #3) did not exist yet; see Open
-  questions. The QGPU `fep.py` lambda walk (`run_window`, `walk`) is not
+- The QGPU `fep.py` lambda walk (`run_window`, `walk`) is not
   ported: the API provides its building blocks (`run`, `update_config`,
   `get_state`/`set_state`, `RunResult.q_energy`), and `examples/fep_windows.py`
   shows a window sequence.
@@ -227,16 +233,12 @@ float64 values, compared as bits where NaN could occur).
 
 ## Open questions (for the coordinator)
 
-1. Energy table rows: the brief says frames are the `.en` steps "plus the
-   final state as in RunResult.final_*"; this branch writes the final state
-   as the last row (step = the run's steps). If the CLI's
-   `--energy-table` writes no final row, one of the two should change.
-2. Real format: "Rust's shortest round-trip form" is implemented as
-   `Display` (`{}`: no exponent, `1` for 1.0). If `energy_table.rs` uses
-   `{:?}` (`1.0`, exponents), switch `_native.format_reals` to it.
-3. When `energy_table.rs` lands, replace the Python-side row assembly
-   (`energy.py`, `SYSTEM_TERMS`/`Q_TERMS` in `src/lib.rs`) with its frame
-   record and writer, so both append with one writer.
+The three questions of the first version are resolved by the follow-up:
+the table holds only the `.en` frames, reals are `{:?}` (the writer's),
+and Python appends with `energy_table::append`. One consequence of the
+merge to note: `rustfep.qfep()` follows the command's new default (Q dev's
+qfep, writing `energies.csv` into `workdir`); `energies_csv=False` gives Q
+main's report, as `rustfep qfep --no-energies-csv`.
 
 ## Proposed rows for docs/goal.md
 
@@ -246,9 +248,10 @@ float64 values, compared as bits where NaN could occur).
 
 ## Files likely to conflict with other branches
 
-- `crates/rustfep/src/qdyn.rs` (split into `load`/`run_loaded`; the
-  coordinator's energy-table collection goes into the same loop: put it in
-  the `on_frame` observer or next to it).
+- `crates/rustfep/src/qdyn.rs` (split into `load`/`run_loaded`; merged
+  with PR #3: `Options`, `Summary::energy_table`, `run_with` and
+  `run_input_with` kept, the table frames collected through the
+  `on_frame` observer and `table_frame`).
 - `crates/rustfep/src/par.rs` (two small accessors; `perf/phase-timers-pgo`
   may touch the same file).
 - `Cargo.toml` (workspace `exclude`), `.gitignore`, `README.md` (new

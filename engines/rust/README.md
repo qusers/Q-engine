@@ -128,7 +128,7 @@ engine = rustfep.Engine("md_0500_0500.inp")
 r = engine.run()                           # r.q_energy: (n_frames, n_states)
 engine.update_config(lambdas=(0.6, 0.4), energy_file="")
 r2 = engine.run()                          # continues from r's end state
-r2.append_csv("energies.csv", run="md_0600_0400")
+r2.append_csv("energy_table.csv", run="md_0600_0400")   # = rustfep qdyn --energy-table
 print(rustfep.qfep("qfep.inp", {"md_0500_0500.en": r, "md_0600_0400.en": r2}))
 ```
 
