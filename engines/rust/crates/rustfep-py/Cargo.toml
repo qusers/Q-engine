@@ -1,0 +1,34 @@
+[package]
+name = "rustfep-py"
+description = "Python bindings for rustFEP (the `rustfep` package)"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "GPL-3.0-only"
+publish = false
+
+# Built by maturin (pyproject.toml); outside the main workspace so that
+# `cargo test --workspace` needs no Python.
+[workspace]
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+rustfep = { path = "../rustfep" }
+pyo3 = { version = "=0.30.1", features = ["extension-module", "abi3-py310"] }
+
+[features]
+# The opt-in Metal GPU path (macOS; docs/metal.md).
+metal = ["rustfep/metal"]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

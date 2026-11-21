@@ -1,0 +1,204 @@
+"""Energies of a run (RunResult), of one frame (FrameEnergies), and the energy table.
+
+RunResult has the fields of QGPU's `qgpu.energy.RunResult` (Q branch
+feature/qgpu_support_python_api @ cd41722fde) with the same names, shapes and
+meanings, plus the extras of the energy table (docs/energy-table.md,
+rustfep::energy_table).
+All energies in kcal/mol, temperatures in K.
+"""
+
+import csv
+from dataclasses import dataclass, field
+import io
+import os
+
+import numpy as np
+
+from . import _native
+
+SYSTEM_TERM_NAMES = tuple(_native.SYSTEM_TERMS)
+Q_TERM_NAMES = tuple(_native.Q_TERMS)
+ENERGY_AND_TEMPERATURE_NAMES = tuple(_native.ENERGY_AND_TEMPERATURE)
+
+
+def _f64(b, shape):
+    return np.frombuffer(b, dtype="<f8").astype(np.float64).reshape(shape)
+
+
+def _arrays(frames):
+    """numpy arrays of a native Frames object (rustfep::energy_table::Frame records)."""
+    d = frames.arrays()
+    n, s = len(frames), d["n_states"]
+    return {
+        "steps": _f64(d["steps"], (n,)).astype(np.int64),
+        "time_ps": _f64(d["time_ps"], (n,)),
+        "lambdas": _f64(d["lambdas"], (n, s)),
+        "et": _f64(d["energy_and_temperature"], (n, len(ENERGY_AND_TEMPERATURE_NAMES))),
+        "system": _f64(d["system"], (n, len(SYSTEM_TERM_NAMES))),
+        "q": _f64(d["q"], (n, s, len(Q_TERM_NAMES))),
+    }
+
+
+@dataclass(frozen=True, eq=False)
+class RunResult:
+    """Energies of one Engine.run().
+
+    q_energy[f, s] is the Q energy of state s at frame f, unweighted (as in the .en
+    file). Frames are the energy-file steps: step > 0 and step % energy == 0; they are
+    the rows `rustfep qdyn --energy-table` writes (rustfep::energy_table::Frame).
+    The final_* values are Q's energies after the last step (qdyn's FINAL block); they
+    are not a table row.
+    """
+
+    # QGPU's RunResult
+    lambdas: np.ndarray          # (n_states,)
+    steps: np.ndarray            # (n_frames,)
+    q_energy: np.ndarray         # (n_frames, n_states)
+    upot: np.ndarray             # (n_frames,)
+    ukin: np.ndarray
+    utot: np.ndarray
+    final_q: np.ndarray          # (n_states,)
+    final_upot: float
+    final_ukin: float
+    final_utot: float
+    # extras (the energy table's columns)
+    time_ps: np.ndarray          # (n_frames,)
+    temperature: np.ndarray      # (n_frames,) Q's Temp (all atoms), the table's Temp
+    tfree: np.ndarray
+    tfree_solute: np.ndarray
+    tfree_solvent: np.ndarray
+    q_terms: np.ndarray          # (n_frames, n_states, n_q_terms): SUM_k, Ubond_k, ...
+    system_terms: np.ndarray     # (n_frames, n_sys_terms): p_Ubond, ..., Urestr
+    final_temperature: float
+    final_tfree: float
+    final_tfree_solute: float
+    final_tfree_solvent: float
+    final_q_terms: np.ndarray    # (n_states, n_q_terms)
+    final_system_terms: np.ndarray  # (n_sys_terms,)
+    n_steps: int
+    stepsize: float              # fs
+    log: str = field(repr=False)
+    _energy_file: bytes = field(repr=False)
+    _frames: object = field(repr=False)
+    q_term_names: tuple = Q_TERM_NAMES
+    system_term_names: tuple = SYSTEM_TERM_NAMES
+
+    @property
+    def n_frames(self):
+        return len(self.steps)
+
+    @property
+    def n_states(self):
+        return len(self.lambdas)
+
+    def energy_file_bytes(self):
+        """The run's Q energy file (.en) as bytes, also when no file was written."""
+        return self._energy_file
+
+    def write_energy_file(self, path):
+        with open(path, "wb") as f:
+            f.write(self._energy_file)
+
+    @classmethod
+    def _from_native(cls, d, stepsize):
+        a, f = _arrays(d["frames"]), _arrays(d["final"])
+        et, fet = a["et"], f["et"][0]
+        return cls(
+            lambdas=f["lambdas"][0],
+            steps=a["steps"],
+            q_energy=a["q"][:, :, 0],
+            upot=et[:, 1], ukin=et[:, 2], utot=et[:, 0],
+            final_q=f["q"][0, :, 0],
+            final_upot=float(fet[1]), final_ukin=float(fet[2]), final_utot=float(fet[0]),
+            time_ps=a["time_ps"],
+            temperature=et[:, 3], tfree=et[:, 4], tfree_solute=et[:, 5],
+            tfree_solvent=et[:, 6],
+            q_terms=a["q"], system_terms=a["system"],
+            final_temperature=float(fet[3]), final_tfree=float(fet[4]),
+            final_tfree_solute=float(fet[5]), final_tfree_solvent=float(fet[6]),
+            final_q_terms=f["q"][0], final_system_terms=f["system"][0],
+            n_steps=int(d["n_steps"]),
+            stepsize=float(stepsize),
+            log=d["log"],
+            _energy_file=bytes(d["energy_file_bytes"]),
+            _frames=d["frames"],
+        )
+
+    # ---- the energy table (rustfep::energy_table, the writer of `--energy-table`)
+
+    def table_columns(self):
+        """The energy table's column names (rustfep::energy_table::header)."""
+        return table_columns(self.n_states)
+
+    def append_csv(self, path, run):
+        """Appends this run's frames to the energy table at `path`, with the library's
+        writer (as `rustfep qdyn --energy-table path --run run`): header once, refusal
+        (ValueError, file untouched) of a file with another header, reals in Rust's {:?}
+        form. Writes nothing for a run without energy frames."""
+        self._frames.append(os.fspath(path), str(run))
+
+    def to_records(self, run):
+        """The table rows as dicts (pandas: DataFrame.from_records)."""
+        cols = self.table_columns()
+        out = []
+        for row in csv.reader(io.StringIO(self._frames.rows(str(run)))):
+            out.append({c: (v if c == "run" else int(v) if c == "step" else float(v))
+                        for c, v in zip(cols, row)})
+        return out
+
+    def to_dataframe(self, run):
+        """The table as a pandas DataFrame (needs pandas)."""
+        import pandas as pd
+        return pd.DataFrame.from_records(self.to_records(run), columns=self.table_columns())
+
+
+def table_columns(n_states):
+    """The energy table's columns for n_states states."""
+    return _native.table_header(n_states).rstrip("\n").split(",")
+
+
+@dataclass(frozen=True, eq=False)
+class FrameEnergies:
+    """Energies and forces of one set of coordinates (Engine.compute())."""
+
+    lambdas: np.ndarray          # (n_states,)
+    q_energy: np.ndarray         # (n_states,) unweighted Q energies (the .en totals)
+    upot: float                  # the lambda-weighted potential energy
+    q_terms: np.ndarray          # (n_states, n_q_terms)
+    system_terms: np.ndarray     # (n_sys_terms,)
+    forces: np.ndarray           # (n_atoms, 3) kcal/(mol Å): minus the gradient
+    q_term_names: tuple = Q_TERM_NAMES
+    system_term_names: tuple = SYSTEM_TERM_NAMES
+
+    @property
+    def gradient(self):
+        return -self.forces
+
+    @classmethod
+    def _from_native(cls, d, n_atoms):
+        f = _arrays(d["frame"])
+        grad = _f64(d["gradient"], (n_atoms, 3))
+        return cls(
+            lambdas=f["lambdas"][0],
+            q_energy=f["q"][0, :, 0],
+            upot=float(f["et"][0, 1]),
+            q_terms=f["q"][0],
+            system_terms=f["system"][0],
+            forces=-grad,
+        )
+
+
+def read_energy_file(source, n_states, n_offdiag=0):
+    """Reads a Q energy file (path or bytes) as qfep does.
+
+    Returns a dict: `records` (n_frames, n_states, 15) with the fields of Q's
+    q_energies in file order (`RECORD_FIELDS`), `offdiag` (n_frames, n_offdiag, 4)
+    as (i, j, Hij, rkl).
+    """
+    data = source if isinstance(source, (bytes, bytearray)) else open(source, "rb").read()
+    s, o, n = _native.read_energy_file(bytes(data), n_states, n_offdiag)
+    return {"records": _f64(s, (n, n_states, 15)), "offdiag": _f64(o, (n, n_offdiag, 4))}
+
+
+RECORD_FIELDS = ("lambda", "total", "bond", "angle", "torsion", "improper", "qx_el", "qx_vdw",
+                 "qq_el", "qq_vdw", "qp_el", "qp_vdw", "qw_el", "qw_vdw", "restraint")

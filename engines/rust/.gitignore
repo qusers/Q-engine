@@ -4,3 +4,7 @@
 .DS_Store
 /reference/system/
 __pycache__/
+/.venv
+/crates/rustfep-py/target
+*.so
+.pytest_cache/
