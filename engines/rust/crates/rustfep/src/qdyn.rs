@@ -337,6 +337,8 @@ pub fn run_loaded(
     if let (true, true, Some(len)) = (inp.periodic, inp.control_box, inp.new_boxl) {
         sys.control_box(len)?;
     }
+    // init_constraints (Q dev rules): initial LINCS projection.
+    sys.project_initial(&mut x)?;
     qgpu_log::startup(log, &sys).map_err(logerr)?;
     if sys.fast() {
         // Not part of QGPU's log: the opt-in mode must be visible in the record.

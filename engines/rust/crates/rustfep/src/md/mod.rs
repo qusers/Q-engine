@@ -35,6 +35,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::bonded::{BondedTerms, FF_CHARMM};
+use crate::constraints::Constraints;
 use crate::fep::Fep;
 use crate::input::QdynInput;
 use crate::lrf::Lrf;
@@ -44,7 +45,7 @@ use crate::prestrain::{InputRestraints, RestraintEnergies};
 use crate::qbonded::{MorseState, QBonded};
 use crate::qnonbonded::{QEnergies, QPPair, QPairs};
 use crate::restraints::{SphereRestraints, SphereSettings};
-use crate::shake::{Shake, ShakeFlags};
+use crate::shake::Shake;
 use crate::solvent::Solvent;
 use crate::topology::{Boundary, Topology};
 
@@ -220,6 +221,8 @@ pub struct System {
     pub restraints: SphereRestraints,
     pub input_restraints: InputRestraints,
     pub shake: Shake,
+    /// LINCS and SETTLE (Q `dev` rules; empty under Q main's).
+    pub constraints: Constraints,
     pub lambdas: Vec<f64>,
     pub mass: Vec<f64>,
     pub rcpp: f64,
@@ -420,7 +423,7 @@ impl System {
     /// `RUSTFEP_METAL` set (sphere only) it fails if the Metal path cannot
     /// be set up (no Metal support in the build, no GPU, an old macOS).
     pub fn try_new(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> Result<System, String> {
-        let mut sys = Self::new_cpu(top, fep, inp);
+        let mut sys = Self::new_cpu(top, fep, inp)?;
         // The Metal path (opt-in) is the fast mode with three pair kernels
         // on the GPU; a periodic box runs the CPU kernels in every mode.
         if crate::par::metal() && sys.pbc.is_none() {
@@ -429,7 +432,7 @@ impl System {
         Ok(sys)
     }
 
-    fn new_cpu(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> System {
+    fn new_cpu(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> Result<System, String> {
         let q_atoms: Vec<usize> = fep.map_or(Vec::new(), |f| {
             f.iqseq.iter().map(|&a| a as usize - 1).collect()
         });
@@ -437,19 +440,23 @@ impl System {
         if let Some(f) = fep {
             sp.apply_special_exclusions(f).expect("special exclusions");
         }
-        let flags = ShakeFlags {
-            solvent: inp.shake_solvent,
-            solute: inp.shake_solute,
-            hydrogens: inp.shake_hydrogens,
-        };
-        let shake = Shake::new(top, fep, &inp.lambdas, flags, &sp.excl);
-        let bonded = BondedTerms::with_shake(
-            top,
-            fep,
-            inp.exclude_bonded,
-            &shake.removed_bonds,
-            &shake.cleared_angles,
-        );
+        // init_shake (Q main) or init_constraints (Q dev rules).
+        let built = Constraints::build(top, fep, inp, &sp.excl)?;
+        let (shake, constraints, detail_temps) =
+            (built.shake, built.constraints, built.detail_temps);
+        let removed: Vec<usize> = shake
+            .removed_bonds
+            .iter()
+            .chain(&constraints.removed_bonds)
+            .copied()
+            .collect();
+        let cleared: Vec<usize> = shake
+            .cleared_angles
+            .iter()
+            .chain(&constraints.cleared_angles)
+            .copied()
+            .collect();
+        let bonded = BondedTerms::with_shake(top, fep, inp.exclude_bonded, &removed, &cleared);
         let q = fep.map(|f| (QPairs::new(top, f, &sp), QBonded::new(f, top.ff_type)));
         let nqb = q.as_ref().map_or(0, |(_, b)| b.bonds.len());
         let mut crg_q_tot = 0.0;
@@ -497,7 +504,6 @@ impl System {
             sv.nwat == 0 || top.solvent_type != 2,
             "Topology contains mixed or non-3-atomic solvent. This feature is not implemented yet."
         );
-        let detail_temps = shake.ndegfree_solvent * shake.ndegfree_solute != 0;
         let excluded_thermostat = ExcludedThermostat::parse(&inp.excluded_thermostat);
         let mut shake = shake;
         if excluded_thermostat == ExcludedThermostat::Frozen {
@@ -545,7 +551,8 @@ impl System {
         } else {
             PbcOptions::default()
         };
-        System {
+        Ok(System {
+            constraints,
             pbc,
             pbc_opts,
             pp_refs: Vec::new(),
@@ -613,7 +620,7 @@ impl System {
             lrf: None,
             qlists_built: false,
             tscale: (1.0, 1.0),
-        }
+        })
     }
 
     /// Start of `md_run` (Q main): with `excluded_thermostat frozen` the
@@ -837,9 +844,9 @@ impl System {
         }
         crate::par::profile::add(8, t_upd);
         let mut iterations = 0;
-        if self.shake.constraints() > 0 {
+        if self.constraint_count() > 0 {
             let ts = std::time::Instant::now();
-            iterations = self.shake.shake(&xx, x)?;
+            iterations = self.apply_constraints(&xx, x)?;
             crate::par::profile::add(7, ts);
             let t_vel = std::time::Instant::now();
             for k in 0..x.len() {
@@ -851,6 +858,36 @@ impl System {
         let t = self.temperature(v);
         crate::par::profile::add(9, t_temp);
         Ok((iterations, t))
+    }
+}
+
+impl System {
+    /// All constraints (Q `dev`'s `constraint_count`; Q main: SHAKE's).
+    pub fn constraint_count(&self) -> usize {
+        self.shake.constraints()
+            + self.constraints.lincs_constraints()
+            + self.constraints.settle_constraints
+    }
+
+    /// `apply_constraints` (Q `dev`): LINCS, SETTLE, then SHAKE on `x`
+    /// (reference `x_reference`). Returns SHAKE's iteration total; under Q
+    /// main's rules only SHAKE runs.
+    pub fn apply_constraints(
+        &mut self,
+        x_reference: &[f64],
+        x: &mut [f64],
+    ) -> Result<usize, String> {
+        self.constraints.apply(x_reference, x)?;
+        if self.shake.constraints() > 0 {
+            return self.shake.shake(x_reference, x);
+        }
+        Ok(0)
+    }
+
+    /// `init_constraints`' initial LINCS projection of the starting
+    /// coordinates (Q `dev` rules with LINCS; otherwise nothing).
+    pub fn project_initial(&mut self, x: &mut [f64]) -> Result<(), String> {
+        self.constraints.project_initial(x)
     }
 }
 
@@ -920,9 +957,9 @@ impl System {
         // no-op but v = (x - (x - dt*v))/dt still rounds.
         let mut iters = [0, 0];
         let xx = x.to_vec();
-        iters[0] = self.shake.shake(&xx, x)?;
+        iters[0] = self.apply_constraints(&xx, x)?;
         let mut xx: Vec<f64> = x.iter().zip(&v).map(|(a, b)| a - self.dt * b).collect();
-        iters[1] = self.shake.shake(x, &mut xx)?;
+        iters[1] = self.apply_constraints(x, &mut xx)?;
         for k in 0..v.len() {
             v[k] = (x[k] - xx[k]) / self.dt;
         }
