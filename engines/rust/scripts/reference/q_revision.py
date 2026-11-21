@@ -22,3 +22,8 @@ PERSISTENT_QDYN_BRANCH = "feature/persistent-qdyn"
 PERSISTENT_QDYN_REVISION = "fe6a98480fc784ba564ae08f3cab4fa8f84501cf"
 QGPU_PYTHON_API_BRANCH = "feature/qgpu_support_python_api"
 QGPU_PYTHON_API_REVISION = "cd41722fde2de8b85c147f779243f47aa9456711"
+
+# Q `dev` (branch tip fetched 2026-11-21): the reference for features ported
+# from dev only (docs/qfep-energies-csv.md and the parallel dev ports). Q main
+# stays the reference for everything else.
+DEV_REVISION = "74f4739c2acb502dab698df8d50c74b91452438d"

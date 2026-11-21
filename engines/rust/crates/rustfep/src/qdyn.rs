@@ -63,6 +63,16 @@ pub struct Summary {
     pub final_tfree: f64,
     /// `MC_volume` attempts, in order.
     pub volume_moves: Vec<crate::md::VolumeMove>,
+    /// Energy-table frames at the `.en` steps (docs/energy-table.md), when
+    /// [`Options::energy_table`] is set.
+    pub energy_table: Vec<crate::energy_table::Frame>,
+}
+
+/// Optional outputs beyond Q's.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    /// Collect [`Summary::energy_table`].
+    pub energy_table: bool,
 }
 
 fn err(context: &str, e: impl std::fmt::Display) -> String {
@@ -82,8 +92,18 @@ fn create(path: &Path) -> Result<BufWriter<File>, String> {
 /// Runs the qdyn input `text`; file names resolve against `dir`, and the
 /// run log is written to `log`.
 pub fn run(text: &str, dir: &Path, log: &mut impl Write) -> Result<Summary, String> {
+    run_with(text, dir, log, Options::default())
+}
+
+/// [`run`] with optional outputs.
+pub fn run_with(
+    text: &str,
+    dir: &Path,
+    log: &mut impl Write,
+    opts: Options,
+) -> Result<Summary, String> {
     let inp = input::parse(text).map_err(|e| err("invalid input", e))?;
-    run_input(&inp, dir, log)
+    run_input_with(&inp, dir, log, opts)
 }
 
 fn polarisation_state(sys: &System) -> bool {
@@ -140,6 +160,16 @@ fn work_line(log: &mut impl Write, istep: usize, sys: &System) -> std::io::Resul
 }
 
 pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Summary, String> {
+    run_input_with(inp, dir, log, Options::default())
+}
+
+/// [`run_input`] with optional outputs.
+pub fn run_input_with(
+    inp: &QdynInput,
+    dir: &Path,
+    log: &mut impl Write,
+    opts: Options,
+) -> Result<Summary, String> {
     let path = |name: &str| -> PathBuf { dir.join(name) };
     let loaded = load(inp, dir)?;
     let start = if inp.restart {
@@ -156,7 +186,28 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
         trajectory: (inp.itrj_cycle > 0).then(|| path(inp.trj_file.as_deref().unwrap_or_default())),
         restart: Some(path(&inp.xfin_file)),
     };
-    Ok(run_loaded(inp, &loaded, start, &outputs, |_| {}, log)?.summary)
+    let mut table = Vec::new();
+    let on_frame = |f: Frame<'_>| {
+        if opts.energy_table {
+            table.push(table_frame(inp, &f));
+        }
+    };
+    let mut summary = run_loaded(inp, &loaded, start, &outputs, on_frame, log)?.summary;
+    summary.energy_table = table;
+    Ok(summary)
+}
+
+/// The energy-table record of an energy frame (docs/energy-table.md).
+pub fn table_frame(inp: &QdynInput, f: &Frame<'_>) -> crate::energy_table::Frame {
+    let time_ps = f.istep as f64 * (inp.dt / input::time_unit()) / 1000.0;
+    crate::energy_table::Frame::new(
+        f.istep,
+        time_ps,
+        &f.system.lambdas,
+        f.energies,
+        f.q,
+        f.temperatures,
+    )
 }
 
 /// The files a run reads once: the topology (with `implicit_rstr_from_file`

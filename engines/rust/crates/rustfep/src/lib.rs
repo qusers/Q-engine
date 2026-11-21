@@ -5,6 +5,7 @@
 
 pub mod bonded;
 pub mod energy_file;
+pub mod energy_table;
 pub mod fep;
 pub mod fortran;
 pub mod input;

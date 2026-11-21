@@ -29,7 +29,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::energy_file::QStateEnergies;
-use crate::fortran::{ReadError, Records, f_edit, i_edit, int_kind, real4, real8};
+use crate::fortran::{ReadError, Records, e_edit, f_edit, f0_edit, i_edit, int_kind, real4, real8};
 use std::fmt::Write as _;
 
 const MXSTATES: usize = 4;
@@ -323,6 +323,10 @@ fn tqli(d: &mut [f64], e: &mut [f64], n: usize, z: &mut [Vec<f64>]) -> Result<()
 
 struct Run {
     out: String,
+    /// Q `dev`'s `energies.csv`: `None` in Q `main` mode; in `dev` mode
+    /// `Some` once qfep has opened it (before part 0), as Q does.
+    csv: Option<String>,
+    dev: bool,
 }
 
 impl Run {
@@ -332,6 +336,51 @@ impl Run {
             output: self.out,
         })
     }
+}
+
+/// Q `dev`'s cap on the BAR self-consistency iterations per window.
+const BAR_MAXITER: usize = 10_000;
+
+/// File name of Q `dev`'s energy table.
+pub const ENERGIES_CSV: &str = "energies.csv";
+
+/// Header of Q `dev`'s `energies.csv` (qfep, commit `c1ae0c6f`).
+pub const ENERGIES_CSV_HEADER: &str =
+    "source_file,file_index,frame,state,lambda,SUM,Ubond,Uangle,Utor,Uimp,Ucoul,Uvdw,Urestr\n";
+
+/// One `energies.csv` row as Q `dev`'s `write_energy_csv_state` writes it.
+fn csv_row(
+    out: &mut String,
+    filnam: &str,
+    file: usize,
+    frame: usize,
+    state: usize,
+    e: &QStateEnergies,
+) {
+    let _ = write!(out, "\"{filnam}\",{file},{frame},{state}");
+    for x in [
+        e.lambda,
+        e.total,
+        e.q[0],
+        e.q[1],
+        e.q[2],
+        e.q[3],
+        e.qx.0,
+        e.qx.1,
+        e.restraint,
+    ] {
+        out.push(',');
+        out.push_str(&f0_edit(6, x));
+    }
+    out.push('\n');
+}
+
+/// The result of a Q `dev` mode run ([`run_dev`]).
+pub struct DevRun {
+    /// The report (without the banner), or the error with the partial report.
+    pub report: Result<String, QfepError>,
+    /// The `energies.csv` contents, `None` if qfep failed before opening it.
+    pub energies_csv: Option<String>,
 }
 
 fn read_err(e: ReadError) -> String {
@@ -345,10 +394,35 @@ pub fn run(
     input: &str,
     open: impl Fn(&str) -> std::io::Result<Vec<u8>>,
 ) -> Result<String, QfepError> {
-    let mut q = Run { out: String::new() };
+    let mut q = Run {
+        out: String::new(),
+        csv: None,
+        dev: false,
+    };
     match run_inner(&mut q, input, open) {
         Ok(()) => Ok(q.out),
         Err(message) => q.fail(message),
+    }
+}
+
+/// Runs qfep as Q `dev` (`74f4739c2a`) does: as [`run`], but every energy
+/// record read in part 0 also goes to `energies.csv`, which is complete
+/// before any free-energy estimator runs, and the report notes it. The CSV
+/// is returned even when a later step fails, as Q leaves it on disk.
+pub fn run_dev(input: &str, open: impl Fn(&str) -> std::io::Result<Vec<u8>>) -> DevRun {
+    let mut q = Run {
+        out: String::new(),
+        csv: None,
+        dev: true,
+    };
+    let result = run_inner(&mut q, input, open);
+    let energies_csv = q.csv.take();
+    DevRun {
+        report: match result {
+            Ok(()) => Ok(q.out),
+            Err(message) => q.fail(message),
+        },
+        energies_csv,
     }
 }
 
@@ -512,7 +586,10 @@ fn run_inner(
     }
     w!("\n");
 
-    // Energy files.
+    // Energy files. Q `dev` opens energies.csv here, before part 0.
+    if q.dev {
+        q.csv = Some(ENERGIES_CSV_HEADER.to_string());
+    }
     let mut gapmin = 999.0f64;
     let mut gapmax = -999.0f64;
     let mut hij = vec![vec![0.0; nstates]; nstates];
@@ -582,6 +659,11 @@ fn run_inner(
         let mut ipt = 0usize;
         while let Ok((mut eq, offd)) = reader.get_ene(nstates, nnoffd)? {
             ipt += 1;
+            if let Some(csv) = q.csv.as_mut() {
+                for (istate, e) in eq.iter().enumerate().take(nstates) {
+                    csv_row(csv, &filnam, ifile + 1, ipt, istate + 1, e);
+                }
+            }
             if gas > 0 {
                 for e in &mut eq {
                     e.total = e.q[0] + e.q[1] + e.q[2] + e.q[3] + e.qq.0 + e.qq.1 + e.restraint;
@@ -673,6 +755,9 @@ fn run_inner(
         }
         fep.push(w);
     }
+    if q.dev {
+        w!("# Consolidated energy CSV written before free-energy calculations: energies.csv\n");
+    }
 
     let n = |w: &Window| w.v.len() - nskip_u;
     let mut dgf = vec![0.0; nfiles + 2];
@@ -755,12 +840,10 @@ fn run_inner(
             let (a, b) = (&fep[f - 1], &fep[f]);
             let mut konst = dglu[f];
             let mut fel = 1.0;
-            let mut iterations = 0;
-            while fel > felcutoff {
-                iterations += 1;
-                if iterations > 100_000 {
-                    return Err("BAR did not converge".into());
-                }
+            // Q `dev` stops after BAR_MAXITER iterations with a warning
+            // (Q `main` would loop forever); applied in both modes.
+            let mut bar_iter = 0;
+            while fel > felcutoff && bar_iter < BAR_MAXITER {
                 let nfnr = f64::from(n(a) as f32 / n(b) as f32);
                 let nrnf = f64::from(n(b) as f32 / n(a) as f32);
                 let mut sum = 0.0;
@@ -778,6 +861,15 @@ fn run_inner(
                 dgbar[f] = -rt * ((sumf / sumb) * (-konst / rt).exp() * nfnr).ln();
                 fel = (konst - dgbar[f]).abs();
                 konst = dgbar[f];
+                bar_iter += 1;
+            }
+            if bar_iter >= BAR_MAXITER {
+                w!(
+                    "# WARNING: BAR did not converge at window {} after {} iterations; last |delta|={}\n",
+                    i_edit(5, f as i64),
+                    i_edit(7, BAR_MAXITER as i64),
+                    e_edit(10, 3, fel)
+                );
             }
             dgbarsum[f + 1] = dgbarsum[f] + dgbar[f];
         }
