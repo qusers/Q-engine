@@ -18,6 +18,13 @@
 //! every such input stops with "Wrong input format" (verified with the
 //! reference build; reported in docs/startup-handoff.md).
 //!
+//! **Q `dev`'s constraint keys** (docs/lincs-settle.md): with `[MD]
+//! constraint_rules dev`, or without that key when any of
+//! `constrain_solvent`, `constrain_solute`, `constrain_hydrogens` or
+//! `constraint_algorithm` is present, the constraint keys are read as Q `dev`
+//! `74f4739c` reads them (`shake_*` become aliases of `constrain_*`, held in
+//! the same fields); otherwise as Q main.
+//!
 //! Values that Q leaves unset are `None`. The canonical dump writes them
 //! as the oracle's sentinels (see `reference/q6/rustfep-input.patch`).
 
@@ -86,6 +93,25 @@ pub struct WallRestraint {
     pub ih: i32,
 }
 
+/// Whose constraint semantics apply (docs/lincs-settle.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConstraintRules {
+    /// Q main `ebb00769`: SHAKE only.
+    #[default]
+    Main,
+    /// Q `dev` `74f4739c`: LINCS, SETTLE, strict SHAKE.
+    Dev,
+}
+
+/// Q `dev`'s `constraint_algorithm` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConstraintAlgorithm {
+    #[default]
+    Shake,
+    Settle,
+    Lincs,
+}
+
 /// `[lambda_scaling]`: `scaling_parameter` (Q compares it with
 /// `'sigmoidal'` exactly; anything else is linear) and `L_sigmoid`.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -124,9 +150,15 @@ pub struct QdynInput {
     pub excluded_thermostat: String,
     pub iseed: i32,
     pub tmaxw: f64,
+    /// `shake_*` (Q main) or `constrain_*` (Q `dev`) switches.
     pub shake_solvent: bool,
     pub shake_solute: bool,
     pub shake_hydrogens: bool,
+    /// rustFEP's `[MD] constraint_rules`, or detected (see the module).
+    pub constraint_rules: ConstraintRules,
+    /// Q `dev`'s solvers (Q main: SHAKE for both).
+    pub solute_constraint: ConstraintAlgorithm,
+    pub solvent_constraint: ConstraintAlgorithm,
     pub use_lrf: bool,
     pub force_rms: bool,
     pub rcpp: f64,
@@ -344,12 +376,26 @@ pub fn parse(text: &str) -> R<QdynInput> {
             need_restart = true;
         }
     }
-    q.shake_solvent = flag(&mut prm, "shake_solvent", true, true)?;
-    q.shake_solute = flag(&mut prm, "shake_solute", false, true)?;
-    q.shake_hydrogens = flag(&mut prm, "shake_hydrogens", false, true)?;
+    q.constraint_rules = constraint_rules(&mut prm)?;
+    if q.constraint_rules == ConstraintRules::Dev {
+        dev_constraints(&mut prm, &mut q)?;
+        if q.excluded_thermostat == "frozen" {
+            return err(
+                "excluded_thermostat must be separate, none or legacy (Q dev constraint rules)",
+            );
+        }
+    } else {
+        q.shake_solvent = flag(&mut prm, "shake_solvent", true, true)?;
+        q.shake_solute = flag(&mut prm, "shake_solute", false, true)?;
+        q.shake_hydrogens = flag(&mut prm, "shake_hydrogens", false, true)?;
+    }
     q.use_lrf = flag(&mut prm, "lrf", false, false)?;
     q.force_rms = flag(&mut prm, "force_rms", false, false)?;
     q.minimize = flag(&mut prm, "minimize", false, false)?;
+    if q.minimize && q.constraint_rules == ConstraintRules::Dev {
+        // Q dev minimises with FIRE, projected onto the constraints.
+        return err("energy minimization is not supported with Q dev constraint rules");
+    }
     q.min_reset_wpol = flag(&mut prm, "minimize_reset_polarisation", false, true)?;
     if q.minimize {
         q.max_min_steps = Some(
@@ -606,6 +652,99 @@ pub fn parse(text: &str) -> R<QdynInput> {
         q.wall_restraints = Some(walls);
     }
     Ok(q)
+}
+
+/// Keys that only Q `dev` knows (their presence selects `dev` rules).
+const DEV_KEYS: [&str; 4] = [
+    "constrain_solvent",
+    "constrain_solute",
+    "constrain_hydrogens",
+    "constraint_algorithm",
+];
+
+/// rustFEP's `[MD] constraint_rules main|dev`, or `dev` when a key of
+/// [`DEV_KEYS`] is present.
+fn constraint_rules(prm: &mut PrmFile) -> R<ConstraintRules> {
+    let dev_key = DEV_KEYS.iter().find(|k| line_by_key(prm, k).is_some());
+    match line_by_key(prm, "constraint_rules") {
+        None => Ok(if dev_key.is_some() {
+            ConstraintRules::Dev
+        } else {
+            ConstraintRules::Main
+        }),
+        Some(v) => match v
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "dev" => Ok(ConstraintRules::Dev),
+            "main" => match dev_key {
+                Some(k) => err(format!("{k} is a Q dev key; it needs constraint_rules dev")),
+                None => Ok(ConstraintRules::Main),
+            },
+            _ => err("constraint_rules must be main or dev"),
+        },
+    }
+}
+
+/// Q `dev`'s constraint keys (`initialize`): `constrain_*` with the legacy
+/// `shake_*` spellings as aliases, and `constraint_algorithm`.
+fn dev_constraints(prm: &mut PrmFile, q: &mut QdynInput) -> R<()> {
+    let mut legacy = false;
+    let mut switch = |prm: &mut PrmFile, part: &str, default: bool| -> R<bool> {
+        let new = format!("constrain_{part}");
+        let old = format!("shake_{part}");
+        let (has_new, has_old) = (
+            line_by_key(prm, &new).is_some(),
+            line_by_key(prm, &old).is_some(),
+        );
+        if has_new && has_old {
+            return err(format!("specify only {new}, not also {old}"));
+        }
+        let key = if has_new {
+            new
+        } else if has_old {
+            legacy = true;
+            old
+        } else {
+            return Ok(default);
+        };
+        match prm.logical_by_key(&key) {
+            Ok(Some(v)) => Ok(v),
+            _ => err(format!("{key} must be on or off")),
+        }
+    };
+    q.shake_solvent = switch(prm, "solvent", true)?;
+    q.shake_solute = switch(prm, "solute", false)?;
+    q.shake_hydrogens = switch(prm, "hydrogens", false)?;
+    let (solute, solvent) = match line_by_key(prm, "constraint_algorithm") {
+        Some(line) => {
+            // read(instring, *) into two character(16), then upcase.
+            let words = Records::single(&fstr(&line, 80))
+                .list_exact(2)
+                .map_err(|_| {
+                    InputError("constraint_algorithm requires solute and solvent methods".into())
+                })?;
+            let name = |w: &str| crate::prmfile::upcase(&w.chars().take(16).collect::<String>());
+            (name(&words[0]), name(&words[1]))
+        }
+        None if legacy => ("SHAKE".to_string(), "SHAKE".to_string()),
+        None => ("LINCS".to_string(), "SETTLE".to_string()),
+    };
+    q.solute_constraint = match solute.trim_end() {
+        "SHAKE" => ConstraintAlgorithm::Shake,
+        "LINCS" => ConstraintAlgorithm::Lincs,
+        s => return err(format!("unsupported solute constraint algorithm: {s}")),
+    };
+    q.solvent_constraint = match solvent.trim_end() {
+        "SHAKE" => ConstraintAlgorithm::Shake,
+        "SETTLE" => ConstraintAlgorithm::Settle,
+        "LINCS" => ConstraintAlgorithm::Lincs,
+        s => return err(format!("unsupported solvent constraint algorithm: {s}")),
+    };
+    Ok(())
 }
 
 /// `prm_get_line_by_key` (case-sensitive key; value up to `!`, `#`, `*`).

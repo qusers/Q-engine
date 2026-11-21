@@ -4,10 +4,12 @@
 //! `docs/goal.md` for the acceptance contract.
 
 pub mod bonded;
+pub mod constraints;
 pub mod energy_file;
 pub mod fep;
 pub mod fortran;
 pub mod input;
+pub mod lincs;
 pub mod lrf;
 pub mod md;
 #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -26,6 +28,7 @@ pub mod qnonbonded;
 pub mod reference;
 pub mod restart;
 pub mod restraints;
+pub mod settle;
 pub mod shake;
 pub mod solvent;
 pub mod topology;

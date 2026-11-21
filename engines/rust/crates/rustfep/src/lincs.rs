@@ -1,0 +1,1198 @@
+//! LINCS bond constraints (Q `dev` `74f4739c`, `lincs.f90`; Hess et al.,
+//! J. Comput. Chem. 18, 1463 (1997)).
+//!
+//! A port of Q's sparse LINCS: the normalised coupling matrix is inverted by
+//! a truncated Neumann series (order 8 in qdyn), with closed forms for
+//! isolated two-constraint components (even/odd powers of `A²`) and
+//! three-constraint components (Cayley–Hamilton), and the nonlinear
+//! rotational correction is repeated (2 to 8 times in qdyn) until the
+//! largest relative bond-length error is within the tolerance (1e-6).
+//! Every floating-point operation follows `lincs.f90`'s order, so results
+//! are bit-identical to serial Q.
+//!
+//! **Threads** (Q `dev` distributes LINCS over MPI ranks with overlapping
+//! graph partitions, `lincs_mpi.f90`): here the per-constraint loops
+//! (directions, couplings, right-hand sides, the Neumann products, which
+//! read one vector and write another) run in parallel unchanged, and the
+//! position update gathers per atom its constraints' corrections in
+//! increasing constraint order, the order of Q's serial loop. Results are
+//! therefore identical to the serial path on any number of threads.
+
+// Index loops mirror the Fortran (and its operation order).
+#![allow(clippy::needless_range_loop)]
+
+use rayon::prelude::*;
+
+/// Q `dev`'s qdyn settings (`init_lincs`): expansion order, minimum and
+/// maximum nonlinear corrections, relative accuracy.
+pub const EXPANSION_ORDER: usize = 8;
+pub const ROTATIONS: usize = 2;
+pub const MAX_ROTATIONS: usize = 8;
+pub const TOLERANCE: f64 = 1.0e-6;
+/// `apply_constraints` stops the run above this error even on success.
+pub const FATAL_ERROR: f64 = 1.0e-4;
+/// Constraints from which the threaded path is used (with threads > 1).
+const PARALLEL_MIN: usize = 512;
+
+/// Why a LINCS call failed: the 1-based constraint (Q's numbering) and,
+/// when Q reports it, the largest relative error.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LincsFailure {
+    pub constraint: usize,
+    pub error: Option<f64>,
+}
+
+/// Fortran `ES12.4` (as gfortran writes it).
+pub fn es12_4(v: f64) -> String {
+    let s = format!("{:.4E}", v.abs());
+    let (mant, exp) = s.split_once('E').unwrap();
+    let e: i32 = exp.parse().unwrap();
+    let sign = if v.is_sign_negative() { "-" } else { "" };
+    let exp = if e.abs() < 100 {
+        format!("E{}{:02}", if e < 0 { '-' } else { '+' }, e.abs())
+    } else {
+        format!("{}{:03}", if e < 0 { '-' } else { '+' }, e.abs())
+    };
+    format!("{:>12}", format!("{sign}{mant}{exp}"))
+}
+
+impl LincsFailure {
+    /// `apply_constraints`' message (Q dies with it).
+    pub fn message(&self) -> String {
+        match self.error {
+            Some(e) => format!(
+                "LINCS failed for constraint {}; maximum relative error = {}",
+                self.constraint,
+                es12_4(e)
+            ),
+            None => format!("LINCS failed for constraint {}", self.constraint),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Lincs {
+    pub expansion_order: usize,
+    pub rotations: usize,
+    pub max_rotations: usize,
+    pub tolerance: f64,
+    /// 0-based atoms of each constraint.
+    pub atom_i: Vec<usize>,
+    pub atom_j: Vec<usize>,
+    pub target: Vec<f64>,
+    pub inverse_mass: Vec<f64>,
+    scale: Vec<f64>,
+    coupled_start: Vec<usize>,
+    coupled_index: Vec<usize>,
+    coupled_prefactor: Vec<f64>,
+    /// Rows solved by the Neumann series.
+    complex_rows: Vec<usize>,
+    pairs: Vec<(usize, usize)>,
+    triples: Vec<[usize; 3]>,
+    /// Per atom, its constraints in increasing order (CSR).
+    atom_start: Vec<usize>,
+    atom_constraints: Vec<usize>,
+    /// Use the threaded loops (`None`: decide from the thread count).
+    pub parallel: Option<bool>,
+    // Work arrays.
+    coupling: Vec<f64>,
+    direction: Vec<[f64; 3]>,
+    rhs_a: Vec<f64>,
+    rhs_b: Vec<f64>,
+    solution: Vec<f64>,
+    pair_even: Vec<f64>,
+    pair_odd: Vec<f64>,
+    triple_polynomial: Vec<[[f64; 3]; 3]>,
+}
+
+fn dot(a: &[f64; 3], b: &[f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn bond(x: &[f64], i: usize, j: usize) -> [f64; 3] {
+    [
+        x[3 * i] - x[3 * j],
+        x[3 * i + 1] - x[3 * j + 1],
+        x[3 * i + 2] - x[3 * j + 2],
+    ]
+}
+
+impl Lincs {
+    /// `setup_lincs`: validates the constraints and builds the sparse
+    /// coupling graph. Atoms are 0-based; `inverse_mass` covers all atoms.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        atom_i: &[usize],
+        atom_j: &[usize],
+        target: &[f64],
+        inverse_mass: &[f64],
+        expansion_order: usize,
+        rotations: usize,
+        tolerance: f64,
+        max_rotations: usize,
+    ) -> Result<Lincs, String> {
+        let k_count = atom_i.len();
+        let atoms = inverse_mass.len();
+        if atom_j.len() != k_count || target.len() != k_count {
+            return Err("LINCS constraint arrays have inconsistent sizes".into());
+        }
+        if !tolerance.is_finite() || tolerance <= 0.0 {
+            return Err("LINCS accuracy tolerance must be finite and positive".into());
+        }
+        if max_rotations < rotations {
+            return Err("LINCS maximum rotations must be at least the requested rotations".into());
+        }
+        let mut scale = Vec::with_capacity(k_count);
+        let mut degree = vec![0usize; atoms];
+        for k in 0..k_count {
+            let (i, j) = (atom_i[k], atom_j[k]);
+            if i >= atoms || j >= atoms || i == j {
+                return Err("LINCS constraint contains invalid atom indices".into());
+            }
+            if !target[k].is_finite() || target[k] <= 0.0 {
+                return Err("LINCS target lengths must be finite and positive".into());
+            }
+            let (mi, mj) = (inverse_mass[i], inverse_mass[j]);
+            if !mi.is_finite() || !mj.is_finite() || mi < 0.0 || mj < 0.0 {
+                return Err("LINCS inverse masses must be finite and nonnegative".into());
+            }
+            let sum = mi + mj;
+            if !sum.is_finite() || sum <= 0.0 {
+                return Err("LINCS constraint must contain at least one mobile atom".into());
+            }
+            scale.push(1.0 / sum.sqrt());
+            degree[i] += 1;
+            degree[j] += 1;
+        }
+        let mut atom_start = vec![0usize; atoms + 1];
+        for a in 0..atoms {
+            atom_start[a + 1] = atom_start[a] + degree[a];
+        }
+        let mut atom_constraints = vec![0usize; 2 * k_count];
+        let mut cursor = atom_start[..atoms].to_vec();
+        for k in 0..k_count {
+            for a in [atom_i[k], atom_j[k]] {
+                atom_constraints[cursor[a]] = k;
+                cursor[a] += 1;
+            }
+        }
+        for k in 0..k_count {
+            let (a, other) = (atom_i[k], atom_j[k]);
+            for &m in &atom_constraints[atom_start[a]..atom_start[a + 1]] {
+                if m >= k {
+                    continue;
+                }
+                if (atom_i[m] == a && atom_j[m] == other) || (atom_j[m] == a && atom_i[m] == other)
+                {
+                    return Err("LINCS received a duplicate constraint atom pair".into());
+                }
+            }
+        }
+        let mut coupled_start = vec![0usize; k_count + 1];
+        for k in 0..k_count {
+            coupled_start[k + 1] = coupled_start[k] + degree[atom_i[k]] + degree[atom_j[k]] - 2;
+        }
+        let total = coupled_start[k_count];
+        let mut coupled_index = Vec::with_capacity(total);
+        let mut coupled_prefactor = Vec::with_capacity(total);
+        for row in 0..k_count {
+            for shared in [atom_i[row], atom_j[row]] {
+                for &column in &atom_constraints[atom_start[shared]..atom_start[shared + 1]] {
+                    if column == row {
+                        continue;
+                    }
+                    coupled_index.push(column);
+                    let row_first = atom_i[row] == shared;
+                    let column_first = atom_i[column] == shared;
+                    let sign: i32 = if row_first == column_first { -1 } else { 1 };
+                    coupled_prefactor
+                        .push(f64::from(sign) * inverse_mass[shared] * scale[row] * scale[column]);
+                }
+            }
+            if coupled_index.len() != coupled_start[row + 1] {
+                return Err("LINCS internal coupling-list size mismatch".into());
+            }
+        }
+        let couplings = |k: usize| coupled_start[k + 1] - coupled_start[k];
+        let mut pairs = Vec::new();
+        let mut complex_rows = Vec::new();
+        for k in 0..k_count {
+            let n = couplings(k);
+            if n == 0 {
+                continue;
+            }
+            if n == 1 {
+                let m = coupled_index[coupled_start[k]];
+                if couplings(m) == 1 {
+                    if k < m {
+                        pairs.push((k, m));
+                    }
+                    continue;
+                }
+            }
+            complex_rows.push(k);
+        }
+        // find_three_bond_components
+        let mut triples = Vec::new();
+        let mut member = vec![false; k_count];
+        for k in 0..k_count {
+            if couplings(k) > 2 {
+                continue;
+            }
+            let mut queue = [k, 0, 0, 0];
+            let (mut found, mut next) = (1usize, 0usize);
+            while next < found && found < 4 {
+                let row = queue[next];
+                for &neighbor in &coupled_index[coupled_start[row]..coupled_start[row + 1]] {
+                    if queue[..found].contains(&neighbor) {
+                        continue;
+                    }
+                    queue[found] = neighbor;
+                    found += 1;
+                    if found == 4 {
+                        break;
+                    }
+                }
+                next += 1;
+            }
+            if found != 3 || queue[..3].iter().min() != Some(&k) {
+                continue;
+            }
+            triples.push([queue[0], queue[1], queue[2]]);
+            for &r in &queue[..3] {
+                member[r] = true;
+            }
+        }
+        complex_rows.retain(|&r| !member[r]);
+        let npairs = pairs.len();
+        let ntriples = triples.len();
+        Ok(Lincs {
+            expansion_order,
+            rotations,
+            max_rotations,
+            tolerance,
+            atom_i: atom_i.to_vec(),
+            atom_j: atom_j.to_vec(),
+            target: target.to_vec(),
+            inverse_mass: inverse_mass.to_vec(),
+            scale,
+            coupled_start,
+            coupled_index,
+            coupled_prefactor,
+            complex_rows,
+            pairs,
+            triples,
+            atom_start,
+            atom_constraints,
+            parallel: None,
+            coupling: vec![0.0; total],
+            direction: vec![[0.0; 3]; k_count],
+            rhs_a: vec![0.0; k_count],
+            rhs_b: vec![0.0; k_count],
+            solution: vec![0.0; k_count],
+            pair_even: vec![0.0; npairs],
+            pair_odd: vec![0.0; npairs],
+            triple_polynomial: vec![[[0.0; 3]; 3]; ntriples],
+        })
+    }
+
+    /// qdyn's settings (`init_lincs`).
+    pub fn qdyn(
+        atom_i: &[usize],
+        atom_j: &[usize],
+        target: &[f64],
+        inverse_mass: &[f64],
+    ) -> Result<Lincs, String> {
+        Self::new(
+            atom_i,
+            atom_j,
+            target,
+            inverse_mass,
+            EXPANSION_ORDER,
+            ROTATIONS,
+            TOLERANCE,
+            MAX_ROTATIONS,
+        )
+    }
+
+    pub fn len(&self) -> usize {
+        self.atom_i.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.atom_i.is_empty()
+    }
+
+    /// Numbers of isolated pairs, triples and Neumann-series rows.
+    pub fn components(&self) -> (usize, usize, usize) {
+        (
+            self.pairs.len(),
+            self.triples.len(),
+            self.complex_rows.len(),
+        )
+    }
+
+    fn par(&self) -> bool {
+        self.parallel
+            .unwrap_or_else(|| crate::par::threads() > 1 && self.len() >= PARALLEL_MIN)
+    }
+
+    /// `initialize_lincs_positions`: SHAKE-like projection of `x` with the
+    /// initial bond directions fixed, to relative error 1e-12 (at most 1000
+    /// sweeps). Serial (Gauss–Seidel), as in Q.
+    pub fn initialize_positions(&mut self, x: &mut [f64]) -> Result<f64, LincsFailure> {
+        const MAX_ITER: usize = 1000;
+        const TOL: f64 = 1.0e-12;
+        let fail = |k: usize, error: Option<f64>| LincsFailure {
+            constraint: k + 1,
+            error,
+        };
+        if self.is_empty() {
+            return Ok(0.0);
+        }
+        for k in 0..self.len() {
+            let r = bond(x, self.atom_i[k], self.atom_j[k]);
+            let l2 = dot(&r, &r);
+            if !l2.is_finite() || l2 <= f64::MIN_POSITIVE {
+                return Err(fail(k, Some(0.0)));
+            }
+            self.direction[k] = r;
+        }
+        let (mut max_error, mut worst) = (0.0, 0);
+        for _ in 0..MAX_ITER {
+            for k in 0..self.len() {
+                let (i, j) = (self.atom_i[k], self.atom_j[k]);
+                let current = bond(x, i, j);
+                let reference = self.direction[k];
+                let rdc = dot(&reference, &current);
+                let sum = self.inverse_mass[i] + self.inverse_mass[j];
+                if !rdc.is_finite() || rdc <= f64::MIN_POSITIVE || !sum.is_finite() || sum <= 0.0 {
+                    return Err(fail(k, Some(0.0)));
+                }
+                let l2 = dot(&current, &current);
+                let t = self.target[k];
+                let difference = t * t - l2;
+                let correction = difference / (2.0 * rdc * sum);
+                if !l2.is_finite() || !difference.is_finite() || !correction.is_finite() {
+                    return Err(fail(k, Some(0.0)));
+                }
+                let (mi, mj) = (self.inverse_mass[i], self.inverse_mass[j]);
+                for c in 0..3 {
+                    x[3 * i + c] += mi * reference[c] * correction;
+                }
+                for c in 0..3 {
+                    x[3 * j + c] -= mj * reference[c] * correction;
+                }
+            }
+            let (e, w, finite) = self.measure(x);
+            (max_error, worst) = (e, w);
+            if !finite {
+                return Err(fail(worst, Some(max_error)));
+            }
+            if max_error <= TOL {
+                return Ok(max_error);
+            }
+        }
+        Err(fail(worst, Some(max_error)))
+    }
+
+    /// `measure_constraint_error`: the largest relative bond-length error,
+    /// its (first) constraint and whether all lengths were finite.
+    pub fn measure(&self, x: &[f64]) -> (f64, usize, bool) {
+        let one = |k: usize| -> Option<f64> {
+            let b = bond(x, self.atom_i[k], self.atom_j[k]);
+            let l2 = dot(&b, &b);
+            if !l2.is_finite() || l2 < 0.0 {
+                None
+            } else {
+                Some((l2.sqrt() / self.target[k] - 1.0).abs())
+            }
+        };
+        // Serial semantics: the first non-finite constraint stops the scan;
+        // otherwise the first constraint with the largest error (strict >).
+        let scan = |range: std::ops::Range<usize>| -> (f64, usize, bool) {
+            let (mut max, mut worst) = (0.0, usize::MAX);
+            for k in range {
+                match one(k) {
+                    None => return (f64::MAX, k, false),
+                    Some(e) => {
+                        if e > max {
+                            (max, worst) = (e, k);
+                        }
+                    }
+                }
+            }
+            (max, worst, true)
+        };
+        let (max, worst, finite) = if self.par() {
+            const CHUNK: usize = 1024;
+            let parts: Vec<(f64, usize, bool)> = (0..self.len().div_ceil(CHUNK))
+                .into_par_iter()
+                .map(|c| scan(c * CHUNK..((c + 1) * CHUNK).min(self.len())))
+                .collect();
+            let mut out = (0.0, usize::MAX, true);
+            for p in parts {
+                if !p.2 {
+                    out = p;
+                    break;
+                }
+                if p.0 > out.0 {
+                    out = p;
+                }
+            }
+            out
+        } else {
+            scan(0..self.len())
+        };
+        // Q starts from worst_constraint = 1 (index 0).
+        (max, if worst == usize::MAX { 0 } else { worst }, finite)
+    }
+
+    /// `lincs_positions`: constrains the unconstrained update `x_new`
+    /// (reference `x_old`). Returns the final largest relative error.
+    pub fn positions(&mut self, x_old: &[f64], x_new: &mut [f64]) -> Result<f64, LincsFailure> {
+        if self.is_empty() {
+            return Ok(0.0);
+        }
+        if let Err(k) = self.linear_step(x_old, x_new) {
+            return Err(LincsFailure {
+                constraint: k + 1,
+                error: None,
+            });
+        }
+        let (mut max_error, mut worst, mut finite) = (f64::MAX, 0usize, true);
+        for iteration in 1..=self.max_rotations {
+            if let Err(k) = self.rotation_step(x_new) {
+                return Err(LincsFailure {
+                    constraint: k + 1,
+                    error: None,
+                });
+            }
+            if iteration >= self.rotations {
+                (max_error, worst, finite) = self.measure(x_new);
+                if !finite {
+                    return Err(LincsFailure {
+                        constraint: worst + 1,
+                        error: None,
+                    });
+                }
+                if max_error <= self.tolerance {
+                    break;
+                }
+            }
+        }
+        if self.max_rotations == 0 {
+            (max_error, worst, finite) = self.measure(x_new);
+        }
+        if !finite || max_error > self.tolerance {
+            return Err(LincsFailure {
+                constraint: worst + 1,
+                error: Some(max_error),
+            });
+        }
+        Ok(max_error)
+    }
+
+    /// `lincs_linear_step`; `Err` holds the 0-based failing constraint.
+    fn linear_step(&mut self, x_old: &[f64], x_new: &mut [f64]) -> Result<(), usize> {
+        let par = self.par();
+        {
+            let (ai, aj) = (&self.atom_i, &self.atom_j);
+            let dir = |k: usize| -> Result<[f64; 3], usize> {
+                let b = bond(x_old, ai[k], aj[k]);
+                let l2 = dot(&b, &b);
+                if !l2.is_finite() || l2 <= f64::MIN_POSITIVE {
+                    return Err(k);
+                }
+                let s = l2.sqrt();
+                Ok([b[0] / s, b[1] / s, b[2] / s])
+            };
+            let directions: Vec<Result<[f64; 3], usize>> = if par {
+                (0..ai.len()).into_par_iter().map(dir).collect()
+            } else {
+                (0..ai.len()).map(dir).collect()
+            };
+            for (k, d) in directions.into_iter().enumerate() {
+                self.direction[k] = d?;
+            }
+        }
+        self.update_coupling_matrix();
+        let (ai, aj) = (&self.atom_i, &self.atom_j);
+        if !self.coupling.iter().all(|c| c.is_finite()) {
+            return Err(0);
+        }
+        let (dirs, target, scale) = (&self.direction, &self.target, &self.scale);
+        let x: &[f64] = x_new;
+        let rhs = |k: usize| -> f64 {
+            let b = bond(x, ai[k], aj[k]);
+            let projected = dot(&dirs[k], &b);
+            scale[k] * (projected - target[k])
+        };
+        if self.par() {
+            self.rhs_a
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(k, r)| *r = rhs(k));
+        } else {
+            for k in 0..self.len() {
+                self.rhs_a[k] = rhs(k);
+            }
+        }
+        if let Some(k) = self.rhs_a.iter().position(|r| !r.is_finite()) {
+            return Err(k);
+        }
+        self.solve_expansion();
+        if !self.solution.iter().all(|s| s.is_finite()) {
+            return Err(0);
+        }
+        self.apply_solution(x_new);
+        Ok(())
+    }
+
+    /// `lincs_rotation_step`; `Err` holds the 0-based failing constraint.
+    fn rotation_step(&mut self, x_new: &mut [f64]) -> Result<(), usize> {
+        const DOMAIN_TOL: f64 = 1.0e-12;
+        let (ai, aj, target, scale) = (&self.atom_i, &self.atom_j, &self.target, &self.scale);
+        let x: &[f64] = x_new;
+        let rhs = |k: usize| -> Result<f64, usize> {
+            let b = bond(x, ai[k], aj[k]);
+            let l2 = dot(&b, &b);
+            let t = target[k];
+            let radicand = 2.0 * (t * t) - l2;
+            if !l2.is_finite() || !radicand.is_finite() || radicand < -(DOMAIN_TOL * (t * t)) {
+                return Err(k);
+            }
+            let projected = radicand.max(0.0).sqrt();
+            Ok(scale[k] * (t - projected))
+        };
+        if self.par() {
+            let r: Vec<Result<f64, usize>> = (0..self.len()).into_par_iter().map(rhs).collect();
+            for (k, v) in r.into_iter().enumerate() {
+                self.rhs_a[k] = v?;
+            }
+        } else {
+            for k in 0..self.len() {
+                self.rhs_a[k] = rhs(k)?;
+            }
+        }
+        self.solve_expansion();
+        if !self.solution.iter().all(|s| s.is_finite()) {
+            return Err(0);
+        }
+        self.apply_solution(x_new);
+        Ok(())
+    }
+
+    fn update_coupling_matrix(&mut self) {
+        let (start, index, pre, dirs) = (
+            &self.coupled_start,
+            &self.coupled_index,
+            &self.coupled_prefactor,
+            &self.direction,
+        );
+        let row_fill = |row: usize, out: &mut [f64]| {
+            for (o, p) in out.iter_mut().zip(start[row]..start[row + 1]) {
+                *o = pre[p] * dot(&dirs[row], &dirs[index[p]]);
+            }
+        };
+        if self.par() {
+            // Split the coupling array into rows.
+            let mut rows: Vec<&mut [f64]> = Vec::with_capacity(self.len());
+            let mut rest: &mut [f64] = &mut self.coupling;
+            for row in 0..start.len() - 1 {
+                let (head, tail) = rest.split_at_mut(start[row + 1] - start[row]);
+                rows.push(head);
+                rest = tail;
+            }
+            rows.into_par_iter()
+                .enumerate()
+                .for_each(|(row, out)| row_fill(row, out));
+        } else {
+            for row in 0..start.len() - 1 {
+                let (a, b) = (start[row], start[row + 1]);
+                row_fill(row, &mut self.coupling[a..b]);
+            }
+        }
+        // update_three_bond_polynomials
+        for (g, rows) in self.triples.iter().enumerate() {
+            let mut a = [[0.0f64; 3]; 3];
+            for i in 0..3 {
+                for p in start[rows[i]]..start[rows[i] + 1] {
+                    for j in 0..3 {
+                        if index[p] == rows[j] {
+                            a[i][j] = self.coupling[p];
+                        }
+                    }
+                }
+            }
+            let second = a[0][1] * a[1][0] + a[0][2] * a[2][0] + a[1][2] * a[2][1];
+            let determinant = a[0][1] * a[1][2] * a[2][0] + a[0][2] * a[2][1] * a[1][0];
+            let mut power = [1.0, 0.0, 0.0];
+            let mut coef = power;
+            for _ in 0..self.expansion_order {
+                power = [
+                    determinant * power[2],
+                    power[0] + second * power[2],
+                    power[1],
+                ];
+                for c in 0..3 {
+                    coef[c] += power[c];
+                }
+            }
+            let mut poly = [[0.0f64; 3]; 3];
+            for i in 0..3 {
+                for j in 0..3 {
+                    // matmul(a, a), accumulated over k from zero.
+                    let mut square = 0.0;
+                    for k in 0..3 {
+                        square += a[i][k] * a[k][j];
+                    }
+                    poly[i][j] = coef[1] * a[i][j] + coef[2] * square;
+                }
+            }
+            for i in 0..3 {
+                poly[i][i] += coef[0];
+            }
+            self.triple_polynomial[g] = poly;
+        }
+        for (p, &(row, column)) in self.pairs.iter().enumerate() {
+            let square = self.coupling[start[row]] * self.coupling[start[column]];
+            let mut power = 1.0;
+            let (mut even, mut odd) = (1.0, 0.0);
+            let mut order = 1;
+            while order <= self.expansion_order {
+                odd += power;
+                if order < self.expansion_order {
+                    power *= square;
+                    even += power;
+                }
+                order += 2;
+            }
+            self.pair_even[p] = even;
+            self.pair_odd[p] = odd;
+        }
+    }
+
+    fn solve_expansion(&mut self) {
+        self.solution.copy_from_slice(&self.rhs_a);
+        let start = &self.coupled_start;
+        for (p, &(i, j)) in self.pairs.iter().enumerate() {
+            let (even, odd) = (self.pair_even[p], self.pair_odd[p]);
+            self.solution[i] = even * self.rhs_a[i] + odd * self.coupling[start[i]] * self.rhs_a[j];
+            self.solution[j] = even * self.rhs_a[j] + odd * self.coupling[start[j]] * self.rhs_a[i];
+        }
+        for (g, &[i, j, k]) in self.triples.iter().enumerate() {
+            let p = &self.triple_polynomial[g];
+            let r = [self.rhs_a[i], self.rhs_a[j], self.rhs_a[k]];
+            for (row, out) in [i, j, k].into_iter().enumerate() {
+                self.solution[out] = p[row][0] * r[0] + p[row][1] * r[1] + p[row][2] * r[2];
+            }
+        }
+        if self.complex_rows.is_empty() {
+            return;
+        }
+        let par = self.par();
+        for order in 1..=self.expansion_order {
+            let (input, output) = if order % 2 == 1 {
+                (&self.rhs_a, &mut self.rhs_b)
+            } else {
+                (&self.rhs_b, &mut self.rhs_a)
+            };
+            let (index, coupling) = (&self.coupled_index, &self.coupling);
+            let product = |row: usize| -> f64 {
+                let mut value = 0.0;
+                for p in start[row]..start[row + 1] {
+                    value += coupling[p] * input[index[p]];
+                }
+                value
+            };
+            if par {
+                let values: Vec<f64> = self.complex_rows.par_iter().map(|&r| product(r)).collect();
+                for (&row, value) in self.complex_rows.iter().zip(values) {
+                    output[row] = value;
+                    self.solution[row] += value;
+                }
+            } else {
+                for &row in &self.complex_rows {
+                    let value = product(row);
+                    output[row] = value;
+                    self.solution[row] += value;
+                }
+            }
+        }
+    }
+
+    fn apply_solution(&self, x: &mut [f64]) {
+        let correction = |k: usize| -> [f64; 3] {
+            let d = &self.direction[k];
+            let f = self.solution[k];
+            let s = self.scale[k];
+            [d[0] * s * f, d[1] * s * f, d[2] * s * f]
+        };
+        if self.par() {
+            // Gather per atom in increasing constraint order: the serial
+            // loop's order of updates of each atom.
+            let corrections: Vec<[f64; 3]> =
+                (0..self.len()).into_par_iter().map(correction).collect();
+            x.par_chunks_mut(3).enumerate().for_each(|(a, xa)| {
+                let m = self.inverse_mass[a];
+                for &k in &self.atom_constraints[self.atom_start[a]..self.atom_start[a + 1]] {
+                    let c = &corrections[k];
+                    if self.atom_i[k] == a {
+                        for d in 0..3 {
+                            xa[d] -= m * c[d];
+                        }
+                    } else {
+                        for d in 0..3 {
+                            xa[d] += m * c[d];
+                        }
+                    }
+                }
+            });
+        } else {
+            for k in 0..self.len() {
+                let (i, j) = (self.atom_i[k], self.atom_j[k]);
+                let c = correction(k);
+                let (mi, mj) = (self.inverse_mass[i], self.inverse_mass[j]);
+                for d in 0..3 {
+                    x[3 * i + d] -= mi * c[d];
+                }
+                for d in 0..3 {
+                    x[3 * j + d] += mj * c[d];
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Ported from Q `dev`'s `test_lincs.f90` (same cases and tolerances),
+    //! plus serial-versus-threaded bit equality.
+    use super::*;
+
+    #[test]
+    fn es12_4_matches_gfortran() {
+        assert_eq!(es12_4(2.1605e-4), "  2.1605E-04");
+        assert_eq!(es12_4(1.0), "  1.0000E+00");
+        assert_eq!(es12_4(0.0), "  0.0000E+00");
+    }
+
+    /// Q's `setup_lincs(ai, aj, target, mass, order, rotations)` (tolerance
+    /// 1e-4, maximum rotations = rotations); atoms 1-based.
+    fn setup(
+        ai: &[usize],
+        aj: &[usize],
+        target: &[f64],
+        mass: &[f64],
+        order: usize,
+        rot: usize,
+    ) -> Lincs {
+        setup_full(ai, aj, target, mass, order, rot, 1.0e-4, rot)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn setup_full(
+        ai: &[usize],
+        aj: &[usize],
+        target: &[f64],
+        mass: &[f64],
+        order: usize,
+        rot: usize,
+        tol: f64,
+        max_rot: usize,
+    ) -> Lincs {
+        let ai: Vec<usize> = ai.iter().map(|a| a - 1).collect();
+        let aj: Vec<usize> = aj.iter().map(|a| a - 1).collect();
+        Lincs::new(&ai, &aj, target, mass, order, rot, tol, max_rot).unwrap()
+    }
+
+    /// Every row through the general Neumann series.
+    fn generic(l: &Lincs) -> Lincs {
+        let mut g = l.clone();
+        g.pairs.clear();
+        g.pair_even.clear();
+        g.pair_odd.clear();
+        g.triples.clear();
+        g.triple_polynomial.clear();
+        g.complex_rows = (0..g.len()).collect();
+        g
+    }
+
+    fn bond_length(x: &[f64], i: usize, j: usize) -> f64 {
+        let b = bond(x, i - 1, j - 1);
+        dot(&b, &b).sqrt()
+    }
+
+    fn max_diff(a: &[f64], b: &[f64]) -> f64 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0, f64::max)
+    }
+
+    fn zigzag(n: usize) -> Vec<f64> {
+        let mut x = vec![0.0; 3 * n];
+        for a in 1..n {
+            x[3 * a] = x[3 * (a - 1)] + 0.8;
+            x[3 * a + 1] = x[3 * (a - 1) + 1] + if (a + 1) % 2 == 0 { 0.6 } else { -0.6 };
+        }
+        x
+    }
+
+    fn converged_shake(
+        old: &[f64],
+        new: &mut [f64],
+        ai: &[usize],
+        aj: &[usize],
+        target: &[f64],
+        m: &[f64],
+    ) {
+        for _ in 0..10000 {
+            for k in 0..ai.len() {
+                let (i, j) = (ai[k] - 1, aj[k] - 1);
+                let current = bond(new, i, j);
+                let reference = bond(old, i, j);
+                let difference = target[k] * target[k] - dot(&current, &current);
+                let correction = difference / (2.0 * dot(&current, &reference) * (m[i] + m[j]));
+                for c in 0..3 {
+                    new[3 * i + c] += reference[c] * correction * m[i];
+                    new[3 * j + c] -= reference[c] * correction * m[j];
+                }
+            }
+            let e = (0..ai.len())
+                .map(|k| (bond_length(new, ai[k], aj[k]) / target[k] - 1.0).abs())
+                .fold(0.0, f64::max);
+            if e < 2.0e-14 {
+                return;
+            }
+        }
+        panic!("reference SHAKE failed to converge");
+    }
+
+    #[test]
+    fn single_constraint() {
+        let mass = [1.0 / 12.0, 1.0 / 1.008];
+        let old = [0.0, 0.0, 0.0, 1.09, 0.0, 0.0];
+        let d = [0.01, -0.02, 0.0, 0.04, 0.05, 0.01];
+        let mut x: Vec<f64> = old.iter().zip(d).map(|(a, b)| a + b).collect();
+        let mut l = setup(&[1], &[2], &[1.09], &mass, 4, 1);
+        let e = l.positions(&old, &mut x).unwrap();
+        assert!((bond_length(&x, 1, 2) - 1.09).abs() <= 2.0e-14);
+        assert!(e.abs() <= 2.0e-14);
+    }
+
+    #[test]
+    fn pair_polynomial_matches_series() {
+        let mass = [1.0 / 12.0, 1.0, 1.0];
+        let old = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -0.5, 0.75f64.sqrt(), 0.0];
+        let d = [0.01, 0.02, 0.0, -0.03, 0.02, 0.01, 0.04, -0.01, -0.02];
+        for order in 0..=9 {
+            let mut fast = setup_full(&[1, 1], &[2, 3], &[1.0, 1.0], &mass, order, 0, f64::MAX, 0);
+            assert_eq!(fast.components(), (1, 0, 0));
+            let mut slow = generic(&fast);
+            let mut a: Vec<f64> = old.iter().zip(d).map(|(x, y)| x + y).collect();
+            let mut b = a.clone();
+            fast.positions(&old, &mut a).unwrap();
+            slow.positions(&old, &mut b).unwrap();
+            assert!(max_diff(&a, &b) <= 2.0e-15, "order {order}");
+        }
+    }
+
+    #[test]
+    fn triple_polynomial_matches_series() {
+        for shape in 1..=3 {
+            let mut mass = [1.0 / 12.0, 1.0, 0.5, 0.25];
+            let mut old = vec![
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                -0.5,
+                0.75f64.sqrt(),
+                0.0,
+                -0.5,
+                -(0.75f64.sqrt()),
+                0.0,
+            ];
+            let (mut ai, mut aj) = (vec![1, 1, 1], vec![2, 3, 4]);
+            if shape == 2 {
+                (ai, aj) = (vec![1, 2, 3], vec![2, 3, 4]);
+                old = zigzag(4);
+            } else if shape == 3 {
+                (ai, aj) = (vec![1, 2, 3], vec![2, 3, 1]);
+                mass[0] = 0.0;
+            }
+            let target: Vec<f64> = (0..3).map(|k| bond_length(&old, ai[k], aj[k])).collect();
+            for order in 0..=12 {
+                let mut fast = setup_full(&ai, &aj, &target, &mass, order, 2, f64::MAX, 2);
+                assert_eq!(fast.components().1, 1);
+                let mut slow = generic(&fast);
+                let mut a: Vec<f64> = (0..12)
+                    .map(|k| old[k] + 0.01 * (1.7 * (k + 1) as f64).sin())
+                    .collect();
+                let mut b = a.clone();
+                fast.positions(&old, &mut a).unwrap();
+                slow.positions(&old, &mut b).unwrap();
+                assert!(max_diff(&a, &b) <= 4.0e-15, "shape {shape} order {order}");
+            }
+        }
+    }
+
+    #[test]
+    fn coupled_chain_agrees_with_shake() {
+        let n = 8;
+        let old = zigzag(n);
+        let ai: Vec<usize> = (1..n).collect();
+        let aj: Vec<usize> = (2..=n).collect();
+        let target = vec![1.0; n - 1];
+        let mass: Vec<f64> = (1..=n)
+            .map(|a| if a % 2 == 0 { 1.0 } else { 1.0 / 12.0 })
+            .collect();
+        let mut by_lincs: Vec<f64> = (0..3 * n)
+            .map(|k| old[k] + 0.015 * (1.7 * (k + 1) as f64).sin())
+            .collect();
+        let mut by_shake = by_lincs.clone();
+        let mut l = setup(&ai, &aj, &target, &mass, 8, 2);
+        let e = l.positions(&old, &mut by_lincs).unwrap();
+        converged_shake(&old, &mut by_shake, &ai, &aj, &target, &mass);
+        assert!(e < 5.0e-7);
+        assert!(max_diff(&by_lincs, &by_shake) < 5.0e-7);
+    }
+
+    #[test]
+    fn expansion_order_converges() {
+        let n = 7;
+        let old = zigzag(n);
+        let ai: Vec<usize> = (1..n).collect();
+        let aj: Vec<usize> = (2..=n).collect();
+        let target = vec![1.0; n - 1];
+        let mass = vec![1.0; n];
+        let mut low: Vec<f64> = (0..3 * n)
+            .map(|k| old[k] + 0.03 * (0.9 * (k + 1) as f64).cos())
+            .collect();
+        let mut high = low.clone();
+        let el = setup_full(&ai, &aj, &target, &mass, 0, 1, f64::MAX, 1)
+            .positions(&old, &mut low)
+            .unwrap();
+        let eh = setup_full(&ai, &aj, &target, &mass, 8, 1, f64::MAX, 1)
+            .positions(&old, &mut high)
+            .unwrap();
+        assert!(eh < el && eh < 1.0e-5);
+    }
+
+    #[test]
+    fn orientation_invariance() {
+        let mass = [0.2, 1.0, 0.1, 0.5];
+        let old = zigzag(4);
+        let d = [
+            0.01, 0.0, -0.01, -0.02, 0.03, 0.01, 0.02, -0.01, 0.0, 0.0, 0.02, -0.02,
+        ];
+        let mut fwd: Vec<f64> = old.iter().zip(d).map(|(a, b)| a + b).collect();
+        let mut rev = fwd.clone();
+        setup(&[1, 2, 3], &[2, 3, 4], &[1.0; 3], &mass, 8, 2)
+            .positions(&old, &mut fwd)
+            .unwrap();
+        setup(&[2, 2, 4], &[1, 3, 3], &[1.0; 3], &mass, 8, 2)
+            .positions(&old, &mut rev)
+            .unwrap();
+        assert!(max_diff(&fwd, &rev) <= 2.0e-14);
+    }
+
+    #[test]
+    fn rigid_triangle() {
+        let target = [0.9572f64, 0.9572, 1.5139];
+        let mass = [1.0 / 15.9994, 1.0 / 1.008, 1.0 / 1.008];
+        let h = (target[0] * target[0] - 0.25 * target[2] * target[2]).sqrt();
+        let old = [
+            0.0,
+            0.0,
+            0.0,
+            -0.5 * target[2],
+            -h,
+            0.0,
+            0.5 * target[2],
+            -h,
+            0.0,
+        ];
+        let d = [0.01, -0.01, 0.02, -0.02, 0.03, -0.01, 0.02, 0.01, 0.015];
+        let mut x: Vec<f64> = old.iter().zip(d).map(|(a, b)| a + b).collect();
+        let e = setup(&[1, 1, 2], &[2, 3, 3], &target, &mass, 12, 3)
+            .positions(&old, &mut x)
+            .unwrap();
+        assert!(e < 1.0e-7);
+    }
+
+    #[test]
+    fn momentum_conservation() {
+        let mass = [1.0 / 12.0, 1.0, 1.0, 1.0];
+        let s = 0.75f64.sqrt();
+        let old = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -0.5, s, 0.0, -0.5, -s, 0.0];
+        let d = [
+            0.01, 0.02, -0.01, 0.03, -0.02, 0.01, -0.02, 0.01, 0.03, 0.01, -0.03, -0.02,
+        ];
+        let mut x: Vec<f64> = old.iter().zip(d).map(|(a, b)| a + b).collect();
+        let momentum = |x: &[f64]| {
+            let mut p = [0.0; 3];
+            for a in 0..4 {
+                for c in 0..3 {
+                    p[c] += (1.0 / mass[a]) * (x[3 * a + c] - old[3 * a + c]);
+                }
+            }
+            p
+        };
+        let before = momentum(&x);
+        setup(&[1, 1, 1], &[2, 3, 4], &[1.0; 3], &mass, 8, 2)
+            .positions(&old, &mut x)
+            .unwrap();
+        assert!(max_diff(&momentum(&x), &before) <= 2.0e-13);
+    }
+
+    #[test]
+    fn large_sparse_chain_stays_exact() {
+        let n = 10000;
+        let mut old = vec![0.0; 3 * n];
+        for k in 0..n {
+            old[3 * k] = k as f64;
+        }
+        let ai: Vec<usize> = (1..n).collect();
+        let aj: Vec<usize> = (2..=n).collect();
+        let mut x = old.clone();
+        let e = setup(&ai, &aj, &vec![1.0; n - 1], &vec![1.0; n], 4, 1)
+            .positions(&old, &mut x)
+            .unwrap();
+        assert!(e.abs() <= 1.0e-15);
+    }
+
+    #[test]
+    fn initial_projection_converges() {
+        let mut x = vec![0.0, 0.0, 0.0, 1.25, 0.1, 0.0, 2.1, 0.3, 0.0, 3.3, 0.2, 0.1];
+        let e = setup(&[1, 2, 3], &[2, 3, 4], &[1.0; 3], &[1.0; 4], 8, 2)
+            .initialize_positions(&mut x)
+            .unwrap();
+        assert!(e < 1.0e-12);
+    }
+
+    #[test]
+    fn rotation_domain_failure() {
+        let old = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let mut x = vec![0.0, 0.0, 0.0, 1.0, 2.0, 0.0];
+        let f = setup(&[1], &[2], &[1.0], &[1.0, 1.0], 4, 1)
+            .positions(&old, &mut x)
+            .unwrap_err();
+        assert_eq!(f.constraint, 1);
+    }
+
+    #[test]
+    #[allow(clippy::excessive_precision)]
+    fn adaptive_rotation_refinement() {
+        let mass = [1.0 / 12.0, 1.0, 1.0, 1.0];
+        let s = 0.75f64.sqrt();
+        let old = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -0.5, s, 0.0, -0.5, -s, 0.0];
+        let start = vec![
+            -1.8836441176543875e-1,
+            1.9731317000383438e-2,
+            1.8327986864404769e-1,
+            9.3303947901961759e-1,
+            -1.6602487971708749e-1,
+            1.0974330431556945e-1,
+            -3.6225476137665025e-1,
+            7.2078666824476545e-1,
+            -1.0031881575786837e-1,
+            -3.2891021029101153e-1,
+            -8.0979454289487307e-1,
+            -1.8557986337921914e-1,
+        ];
+        let mut fixed = start.clone();
+        let ef = setup_full(&[1, 1, 1], &[2, 3, 4], &[1.0; 3], &mass, 8, 2, f64::MAX, 2)
+            .positions(&old, &mut fixed)
+            .unwrap();
+        assert!(ef > 1.0e-4);
+        let mut adaptive = start;
+        let ea = setup_full(&[1, 1, 1], &[2, 3, 4], &[1.0; 3], &mass, 8, 2, 1.0e-6, 8)
+            .positions(&old, &mut adaptive)
+            .unwrap();
+        assert!(ea <= 1.0e-6);
+    }
+
+    #[test]
+    fn nonfinite_candidate_failure() {
+        let old = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let mut x = old.to_vec();
+        x[0] = f64::NAN;
+        let f = setup_full(&[1], &[2], &[1.0], &[1.0, 1.0], 4, 1, 1.0e-6, 4)
+            .positions(&old, &mut x)
+            .unwrap_err();
+        assert_eq!(f.constraint, 1);
+    }
+
+    /// A random hydrogen-rich network (isolated bonds, pairs, triples,
+    /// larger components): the threaded loops must give the serial bits.
+    #[test]
+    fn threaded_path_is_bit_identical() {
+        let mut seed = 12345u64;
+        let mut rnd = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        // Chains of 1-6 heavy atoms, each with 0-3 hydrogens.
+        let (mut ai, mut aj, mut target, mut mass, mut x) =
+            (vec![], vec![], vec![], vec![], vec![]);
+        let mut atom = 0usize;
+        while ai.len() < 3000 {
+            let heavy = 1 + (rnd() * 6.0) as usize;
+            let base = [rnd() * 40.0, rnd() * 40.0, rnd() * 40.0];
+            let mut previous: Option<usize> = None;
+            for h in 0..heavy {
+                let c = atom;
+                mass.push(1.0 / 12.011);
+                x.extend([
+                    base[0] + 1.5 * h as f64,
+                    base[1] + 0.3 * (h % 2) as f64,
+                    base[2],
+                ]);
+                atom += 1;
+                if let Some(p) = previous {
+                    ai.push(p);
+                    aj.push(c);
+                    let b = bond(&x, p, c);
+                    target.push(dot(&b, &b).sqrt());
+                }
+                previous = Some(c);
+                for k in 0..(rnd() * 4.0) as usize {
+                    mass.push(1.0 / 1.008);
+                    let ang = k as f64 * 2.1;
+                    x.extend([
+                        x[3 * c] + 0.3 * ang.cos(),
+                        x[3 * c + 1] + 1.0,
+                        x[3 * c + 2] + 0.9 * ang.sin(),
+                    ]);
+                    ai.push(c);
+                    aj.push(atom);
+                    let b = bond(&x, c, atom);
+                    target.push(dot(&b, &b).sqrt());
+                    atom += 1;
+                }
+            }
+        }
+        let old = x.clone();
+        let cand: Vec<f64> = x.iter().map(|v| v + 0.01 * (rnd() - 0.5)).collect();
+        let mut serial = Lincs::qdyn(&ai, &aj, &target, &mass).unwrap();
+        let (p, t, c) = serial.components();
+        assert!(p > 0 && t > 0 && c > 0, "{p} {t} {c}");
+        let mut threaded = serial.clone();
+        serial.parallel = Some(false);
+        threaded.parallel = Some(true);
+        let (mut a, mut b) = (cand.clone(), cand);
+        let ea = serial.positions(&old, &mut a).unwrap();
+        let eb = threaded.positions(&old, &mut b).unwrap();
+        assert_eq!(ea.to_bits(), eb.to_bits());
+        assert!(a.iter().zip(&b).all(|(u, v)| u.to_bits() == v.to_bits()));
+        // The initial projection is serial in both; the measure is shared.
+        assert_eq!(serial.measure(&a), threaded.measure(&b));
+    }
+}
