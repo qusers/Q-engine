@@ -54,6 +54,36 @@ The BAR cap has no Q oracle (no fixture fails to converge); it is ported by
 inspection and covered only by a unit test of the loop bound if one can be
 constructed cheaply.
 
-## Results
+## Results (2026-11-21, evaluated once, all met)
 
-(Filled in after evaluation.)
+Fixtures: `python3 scripts/reference/qfep_csv_cases.py $Q` (Q `dev`
+`74f4739c2acb`, built from `git archive` with the fixture flags) writes
+`reference/system/qfep-dev/`; hashes are in `reference/fixtures.sha256`.
+Test: `cargo test --release --test qfep_dev_oracle`.
+
+- C1 met: all 11 qfep cases (8 sampled windows, 3 extra cases) give Q
+  dev's `energies.csv` and report byte for byte, through the library and
+  through `rustfep qfep` (checked by hand in a scratch directory). In every
+  case Q dev's report is Q main's plus the one `# Consolidated …` line.
+- C2 met: `fortran::f0_edit` matches gfortran on 40 values. gfortran's
+  `F0.6` drops the leading zero (`.500000`), keeps the sign of values that
+  round to zero (`-.000000`) and rounds exact binary ties half to even
+  (`0.0078125` → `.007812`), which is what Rust's exact formatting does.
+- C3 met: the existing qfep and qdyn→qfep oracles pass unchanged, and
+  `rustfep qfep --no-energies-csv` reproduces every Q main `*.qfep.out`
+  from the first prompt on and writes no CSV.
+- C4 met: with more points to skip than a file holds, Q dev stops inside
+  part 0; rustFEP returns the same partial report and the same 800-row CSV,
+  and the CLI writes the CSV before reporting the failure. A missing energy
+  file is not a comparable case: Q then reads the next input line as a
+  replacement name, rustFEP stops (an earlier, documented deviation).
+- C5 met: the full suite passes at `RUSTFEP_THREADS=1` and `=4`;
+  `cargo fmt --check` and `cargo clippy --release --all-targets` are clean.
+
+Not covered by a Q oracle: the BAR iteration cap (no fixture fails to
+converge; before this change rustFEP returned an error after 100,000
+iterations) and non-finite energies in the CSV.
+
+## Proposed goal.md row
+
+| qfep `energies.csv` (Q dev `c1ae0c6f`) | done | `qfep_dev_oracle`, `qfep_csv_cases.py` |

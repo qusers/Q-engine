@@ -33,10 +33,12 @@ cargo test --release --test evb_oracle                    # EVB couplings and of
 cargo test --release --test pbc_oracle -- --include-ignored              # periodic box (NVT, no LRF)
 cargo test --release --test trajectory_oracle -- --include-ignored  # DCD trajectories vs Q
 cargo test --release --test qfep_oracle                   # qfep reports vs Q (byte for byte)
+cargo test --release --test qfep_dev_oracle               # qfep energies.csv vs Q dev
 cargo test --release --test qdyn_oracle -- --include-ignored  # qdyn driver + qdyn→qfep pipeline (~3 min)
 cargo test --release --test qgpu_log_oracle -- --include-ignored  # QGPU-format log vs QGPU
 cargo run --release -p rustfep-cli -- qdyn run.inp           # qdyn drop-in (Q's files, QGPU-format log)
-cargo run --release -p rustfep-cli -- qfep < run.qfep.inp   # qfep drop-in
+cargo run --release -p rustfep-cli -- qfep < run.qfep.inp   # qfep drop-in (Q dev: also writes energies.csv)
+# add --no-energies-csv for Q main's qfep output exactly
 ```
 
 Threads and modes (environment variables of `rustfep qdyn`):
@@ -89,6 +91,7 @@ python3 scripts/reference/qpair_cases.py $Q               # Q pair extras fixtur
 python3 scripts/reference/trajectory_cases.py $Q          # trajectory fixtures (~30 s)
 python3 scripts/reference/format_cases.py                # gfortran F/I edit oracle
 python3 scripts/reference/qfep_cases.py $Q                # extra qfep cases (EVB, alpha)
+python3 scripts/reference/qfep_csv_cases.py $Q            # Q dev qfep energies.csv (after the two above)
 python3 scripts/reference/qdyn_cases.py $Q                # qdyn driver cases (~3 min)
 python3 scripts/reference/qgpu_cases.py $Q                # QGPU CPU build + reference logs (~1 min)
 python3 scripts/reference/solvent_cases.py $Q             # geometric water fixtures (~30 s)
