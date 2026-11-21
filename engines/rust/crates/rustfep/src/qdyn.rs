@@ -274,6 +274,10 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
         if f.freeze_qatoms {
             lines.push("Q-atoms (ligands) held fixed during minimization.".into());
         }
+        if f.corrected {
+            // rustFEP extension, not in Q (docs/fire-fix.md).
+            lines.push("FIRE corrected (rustFEP fire_corrected on): exact constraint projection, projected velocities, clean Q-atom freeze.".into());
+        }
         let r = sys.fire_minimize(&mut x, &mut v, &f, &mut lines);
         if inp.min_reset_wpol {
             // FIRE already restores the shell state; the rustFEP key is a

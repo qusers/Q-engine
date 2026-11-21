@@ -33,6 +33,10 @@ BIN = ROOT / "build/fire"
 QDEV = BIN / "qdev_trace/src/q6/qdyn"
 QMAIN = BIN / "qmain_trace/src/q6/qdyn"
 RUST = BIN / "rustfep_main"
+# docs/fire-fix.md C5: the corrected FIRE, run by this branch's binary
+# (copied to build/fire-fix/rustfep_fix so that rebuilding cannot change it).
+RUST_FIX = Path(os.environ.get("FIRE_FIX_RUST", ROOT / "build/fire-fix/rustfep_fix"))
+REPORT = Path(os.environ.get("FIRE_ANALYSIS_REPORT", ROOT / "docs/results/fire-analysis.md"))
 
 # case -> (leg, seed, stress)
 CASES = {
@@ -52,6 +56,10 @@ VARIANTS = {
     "sd_dev": ("qdev", ["minimize_method SD"], True),
     "fire": ("qdev", [], True),
     "fire_freeze": ("qdev", ["minimize_freeze_qatoms on"], True),
+    # docs/fire-fix.md: rustFEP's corrected FIRE (exact mode, 1 thread).
+    "fire_fix": ("rust_fix", ["minimize_method FIRE", "fire_corrected on"], True),
+    "fire_fix_freeze": ("rust_fix", ["minimize_method FIRE", "fire_corrected on",
+                                     "minimize_freeze_qatoms on"], True),
 }
 
 
@@ -113,8 +121,8 @@ def prepare(case, variant, steps):
 
 def execute(d, engine, lock=True):
     env = dict(os.environ)
-    if engine == "rust":
-        cmd = [str(RUST), "qdyn", "eq1.inp"]
+    if engine in ("rust", "rust_fix"):
+        cmd = [str(RUST if engine == "rust" else RUST_FIX), "qdyn", "eq1.inp"]
         env.update(RUSTFEP_FAST="0", RUSTFEP_THREADS="1")
     else:
         cmd = [str(QDEV if engine == "qdev" else QMAIN), "eq1.inp"]
@@ -226,9 +234,9 @@ def summarise(case, variant):
     meta = json.loads((d / "meta.json").read_text())
     text = (d / "eq1.log").read_text(errors="replace")
     leg = CASES[case][0]
-    parsed = parse_rust(text) if meta["engine"] == "rust" else parse_q(text)
-    s = {"rc": meta["rc"], "normal": ("terminated normally" in text) or
-         (meta["engine"] == "rust" and meta["rc"] == 0)}
+    rust = meta["engine"].startswith("rust")
+    parsed = parse_rust(text) if rust else parse_q(text)
+    s = {"rc": meta["rc"], "normal": ("terminated normally" in text) or (rust and meta["rc"] == 0)}
     s["shake_fail"] = bool(re.search(r"(?i)shake fail", text))
     s["nan"] = bool(re.search(r"(?i)\bnan\b", text))
     steps = sorted(parsed["kin"])
@@ -238,7 +246,7 @@ def summarise(case, variant):
     s["pot0"] = parsed["pot"].get(0)
     s["pol95"], s["pol100"] = parsed["pol"].get(95), parsed["pol"].get(100)
     s["restr0"] = parsed["restr"].get(0)
-    if meta["engine"] == "rust":
+    if rust:
         t = parsed["temp"]
         s["t_over_kin"] = [t[k] / parsed["kin"][k] for k in t if parsed["kin"][k] > 0][:1]
     if VARIANTS[variant][2] and (d / "trace.txt").exists():
@@ -253,6 +261,15 @@ def summarise(case, variant):
     elif VARIANTS[variant][2]:
         n1, n2 = minimiser_phases(text, variant)
         s["calls"] = [n1, n2]
+        if variant.startswith("fire") and "--- Phase 2" in text:
+            # No trace from rustFEP: the phase-2 FIRE table rows (calls 1,
+            # 51, 101, ..., last), reported in the @50/@100/... columns.
+            block = text.split("--- Phase 2", 1)[1]
+            rows = {int(a): float(b) for a, b in re.findall(r"(?m)^\s+(\d+)\s+(\S+E[+-]\d+)", block)}
+            s["e_start_phase2"] = rows.get(1)
+            s["curve"] = {k: rows[k + 1] for k in (50, 100, 250, 500) if k + 1 in rows}
+            if rows and max(rows) >= 1000:
+                s["curve"][1000] = rows[max(rows)]
     if variant.startswith("fire"):
         m = re.findall(r"projected RMS force =\s+(\S+)", text)
         s["fire_final_frms"] = [float(v) for v in m]
@@ -313,7 +330,7 @@ def report(_args):
     stress = {c: s["stress"] for (c, v), s in rows.items() if s["stress"]}
     if stress:
         lines += ["", "Stresses: " + "; ".join(f"{c}: {json.dumps(v)}" for c, v in stress.items())]
-    path = ROOT / "docs/results/fire-analysis.md"
+    path = REPORT
     path.write_text("\n".join(lines) + "\n")
     print(path)
 

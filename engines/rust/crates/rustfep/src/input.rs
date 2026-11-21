@@ -178,6 +178,10 @@ pub struct QdynInput {
     pub fire_nmin: i64,
     pub fire_maxmove: f64,
     pub fire_list_skin: f64,
+    /// rustFEP extension `[MD] fire_corrected` (default off, read only
+    /// with `minimize_method FIRE`): the corrected FIRE of
+    /// docs/fire-fix.md instead of Q dev's.
+    pub fire_corrected: bool,
     /// Q main's `[lambda_scaling]` (non-equilibrium switching); `None`
     /// without the section (`equilibrium_simulation`).
     pub lambda_scaling: Option<LambdaScaling>,
@@ -405,6 +409,7 @@ pub fn parse(text: &str) -> R<QdynInput> {
             q.fire_nmin = prm.integer_by_key("fire_nmin").unwrap_or(5);
             q.fire_maxmove = prm.real8_by_key("fire_maxmove").unwrap_or(0.1);
             q.fire_list_skin = prm.real8_by_key("fire_list_skin").unwrap_or(0.1);
+            q.fire_corrected = flag(&mut prm, "fire_corrected", false, true)?;
         }
     }
 

@@ -587,6 +587,7 @@ impl System {
         // The end of `pot_energy` (as `pot_energy_rest`) on its own buffer.
         let (restraints, input_restraints) = (&mut self.restraints, &self.input_restraints);
         let (morse, qall, last_tfree) = (&mut self.morse, &self.q, self.last_tfree);
+        let skip_watpol = self.skip_watpol;
         let mut er = Energies {
             q: vec![QEnergies::default(); ns],
             ..Energies::default()
@@ -597,7 +598,7 @@ impl System {
             e.restraints = input_restraints.energy(lambdas, x, dd);
             if sv.nwat > 0 {
                 e.radial = restraints.radial(last_tfree, x, dd);
-                if restraints.wpol_restr {
+                if restraints.wpol_restr && !skip_watpol {
                     e.water_pol = restraints.watpol(istep, x, dd);
                 }
             }
@@ -737,7 +738,7 @@ impl System {
             e.restraints = self.input_restraints.energy(&self.lambdas, x, d);
             if self.sv.nwat > 0 && self.pbc.is_none() {
                 e.radial = self.restraints.radial(self.last_tfree, x, d);
-                if self.restraints.wpol_restr {
+                if self.restraints.wpol_restr && !self.skip_watpol {
                     e.water_pol = self.restraints.watpol(istep, x, d);
                 }
             }
