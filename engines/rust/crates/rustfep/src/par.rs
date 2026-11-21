@@ -23,16 +23,31 @@
 use rayon::prelude::*;
 use std::sync::OnceLock;
 
-/// The number of worker threads: `RUSTFEP_THREADS` (default 1). The global
-/// pool is built on first use.
+static DEFAULT_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+static THREADS: OnceLock<usize> = OnceLock::new();
+
+/// Sets the thread count used when `RUSTFEP_THREADS` is not set (the
+/// Python API's `set_threads`). Effective only before the first
+/// [`threads`]; [`threads_if_started`] tells whether the pool exists.
+pub fn set_default_threads(n: usize) {
+    DEFAULT_THREADS.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The thread count, if the pool has been built (by a first [`threads`]).
+pub fn threads_if_started() -> Option<usize> {
+    THREADS.get().copied()
+}
+
+/// The number of worker threads: `RUSTFEP_THREADS` (default 1, or the
+/// count given to [`set_default_threads`]). The global pool is built on
+/// first use.
 pub fn threads() -> usize {
-    static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
         let n = std::env::var("RUSTFEP_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n > 0)
-            .unwrap_or(1);
+            .unwrap_or_else(|| DEFAULT_THREADS.load(std::sync::atomic::Ordering::Relaxed));
         {
             // Also with one thread: code shared with the threaded paths (the
             // LRF field build) then runs on a single worker instead of
@@ -70,11 +85,17 @@ pub fn set_default_fast(fast: bool) {
     DEFAULT_FAST.store(fast, std::sync::atomic::Ordering::Relaxed);
 }
 
+static FAST: OnceLock<bool> = OnceLock::new();
+
+/// The mode, if it has been fixed (by a first [`fast`]).
+pub fn fast_if_started() -> Option<bool> {
+    FAST.get().copied()
+}
+
 /// Whether the fast threaded mode is selected (see [`run_blocks`]):
 /// `RUSTFEP_FAST=0` selects the exact mode, any other value the fast mode;
 /// unset, the default of [`set_default_fast`].
 pub fn fast() -> bool {
-    static FAST: OnceLock<bool> = OnceLock::new();
     *FAST.get_or_init(|| match std::env::var("RUSTFEP_FAST") {
         Ok(v) if !v.is_empty() => v != "0",
         _ => DEFAULT_FAST.load(std::sync::atomic::Ordering::Relaxed),

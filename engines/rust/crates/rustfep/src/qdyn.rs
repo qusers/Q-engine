@@ -35,8 +35,13 @@
 //!
 //! Not covered: Q's own text log (`write_out`), including its volume-move
 //! report.
+//!
+//! [`run_input`] is [`load`] (topology, FEP file) followed by
+//! [`run_loaded`] (the run from a [`Start`]); the Python engine
+//! (`crates/rustfep-py`, docs/python-api.md) keeps the loaded system and
+//! the [`State`] a run leaves, and runs [`run_loaded`] again from it.
 
-use crate::energy_file::{put_ene, q_state_energies};
+use crate::energy_file::{QStateEnergies, put_ene, q_state_energies};
 use crate::fep;
 use crate::input::{self, QdynInput};
 use crate::md::System;
@@ -135,7 +140,37 @@ fn work_line(log: &mut impl Write, istep: usize, sys: &System) -> std::io::Resul
 }
 
 pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Summary, String> {
-    let logerr = |e: std::io::Error| err("log", e);
+    let path = |name: &str| -> PathBuf { dir.join(name) };
+    let loaded = load(inp, dir)?;
+    let start = if inp.restart {
+        let name = inp.restart_file.as_deref().unwrap_or_default();
+        Start::RestartFile {
+            path: path(name),
+            name: name.to_string(),
+        }
+    } else {
+        Start::Topology
+    };
+    let outputs = Outputs {
+        energy: (inp.iene_cycle > 0).then(|| path(inp.ene_file.as_deref().unwrap_or_default())),
+        trajectory: (inp.itrj_cycle > 0).then(|| path(inp.trj_file.as_deref().unwrap_or_default())),
+        restart: Some(path(&inp.xfin_file)),
+    };
+    Ok(run_loaded(inp, &loaded, start, &outputs, |_| {}, log)?.summary)
+}
+
+/// The files a run reads once: the topology (with `implicit_rstr_from_file`
+/// coordinates in `xtop`) and the FEP file. The Python engine keeps them in
+/// memory across runs.
+#[derive(Debug, Clone)]
+pub struct Loaded {
+    pub top: Topology,
+    pub fep: Option<fep::Fep>,
+}
+
+/// Reads the topology and FEP file of `inp` (names relative to `dir`), as
+/// qdyn does before it builds the system.
+pub fn load(inp: &QdynInput, dir: &Path) -> Result<Loaded, String> {
     let path = |name: &str| -> PathBuf { dir.join(name) };
     let mut top: Topology = topology::read(&path(&inp.top_file))
         .map_err(|e| err(&format!("topology {}", inp.top_file), e))?;
@@ -162,28 +197,91 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
             .map_err(|e| err(&format!("cannot read {}", inp.fep_file), e))?;
         Some(fep::load(&text, &top).map_err(|e| err(&format!("FEP file {}", inp.fep_file), e))?)
     };
-    let mut sys = System::try_new(&top, fep.as_ref(), inp)?;
-    let natom = top.nat_pro;
-    let (mut x, mut v) = if inp.restart {
-        let name = inp.restart_file.as_deref().unwrap_or_default();
-        let r =
-            Restart::read(&read(&path(name))?, natom, inp.periodic).map_err(|e| err(name, e.0))?;
-        // prep_coord: a periodic restart file carries the box.
-        if let Some((len, center)) = r.periodic_box {
-            sys.restart_box(len, center);
-        }
-        if polarisation_state(&sys) {
-            let n = sys.restraints.shells.len();
-            if let Some(t) = r.theta_corr(n).map_err(|e| err(name, e.0))? {
-                for (s, t) in sys.restraints.shells.iter_mut().zip(t) {
-                    s.theta_corr = t;
-                }
-            }
-        }
-        (r.x, r.v)
-    } else {
-        (top.xtop.clone(), vec![0.0; 3 * natom])
-    };
+    Ok(Loaded { top, fep })
+}
+
+/// The dynamic state a restart file carries: what one run hands the next.
+#[derive(Debug, Clone, PartialEq)]
+pub struct State {
+    pub x: Vec<f64>,
+    pub v: Vec<f64>,
+    /// `(boxlength, boxcenter)` of a periodic system.
+    pub periodic_box: Option<([f64; 3], [f64; 3])>,
+    /// The water-polarisation averages (`theta_corr`), when the run uses
+    /// them (`polarisation` on and water present).
+    pub theta_corr: Option<Vec<f32>>,
+}
+
+impl State {
+    /// The bytes of the restart file holding this state (`write_xfin`).
+    pub fn restart_bytes(&self) -> Vec<u8> {
+        restart::write(
+            &self.x,
+            &self.v,
+            self.theta_corr.as_deref(),
+            self.periodic_box,
+        )
+    }
+}
+
+/// Where a run starts from.
+#[derive(Debug, Clone)]
+pub enum Start {
+    /// The topology coordinates and zero velocities (`restart` absent).
+    Topology,
+    /// A restart file, read after the system is built (as qdyn does).
+    RestartFile { path: PathBuf, name: String },
+    /// A state in memory; used as a restart file with the same content
+    /// would be (`theta_corr` only when it has one value per shell).
+    State(State),
+}
+
+/// Output files of a run (`None`: not written).
+#[derive(Debug, Clone, Default)]
+pub struct Outputs {
+    pub energy: Option<PathBuf>,
+    pub trajectory: Option<PathBuf>,
+    /// The final (and every-1000-step backup) restart file.
+    pub restart: Option<PathBuf>,
+}
+
+/// One energy frame (the steps of the energy file), as passed to the
+/// `on_frame` observer of [`run_loaded`].
+pub struct Frame<'a> {
+    pub istep: usize,
+    pub energies: &'a crate::md::Energies,
+    /// The energy file's per-state records (`EQ`).
+    pub q: &'a [QStateEnergies],
+    pub temperatures: &'a crate::md::Temperatures,
+    pub system: &'a System,
+}
+
+/// What [`run_loaded`] leaves: the summary, the final state (what the
+/// restart file holds) and the final energies (Q's post-run `pot_energy`).
+pub struct Finished {
+    pub summary: Summary,
+    pub state: State,
+    pub energies: crate::md::Energies,
+    pub q: Vec<QStateEnergies>,
+    pub temperatures: crate::md::Temperatures,
+    pub system: System,
+}
+
+/// One qdyn run on a loaded system from `start`: writes `outputs`, calls
+/// `on_frame` at every energy-file step (`energy > 0`, also without an
+/// energy file) and writes the run log to `log`.
+pub fn run_loaded(
+    inp: &QdynInput,
+    loaded: &Loaded,
+    start: Start,
+    outputs: &Outputs,
+    mut on_frame: impl FnMut(Frame<'_>),
+    log: &mut impl Write,
+) -> Result<Finished, String> {
+    let logerr = |e: std::io::Error| err("log", e);
+    let top = &loaded.top;
+    let mut sys = System::try_new(top, loaded.fep.as_ref(), inp)?;
+    let (mut x, mut v) = apply_start(&mut sys, inp, loaded, start)?;
     // prep_sim
     if let (true, true, Some(len)) = (inp.periodic, inp.control_box, inp.new_boxl) {
         sys.control_box(len)?;
@@ -223,8 +321,8 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
         v = sys.startup(&mut x, inp.iseed, inp.tmaxw)?.0;
     }
 
-    let mut trj = if inp.itrj_cycle > 0 {
-        let atoms = MaskAtoms::new(&top, &sys.restraints.excl, &sys.restraints.shell);
+    let mut trj = if let (true, Some(file)) = (inp.itrj_cycle > 0, &outputs.trajectory) {
+        let atoms = MaskAtoms::new(top, &sys.restraints.excl, &sys.restraints.shell);
         let mask = commit_mask(&atoms, &inp.trajectory_mask);
         let header = Header {
             nsteps: inp.nsteps,
@@ -234,17 +332,16 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
             rows: &inp.trajectory_mask,
         };
         let name = inp.trj_file.as_deref().unwrap_or_default();
-        let out = create(&path(name))?;
+        let out = create(file)?;
         Some(Trajectory::create(out, &header, mask).map_err(|e| err(name, e))?)
     } else {
         None
     };
-    let mut ene = if inp.iene_cycle > 0 {
-        Some(create(&path(inp.ene_file.as_deref().unwrap_or_default()))?)
-    } else {
-        None
+    let mut ene = match (inp.iene_cycle > 0, &outputs.energy) {
+        (true, Some(file)) => Some(create(file)?),
+        _ => None,
     };
-    let xfin = path(&inp.xfin_file);
+    let xfin = outputs.restart.as_deref();
     let mut summary = Summary {
         trajectory_atoms: trj.as_ref().map_or(0, |t| t.included()),
         ..Summary::default()
@@ -314,15 +411,23 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
             trj.write(&x).map_err(|e| err("trajectory", e))?;
             summary.trajectory_frames += 1;
         }
-        if let Some(out) = &mut ene
-            && istep.is_multiple_of(inp.iene_cycle as usize)
-            && istep > 0
-        {
-            put_ene(out, &eq, &e.offd).map_err(|e| err("energy file", e))?;
+        if inp.iene_cycle > 0 && istep.is_multiple_of(inp.iene_cycle as usize) && istep > 0 {
+            if let Some(out) = &mut ene {
+                put_ene(out, &eq, &e.offd).map_err(|e| err("energy file", e))?;
+            }
             summary.energy_frames += 1;
+            on_frame(Frame {
+                istep,
+                energies: &e,
+                q: &eq,
+                temperatures: &t,
+                system: &sys,
+            });
         }
-        if istep.is_multiple_of(1000) {
-            write_restart(&xfin, &sys, &x, &v)?;
+        if let Some(xfin) = xfin
+            && istep.is_multiple_of(1000)
+        {
+            write_restart(xfin, &sys, &x, &v)?;
         }
     }
     if let Some(trj) = &mut trj
@@ -352,8 +457,108 @@ pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Su
     if inp.force_rms {
         sum_line(log, &e, &sys, &t, crate::md::grms(&d)).map_err(logerr)?;
     }
-    write_restart(&xfin, &sys, &x, &v)?;
+    if let Some(xfin) = xfin {
+        write_restart(xfin, &sys, &x, &v)?;
+    }
     summary.steps = nsteps;
     summary.final_tfree = t.tfree;
-    Ok(summary)
+    let state = State {
+        periodic_box: sys.pbc.map(|b| (b.len, b.center)),
+        theta_corr: theta(&sys),
+        x,
+        v,
+    };
+    Ok(Finished {
+        summary,
+        state,
+        energies: e,
+        q: eq,
+        temperatures: t,
+        system: sys,
+    })
+}
+
+/// `prep_coord`: the coordinates and velocities of `start`, with the box
+/// and polarisation averages it carries applied to `sys`.
+fn apply_start(
+    sys: &mut System,
+    inp: &QdynInput,
+    loaded: &Loaded,
+    start: Start,
+) -> Result<(Vec<f64>, Vec<f64>), String> {
+    let natom = loaded.top.nat_pro;
+    match start {
+        Start::Topology => Ok((loaded.top.xtop.clone(), vec![0.0; 3 * natom])),
+        Start::RestartFile { path, name } => {
+            let r =
+                Restart::read(&read(&path)?, natom, inp.periodic).map_err(|e| err(&name, e.0))?;
+            from_restart(sys, r, &name)
+        }
+        Start::State(s) => {
+            if s.x.len() != 3 * natom || s.v.len() != 3 * natom {
+                return Err(format!("state: {natom} atoms expected"));
+            }
+            if let Some((len, center)) = s.periodic_box {
+                sys.restart_box(len, center);
+            }
+            if polarisation_state(sys)
+                && let Some(t) = &s.theta_corr
+                && t.len() == sys.restraints.shells.len()
+            {
+                for (shell, &t) in sys.restraints.shells.iter_mut().zip(t) {
+                    shell.theta_corr = t;
+                }
+            }
+            Ok((s.x, s.v))
+        }
+    }
+}
+
+/// The state a run from `start` begins with (before velocities from a
+/// seed), and the number of water shells. A run from
+/// `Start::State(initial_state(start))` equals one from `start`: the state
+/// holds what `start` applies to the system.
+pub fn initial_state(
+    inp: &QdynInput,
+    loaded: &Loaded,
+    start: Start,
+) -> Result<(State, usize), String> {
+    let mut sys = System::try_new(&loaded.top, loaded.fep.as_ref(), inp)?;
+    let (x, v) = apply_start(&mut sys, inp, loaded, start)?;
+    let state = State {
+        periodic_box: sys.pbc.map(|b| (b.len, b.center)),
+        theta_corr: theta(&sys),
+        x,
+        v,
+    };
+    Ok((state, sys.restraints.shells.len()))
+}
+
+/// The system a run from `state` starts with (after `prep_sim`'s
+/// `control_box`), for single-point energies of the state.
+pub fn system_at(inp: &QdynInput, loaded: &Loaded, state: &State) -> Result<System, String> {
+    let mut sys = System::try_new(&loaded.top, loaded.fep.as_ref(), inp)?;
+    apply_start(&mut sys, inp, loaded, Start::State(state.clone()))?;
+    if let (true, true, Some(len)) = (inp.periodic, inp.control_box, inp.new_boxl) {
+        sys.control_box(len)?;
+    }
+    Ok(sys)
+}
+
+/// `prep_coord` with a restart file: the box, the polarisation averages
+/// (`wat_shells`), the coordinates and velocities.
+fn from_restart(sys: &mut System, r: Restart, name: &str) -> Result<(Vec<f64>, Vec<f64>), String> {
+    // prep_coord: a periodic restart file carries the box.
+    if let Some((len, center)) = r.periodic_box {
+        sys.restart_box(len, center);
+    }
+    if polarisation_state(sys) {
+        let n = sys.restraints.shells.len();
+        if let Some(t) = r.theta_corr(n).map_err(|e| err(name, e.0))? {
+            for (s, t) in sys.restraints.shells.iter_mut().zip(t) {
+                s.theta_corr = t;
+            }
+        }
+    }
+    Ok((r.x, r.v))
 }

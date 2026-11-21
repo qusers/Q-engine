@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/rustfep", "crates/rustfep-cli"]
+# The Python package builds with maturin (docs/python-api.md).
+exclude = ["crates/rustfep-py"]
 
 [workspace.package]
 version = "0.1.0"
