@@ -319,15 +319,49 @@ impl Solvent {
             }
             out
         };
-        // Sphere with threads: chunks of waters on the pool, joined in
-        // Q's order.
-        if pbc.is_none() && crate::par::threads() > 1 && self.nwat >= 256 {
+        // In a sphere, pack the active oxygens once per rebuild. Q visits
+        // lower partners of the opposite parity, then higher ones of the
+        // same parity, in increasing atom order within each slice.
+        if pbc.is_none() && self.nwat >= 256 {
             use rayon::prelude::*;
+            let coords = x.as_chunks::<3>().0;
+            let mut active = [Vec::new(), Vec::new()];
+            for w in 0..self.nwat {
+                let o = self.nat_solute + 3 * w;
+                if !sp.excl[o] {
+                    active[w % 2].push((o, coords[o]));
+                }
+            }
             const CHUNK: usize = 32;
-            let parts: Vec<Vec<Option<usize>>> = (0..self.nwat.div_ceil(CHUNK))
-                .into_par_iter()
-                .map(|c| range(c * CHUNK..((c + 1) * CHUNK).min(self.nwat)))
-                .collect();
+            let build = |c: usize| {
+                let mut out = Vec::new();
+                for w in c * CHUNK..((c + 1) * CHUNK).min(self.nwat) {
+                    let o = self.nat_solute + 3 * w;
+                    if !sp.excl[o] {
+                        let other = &active[(w + 1) % 2];
+                        let same = &active[w % 2];
+                        let lower = &other[..other.partition_point(|p| p.0 < o)];
+                        let upper = &same[same.partition_point(|p| p.0 <= o)..];
+                        let [x, y, z] = coords[o];
+                        for partners in [lower, upper] {
+                            for &(j, [jx, jy, jz]) in partners {
+                                let (dx, dy, dz) = (x - jx, y - jy, z - jz);
+                                if dx * dx + dy * dy + dz * dz <= rcut2 {
+                                    out.push(Some(j));
+                                }
+                            }
+                        }
+                    }
+                    out.push(None);
+                }
+                out
+            };
+            let chunks = 0..self.nwat.div_ceil(CHUNK);
+            let parts: Vec<_> = if crate::par::threads() > 1 {
+                chunks.into_par_iter().map(build).collect()
+            } else {
+                chunks.map(build).collect()
+            };
             return parts.concat();
         }
         range(0..self.nwat)
