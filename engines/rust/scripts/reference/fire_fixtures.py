@@ -21,6 +21,13 @@ Cases:
   na_water_fire_shake    shake_solvent on, minimize_freeze_qatoms on, steps 0 (P2)
 
   python3 scripts/bench/locked.py python3 scripts/reference/fire_fixtures.py
+
+With `fix` (docs/fire-fix.md, Part 2): the corrected FIRE of patched Q dev
+(FIRE_REVISION + FIRE_FIX_PATCH, `fire_q_build.py <Q> fix` -> build/fire-fix/qfix_ref)
+into reference/system/fire_fix/, with one more case:
+  na_water_fire_hshake   shake_solvent and shake_hydrogens on, no freeze, steps 0 (dumps)
+
+  python3 scripts/bench/locked.py python3 scripts/reference/fire_fixtures.py fix
 """
 import hashlib
 import json
@@ -32,12 +39,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/reference"))
-from q_revision import FIRE_BRANCH, FIRE_REVISION  # noqa: E402
+from q_revision import FIRE_BRANCH, FIRE_FIX_LOCAL_COMMIT, FIRE_FIX_PATCH, FIRE_REVISION  # noqa: E402
 
-QDYN = ROOT / "build/fire/qdev_ref/src/q6/qdyn"
+FIX = sys.argv[1:] == ["fix"]
+QDYN = ROOT / ("build/fire-fix/qfix_ref/src/q6/qdyn" if FIX else "build/fire/qdev_ref/src/q6/qdyn")
 SRC = ROOT / "reference/system/sphere"
-OUT = ROOT / "reference/system/fire"
-RUNS = ROOT / "build/fire/fixtures"
+OUT = ROOT / ("reference/system/fire_fix" if FIX else "reference/system/fire")
+RUNS = ROOT / ("build/fire-fix/fixtures" if FIX else "build/fire/fixtures")
 
 
 def sha(path):
@@ -55,7 +63,7 @@ def inputs():
     base = (SRC / "na_water_minimize_driver.inp").read_text()
     base = edit(base, [("max_minimize_steps        8", "max_minimize_steps        200")])
     fire = edit(base, [("[MD]\n", "[MD]\nminimize_method           FIRE\n")])
-    return {
+    cases = {
         "na_water_fire": fire,
         "na_water_fire_off": edit(base, [("minimize                  on", "minimize                  off")]),
         "na_water_fire_shake": edit(fire, [
@@ -64,6 +72,13 @@ def inputs():
             ("shake_solvent             off", "shake_solvent             on"),
         ]),
     }
+    if FIX:
+        cases["na_water_fire_hshake"] = edit(fire, [
+            ("steps                     30", "steps                     0"),
+            ("shake_solvent             off", "shake_solvent             on"),
+            ("shake_hydrogens           off", "shake_hydrogens           on"),
+        ])
+    return cases
 
 
 def fire_block(log):
@@ -78,8 +93,11 @@ def fire_block(log):
 def main():
     OUT.mkdir(exist_ok=True)
     manifest = {
-        "q_branch": FIRE_BRANCH, "q_revision": FIRE_REVISION,
-        "patch": "reverse of `git show 1ba96fe8 -- src/q6/md.f90`; inert Q_FIRE_DUMP hook (fire_q_build.py)",
+        "q_branch": FIRE_BRANCH,
+        "q_revision": FIRE_REVISION,
+        "patch": ("reverse of `git show 1ba96fe8 -- src/q6/md.f90`; inert Q_FIRE_DUMP hook (fire_q_build.py)"
+                  + (f"; {FIRE_FIX_PATCH} (sha256 {sha(ROOT / FIRE_FIX_PATCH)}, = local commit "
+                     f"{FIRE_FIX_LOCAL_COMMIT}, not upstream)" if FIX else "")),
         "qdyn_sha256": sha(QDYN), "built_by": "scripts/reference/fire_q_build.py",
         "source": {f"sphere/na_water_minimize.{e}": sha(SRC / f"na_water_minimize.{e}") for e in ("top", "fep")},
         "cases": {},
@@ -92,7 +110,7 @@ def main():
         shutil.copy(SRC / "na_water_minimize.top", run / "system.top")
         shutil.copy(SRC / "na_water_minimize.fep", run / "system.fep")
         (run / "run.inp").write_text(text)
-        shake = case == "na_water_fire_shake"
+        shake = case in ("na_water_fire_shake", "na_water_fire_hshake")
         env = dict(os.environ, Q_FIRE_DUMP=str(run / "dump")) if shake else None
         log = subprocess.run([str(QDYN), "run.inp"], cwd=run, capture_output=True, text=True, check=True,
                              env=env).stdout

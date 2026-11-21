@@ -27,6 +27,11 @@ the simulation.
 
   python3 scripts/reference/fire_q_build.py /path/to/Q        # all but qdev_ref
   python3 scripts/reference/fire_q_build.py /path/to/Q ref    # qdev_ref only
+  python3 scripts/reference/fire_q_build.py /path/to/Q fix    # corrected FIRE (docs/fire-fix.md):
+
+  build/fire-fix/qfix/src/q6/qdyn       FIRE_REVISION + FIRE_FIX_PATCH (thrombin runs)
+  build/fire-fix/qfix_ref/src/q6/qdyn   the same with 1ba96fe8 reverted and the DUMP
+                                        hook (fixtures of fire_fix/)
 """
 import io
 import platform
@@ -38,7 +43,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/reference"))
-from q_revision import FIRE_REVISION, REVISION  # noqa: E402
+from q_revision import FIRE_FIX_PATCH, FIRE_REVISION, REVISION  # noqa: E402
 from qdyn_reference import FLAGS  # noqa: E402
 
 MAIN_SOURCES = ["sizes", "misc", "nrgy", "mpiglob", "prmfile", "index", "topo", "mask", "trj", "qatom", "md",
@@ -93,7 +98,7 @@ end subroutine fire_port_dump
 """
 
 
-def build(q, rev, sources, dest, trace, revert=None):
+def build(q, rev, sources, dest, trace, revert=None, patch=None):
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
@@ -101,6 +106,9 @@ def build(q, rev, sources, dest, trace, revert=None):
     with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
         bundle.extractall(dest, filter="data")
     src = dest / "src/q6"
+    if patch:
+        subprocess.run(["patch", "-p1"], input=(ROOT / patch).read_text(), text=True, cwd=dest, check=True,
+                       capture_output=True)
     if revert:
         diff = subprocess.run(["git", "-C", q, "show", revert, "--", "src/q6/md.f90"], check=True,
                               capture_output=True, text=True).stdout
@@ -142,6 +150,11 @@ def build(q, rev, sources, dest, trace, revert=None):
 def main():
     q = sys.argv[1]
     out = ROOT / "build/fire"
+    if sys.argv[2:] == ["fix"]:
+        fix = ROOT / "build/fire-fix"
+        build(q, FIRE_REVISION, DEV_SOURCES, fix / "qfix", False, patch=FIRE_FIX_PATCH)
+        build(q, FIRE_REVISION, DEV_SOURCES, fix / "qfix_ref", False, revert=REF_REVERT, patch=FIRE_FIX_PATCH)
+        return
     if sys.argv[2:] == ["ref"]:
         build(q, FIRE_REVISION, DEV_SOURCES, out / "qdev_ref", False, revert=REF_REVERT)
         return

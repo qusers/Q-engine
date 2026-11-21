@@ -36,6 +36,8 @@ RUST = BIN / "rustfep_main"
 # docs/fire-fix.md C5: the corrected FIRE, run by this branch's binary
 # (copied to build/fire-fix/rustfep_fix so that rebuilding cannot change it).
 RUST_FIX = Path(os.environ.get("FIRE_FIX_RUST", ROOT / "build/fire-fix/rustfep_fix"))
+# docs/fire-fix.md R5: Q dev FIRE_REVISION + FIRE_FIX_PATCH (no other change).
+QFIX = ROOT / "build/fire-fix/qfix/src/q6/qdyn"
 REPORT = Path(os.environ.get("FIRE_ANALYSIS_REPORT", ROOT / "docs/results/fire-analysis.md"))
 
 # case -> (leg, seed, stress)
@@ -56,10 +58,13 @@ VARIANTS = {
     "sd_dev": ("qdev", ["minimize_method SD"], True),
     "fire": ("qdev", [], True),
     "fire_freeze": ("qdev", ["minimize_freeze_qatoms on"], True),
-    # docs/fire-fix.md: rustFEP's corrected FIRE (exact mode, 1 thread).
-    "fire_fix": ("rust_fix", ["minimize_method FIRE", "fire_corrected on"], True),
-    "fire_fix_freeze": ("rust_fix", ["minimize_method FIRE", "fire_corrected on",
-                                     "minimize_freeze_qatoms on"], True),
+    # docs/fire-fix.md: rustFEP's corrected FIRE (exact mode, 1 thread). The C5
+    # runs (commit 2f372ab) still selected it with `fire_corrected on`; FIRE is
+    # now always corrected and that key is rejected.
+    "fire_fix": ("rust_fix", ["minimize_method FIRE"], True),
+    "fire_fix_freeze": ("rust_fix", ["minimize_method FIRE", "minimize_freeze_qatoms on"], True),
+    # docs/fire-fix.md R5: patched Q dev, its default minimiser (FIRE).
+    "fire_qfix": ("qfix", [], True),
 }
 
 
@@ -125,7 +130,7 @@ def execute(d, engine, lock=True):
         cmd = [str(RUST if engine == "rust" else RUST_FIX), "qdyn", "eq1.inp"]
         env.update(RUSTFEP_FAST="0", RUSTFEP_THREADS="1")
     else:
-        cmd = [str(QDEV if engine == "qdev" else QMAIN), "eq1.inp"]
+        cmd = [str({"qdev": QDEV, "qfix": QFIX}.get(engine, QMAIN)), "eq1.inp"]
         env["Q_TRACE"] = "trace.txt"
     with open(d / "eq1.log", "w") as log:
         prefix = [sys.executable, str(ROOT / "scripts/bench/locked.py")] if lock else []

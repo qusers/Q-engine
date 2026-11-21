@@ -1,13 +1,15 @@
-//! Q dev's FIRE minimiser (docs/fire-minimiser.md, Part 2, P1–P3):
-//! rustFEP's qdyn against unmodified Q dev `74f4739c2a` on the Na⁺–benzene–
-//! SPC water sphere. Fixtures: `scripts/reference/fire_fixtures.py`.
+//! The FIRE minimiser against patched Q dev (Q dev `74f4739c2a` plus
+//! `reference/q6/fire-constraint-projection.patch`; docs/fire-fix.md,
+//! Part 2, R2) on the Na⁺–benzene–SPC water sphere. Fixtures:
+//! `scripts/reference/fire_fixtures.py fix` (`reference/system/fire_fix/`).
 //!
-//! - P1 `na_water_fire`: FIRE (200 steps per phase, phase 2 SHAKEs every
+//! - `na_water_fire`: FIRE (200 steps per phase, phase 2 SHAKEs every
 //!   water bond) then 30 MD steps; energy file and restart byte-identical.
 //!   Control `na_water_fire_off`: the same input without minimisation.
-//! - P2 `na_water_fire_shake`: `shake_solvent on`, frozen Q-atoms, no MD
-//!   steps, so the restart holds the coordinates right after FIRE.
-//! - P3: the FIRE block of the log equals Q dev's stdout.
+//! - `na_water_fire_shake`: `shake_solvent on`, frozen Q-atom, no MD steps;
+//!   `na_water_fire_hshake`: `shake_solvent` and `shake_hydrogens` on: the
+//!   coordinates right after FIRE are bit-identical.
+//! - The FIRE block of the log equals patched Q dev's stdout.
 
 use rustfep::qdyn;
 use rustfep::reference::fixture;
@@ -35,23 +37,23 @@ fn driver(case: &str) {
         )
         .unwrap();
     }
-    let text = std::fs::read_to_string(fixture(&format!("fire/{case}.inp"))).unwrap();
+    let text = std::fs::read_to_string(fixture(&format!("fire_fix/{case}.inp"))).unwrap();
     let mut log = Vec::new();
     qdyn::run(&text, &dir, &mut log).unwrap();
     let log = String::from_utf8(log).unwrap();
     for (ours, ext) in [("run.en", "en"), ("final.re", "re")] {
         let a = std::fs::read(dir.join(ours)).unwrap();
-        let b = std::fs::read(fixture(&format!("fire/{case}.{ext}"))).unwrap();
-        assert!(a == b, "{case}: {ours} differs from Q dev");
+        let b = std::fs::read(fixture(&format!("fire_fix/{case}.{ext}"))).unwrap();
+        assert!(a == b, "{case}: {ours} differs from patched Q dev");
     }
     // The `minimize off` control has no FIRE block (and no such fixture).
     let want = std::fs::read_to_string(
         rustfep::reference::repository_root()
-            .join(format!("reference/system/fire/{case}.fire.txt")),
+            .join(format!("reference/system/fire_fix/{case}.fire.txt")),
     )
     .ok();
     assert_eq!(fire_block(&log), want, "{case}: FIRE log block");
-    println!("{case}: energy file, restart and FIRE log identical to Q dev");
+    println!("{case}: energy file, restart and FIRE log identical to patched Q dev");
 }
 
 #[test]
@@ -69,26 +71,25 @@ fn f64s(bytes: &[u8]) -> Vec<f64> {
         .collect()
 }
 
-/// P2: Q dev's MD starts by constraining x and v with its own SHAKE
-/// (8fd45975, ported by `feat/lincs-settle`), so FIRE starts here from Q
-/// dev's state right before `fire_minimize` (`.pre`: x, v) and must end on
-/// Q dev's coordinates right after it (`.post`) bit for bit.
-#[test]
-fn fire_with_md_constraints_and_frozen_qatoms_matches_q_dev() {
+/// Q dev's MD starts by constraining x and v with its own SHAKE (8fd45975,
+/// ported by `feat/lincs-settle`), so FIRE starts here from patched Q dev's
+/// state right before `fire_minimize` (`.pre`: x, v) and must end on its
+/// coordinates right after it (`.post`) bit for bit.
+fn minimise_from_dump(case: &str) {
     use rustfep::{fep, input, md, topology};
-    let case = "na_water_fire_shake";
     let top = topology::read(&fixture("sphere/na_water_minimize.top")).unwrap();
     let fep = fep::load(
         &std::fs::read_to_string(fixture("sphere/na_water_minimize.fep")).unwrap(),
         &top,
     )
     .unwrap();
-    let inp = input::parse(&std::fs::read_to_string(fixture(&format!("fire/{case}.inp"))).unwrap())
-        .unwrap();
-    assert!(inp.shake_solvent && inp.min_freeze_qatoms);
+    let inp =
+        input::parse(&std::fs::read_to_string(fixture(&format!("fire_fix/{case}.inp"))).unwrap())
+            .unwrap();
+    assert!(inp.shake_solvent);
     let n = 3 * top.nat_pro;
-    let pre = f64s(&std::fs::read(fixture(&format!("fire/{case}.pre"))).unwrap());
-    let post = f64s(&std::fs::read(fixture(&format!("fire/{case}.post"))).unwrap());
+    let pre = f64s(&std::fs::read(fixture(&format!("fire_fix/{case}.pre"))).unwrap());
+    let post = f64s(&std::fs::read(fixture(&format!("fire_fix/{case}.post"))).unwrap());
     assert_eq!((pre.len(), post.len()), (2 * n, n));
     let (mut x, mut v) = (pre[..n].to_vec(), pre[n..].to_vec());
     let mut sys = md::System::try_new(&top, Some(&fep), &inp).unwrap();
@@ -110,15 +111,25 @@ fn fire_with_md_constraints_and_frozen_qatoms_matches_q_dev() {
         .count();
     assert_eq!(
         differing, 0,
-        "{case}: {differing} coordinates differ from Q dev (worst {worst:e} Å)"
+        "{case}: {differing} coordinates differ from patched Q dev (worst {worst:e} Å)"
     );
-    let want = std::fs::read_to_string(fixture(&format!("fire/{case}.fire.txt"))).unwrap();
+    let want = std::fs::read_to_string(fixture(&format!("fire_fix/{case}.fire.txt"))).unwrap();
     assert_eq!(
         fire_block(&lines.join("\n")),
         Some(want),
         "{case}: FIRE log block"
     );
-    println!("{case}: coordinates after FIRE and FIRE log identical to Q dev");
+    println!("{case}: coordinates after FIRE and FIRE log identical to patched Q dev");
+}
+
+#[test]
+fn fire_with_md_constraints_and_frozen_qatoms_matches_q_dev() {
+    minimise_from_dump("na_water_fire_shake");
+}
+
+#[test]
+fn fire_with_hydrogen_constraints_matches_q_dev() {
+    minimise_from_dump("na_water_fire_hshake");
 }
 
 /// P4: Q dev's `minimize_method` keywords; rustFEP's default stays Q

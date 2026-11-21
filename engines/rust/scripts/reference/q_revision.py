@@ -20,3 +20,12 @@ DATA_REVISION = "c783d27062f47e256edf3b82ba8d842290e5240e"
 # are taken from this revision.
 FIRE_BRANCH = "dev"
 FIRE_REVISION = "74f4739c2acb502dab698df8d50c74b91452438d"
+
+# The corrected FIRE (docs/fire-fix.md, Part 2): Q dev FIRE_REVISION plus
+# reference/q6/fire-constraint-projection.patch (exact constraint projection).
+# The patch is not upstream: it equals local commit 3932ff16 on branch
+# fix/fire-constraint-projection of the developer's Q checkout, which was not
+# pushed. rustFEP's FIRE is bit-identical to Q dev + this patch (with 1ba96fe8
+# reverted, as for FIRE_REVISION's fixtures).
+FIRE_FIX_PATCH = "reference/q6/fire-constraint-projection.patch"
+FIRE_FIX_LOCAL_COMMIT = "3932ff168758c2385a82cb85138828617730a52f"

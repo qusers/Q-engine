@@ -1,7 +1,7 @@
-//! The corrected FIRE (`fire_corrected on`, docs/fire-fix.md), criteria
-//! C2 (exact projection), C3 (velocities), C4 (clean freeze) and C6
-//! (thread-count reproducibility). Q dev's FIRE itself is checked by
-//! `fire_oracle` (C1).
+//! The corrected FIRE (docs/fire-fix.md): criteria C2 (exact projection),
+//! C3 (velocities), C4 (clean freeze), C6 (thread-count reproducibility),
+//! and R1 (the removed `fire_corrected` key is rejected). Bit-identity with
+//! patched Q dev is checked by `fire_oracle` (R2).
 
 use rustfep::md::ConstraintProjector;
 use rustfep::shake::Constraint;
@@ -190,15 +190,21 @@ fn velocity_projection_c3() {
     assert!(pz.residual(&v2) < 1e-10 * norm(&v2));
 }
 
-/// Start and end coordinates, velocities after FIRE, start velocities and
-/// the FIRE log.
-type FireRun = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<String>);
+/// Start and end coordinates, velocities after FIRE, start velocities, the
+/// FIRE log and the per-phase projection residuals.
+type FireRun = (
+    Vec<f64>,
+    Vec<f64>,
+    Vec<f64>,
+    Vec<f64>,
+    Vec<String>,
+    Vec<(f64, f64)>,
+);
 
 /// The Na⁺–benzene–water sphere of `fire_oracle` (P2: `shake_solvent on`,
-/// frozen Q-atom, 200 FIRE steps per phase) from Q dev's pre-FIRE state,
-/// with `extra` added to `[MD]` (and the freeze switched off unless
-/// `freeze`).
-fn na_water_fire(extra: &str, freeze: bool) -> FireRun {
+/// frozen Q-atom, 200 FIRE steps per phase) from patched Q dev's pre-FIRE
+/// state, with the freeze switched off unless `freeze`.
+fn na_water_fire(freeze: bool) -> FireRun {
     use rustfep::reference::fixture;
     use rustfep::{fep, input, md, topology};
     let top = topology::read(&fixture("sphere/na_water_minimize.top")).unwrap();
@@ -207,17 +213,17 @@ fn na_water_fire(extra: &str, freeze: bool) -> FireRun {
         &top,
     )
     .unwrap();
-    let mut text = std::fs::read_to_string(fixture("fire/na_water_fire_shake.inp")).unwrap();
+    let mut text = std::fs::read_to_string(fixture("fire_fix/na_water_fire_shake.inp")).unwrap();
     if !freeze {
         text = text.replace(
             "minimize_freeze_qatoms    on",
             "minimize_freeze_qatoms    off",
         );
     }
-    let inp = input::parse(&text.replacen("[MD]\n", &format!("[MD]\n{extra}\n"), 1)).unwrap();
+    let inp = input::parse(&text).unwrap();
     assert_eq!(inp.min_freeze_qatoms, freeze);
     let n = 3 * top.nat_pro;
-    let pre: Vec<f64> = std::fs::read(fixture("fire/na_water_fire_shake.pre"))
+    let pre: Vec<f64> = std::fs::read(fixture("fire_fix/na_water_fire_shake.pre"))
         .unwrap()
         .as_chunks::<8>()
         .0
@@ -230,7 +236,6 @@ fn na_water_fire(extra: &str, freeze: bool) -> FireRun {
     sys.temperature(&mut v);
     let mut lines = Vec::new();
     let f = md::Fire::from_input(&inp);
-    assert!(f.corrected && f.exact_projection && f.project_velocities);
     // I1(a): the water-polarisation shell state is restored exactly.
     let shells = |sys: &md::System| -> Vec<[u32; 3]> {
         (sys.restraints.shells.iter())
@@ -247,16 +252,17 @@ fn na_water_fire(extra: &str, freeze: bool) -> FireRun {
     assert!(sys.restraints.wpol_restr && !before.is_empty());
     sys.fire_minimize(&mut x, &mut v, &f, &mut lines).unwrap();
     assert_eq!(shells(&sys), before, "polarisation shell state changed");
-    (pre[..n].to_vec(), x, v, pre[n..].to_vec(), lines)
+    let residuals = sys.fire_residuals.clone();
+    (pre[..n].to_vec(), x, v, pre[n..].to_vec(), lines, residuals)
 }
 
-/// C3 (every step) and C4: the corrected FIRE with a frozen Q-atom keeps
-/// it bit for bit, restores the MD velocities, and its logged maximum
+/// C3 (every step) and C4: FIRE with a frozen Q-atom keeps it bit for
+/// bit, restores the MD velocities, and its recorded maximum
 /// constraint residuals (gradient and velocity, over all steps of both
 /// phases) are below 1e-10.
 #[test]
 fn corrected_fire_freeze_and_residuals_c3_c4() {
-    let (x0, x, v, v0, lines) = na_water_fire("fire_corrected on", true);
+    let (x0, x, v, v0, lines, residuals) = na_water_fire(true);
     // Atom 13 is the fixture's only Q-atom (Na⁺).
     let q = 12;
     assert!(
@@ -269,20 +275,8 @@ fn corrected_fire_freeze_and_residuals_c3_c4() {
     let moved = x.iter().zip(&x0).filter(|(a, b)| a != b).count();
     assert!(moved > 1000, "FIRE moved only {moved} coordinates");
     assert!(v == v0, "MD velocities not restored");
-    let residuals: Vec<(f64, f64)> = lines
-        .iter()
-        .filter(|l| l.starts_with("Constraint residuals"))
-        .map(|l| {
-            let nums: Vec<f64> = l
-                .split('=')
-                .skip(1)
-                .map(|p| p.split(',').next().unwrap().trim().parse().unwrap())
-                .collect();
-            (nums[0], nums[1])
-        })
-        .collect();
     println!("{}", lines.join("\n"));
-    assert_eq!(residuals.len(), 2, "one residual line per phase");
+    assert_eq!(residuals.len(), 2, "one residual record per phase");
     for (g, v) in residuals {
         assert!(g < 1e-10 && v < 1e-10, "residuals {g:e} {v:e}");
     }
@@ -297,7 +291,7 @@ fn corrected_fire_thread_digest_c6() {
     if rustfep::par::fast() {
         return; // the digest is of exact mode (the library default)
     }
-    let (_, x, _, _, _) = na_water_fire("fire_corrected on", false);
+    let (_, x, _, _, _, _) = na_water_fire(false);
     let bytes: Vec<u8> = x.iter().flat_map(|a| a.to_le_bytes()).collect();
     let digest: String = Sha256::digest(&bytes)
         .iter()
@@ -311,26 +305,24 @@ fn corrected_fire_thread_digest_c6() {
 /// test; a deliberate change of the corrected FIRE updates it.
 const C6_DIGEST: &str = "fada72f58b77d90f5ac1211e55a084c87c2dd9e74919ecc262e48c31255f17e0";
 
-/// The `fire_corrected` key: default off, read only with `minimize_method
-/// FIRE`, on/off checked.
+/// R1: the removed `fire_corrected` key is rejected, with or without
+/// FIRE, whatever its value.
 #[test]
-fn fire_corrected_keyword() {
+fn fire_corrected_key_is_rejected() {
     use rustfep::input::parse;
     use rustfep::reference::fixture;
     let base = std::fs::read_to_string(fixture("sphere/na_water_minimize_driver.inp")).unwrap();
     let with = |extra: &str| base.replacen("[MD]\n", &format!("[MD]\n{extra}\n"), 1);
-    assert!(!parse(&with("minimize_method FIRE")).unwrap().fire_corrected);
-    assert!(
-        parse(&with("minimize_method FIRE\nfire_corrected on"))
-            .unwrap()
-            .fire_corrected
-    );
-    assert!(
-        !parse(&with("minimize_method SD\nfire_corrected on"))
-            .unwrap()
-            .fire_corrected
-    );
-    assert!(!parse(&with("fire_corrected on")).unwrap().fire_corrected);
-    let e = parse(&with("minimize_method FIRE\nfire_corrected maybe")).unwrap_err();
-    assert!(e.0.contains("fire_corrected must be on or off"), "{e}");
+    assert!(parse(&with("minimize_method FIRE")).is_ok());
+    for extra in [
+        "minimize_method FIRE\nfire_corrected on",
+        "minimize_method FIRE\nfire_corrected off",
+        "fire_corrected on",
+    ] {
+        let e = parse(&with(extra)).unwrap_err();
+        assert!(
+            e.0.contains("fire_corrected was removed: minimize_method FIRE always uses exact"),
+            "{e}"
+        );
+    }
 }

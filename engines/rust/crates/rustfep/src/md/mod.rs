@@ -274,10 +274,10 @@ pub struct System {
     min_bonded_only: bool,
     /// Q dev's FIRE phase 1: `fix_shell` stays on with `min_bonded_only`.
     fire_fix_shell: bool,
-    /// Leaves `watpol` out of `pot_energy` while set (rustFEP's
-    /// `minimize_water_polarisation off`, set only around a minimisation;
-    /// docs/fire-fix.md I1).
-    pub skip_watpol: bool,
+    /// Per FIRE phase of the last `fire_minimize`: the largest relative
+    /// residuals of the gradient projection (|J W g|/|J W g_raw|) and of the
+    /// velocity projection (|J v|/|v|max) over its steps (validation only).
+    pub fire_residuals: Vec<(f64, f64)>,
     /// Q's `heavy` (FIRE's bonds to hydrogen).
     heavy: Vec<bool>,
     /// Threaded kernels (`par`): accumulation orders and buffers.
@@ -557,7 +557,7 @@ impl System {
             randm: None,
             min_bonded_only: false,
             fire_fix_shell: false,
-            skip_watpol: false,
+            fire_residuals: Vec::new(),
             heavy: top.heavy.clone(),
             par: ParState {
                 on: crate::par::threads() > 1,

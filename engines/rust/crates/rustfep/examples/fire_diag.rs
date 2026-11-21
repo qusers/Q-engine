@@ -5,11 +5,9 @@
 //!
 //!   cargo run --release --example fire_diag -- <dir> <input> [md_steps] [dump.f64]
 //!
-//! `FIRE_DIAG_NO_WPOL=1` leaves the water-polarisation restraint out of the
-//! minimiser's potential (ablation I1b); the MD keeps it.
-//! `FIRE_DIAG_ABLATE=d1` (or `d2`) runs the corrected FIRE without its
-//! exact projection (or without its velocity projection). Not part of the
-//! validated API: a research tool, exact mode only (`RUSTFEP_FAST=0`).
+//! Not part of the validated API: a research tool, exact mode only
+//! (`RUSTFEP_FAST=0`). The ablation switches used for docs/fire-fix.md
+//! (I1, I2) were removed with the uncorrected FIRE.
 
 use rustfep::md::{Energies, Fire, Minimize, System};
 use rustfep::restart::Restart;
@@ -150,23 +148,11 @@ fn main() -> Result<(), String> {
     sys.begin_md_run(&mut v);
     sys.temperature(&mut v);
     report(&mut sys, &x, &is_q, "start");
-    let no_wpol = std::env::var("FIRE_DIAG_NO_WPOL").is_ok_and(|s| s == "1");
     let mut lines = Vec::new();
     let x_before = x.clone();
     if inp.minimize {
-        sys.skip_watpol = no_wpol;
         if inp.min_method == Some(input::MinMethod::Fire) {
-            let mut f = Fire::from_input(&inp);
-            // Single-variable ablations of the corrected FIRE.
-            match std::env::var("FIRE_DIAG_ABLATE").as_deref() {
-                Ok("d1") => f.exact_projection = false,
-                Ok("d2") => f.project_velocities = false,
-                _ => {}
-            }
-            println!(
-                "FIRE corrected {} exact_projection {} project_velocities {}",
-                f.corrected, f.exact_projection, f.project_velocities
-            );
+            let f = Fire::from_input(&inp);
             let r = sys.fire_minimize(&mut x, &mut v, &f, &mut lines);
             for l in &lines {
                 println!("{l}");
@@ -186,7 +172,6 @@ fn main() -> Result<(), String> {
                 sys.restraints.reset_polarisation_history();
             }
         }
-        sys.skip_watpol = false;
     }
     let qmoved = (0..sys.natom)
         .filter(|&i| is_q[i])
