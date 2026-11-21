@@ -54,8 +54,7 @@ pub(super) fn check(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> Resul
     if !lam.iter().all(|l| l.is_finite()) {
         return Err("nonlinear softcore requires finite lambda weights".into());
     }
-    if lam.iter().any(|&l| !(0.0..=1.0).contains(&l)) || ((lam[0] + lam[1]) - 1.0).abs() > 1.0e-12
-    {
+    if lam.iter().any(|&l| !(0.0..=1.0).contains(&l)) || ((lam[0] + lam[1]) - 1.0).abs() > 1.0e-12 {
         return Err("nonlinear softcore lambda weights must be in [0,1] and sum to one".into());
     }
     if !f.qvdw_flag {
@@ -86,27 +85,40 @@ pub(super) fn check(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> Resul
         }
     }
     if inp.iene_cycle > 0 && inp.foreign_lambdas.is_empty() {
-        return Err("nonlinear softcore production energy output requires [foreign_lambdas] \
+        return Err(
+            "nonlinear softcore production energy output requires [foreign_lambdas] \
                     direct-H targets"
-            .into());
+                .into(),
+        );
     }
     if !inp.foreign_lambdas.is_empty()
-        && !inp.foreign_lambdas.iter().any(|&t| (t - lam[1]).abs() < 1.0e-12)
+        && !inp
+            .foreign_lambdas
+            .iter()
+            .any(|&t| (t - lam[1]).abs() < 1.0e-12)
     {
-        return Err("nonlinear softcore [foreign_lambdas] must include the source state-2 weight".into());
+        return Err(
+            "nonlinear softcore [foreign_lambdas] must include the source state-2 weight".into(),
+        );
     }
     if f.qq_use_library_charges {
         return Err("nonlinear softcore does not yet support qq_use_library_charges".into());
     }
     let enabled = f.softcore_enabled();
     if !enabled.iter().flatten().any(|&e| e) {
-        return Err("nonlinear softcore requested but no [softcore] activation flags are set".into());
+        return Err(
+            "nonlinear softcore requested but no [softcore] activation flags are set".into(),
+        );
     }
     // qbvdw after get_fep's sqrt for the arithmetic rule (LJ set 1).
     let geometric = top.ivdw_rule == 1;
     let lj = |q: usize, s: usize| {
         let t = &f.atom_types[f.qiac[q][s] as usize - 1];
-        let b = if geometric { t.bvdw[0] } else { t.bvdw[0].sqrt() };
+        let b = if geometric {
+            t.bvdw[0]
+        } else {
+            t.bvdw[0].sqrt()
+        };
         (t.avdw[0], b)
     };
     for (q, on) in enabled.iter().enumerate() {
@@ -120,26 +132,38 @@ pub(super) fn check(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> Resul
             a.abs() >= tiny && b.abs() >= tiny
         };
         if dum(0) && on[0] {
-            return Err("nonlinear softcore [softcore] incorrectly enables a state-1 DUM atom".into());
+            return Err(
+                "nonlinear softcore [softcore] incorrectly enables a state-1 DUM atom".into(),
+            );
         }
         if dum(1) && on[1] {
-            return Err("nonlinear softcore [softcore] incorrectly enables a state-2 DUM atom".into());
+            return Err(
+                "nonlinear softcore [softcore] incorrectly enables a state-2 DUM atom".into(),
+            );
         }
         if !dum(0) && dum(1) && !on[0] {
-            return Err("nonlinear softcore missing real-state activation for a real->DUM atom".into());
+            return Err(
+                "nonlinear softcore missing real-state activation for a real->DUM atom".into(),
+            );
         }
         if dum(0) && !dum(1) && !on[1] {
-            return Err("nonlinear softcore missing real-state activation for a DUM->real atom".into());
+            return Err(
+                "nonlinear softcore missing real-state activation for a DUM->real atom".into(),
+            );
         }
         if wall(0) && !wall(1) && !on[0] {
-            return Err("nonlinear softcore missing state-1 activation for an atom whose LJ \
+            return Err(
+                "nonlinear softcore missing state-1 activation for an atom whose LJ \
                         vanishes in state 2"
-                .into());
+                    .into(),
+            );
         }
         if wall(1) && !wall(0) && !on[1] {
-            return Err("nonlinear softcore missing state-2 activation for an atom whose LJ \
+            return Err(
+                "nonlinear softcore missing state-2 activation for an atom whose LJ \
                         vanishes in state 1"
-                .into());
+                    .into(),
+            );
         }
     }
     Ok(())
@@ -317,5 +341,30 @@ impl System {
             qw.push((d, w));
         }
         (qq, qpo, qw)
+    }
+}
+
+impl System {
+    /// Validation: the Q–Q, Q–ordinary and Q–water kernels at weights
+    /// `lambdas` with the current lists: the gradient (λ-weighted, as in
+    /// `pot_energy`) and each state's Q nonbonded energy
+    /// (`qq + qp + qw`, electrostatic plus van der Waals).
+    pub fn q_nonbonded(&self, x: &[f64], lambdas: &[f64]) -> (Vec<f64>, Vec<f64>) {
+        let (qp, _) = self.q.as_ref().expect("Q atoms");
+        let ns = lambdas.len();
+        let mut eq = vec![QEnergies::default(); ns];
+        let mut d = vec![0.0; x.len()];
+        qp.qq_energy(&self.sp, lambdas, x, &mut d, &mut eq);
+        qp.qp_energy(&self.sp, &self.qp_list, None, lambdas, x, &mut d, &mut eq);
+        let qw = if self.sv.nwat > 0 {
+            self.sv
+                .qw_energy(&self.sp, qp, &self.qw_list, None, lambdas, x, &mut d)
+        } else {
+            vec![(0.0, 0.0); ns]
+        };
+        let e = (0..ns)
+            .map(|s| eq[s].qq_el + eq[s].qq_vdw + eq[s].qp_el + eq[s].qp_vdw + qw[s].0 + qw[s].1)
+            .collect();
+        (d, e)
     }
 }

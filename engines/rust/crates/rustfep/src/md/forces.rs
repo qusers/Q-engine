@@ -727,8 +727,12 @@ impl System {
         (e.fix, e.shell, e.radial, e.water_pol) = (er.fix, er.shell, er.radial, er.water_pol);
         e.restraints = er.restraints;
         e.q_bonded = er.q_bonded;
+        // The Q-Q kernel also adds its Q-solute entries to `EQ%qp` (after
+        // the Q-ordinary kernel, as in Q's order).
         for (a, v) in e.q.iter_mut().zip(&er.q) {
             (a.qq_el, a.qq_vdw) = (v.qq_el, v.qq_vdw);
+            a.qp_el += v.qp_el;
+            a.qp_vdw += v.qp_vdw;
         }
     }
 

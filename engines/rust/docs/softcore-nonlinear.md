@@ -160,13 +160,62 @@ Bit-identical means equal binary64 values (or equal bytes for files).
   exact mode; in fast mode the driver output is identical for 1 and 4
   threads.
 
-## Results
+## Results (2026-11-21, Apple M4)
 
-(Filled in after evaluation.)
+Commands: `cargo test --release -p rustfep --test softcore_oracle --test
+softcore_inputs --test softcore_fd` (each `RUSTFEP_THREADS=1` and `=4`,
+library default exact mode), and for the fast mode
+`python3 scripts/bench/locked.py uv run --no-project --with numpy --with
+scipy python scripts/reference/softcore_threads.py $Q` after
+`cargo build --release -p rustfep-cli`.
+
+| Criterion | Status | Evidence |
+| --- | --- | --- |
+| C1 pair functions | met | `c1_pair_functions_match_q_grid`: all 1100 grid evaluations (both methods, LJ/Coulomb, energies, dV/dr/r, overlap flags, radii, differences) bit-identical |
+| C2 inputs | met (one refusal untested) | `softcore_inputs.rs`: parameters and defaults; every FEP, `get_fep` and qdyn-input refusal of the branch has a test with the branch's wording, except "per-state Born requires explicit solvent" (implemented, no vacuum fixture) |
+| C3 static terms | met | `c3_c7_static_terms_match_q`: 18 cases × 3 frames: per-state `EQ` (total incl. Born, qq/qp/qw el and vdW), `E%potential`, total gradient, unit-weight DQQ/DQP/DQW gradients and energies, nbqq/nbqp/nbqw sizes bit-identical |
+| C4 trajectories | met | `c4_trajectories_match_q`: x and v at steps 10 and 20 bit-identical for all 18 cases |
+| C5 finite differences | met | `softcore_fd.rs`: 17,640 components (2 methods × 2 rules × λ₂ ∈ {0, .25, .5, .75, 1} × {fixture frame, frame with water O at 2.0 Å, water H at 1.6 Å and Na⁺ at 2.4 Å from the Q atoms} × {λ-weighted energy, each state alone}) within 1e-6·max(1,\|g\|) |
+| C6 driver output | met | `c6_c7_drivers_write_q_energy_and_fhe_files`: `run.en` and `run.en.fhe` byte-identical for the six drivers (correction, direct, validate) |
+| C7 charge-changing | met | the two charge-changing cases per method in C3/C4 and two charge-changing drivers (Born term, frozen zero offsets) in C6 |
+| C8 legacy | met | full default suite green at 1 and 4 threads; `c8_standard_offset_indexing_matches_both_q_revisions`: default = Q main, `softcore_qsolute_offset atom_type` = branch (frame-0 EQ and unit-weight DQ energies; the DQ gradient vectors of this case are not stored, so the criterion's "DQ gradients" are checked through their energies only; the case discriminates: qp_vdw 4.14551 vs 4.14367) |
+| C9 qfep | met | `c9_qfep_refuses_energy_files_with_foreign_work`: error with the branch's message before reading the file; analysed normally without the sidecar |
+| C10 analysis | met | QligFEP's `read_fhe` (`src/QligFEP/analyze_fhe.py` at `998f7498a4`, numpy/scipy via uv) reads all six rustFEP sidecars, exact and fast mode (format V2, method metadata, source→source work 0) |
+| C11 threads | met | oracle tests (C3/C4/C6) pass at `RUSTFEP_THREADS=1` and `=4`; fast mode: the six drivers write identical `run.en`/`run.en.fhe` on 1 and 4 threads (validate mode passes there too) |
+
+Found and fixed on the way:
+
+- **Bonded singularity handling** (see Scope): needed for bit-identity
+  with the branch at planar geometries; nonlinear inputs only.
+- **Fast mode dropped Q–solute energies** (pre-existing, `md/forces.rs`
+  `fast_terms`): the Q–Q kernel adds its Q–solute entries to `EQ%qp`, and
+  the fast mode kept only its `qq` part. Forces were unaffected; the
+  reported `EQ%qp` (energy file, log) of any fast-mode run whose Q–Q list
+  has Q–solute entries was too small. With nonlinear soft-core it broke
+  the validate check. Regression test: `c11_fast_mode_keeps_q_solute_energies`.
+
+Deviations from Q (deliberate):
+
+- rustFEP refuses `perstate_born_correction` in a periodic box (Q would
+  use an unallocated array) and panics with Q's message on an exact
+  overlap in an active nonlinear pair (Q dies).
+- The nonlinear kernels run serially (no thread rows); the default exact
+  mode stays bit-identical on any thread count. Performance of the
+  nonlinear kernels was not optimised or timed (timing deferred; the
+  machine is shared).
+- Foreign-work BAR estimation stays in QligFEP (decision above).
+
+Untested limitations: Q-atom LJ code 3 table/general split is exercised
+only through 1-4 pairs inside benzene; Q torsions/angles of the bonded
+singularity mode (`QBonded::qgpu_singularity`) have no fixture (the FEP
+files define no Q bonded terms); CHARMM Urey–Bradley with nonlinear
+soft-core untested; the "explicit solvent" Born refusal has no test.
 
 ## Proposed goal.md rows
 
 | Area | Status |
 | --- | --- |
-| Q branch `feature/softcore-charge-changing`: Gapsys/Beutler soft-core (sphere, both rules), per-state Born term, zero/frozen polarisation offsets, foreign-work `.fhe` | see docs/softcore-nonlinear.md |
+| Q branch `feature/softcore-charge-changing` (`998f7498a4`): Gapsys/Beutler soft-core (sphere, both rules, SPC and three-atom solvent), per-state Born term, zero/frozen polarisation offsets, foreign-work `.fhe` (correction/direct/validate) | done: bit-identical to the branch's patched qdyn (static terms, trajectories, energy and `.fhe` files); FD-checked; `docs/softcore-nonlinear.md` |
+| STANDARD soft-core Q-solute offset indexing (`26befc72`) | both revisions: Q main default, `softcore_qsolute_offset atom_type` for the branch |
 | Foreign-work BAR analysis | in Python tooling (QligFEP), by decision |
+| Nonlinear soft-core in a periodic box, NEQ, EVB, library charges | refused, as in the branch |

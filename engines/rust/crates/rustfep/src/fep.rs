@@ -146,8 +146,15 @@ pub struct Fep {
 pub enum SoftcoreMethod {
     #[default]
     Standard,
-    Beutler { alpha_lj: f64, alpha_c: f64 },
-    Gapsys { alpha_lj: f64, alpha_q: f64, sigma_q: f64 },
+    Beutler {
+        alpha_lj: f64,
+        alpha_c: f64,
+    },
+    Gapsys {
+        alpha_lj: f64,
+        alpha_q: f64,
+        sigma_q: f64,
+    },
 }
 
 impl SoftcoreMethod {
@@ -293,8 +300,10 @@ fn load_atoms(prm: &mut PrmFile, top: &Topology) -> R<(AtomsHeader, Vec<i32>)> {
                 m => return err(format!("Unknown softcore_method: {m}")),
             };
             if method.nonlinear() && max_potential {
-                return err("nonlinear softcore requires softcore_use_max_potential off \
-                     (activation flags)");
+                return err(
+                    "nonlinear softcore requires softcore_use_max_potential off \
+                     (activation flags)",
+                );
             }
         }
         // rustFEP key (Q ignores unknown keys): which sc_lookup column a
@@ -303,7 +312,11 @@ fn load_atoms(prm: &mut PrmFile, top: &Topology) -> R<(AtomsHeader, Vec<i32>)> {
             qsolute_atom_type = match word.trim().to_ascii_lowercase().as_str() {
                 "atom_type" => true,
                 "last_type" => false,
-                w => return err(format!("softcore_qsolute_offset must be atom_type or last_type, not {w}")),
+                w => {
+                    return err(format!(
+                        "softcore_qsolute_offset must be atom_type or last_type, not {w}"
+                    ));
+                }
             };
         }
         // `prm_get_integer_by_key` without a default sets its result to 0 on
@@ -882,15 +895,15 @@ fn load_new(text: &str, prm: &mut PrmFile, top: &Topology) -> R<Fep> {
         // The nonlinear methods leave the legacy table at zero.
         if !softcore_method.nonlinear() {
             fill_sc_lookup(
-            &mut sc_lookup,
-            &alpha,
-            &qiac,
-            &atom_types,
-            top,
-            &top_lj,
-            softcore_use_max_potential,
-            nstates,
-        );
+                &mut sc_lookup,
+                &alpha,
+                &qiac,
+                &atom_types,
+                top,
+                &top_lj,
+                softcore_use_max_potential,
+                nstates,
+            );
         }
         alpha_max = Some(alpha);
     }
@@ -1326,7 +1339,10 @@ impl Fep {
     /// `softcore_enabled(q, state)`: `[softcore]` value `|alpha| > 1e-6`.
     pub fn softcore_enabled(&self) -> Vec<Vec<bool>> {
         match &self.alpha_max {
-            Some(a) => a.iter().map(|r| r.iter().map(|v| v.abs() > 1.0e-6).collect()).collect(),
+            Some(a) => a
+                .iter()
+                .map(|r| r.iter().map(|v| v.abs() > 1.0e-6).collect())
+                .collect(),
             None => vec![vec![false; self.nstates]; self.iqseq.len()],
         }
     }

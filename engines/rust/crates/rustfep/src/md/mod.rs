@@ -475,7 +475,8 @@ impl System {
         if let (Some((qp, _)), Some(f)) = (&mut q, fep)
             && f.softcore_method.nonlinear()
         {
-            let nl = crate::softcore::Nonlinear::new(f, qp, &sp, &inp.lambdas, top.coulomb_constant);
+            let nl =
+                crate::softcore::Nonlinear::new(f, qp, &sp, &inp.lambdas, top.coulomb_constant);
             qp.nonlinear = Some(Box::new(nl));
         }
         // Nonlinear soft-core inputs follow Q branch 998f7498a4 throughout,

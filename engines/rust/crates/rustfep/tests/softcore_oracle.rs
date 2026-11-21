@@ -196,6 +196,15 @@ fn static_terms(case: &str) {
     let frames = c.meta["frames"].as_array().unwrap();
     assert_eq!(c.all.len(), per * frames.len());
     let mut sys = System::try_new(&c.top, Some(&c.fep), &c.inp).unwrap();
+    let (qp, _) = sys.q.as_ref().unwrap();
+    let nbqq: Vec<u64> = qp.qq.iter().map(|l| l.len() as u64).collect();
+    let want: Vec<u64> = c.meta["nbqq_sizes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap())
+        .collect();
+    assert_eq!(nbqq, want, "{case} nbqq sizes");
     for (k, frame) in frames.iter().enumerate() {
         let b = &c.all[k * per..(k + 1) * per];
         let (x, v, d_q) = (&b[..n], &b[n..2 * n], &b[2 * n..3 * n]);
@@ -206,8 +215,16 @@ fn static_terms(case: &str) {
         sys.make_pair_lists(x);
         let sizes = sys.list_sizes();
         let counts = &frame["pair_counts"];
-        assert_eq!(sizes[4] as u64, counts["nbqp"].as_u64().unwrap(), "{tag} nbqp");
-        assert_eq!(sizes[5] as u64, counts["nbqw"].as_u64().unwrap(), "{tag} nbqw");
+        assert_eq!(
+            sizes[4] as u64,
+            counts["nbqp"].as_u64().unwrap(),
+            "{tag} nbqp"
+        );
+        assert_eq!(
+            sizes[5] as u64,
+            counts["nbqw"].as_u64().unwrap(),
+            "{tag} nbqw"
+        );
         let (e, d) = sys.pot_energy(step, x);
         let eq = rustfep::energy_file::q_state_energies(&e, &sys.lambdas);
         for (s, want) in states(frame).iter().enumerate() {
@@ -344,14 +361,20 @@ fn c6_c7_drivers_write_q_energy_and_fhe_files() {
         let want_fhe = std::fs::read(fixture(&format!("softcore/{name}.en.fhe"))).unwrap();
         assert!(en == want_en, "{name}: energy file differs");
         if fhe != want_fhe {
-            let (a, b) = (String::from_utf8_lossy(&fhe), String::from_utf8_lossy(&want_fhe));
+            let (a, b) = (
+                String::from_utf8_lossy(&fhe),
+                String::from_utf8_lossy(&want_fhe),
+            );
             for (la, lb) in a.lines().zip(b.lines()) {
                 assert_eq!(la, lb, "{name}: .fhe differs");
             }
             panic!("{name}: .fhe differs in length");
         }
     }
-    println!("C6/C7: {} driver runs, run.en and run.en.fhe identical", DRIVERS.len());
+    println!(
+        "C6/C7: {} driver runs, run.en and run.en.fhe identical",
+        DRIVERS.len()
+    );
 }
 
 // ---------------------------------------------------------------- C8
@@ -398,7 +421,86 @@ fn c8_standard_offset_indexing_matches_both_q_revisions() {
                 check_value(&format!("{label} state {} {key}", s + 1), val, &want[key]);
             }
         }
+        // The unit-weight Q energies of the dump (DQQ, DQP, DQW lines).
+        let (qq, qpo, qw) = sys.q_unit_terms(&x);
+        for (s, dq) in meta[label]["dq"].as_array().unwrap().iter().enumerate() {
+            // (Q main's dump has no DQW line.)
+            for (key, got) in [("dqq", qq[s].1), ("dqp", qpo[s].1), ("dqw", qw[s].1)] {
+                let w = &dq[key];
+                if w.is_null() {
+                    continue;
+                }
+                check_value(&format!("{label} {key}{} el", s + 1), got.0, &w[0]);
+                check_value(&format!("{label} {key}{} vdw", s + 1), got.1, &w[1]);
+            }
+        }
     }
     let (b, m) = (&meta["branch"]["eq"][0], &meta["main"]["eq"][0]);
     assert_ne!(b["qp_vdw"], m["qp_vdw"], "the case must discriminate");
+}
+
+// ---------------------------------------------------------------- C9
+
+#[test]
+fn c9_qfep_refuses_energy_files_with_foreign_work() {
+    let input = "1\n2 0\n0.596 0 0\n30\n5\n2.5\n0\n1 -1\nrun.en\n";
+    let en = std::fs::read(fixture("softcore/drv_gapsys_arithmetic_correction.en")).unwrap();
+    let fhe = std::fs::read(fixture("softcore/drv_gapsys_arithmetic_correction.en.fhe")).unwrap();
+    let serve = |with_fhe: bool| {
+        let (en, fhe) = (en.clone(), fhe.clone());
+        move |name: &str| match name {
+            "run.en" => Ok(en.clone()),
+            "run.en.fhe" if with_fhe => Ok(fhe.clone()),
+            _ => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        }
+    };
+    let e = rustfep::qfep::run(input, serve(true)).expect_err("qfep read the energy file");
+    assert_eq!(
+        e.message,
+        "Nonlinear foreign work found: use qligfep_fhe_analyze."
+    );
+    assert!(
+        e.output
+            .trim_end()
+            .ends_with("--> Name of file number   1:"),
+        "{}",
+        e.output
+    );
+    // Without the sidecar the same file is analysed.
+    if let Err(e) = rustfep::qfep::run(input, serve(false)) {
+        panic!("without the sidecar: {}\n{}", e.message, e.output);
+    }
+}
+
+// ---------------------------------------------------------------- C11
+
+/// Fast mode keeps the Q-solute entries of the Q-Q list in `EQ%qp` (they
+/// were dropped before; a regression check) and agrees with the exact mode
+/// to rounding.
+#[test]
+fn c11_fast_mode_keeps_q_solute_energies() {
+    let c = load("gapsys_arithmetic_l050");
+    let n = 3 * c.top.nat_pro;
+    let x = &c.all[..n];
+    let mut exact = System::try_new(&c.top, Some(&c.fep), &c.inp).unwrap();
+    let mut fast = System::try_new(&c.top, Some(&c.fep), &c.inp).unwrap();
+    exact.set_fast(false);
+    fast.set_fast(true);
+    exact.make_pair_lists(x);
+    fast.make_pair_lists(x);
+    let (ee, _) = exact.pot_energy(0, x);
+    let (ef, _) = fast.pot_energy(0, x);
+    for s in 0..2 {
+        for (a, b) in [
+            (ee.q[s].qp_el, ef.q[s].qp_el),
+            (ee.q[s].qp_vdw, ef.q[s].qp_vdw),
+            (ee.q[s].qq_el, ef.q[s].qq_el),
+            (ee.qw[s].0, ef.qw[s].0),
+        ] {
+            assert!(
+                (a - b).abs() <= 1e-12 * (1.0 + a.abs()),
+                "state {s}: {a} vs {b}"
+            );
+        }
+    }
 }

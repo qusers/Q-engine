@@ -68,7 +68,11 @@ pub fn eval_beutler_lj(c12: f64, c6: f64, r_sc: f64, r2: f64) -> (f64, f64, bool
     }
     let va = c12 / (denominator * denominator);
     let vb = c6 / denominator;
-    (va - vb, (-12.0 * va + 6.0 * vb) * (r2 * r2) / denominator, false)
+    (
+        va - vb,
+        (-12.0 * va + 6.0 * vb) * (r2 * r2) / denominator,
+        false,
+    )
 }
 
 pub fn eval_beutler_coulomb(qq: f64, r_sc: f64, r2: f64) -> (f64, f64, bool) {
@@ -273,7 +277,9 @@ impl SoftcoreMethod {
             SoftcoreMethod::Beutler { alpha_lj, .. } => {
                 beutler_lj_radius(alpha_lj, sigma, decoupling)
             }
-            SoftcoreMethod::Gapsys { alpha_lj, .. } => gapsys_lj_radius(alpha_lj, sigma, decoupling),
+            SoftcoreMethod::Gapsys { alpha_lj, .. } => {
+                gapsys_lj_radius(alpha_lj, sigma, decoupling)
+            }
             SoftcoreMethod::Standard => 0.0,
         }
     }
@@ -352,7 +358,11 @@ pub fn lj_pair(geometric: bool, ai: f64, bi: f64, aj: f64, bj: f64) -> (f64, f64
     } else {
         let rmin = ai + aj;
         let a6 = pow6(rmin);
-        (bi * bj * a6 * a6, 2.0 * bi * bj * a6, rmin / sixth_root(2.0))
+        (
+            bi * bj * a6 * a6,
+            2.0 * bi * bj * a6,
+            rmin / sixth_root(2.0),
+        )
     }
 }
 
@@ -591,6 +601,7 @@ impl Nonlinear {
     }
 
     /// `nonbon2_qp_nonlinear` (sphere, both rules).
+    #[allow(clippy::too_many_arguments)]
     pub fn qp_energy(
         &self,
         qp: &QPairs,
@@ -737,7 +748,8 @@ impl Nonlinear {
                     let mut vlj = [0.0; 3];
                     for site in 0..3 {
                         let w = &params[iq * ns + s][usize::from(site > 0)];
-                        let (e_lj, dv_lj, ov_lj) = self.method.eval_lj(w.c12, w.c6, w.rlj, r2s[site]);
+                        let (e_lj, dv_lj, ov_lj) =
+                            self.method.eval_lj(w.c12, w.c6, w.rlj, r2s[site]);
                         let (e_el, dv_el, ov_q) = self.method.eval_coulomb(w.qq, w.rq, r2s[site]);
                         if (ov_lj || ov_q)
                             && lambdas[s] > 1.0e-12
@@ -757,7 +769,8 @@ impl Nonlinear {
                     eq[s].1 = eq[s].1 + vlj[0] + vlj[1] + vlj[2];
                 }
                 for k in 0..3 {
-                    d[i][k] = d[i][k] - dvs[0] * dxs[0][k] - dvs[1] * dxs[1][k] - dvs[2] * dxs[2][k];
+                    d[i][k] =
+                        d[i][k] - dvs[0] * dxs[0][k] - dvs[1] * dxs[1][k] - dvs[2] * dxs[2][k];
                 }
                 for site in 0..3 {
                     for k in 0..3 {
@@ -787,11 +800,7 @@ impl Nonlinear {
         let ns = self.nstates;
         let nt = targets.len();
         let state_lambda = |k: usize, s: usize| {
-            if s == 0 {
-                1.0 - targets[k]
-            } else {
-                targets[k]
-            }
+            if s == 0 { 1.0 - targets[k] } else { targets[k] }
         };
         let mut src_lj = vec![0.0; ns];
         let mut src_q = vec![0.0; ns];
@@ -902,12 +911,24 @@ impl Nonlinear {
                 if code == 3 {
                     qq *= sp.el14_scale;
                 }
-                let qfactor = self.method.charge_factor(qi / self.sqrt_cc, qj / self.sqrt_cc);
+                let qfactor = self
+                    .method
+                    .charge_factor(qi / self.sqrt_cc, qj / self.sqrt_cc);
                 let core = (max_lj[s] * sigma).max(max_q[s] * qfactor);
                 if gapsys && r2 >= core * core {
                     continue;
                 }
-                accumulate(&mut corr, s, c12, c6, qq, sigma, qfactor, &[r2], "Q-Q/Q-solute");
+                accumulate(
+                    &mut corr,
+                    s,
+                    c12,
+                    c6,
+                    qq,
+                    sigma,
+                    qfactor,
+                    &[r2],
+                    "Q-Q/Q-solute",
+                );
             }
         }
         // foreign_shape_qp
@@ -934,12 +955,24 @@ impl Nonlinear {
                 if code == 3 {
                     qq *= sp.el14_scale;
                 }
-                let qfactor = self.method.charge_factor(f64::from(qcrg) / self.sqrt_cc, qj_e);
+                let qfactor = self
+                    .method
+                    .charge_factor(f64::from(qcrg) / self.sqrt_cc, qj_e);
                 let core = (max_lj[s] * sigma).max(max_q[s] * qfactor);
                 if gapsys && r2 >= core * core {
                     continue;
                 }
-                accumulate(&mut corr, s, c12, c6, qq, sigma, qfactor, &[r2], "Q-protein");
+                accumulate(
+                    &mut corr,
+                    s,
+                    c12,
+                    c6,
+                    qq,
+                    sigma,
+                    qfactor,
+                    &[r2],
+                    "Q-protein",
+                );
             }
         }
         // foreign_shape_qw
