@@ -12,3 +12,11 @@ REVISION = "ebb00769cc91e6c1cb1c9eccf4be4adb97ce743a"
 # carries all of it, and every file present in both is byte-identical
 # (checked 2026-11-18). Data only: no code is taken from this revision.
 DATA_REVISION = "c783d27062f47e256edf3b82ba8d842290e5240e"
+
+# FIRE minimiser and the removal of `excluded_thermostat frozen`
+# (docs/fire-minimiser.md, branch feat/fire-minimiser): Q branch `dev`,
+# pinned here (Q dev has moved on since; the pin is deliberate). Only the
+# FIRE code path, the SHAKE solver it calls and the frozen-option removal
+# are taken from this revision.
+FIRE_BRANCH = "dev"
+FIRE_REVISION = "74f4739c2acb502dab698df8d50c74b91452438d"
