@@ -17,12 +17,15 @@ FIXTURE = ROOT / "reference/system/solvent"
 WORK = ROOT / "build/geometric/run"
 
 
-def prepare(steps):
+def prepare(steps, non_bond=None):
     WORK.mkdir(parents=True, exist_ok=True)
     case = "na_water_geometric_cut"
     text = (FIXTURE / f"{case}_driver.inp").read_text()
     text, count = re.subn(r"(?m)^steps\s+\d+$", f"steps {steps}", text)
     assert count == 1
+    if non_bond is not None:
+        text, count = re.subn(r"(?m)^non_bond\s+\d+$", f"non_bond {non_bond}", text)
+        assert count == 1
     (WORK / "run.inp").write_text(text)
     shutil.copyfile(FIXTURE / f"{case}.top", WORK / "system.top")
     shutil.copyfile(FIXTURE / "na_water.fep", WORK / "system.fep")
@@ -53,10 +56,13 @@ def main():
                         default=[ROOT / "target/release/rustfep"])
     parser.add_argument("--steps", type=int, default=300)
     parser.add_argument("--rounds", type=int, default=1)
+    parser.add_argument("--non-bond", type=int, help="override the fixture list-rebuild interval")
     args = parser.parse_args()
     if min(args.steps, args.rounds) < 1:
         parser.error("steps and rounds must be positive")
-    prepare(args.steps)
+    if args.non_bond is not None and args.non_bond < 1:
+        parser.error("non-bond interval must be positive")
+    prepare(args.steps, args.non_bond)
     exes = [p.resolve() for p in args.executables]
     results, expected = {}, {}
     for n in range(args.rounds):
