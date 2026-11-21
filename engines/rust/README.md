@@ -100,6 +100,33 @@ python3 scripts/reference/sphere_cases.py $Q              # sphere fixtures for 
 python3 scripts/reference/verify_fixtures.py
 ```
 
+## Python API
+
+The `rustfep` Python package (`crates/rustfep-py`, PyO3 + maturin, abi3)
+drives qdyn in-process: the system is read once, runs continue in memory,
+lambdas change between runs, energies come back as numpy arrays, and qfep
+runs on energies in memory. Each `run()` equals `rustfep qdyn` on
+`engine.input_text` from the engine's state. Details, the API and the
+validation are in [docs/python-api.md](docs/python-api.md).
+
+```sh
+uv venv .venv && uv pip install -p .venv/bin/python maturin==1.16.0 numpy pytest
+(cd crates/rustfep-py && VIRTUAL_ENV=../../.venv ../../.venv/bin/maturin develop --release)
+.venv/bin/python crates/rustfep-py/examples/fep_windows.py      # notebook-style example
+python3 scripts/bench/locked.py scripts/python/test.sh           # Python suite (-m slow: thrombin)
+scripts/python/cli_identity.sh                                    # CLI byte-identical to 82738c6
+```
+
+```python
+import rustfep
+engine = rustfep.Engine("md_0500_0500.inp")
+r = engine.run()                           # r.q_energy: (n_frames, n_states)
+engine.update_config(lambdas=(0.6, 0.4), energy_file="")
+r2 = engine.run()                          # continues from r's end state
+r2.append_csv("energies.csv", run="md_0600_0400")
+print(rustfep.qfep("qfep.inp", {"md_0500_0500.en": r, "md_0600_0400.en": r2}))
+```
+
 ## License
 
 GPL-3.0, as Q (see [LICENSE](LICENSE), copied from Q `c783d270`).

@@ -7,3 +7,4 @@ __pycache__/
 /.venv
 /crates/rustfep-py/target
 *.so
+.pytest_cache/

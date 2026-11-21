@@ -50,6 +50,94 @@ existing oracles; the Python engine runs the same code as `rustfep qdyn`.
   default mode is the command's (fast), so Python and `rustfep qdyn` give
   the same bits by default.
 
+## Install
+
+The package is `crates/rustfep-py` (PyO3 0.30.1, abi3 for CPython ≥ 3.10,
+built with maturin 1.16.0; its only Python dependency is numpy, pandas is
+optional). It is outside the Cargo workspace, so `cargo test --workspace`
+needs no Python.
+
+```sh
+export PATH=/opt/homebrew/opt/rustup/bin:$PATH
+uv venv .venv && uv pip install -p .venv/bin/python maturin==1.16.0 numpy pytest
+cd crates/rustfep-py && VIRTUAL_ENV=../../.venv ../../.venv/bin/maturin develop --release
+# or a wheel: maturin build --release  (target/wheels/rustfep-*-abi3-*.whl)
+# Metal: maturin develop --release --features metal
+```
+
+Tests (criteria P2–P10; builds the release CLI and extension first):
+
+```sh
+python3 scripts/bench/locked.py scripts/python/test.sh              # all but the slow tests
+python3 scripts/bench/locked.py scripts/python/test.sh -m slow      # solvated thrombin
+RUSTFEP_THREADS=4 python3 scripts/bench/locked.py scripts/python/test.sh
+scripts/python/cli_identity.sh                                      # P1: CLI unchanged vs 82738c6
+```
+
+## Usage
+
+`crates/rustfep-py/examples/fep_windows.py` is a notebook-style walk
+through (`# %%` cells) on the vacuum benzene fixture. In short:
+
+```python
+import rustfep
+
+rustfep.set_threads(4)                     # process-wide, before the first run
+engine = rustfep.Engine("md_0500_0500.inp")   # topology, FEP, restart read once
+r = engine.run()                           # RunResult; writes the files the input names
+r.q_energy                                 # (n_frames, n_states), exactly the .en totals
+engine.update_config(lambdas=(0.6, 0.4), steps=5000, energy=10,
+                     energy_file="", final_file="")   # "": in memory only
+r2 = engine.run()                          # continues from where r ended
+r2.append_csv("energies.csv", run="md_0600_0400")    # one table per campaign
+report = rustfep.qfep("qfep.inp", {"md_0500_0500.en": r, "md_0600_0400.en": r2})
+
+frame = engine.compute()                   # energies and forces (n_atoms, 3) now
+s = engine.get_state()                     # coords, velocities, box, theta_corr
+engine.positions = s["coords"]             # setters: velocities, box, theta_corr too
+engine.write_restart("now.re"); engine.load_restart("now.re")
+print(engine.input_text)                   # the qdyn input the next run() equals
+```
+
+API summary:
+
+| Name | What it does |
+|---|---|
+| `Engine(inp, workdir=None)` | load a qdyn input (path or text); files resolve in `workdir` (default: the input's folder) |
+| `Engine.run(steps=None)` | one qdyn run from the current state → `RunResult`; state unchanged on error |
+| `Engine.update_config(...)` | `steps, stepsize, temperature, bath_coupling, seed, initial_temperature, shake_*, output, non_bond, energy, trajectory, lambdas, energy_file, trajectory_file, final_file` |
+| `Engine.set_input(inp)` | replace the whole qdyn input (any setting; topology, FEP file and box type fixed) |
+| `Engine.input_text`, `get_setting(section, key)` | the equivalent qdyn input |
+| `Engine.compute(istep=0)` | `FrameEnergies` (Q energies, terms, `upot`, `forces`) of the current coordinates |
+| `get_state`/`set_state`, `positions`, `velocities`, `box`, `theta_corr` | state access (QGPU's keys `coords`, `velocities`, `theta_corr`, plus `box`) |
+| `write_restart`, `load_restart`, `restart_bytes` | Q restart files |
+| `RunResult` | QGPU's fields (`lambdas, steps, q_energy, upot, ukin, utot, final_q, final_upot, final_ukin, final_utot`) plus `temperature, tfree, tfree_solute, tfree_solvent, q_terms, system_terms, final_*`, `energy_file_bytes()`, `append_csv`, `to_records`, `to_dataframe` |
+| `qfep(inp, energies, workdir=None)` | `rustfep qfep`'s output from `RunResult`s, bytes or files; `QfepError` on failure |
+| `read_energy_file(path_or_bytes, n_states, n_offdiag=0)` | the `.en` records as arrays |
+| `set_threads`, `threads`, `set_fast`, `fast` | process-wide settings (environment variables take precedence) |
+
+Units: Q's. Energies kcal/mol, coordinates Å, velocities Å per Q time unit
+(as in restart files), forces kcal/(mol·Å), `time_ps` from `stepsize` (fs).
+
+## Energy table
+
+`RunResult.append_csv(path, run=label)` appends one row per energy frame
+(the `.en` steps) and one for the final state (step = the run's steps, the
+values of qdyn's FINAL block, temperatures of the last step), with the
+columns of the energy-table brief: `run, step, time_ps, lambda_1..N, Utot,
+Upot, Ukin, T, Tfree, Tfree_solute, Tfree_solvent`, the 21 system terms and,
+per state `k`, `EQ_k` and the 11 Q terms. `T` is Q's `Temp` (all atoms);
+`time_ps` restarts at 0 in every run, like `step`. Reals are written with
+Rust's `Display` (`format!("{v}")`: shortest round trip, never an exponent),
+so `float(text)` is exactly the value. The header is written once; appending
+to a file with another header raises `ValueError` and writes nothing.
+
+The Rust side of the table (`crates/rustfep/src/energy_table.rs`,
+`rustfep qdyn --energy-table`) is the coordinator's (branch
+`feat/qfep-energies-csv`, PR #3) and did not exist when this branch was
+written; the Python table follows the brief's field list and should switch
+to that writer when it lands (see Open questions).
+
 ## Acceptance criteria (written before evaluation)
 
 Fixtures: Q main `ebb00769` systems under `reference/system` (vacuum benzene
