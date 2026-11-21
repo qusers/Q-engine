@@ -152,6 +152,7 @@ fn main() -> Result<(), String> {
     report(&mut sys, &x, &is_q, "start");
     let no_wpol = std::env::var("FIRE_DIAG_NO_WPOL").is_ok_and(|s| s == "1");
     let mut lines = Vec::new();
+    let x_before = x.clone();
     if inp.minimize {
         sys.skip_watpol = no_wpol;
         if inp.min_method == Some(input::MinMethod::Fire) {
@@ -187,6 +188,29 @@ fn main() -> Result<(), String> {
         }
         sys.skip_watpol = false;
     }
+    let qmoved = (0..sys.natom)
+        .filter(|&i| is_q[i])
+        .map(|i| {
+            let d = ((0..3)
+                .map(|k| (x[3 * i + k] - x_before[3 * i + k]).powi(2))
+                .sum::<f64>())
+            .sqrt();
+            (d, i)
+        })
+        .fold((0usize, 0.0f64, 0usize), |(n, m, at), (d, i)| {
+            (
+                n + usize::from(d != 0.0),
+                if d > m { d } else { m },
+                if d > m { i + 1 } else { at },
+            )
+        });
+    println!(
+        "Q-atoms moved by the minimiser: {} of {}, largest displacement {:.3e} A (atom {})",
+        qmoved.0,
+        is_q.iter().filter(|&&q| q).count(),
+        qmoved.1,
+        qmoved.2
+    );
     if let Some(p) = dump {
         let bytes: Vec<u8> = x.iter().flat_map(|a| a.to_le_bytes()).collect();
         std::fs::write(p, bytes).map_err(|e| e.to_string())?;

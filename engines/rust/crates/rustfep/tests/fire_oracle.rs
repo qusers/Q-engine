@@ -44,7 +44,12 @@ fn driver(case: &str) {
         let b = std::fs::read(fixture(&format!("fire/{case}.{ext}"))).unwrap();
         assert!(a == b, "{case}: {ours} differs from Q dev");
     }
-    let want = std::fs::read_to_string(fixture(&format!("fire/{case}.fire.txt"))).ok();
+    // The `minimize off` control has no FIRE block (and no such fixture).
+    let want = std::fs::read_to_string(
+        rustfep::reference::repository_root()
+            .join(format!("reference/system/fire/{case}.fire.txt")),
+    )
+    .ok();
     assert_eq!(fire_block(&log), want, "{case}: FIRE log block");
     println!("{case}: energy file, restart and FIRE log identical to Q dev");
 }

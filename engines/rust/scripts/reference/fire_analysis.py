@@ -191,8 +191,8 @@ def parse_q(text):
 
 def parse_rust(text):
     out = {"kin": {}, "pol": {}, "pot": {}, "restr": {}, "temp": {}}
-    for m in re.finditer(r"== STEP (\d+)\n(.*?)(?=== STEP|\Z)", text, re.S):
-        step, body = int(m.group(1)), m.group(2)
+    for m in re.finditer(r"== (?:STEP (\d+)|INITIAL ENERGIES)\n(.*?)(?=== STEP|\Z)", text, re.S):
+        step, body = int(m.group(1) or 0), m.group(2)
         g = lambda k: float(re.search(rf"\n{k}\t(\S+)", body).group(1))  # noqa: E731
         out["kin"][step], out["pot"][step], out["pol"][step] = g("Ukin"), g("Upot"), g("Upolx")
         out["temp"][step] = g("Temp")
@@ -249,6 +249,8 @@ def summarise(case, variant):
     if rust:
         t = parsed["temp"]
         s["t_over_kin"] = [t[k] / parsed["kin"][k] for k in t if parsed["kin"][k] > 0][:1]
+        s["temp_max"] = max(t.values()) if t else None
+        s["temp_max500"] = max((v for k, v in t.items() if k <= 500), default=None)
     if VARIANTS[variant][2] and (d / "trace.txt").exists():
         tr = np.loadtxt(d / "trace.txt", ndmin=2)
         n1, n2 = minimiser_phases(text, variant)
@@ -318,9 +320,14 @@ def report(_args):
               "Upol step 95 | Upol step 100 | restraints step 0 (total/shell/solute) |",
               "| --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | --- |"]
     for (c, v), s in rows.items():
-        ref = rows.get((c, "sd_main_reset"), {})
-        ratio = (ref.get("t_over_kin") or [None])[0]
+        # Temp/Ukin from sd_main_reset, else from any rustFEP run of the case
+        # (same system and constraint set); rustFEP runs use their own Temp.
+        ratios = [r.get("t_over_kin") for (c2, v2), r in sorted(rows.items(), key=lambda kv: kv[0][1] != "sd_main_reset")
+                  if c2 == c and r.get("t_over_kin")]
+        ratio = ratios[0][0] if ratios else None
         t = (lambda k: None if (k is None or ratio is None) else k * ratio)
+        if s.get("temp_max") is not None:
+            t = (lambda k, s=s: None if k is None else (s["temp_max500"] if k == s["kin_max500"] else s["temp_max"]))
         r0 = s["restr0"] or {}
         lines.append(
             f"| {c} | {v} | {'yes' if s['normal'] else 'NO (exit ' + str(s['rc']) + ')'} | {s['last_step']} | "

@@ -321,6 +321,11 @@ Not merging is the conservative choice taken here.
 
 ## Part 2: status
 
+*Update (branch `fix/fire`, issue #12):* the port is present again on
+`fix/fire`, with the corrected FIRE (`fire_corrected on`) that fixes D1–D3
+and meets A1–A4; root cause of the A4 failure and the evidence are in
+[fire-fix.md](fire-fix.md). The text below describes `feat/fire-minimiser`.
+
 Not applied on this branch (verdict negative). The port was implemented
 and evaluated before the verdict was known; it is kept on
 `feat/fire-port` (commit `1456c9e`), reverted here (`f6af3a4`).
