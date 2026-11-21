@@ -118,8 +118,12 @@ where
     F: Fn(usize, &mut [f64]) -> R + Sync,
 {
     let task = |(k, b): (usize, &mut Vec<f64>)| {
+        let t = profile::start();
         b.fill(0.0);
-        f(k, b)
+        let t = profile::lap(profile::FILL, t);
+        let r = f(k, b);
+        profile::lap(profile::KERNELS, t);
+        r
     };
     if threads() > 1 {
         // One task per job: coarser pieces leave threads idle at the end.
@@ -435,7 +439,23 @@ pub mod profile {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::time::Instant;
 
-    pub const NAMES: [&str; 10] = [
+    /// Sub-phases of the fast force region (`fast_terms`); the task
+    /// sums add up time over all workers.
+    pub const REGION: usize = 10;
+    pub const FILL: usize = 11;
+    pub const KERNELS: usize = 12;
+    pub const REST: usize = 13;
+    pub const REDUCE: usize = 14;
+
+    pub const CLASSIFY: usize = 15;
+    pub const PP_LIST: usize = 16;
+    pub const PW_LIST: usize = 17;
+    pub const WW_LIST: usize = 18;
+    pub const ROWS: usize = 19;
+    pub const WW_BLOCKS: usize = 20;
+    pub const WW_KERNEL: usize = 21;
+
+    pub const NAMES: [&str; 22] = [
         "pair lists and LRF fields",
         "  of which LRF fields",
         "nonbonded forces",
@@ -446,8 +466,20 @@ pub mod profile {
         "  of integration: SHAKE",
         "  of integration: updates",
         "  of integration: temperature",
+        "  of forces: block region wall",
+        "  of forces: zeroing, task sum",
+        "  of forces: kernels, task sum",
+        "  of forces: rest task",
+        "  of forces: reduction wall",
+        "  of lists: pw classification",
+        "  of lists: pp",
+        "  of lists: pw",
+        "  of lists: ww",
+        "  of lists: exact rows",
+        "  of lists: fast water blocks",
+        "  of kernels: ww, task sum",
     ];
-    static NS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+    static NS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
 
     pub fn enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -459,6 +491,20 @@ pub mod profile {
         if enabled() {
             NS[k].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
         }
+    }
+
+    /// The current time, only when profiling (the clock read is skipped
+    /// otherwise).
+    pub fn start() -> Option<Instant> {
+        enabled().then(Instant::now)
+    }
+
+    /// Adds the time since `t` to phase `k` and returns the current time.
+    pub fn lap(k: usize, t: Option<Instant>) -> Option<Instant> {
+        let t = t?;
+        let now = Instant::now();
+        NS[k].fetch_add((now - t).as_nanos() as u64, Relaxed);
+        Some(now)
     }
 
     /// Per-phase milliseconds per step over `steps` steps.
