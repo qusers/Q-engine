@@ -3,6 +3,7 @@
 //! bonded terms, restraints and Q-atom terms.
 
 use super::*;
+use crate::par::profile;
 
 /// Which threaded kernels left their energy sums for
 /// `System::deferred_energies`.
@@ -186,15 +187,22 @@ impl System {
         // With LRF, one solute–water distance pass serves the force list and
         // the field sources (also on one thread: the tiled field build is
         // the faster one).
+        let t = profile::start();
         let pw_shells = rc_lrf.map(|rc| (rc, crate::solvent::PwShells::new(sp, sv, x, rcpw, rc)));
+        profile::lap(profile::CLASSIFY, t);
         let lists = || {
+            let t = profile::start();
             let pairs = sp.list(x, rcpp);
+            let t = profile::lap(profile::PP_LIST, t);
             let pp_rows = rows.then(|| sp.rows(&pairs));
+            let t = profile::lap(profile::ROWS, t);
             let pw = match &pw_shells {
                 Some((_, shells)) => shells.pairs(sp, sv),
                 None => sv.pw_list(sp, x, rcpw),
             };
+            let t = profile::lap(profile::PW_LIST, t);
             let ww = sv.ww_list(sp, x, rcww);
+            let t = profile::lap(profile::WW_LIST, t);
             // Solute–water: one kernel for both rules. Water–water: the
             // arithmetic `nonbon2_ww` only (the geometric kernels go per
             // water molecule).
@@ -206,6 +214,7 @@ impl System {
                 let ww_pairs = sv.ww_pairs(sp, &ww);
                 (Solvent::sequential_rows(natom, &ww_pairs), ww_pairs)
             });
+            profile::lap(profile::ROWS, t);
             (pairs, pp_rows, pw, ww, (pw_rows, ww_rows))
         };
         let fields = || {
@@ -222,7 +231,9 @@ impl System {
         };
         (self.pairs, self.par.pp, self.pw, self.ww) = (pairs, pp_rows, pw, ww);
         if self.par.fast {
+            let t = profile::start();
             self.par.ww_blocks = self.sv.ww_blocks(&self.ww);
+            profile::lap(profile::WW_BLOCKS, t);
         }
         if let Some(gpu) = &mut self.gpu {
             // After the lists (building it inside the list task, beside the
@@ -592,6 +603,7 @@ impl System {
             ..Energies::default()
         };
         let mut rest = |dd: &mut Vec<f64>, e: &mut Energies| {
+            let t = profile::start();
             dd.fill(0.0);
             (e.fix, e.shell) = restraints.fix_shell(x, dd);
             e.restraints = input_restraints.energy(lambdas, x, dd);
@@ -607,6 +619,7 @@ impl System {
                     e.q_bonded.push(qb.state(s, l, x, dd, morse));
                 }
             }
+            profile::lap(profile::REST, t);
         };
         let mut blocks = || {
             crate::par::run_blocks(bufs_blocks, |k, dd| {
@@ -655,12 +668,19 @@ impl System {
                     |k: PairKernel| !on_gpu || matches!(k, PairKernel::Qp | PairKernel::Qw);
                 for kernel in order {
                     if kernels.runs(kernel) && on_cpu(kernel) {
+                        let t = if kernel == PairKernel::Ww {
+                            profile::start()
+                        } else {
+                            None
+                        };
                         kernels.run(kernel, &work, x, dd, &mut o.e);
+                        profile::lap(profile::WW_KERNEL, t);
                     }
                 }
                 o
             })
         };
+        let t = profile::start();
         let outs = if crate::par::threads() > 1 {
             rayon::join(blocks, || rest(&mut bufs_rest[0], &mut er)).0
         } else {
@@ -668,6 +688,7 @@ impl System {
             rest(&mut bufs_rest[0], &mut er);
             outs
         };
+        profile::lap(profile::REGION, t);
         let gpu_energies = self.gpu.as_mut().map(|gpu| gpu.finish(&mut bufs[nb + 1]));
         // A nonfinite GPU result (f32 overflow at a very close contact):
         // the same terms on the same lists in f64 with Q's serial kernels.
@@ -678,7 +699,9 @@ impl System {
                 self.cpu_pair_terms(x, buf)
             })
         });
+        let t = profile::start();
         crate::par::reduce_blocks(&bufs, d);
+        profile::lap(profile::REDUCE, t);
         self.par.fast_bufs = bufs;
         let mut bonded = [0.0f64; 8];
         for o in &outs[..nb] {

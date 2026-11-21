@@ -633,6 +633,33 @@ impl QPairs {
         d: &mut [f64],
         eq: &mut [QEnergies],
     ) {
+        // The arithmetic sphere benchmark has two FEP states. A fixed
+        // inner trip count lets LLVM schedule both independent state terms.
+        if VARIANT == 2 && !SHIFT && self.nstates == 2 && eq.len() >= 2 {
+            self.qp_states::<VARIANT, SHIFT, 2>(sp, list, shifts, lambdas, x, d, eq);
+        } else {
+            self.qp_states::<VARIANT, SHIFT, 0>(sp, list, shifts, lambdas, x, d, eq);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qp_states<const VARIANT: u8, const SHIFT: bool, const STATES: usize>(
+        &self,
+        sp: &SolutePairs,
+        list: &[QPPair],
+        shifts: &[[f64; 3]],
+        lambdas: &[f64],
+        x: &[f64],
+        d: &mut [f64],
+        eq: &mut [QEnergies],
+    ) {
+        // Zero selects the variable-length slice used by the general kernel.
+        let ns = if STATES == 0 {
+            self.nstates.min(eq.len())
+        } else {
+            STATES
+        };
+        let eq = &mut eq[..ns];
         let x = x.as_chunks::<3>().0;
         let d = d.as_chunks_mut::<3>().0;
         for p in list {
@@ -644,7 +671,7 @@ impl QPairs {
                 dx = [dx[0] - s[0], dx[1] - s[1], dx[2] - s[2]];
             }
             let rr = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
-            for (s, q) in eq.iter_mut().enumerate().take(self.nstates) {
+            for (s, q) in eq.iter_mut().enumerate() {
                 let (dv, vel, va, vb) = self.qp_terms::<VARIANT>(sp, p, rr, s, lambdas);
                 for c in 0..3 {
                     d[i][c] -= dv * dx[c];

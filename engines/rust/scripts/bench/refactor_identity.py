@@ -63,8 +63,7 @@ def setup_thrombin(w, steps):
 
 
 def volatile(line):
-    low = line.lower()
-    return " ms" in line or "thread" in low or "time" in low or "date" in low
+    return line.startswith("MD loop: ") and " ms total, " in line
 
 
 def run(exe, w, name, steps, threads, fast):
