@@ -161,7 +161,13 @@ def parse_q(text):
     out = {"kin": {}, "pol": {}, "pot": {}, "restr": {}}
     for m in re.finditer(r"Energy summary at step\s+(\d+).*?\n(.*?)(?===)", text, re.S):
         step, body = int(m.group(1)), m.group(2)
-        r = re.search(r"\nrestraints\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)", body)
+        # Fixed width (a10, f16.2, 5f10.2): large values run into each other.
+        line = re.search(r"\n(restraints.*)", body)
+        r = None
+        if line:
+            l = line.group(1)
+            fields = [l[10:26]] + [l[26 + 10 * k:36 + 10 * k] for k in range(5)]
+            r = type("R", (), {"group": lambda self, i, f=fields: f[i - 1]})()
         s = re.search(r"\nSUM\s+(\S+)\s+(\S+)\s+(\S+)", body)
         if r:
             out["pol"][step] = float(r.group(4))

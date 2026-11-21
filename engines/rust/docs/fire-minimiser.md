@@ -231,3 +231,125 @@ Defects:
 
 If ported, D1–D3 are reproduced faithfully (bit-identity with Q dev) and
 flagged in the code and the log documentation.
+
+### A2–A4: measurements
+
+Full tables: [results/fire-analysis.md](results/fire-analysis.md)
+(`FIRE_ANALYSIS_OUT=build/fire/analysis2 python3
+scripts/reference/fire_analysis.py run --skip-done --no-lock --jobs 4`
+under `scripts/bench/locked.py`, then `… report`; 42 runs, protocol as
+committed). T is converted from the printed kinetic energy with the
+`sd_main_reset` run's Temp/Ukin ratio (for `protein_clash` that run
+failed, so the `protein_s2924` ratio is used, same system).
+
+**A2 (energy per force call): met.** Full potential at step 0 after the
+minimisation, and `pot_energy` calls (phase 1 + phase 2):
+
+| Case | `sd_main` | `fire` |
+| --- | --- | --- |
+| water_s2924 | −730.56 (1000+1000) | −22,721.19 (54+1000) |
+| water_s2925 | −730.56 (1000+1000) | −22,772.04 (54+1000) |
+| protein_s2924 | −35.57 (1000+1000) | −14,090.43 (424+1000) |
+| protein_s2925 | −35.23 (1000+1000) | −14,118.19 (424+1000) |
+
+FIRE is lower on both legs with fewer calls, and already lower after 50
+phase-2 calls (−7,660 vs. 672 on protein). Most of the gap is the
+solvent: Q main's steepest descent freezes Q-atoms and solvent (on the
+water leg it moves nothing at all), FIRE relaxes everything. FIRE's phase
+2 never meets the 0.1 kcal/mol/Å tolerance (printed "projected" RMS force
+8.6–13.4 at 1,000 steps), as D1 predicts.
+
+**A3 (robustness of the minimisation): met.** FIRE finishes the
+minimisation in all 7 cases with a finite energy below the start and no
+SHAKE failure or abort; so does `sd_main`. In `protein_clash`, FIRE
+resolves the 1.0 Å water–ligand clash (−14,065.66) where every steepest
+descent stays at about +723,900 kcal/mol. In `protein_shake_h`, FIRE
+"finishes" but leaves a structure with a residual max force of 1.1e6
+kcal/mol/Å (phase 2 starts at 1.26e10 kcal/mol after the bonded-only
+phase), see A4.
+
+**A4 (equilibration after the minimisation): not met.** Max T (K, eq1,
+5,000 steps at 1 K):
+
+| Case | `none` | `sd_main` | `sd_main_reset` | `fire` | eq1 after FIRE |
+| --- | --- | --- | --- | --- | --- |
+| water_s2924 / s2925 | 2.12 / 2.11 | 18.45 / 18.31 | 2.12 / 2.11 | 1.11 / 1.10 | completes |
+| protein_s2924 / s2925 | 1.96 / 1.96 | 6.92 / 6.98 | 1.24 / 1.24 | 1.08 / 1.08 | completes |
+| protein_noise | 98.03 | 6.89 | 2.82 | 1.08 | completes |
+| protein_clash | SHAKE failure | SHAKE failure | SHAKE failure | 1.08 | completes |
+| protein_shake_h | 1.87 | SHAKE failure | SHAKE failure | **SHAKE failure** | **fails at step 0** |
+
+Wherever eq1 runs, FIRE's max T is the lowest of all variants (within
+the 10 %/1 K margin of `sd_main_reset` in every case). The water-
+polarisation energy at step 100 is normal after FIRE (20–39 kcal/mol;
+6e508556 works), whereas `sd_main`/`sd_dev` show Q's 1.36–1.79e6 kcal/mol
+spike that `minimize_reset_polarisation` removes. But A4 requires every
+eq1 after FIRE to complete, and in `protein_shake_h` (QligFEP dev's
+protocol with `shake_hydrogens on`) it stops at step 0: Q dev's MD SHAKE
+finds a constrained O–H at 30.2 Å (target 0.96 Å) in the FIRE output.
+Every steepest-descent variant (Q main, Q dev, rustFEP) also fails there,
+and `minimize off` runs. So no minimiser in Q handles that protocol;
+FIRE is not worse than the baseline there, but the criterion is not met.
+
+`fire_freeze` (reported only): eq1 fails with a SHAKE error in
+`protein_s2924`, and phase 2 energies are not monotonic (e.g. −163,093
+then +401 kcal/mol): D3 in practice.
+
+### Verdict: negative (mixed), no port
+
+Under the predeclared rule: A1 finds defects (D1 meaningless stopping
+rule and printed force with constraints, D2 velocity noise, D3 unclean
+freeze) but none that by itself makes the minimised structure wrong; A2
+and A3 are met, FIRE is far more efficient and rescues the clash case; A4
+is **not met** (`protein_shake_h`). An unmet criterion means no port.
+
+In plain terms: on QligFEP-style sphere inputs, Q dev's FIRE is a large
+improvement over Q main's steepest descent (lower energies with fewer
+force calls, a gentler start to the equilibration, clash removal, no
+polarisation spike). But it fails in the same `shake_hydrogens` protocol
+where steepest descent fails too, its convergence test cannot work with
+constraints (D1), and its Q-atom freeze is unreliable. It is
+not ported. If FIRE is wanted anyway, the port on branch
+`feat/fire-port` meets P1–P4 (below) and can be merged as an opt-in
+(`minimize_method FIRE`). Fixing D1 (an exact tangent projection) and
+diagnosing the `shake_hydrogens` failure in Q dev first would be the
+better path.
+
+**Open question for the user:** merge the opt-in port (`feat/fire-port`)
+despite the A4 failure, given that steepest descent fails the same case?
+Not merging is the conservative choice taken here.
+
+## Part 2: status
+
+Not applied on this branch (verdict negative). The port was implemented
+and evaluated before the verdict was known; it is kept on
+`feat/fire-port` (commit `1456c9e`), reverted here (`f6af3a4`).
+Results against the amended reference (Q dev `74f4739c2a` with `1ba96fe8`
+reverted, fixtures `reference/system/fire/`, hashes on `feat/fire-port`):
+
+- P1 met: `na_water_fire` (200 + 200 FIRE steps, 30 MD steps) energy file,
+  restart and FIRE log byte-identical; control `na_water_fire_off`
+  byte-identical (`cargo test --release -p rustfep --test fire_oracle`
+  on `feat/fire-port`; also by `cmp` with the CLI, exact mode, 1 thread).
+- P2 met: `na_water_fire_shake` coordinates after FIRE bit-identical (0 of
+  10,254 differ), FIRE log identical, MD velocities restored (debug test
+  run, 158 s).
+- P3 met (with P1 and P2). P4 met (`minimize_method_keywords`).
+- P5 not evaluated on `feat/fire-port` (the full suite ran on this
+  branch, without the port). P6: `fire_apply_constraints` is the
+  LINCS/SETTLE hook.
+
+## Part 2a: status (removal of `excluded_thermostat frozen`)
+
+Committed in `238a0b2`. F1 met: Q dev `74f4739c2a` itself rejects
+`synthetic_excluded_thermostat_frozen_upper` ("ABNORMAL TERMINATION …
+Invalid data in input file", `build/fire/frozen/q.log`), and rustFEP
+rejects it with Q dev's message. F2 and F3: see the suite run below.
+
+## Proposed rows for docs/goal.md
+
+- [x] FIRE (Q dev `74f4739c2a`) assessed against Q main's steepest
+  descent on QligFEP thrombin sphere inputs (docs/fire-minimiser.md):
+  verdict negative (A4: eq1 fails after FIRE with `shake_hydrogens on`);
+  not ported; opt-in port bit-identical to Q dev on `feat/fire-port`.
+- [x] `excluded_thermostat frozen` rejected as Q dev `344d17cc` does.
