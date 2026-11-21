@@ -344,7 +344,17 @@ reverted, fixtures `reference/system/fire/`, hashes on `feat/fire-port`):
 Committed in `238a0b2`. F1 met: Q dev `74f4739c2a` itself rejects
 `synthetic_excluded_thermostat_frozen_upper` ("ABNORMAL TERMINATION …
 Invalid data in input file", `build/fire/frozen/q.log`), and rustFEP
-rejects it with Q dev's message. F2 and F3: see the suite run below.
+rejects it with Q dev's message. F2 met: `input_oracle` passes with that
+single documented deviation. F3 met: the full default suite passes (below)
+and `shake_oracle` stays bit-identical.
+
+## Suite (this branch, commit `ab72231`)
+
+`cargo test --release --workspace` with `RUSTFEP_THREADS=1` and `=4`
+(exact mode, the library default): 75 passed, 0 failed, 15 ignored at
+both thread counts (`build/fire/suite/`, run through
+`scripts/bench/locked.py`); `cargo fmt --all --check` and `cargo clippy
+--workspace --all-targets -- -D warnings` clean.
 
 ## Proposed rows for docs/goal.md
 
