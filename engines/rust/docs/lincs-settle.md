@@ -154,8 +154,100 @@ C1–C2 bond) and `7 10 4.30 4.40` (adds an H–H constraint), the frozen fixtur
 
 ## Results
 
-(Filled in after evaluation.)
+Evaluated 2026-11-21 on the M4 laptop (Low Power Mode on; no timing claims
+are made). Fixtures: `python3 scripts/reference/constraint_cases.py
+/Users/davidararipe/projects/Q` (Q dev `74f4739c`, `1ba96fe8` reverted;
+revision, revert-patch hash, compiler and flags in
+`reference/system/constraints/cases.json`; 84 hashes added to
+`reference/fixtures.sha256`, `verify_fixtures.py` passes).
+
+| Criterion | Verdict | Evidence |
+| --- | --- | --- |
+| C1 Input | met | `constraints_oracle::echo_matches_q_dev` (switches, algorithms and per-solver counts equal Q dev's echo for all 14 cases); `tests/constraints_input.rs` (rule selection; both spellings, missing/unknown algorithm, bad logical, `constraint_rules main` with a dev key, `frozen`, minimisation, non-`HOH` solvent for SETTLE: all errors, no panic) |
+| C2 Main unchanged | met | `shake_oracle`, `sphere_oracle --include-ignored`, `qdyn_oracle --include-ignored`, `dynamics_oracle --ignored` pass; full suite (C10) |
+| C3 Strict SHAKE | met | `strict_shake_matches_q_dev`: run.en, run.dcd, final.re identical at λ = 1, 0.5, 0 |
+| C4 SETTLE | met for the Na⁺ system; water-only **not met as written** | `settle_matches_q_dev` identical at the three λ. See deviation 1 |
+| C5 LINCS | met, with the FEP set narrowed | `lincs_matches_q_dev`: default (LINCS/SETTLE) at three λ, LINCS solute, lower-case `lincs lincs`, restart: identical. See deviation 2 |
+| C6 Threads | met | `thrombin_lincs_matches_q_dev` (2438 LINCS + 2988 SETTLE constraints) identical; `scripts/bench/constraint_threads.py`: exact mode identical to Q dev on 1–4 threads (lincs_water, default_h_l5, thrombin_lincs); fast mode identical across 1–4 threads; unit tests `lincs::tests::threaded_path_is_bit_identical`, `settle::tests::threaded_path_is_bit_identical`, `shake::tests::threaded_path_is_bit_identical` (Q main and strict rules) |
+| C7 Satisfaction | met | `constraints_physics::constraints_hold_every_step`, 500 steps of 1 fs, worst over all steps: LINCS 8.5e-7 (LINCS/LINCS; ≤ 1e-6), SETTLE 4.0e-15 (≤ 1e-10), strict SHAKE `|d²−d0²|/d0²` 1.000e-4 rounded (strictly below 1e-4, as asserted); centre of mass: `settle::tests::geometry_and_center_of_mass` |
+| C8 Conservation | met as written; weak evidence | see below |
+| C9 Analytic | met | `lincs::tests` (13 tests: single, pair and triple polynomials, coupled chain, expansion order, orientation, rigid triangle, momentum, large chain, initial projection, rotation-domain failure, adaptive refinement, non-finite candidate) and `settle::tests` (geometry and COM, converged SHAKE, selected waters, impossible displacement) |
+| C10 Suite | met | `cargo fmt --check` and `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo test --workspace` passes at `RUSTFEP_THREADS=1` and `=4` (101 tests each, 0 failed) |
+
+**C3, Q dev against Q main.** With the same legacy-key input, Q dev's strict
+SHAKE changes run.en, run.dcd and final.re relative to Q main
+(`q_main_identical` false at all three λ in `cases.json`). So rustFEP's
+`main` rules reproduce Q main `ebb00769` (C2) and its `dev` rules
+reproduce Q dev `74f4739c` (C3); legacy inputs keep `main` rules unless
+they say `constraint_rules dev`.
+
+**C8.** 2000 steps of 1 fs, `bath_coupling` 1e9 fs: total-energy slope
+134.0 (strict SHAKE), 180.3 (SHAKE(H)/SETTLE), 188.6 (LINCS(H)/SETTLE)
+kcal/mol/ps; detrended SD 13.2, 14.6, 15.7 kcal/mol. Both bounds hold
+(slope ≤ 2·134 + 0.05; SD ≤ 1.5·13.2). The SHAKE baseline itself is far from
+conserving, so this shows only that LINCS and SETTLE are not worse than
+SHAKE here. A follow-up run (1 ps per step size, not part of the criterion)
+found a drift that does **not** shrink with the step size (SHAKE: 153, 169,
+287 kcal/mol over 1 ps at 1, 0.5 and 0.25 fs; LINCS/SETTLE: 218, 137, 241).
+It is therefore not integration error and not specific to a solver. It
+comes from a term outside this feature (sphere restraints, the
+excluded-atom thermostat or the temperature bookkeeping, unverified),
+starting from unequilibrated topology coordinates. Open question below.
+
+### Deviations from the criteria as written
+
+1. **C4 water-only.** Q main and Q dev both crash (SIGSEGV when the step-5
+   pair list is built) on the solute-free `water.top`, so there is no
+   water-only reference. The unpatched Q dev build was instead run on
+   `settle_shake_l5`: run.dcd is identical to the patched build, run.en and
+   final.re are not (`1ba96fe8` changes the benzene's angle and torsion
+   force rounding). So agreement with **unpatched** Q dev is not shown on
+   any case; rustFEP matches the patched build only.
+2. **C5 FEP constraints.** With both FEP `[shake_constraints]` appended
+   to LINCS, Q dev itself stops in the initial velocity projection ("LINCS
+   failed for constraint 4; maximum relative error = 2.1605E-04", on the
+   synthetic 4.30–4.40 Å H7–H10 constraint). rustFEP
+   stops with the same message (`lincs_failure_matches_q_dev`). The LINCS
+   trajectory cases therefore use the C1–C2 FEP constraint only.
+
+### Deviations from Q dev
+
+- Q dev's rules apply only when the input asks for them (`constraint_rules
+  dev`, or any dev-only key); without that, legacy inputs keep Q main's
+  SHAKE (see Semantics).
+- Minimisation under dev rules is rejected (Q dev minimises with FIRE;
+  that port belongs to `feat/fire-minimiser`).
+- Q's MPI LINCS (`lincs_mpi.f90`) is not ported as such; the threaded path
+  is bit-identical to serial Q dev, which Q's MPI build is not required to
+  be.
+- Not reproduced: `1ba96fe8` (bonded singularity handling); reference
+  builds revert it.
+
+### Untested
+
+- Periodic boxes with LINCS or SETTLE (code paths exist, as in Q; no
+  fixture). The geometric-rule SPC system is covered (Na⁺), thrombin is
+  arithmetic.
+- Excluded atoms in SETTLE/LINCS degree-of-freedom accounting beyond what
+  the sphere fixtures contain.
+- The Metal path with dev constraint rules (constraints run on the CPU in
+  every mode; not exercised with `RUSTFEP_METAL`).
+- Long-run statistics (ΔG) with LINCS/SETTLE against Q dev replicas.
+
+### Open question
+
+- C8's baseline drift (all solvers, step-size independent) on the Na⁺
+  sphere started from topology coordinates: is it Q's model (would Q main
+  show the same)? A Q-side NVE run on an equilibrated start would settle
+  it; it does not affect the bit-identity results above.
 
 ## Proposed goal.md rows
 
-(Filled in after evaluation.)
+- [x] **Constraints (Q dev `74f4739c`)**: LINCS, SETTLE, strict SHAKE and
+  their input keys; run.en/run.dcd/final.re bit-identical to Q dev
+  (`1ba96fe8` reverted) on the Na⁺ sphere (three λ) and solvated thrombin,
+  on 1–4 threads (`constraints_oracle`, `constraint_threads.py`).
+- [x] Legacy inputs unchanged against Q main (`constraint_rules main` by
+  default).
+- [ ] Energy conservation with constraints on an equilibrated NVE start,
+  with a Q reference (C8 baseline question).
