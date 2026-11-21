@@ -30,7 +30,7 @@ def prepare(steps):
 
 def run(exe, threads, fast):
     env = dict(os.environ, RUSTFEP_THREADS=str(threads), RUSTFEP_FAST=str(fast))
-    result = subprocess.run(["/usr/bin/time", "-l", exe, "qdyn", "run.inp"],
+    result = subprocess.run([os.environ.get("RUSTFEP_TIME", "/usr/bin/time"), "-l", exe, "qdyn", "run.inp"],
                             cwd=WORK, env=env, stdout=subprocess.DEVNULL,
                             stderr=subprocess.PIPE, text=True)
     if result.returncode:
