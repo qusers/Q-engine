@@ -7,8 +7,9 @@ BENDFEP_DUMP full-precision dump ported to the branch, with per-state Q-water
 gradients DQW added) and compiled with the flags of qdyn_reference.py. Test
 data (topologies) from DATA_REVISION as for every other fixture.
 
-System: Q test data `benzene-water.top` (benzene in a 20 A SPC water sphere,
-geometric rule) with the branch's own engine-test perturbation
+System: Q test data `Na-benzene-water.top` (benzene and Na+ in a 20 A SPC
+water sphere, geometric rule; Na+ gives Q-ordinary pairs outside the Q-Q
+list) with the branch's own engine-test perturbation
 (test/q6/test_foreign_work.py at SOFTCORE_REVISION): four benzene atoms
 (C1, C4, H7, H10) annihilated to DUM, [softcore] activation flags on in
 state 1. The arithmetic variant converts the topology LJ tables with the
@@ -26,7 +27,7 @@ Writes reference/system/softcore/:
                 energies, pair counts, q_revision and patch hash
   <case>.f64    per dumped frame: x, v, d [natom*3], then per state DQQ, DQP
                 [nat_solute*3] and DQW [natom*3] (binary64, little endian)
-  <case>.top    the topology Q ran (once per rule: benzene_water_<rule>.top)
+  <case>.top    the topology Q ran (once per rule: na_benzene_water_<rule>.top)
   <driver>.inp/.en/.en.fhe/.log  energy-file and foreign-work driver runs
   standard_offset_<rev>.json  frame-0 Q energies of a STANDARD arithmetic
                 case with nonzero soft-core alphas, from the branch and from
@@ -60,7 +61,7 @@ PATCH = ROOT / "reference/q6/qdyn-softcore.patch"
 SOURCES = ["sizes", "misc", "nrgy", "mpiglob", "prmfile", "index", "topo", "mask", "trj", "qsoftcore",
            "qatom", "lincs", "settle", "boundary_corrections", "md", "qdyn"]
 QFEP_SOURCES = ["sizes", "misc", "nrgy", "parse", "qfep"]
-BASE_TOP = "benzene-water.top"
+BASE_TOP = "Na-benzene-water.top"
 STEPS = 20
 STRIDE = 10
 DRIVER_STEPS = 50
@@ -101,8 +102,9 @@ def geometric_carbon(rmin=3.8, epsilon=0.1, epsilon14=0.05):
             math.sqrt(epsilon14) * rmin**6, math.sqrt(2 * epsilon14) * rmin**3)
 
 
-def fep_text(method, rule, charge=False, softcore=("1 1 0", "2 1 0", "3 1 0", "4 1 0"), extra=""):
-    if rule == "geometric":
+def fep_text(method, rule, charge=False, softcore=("1 1 0", "2 1 0", "3 1 0", "4 1 0"), extra="",
+             max_potential="off"):
+    if rule in ("geometric", "3atom"):
         a, b, a14, b14 = geometric_carbon()
         carbon = f"C {a:.4f} {b:.4f} 0 0 {a14:.4f} {b14:.4f} 12.011"
     else:
@@ -111,7 +113,7 @@ def fep_text(method, rule, charge=False, softcore=("1 1 0", "2 1 0", "3 1 0", "4
     return f"""[FEP]
 states 2
 softcore_method {method}
-softcore_use_max_potential off
+softcore_use_max_potential {max_potential}
 {extra}[atoms]
 1 1
 2 4
@@ -224,6 +226,11 @@ def build(q):
 
 def topology(rule):
     text = (BUILD / "test/data/topology" / BASE_TOP).read_text()
+    if rule == "3atom":
+        # solvent_cases.py's synthetic three-atom solvent (geometric).
+        import solvent_cases
+        qr.export(Q_PATH, qr.BUILD)
+        return solvent_cases.three_atom_variant(text)
     return arithmetic_topology(text) if rule == "arithmetic" else text
 
 
@@ -308,9 +315,10 @@ def parse_dump(text):
                                          "qq_el", "qq_vdw", "qp_el", "qp_vdw", "qw_el", "qw_vdw",
                                          "restraint"], map(float, w[2:]))))
         frame["dq"] = []
-        for _ in range(nstates):
+        for istate in range(1, nstates + 1):
             state = {}
-            while pos < len(lines) and lines[pos].startswith(("DQQ", "DQP", "DQW")):
+            while (pos < len(lines) and lines[pos].startswith(("DQQ", "DQP", "DQW"))
+                   and int(lines[pos].split()[1]) == istate):
                 w = take().split()
                 key = w[0]
                 state[key.lower()] = [float(v) for v in w[2:]]
@@ -336,7 +344,7 @@ def store_case(name, rule, fep, inp, dump, extra=None):
     (OUT / f"{name}.f64").write_bytes(struct.pack(f"<{len(values)}d", *values))
     record = {"case": name, "q_branch": SOFTCORE_BRANCH, "q_revision": SOFTCORE_REVISION,
               "patch_sha256": sha(PATCH.read_bytes()), "synthetic": True,
-              "topology": f"benzene_water_{rule}.top", "source_topology": f"test/data/topology/{BASE_TOP}",
+              "topology": f"na_benzene_water_{rule}.top", "source_topology": f"test/data/topology/{BASE_TOP}",
               "fep": fep, "input": inp, "natom": dump["natom"], "nat_solute": ns, "nqat": dump["nqat"],
               "nbqq_sizes": dump["nbqq_sizes"], "dump_stride": STRIDE,
               "layout": "per frame: x, v, d [natom*3]; per state: dqq, dqp [nat_solute*3], dqw [natom*3]",
@@ -345,6 +353,7 @@ def store_case(name, rule, fep, inp, dump, extra=None):
     (OUT / f"{name}.json").write_text(json.dumps(record, indent=1) + "\n")
 
 
+Q_PATH = None
 CASES = {}
 for method in ("gapsys", "beutler"):
     for rule in ("arithmetic", "geometric"):
@@ -352,6 +361,7 @@ for method in ("gapsys", "beutler"):
             CASES[f"{method}_{rule}_l{int(lam * 100):03d}"] = dict(method=method, rule=rule, lam=lam)
     for rule in ("arithmetic", "geometric"):
         CASES[f"{method}_{rule}_charge_l050"] = dict(method=method, rule=rule, lam=0.5, charge=True)
+    CASES[f"{method}_3atom_l050"] = dict(method=method, rule="3atom", lam=0.5)
 
 DRIVERS = {
     "drv_gapsys_arithmetic_correction": dict(method="gapsys", rule="arithmetic", lam=0.5, mode=None),
@@ -365,18 +375,23 @@ DRIVERS = {
 
 
 def standard_offset(src, main_executable):
-    """STANDARD arithmetic soft-core with nonzero alphas: Q-solute entries of
-    the Q-Q list read sc_lookup at natyps (Q main) or at the partner's type
+    """STANDARD arithmetic soft-core with maximum-potential alphas (the
+    lookup then depends on the partner type): Q-solute entries of the Q-Q
+    list read sc_lookup at natyps (Q main) or at the partner's type
     (branch, 26befc72)."""
     rule = "arithmetic"
-    fep = fep_text("STANDARD", rule, softcore=("1 20 0", "2 20 0", "3 5 0", "4 5 0"))
+    # The Q hydrogens get LJ (they pair with carbons, whose lookup column
+    # differs from the last topology type's; the carbons pair only with
+    # hydrogens, whose columns equal it).
+    fep = fep_text("STANDARD", rule, softcore=("1 20 0", "2 20 0", "3 5 0", "4 5 0"),
+                   max_potential="on").replace("H 0 0 0 0 0 0 1.008", "H 1.2 0.03 0 0 1.2 0.015 1.008")
     inp = md_input(0.5, 1)
     out = {}
     for label, executable in (("branch", src / "qdyn"), ("main", main_executable)):
         directory, _ = run(executable, f"standard_offset_{label}", topology(rule), fep, inp)
         frames = parse_dump((directory / "dump.txt").read_text())["frames"]
         out[label] = {"eq": frames[0]["eq"], "dq": frames[0]["dq"]}
-    record = {"case": "standard_offset", "fep": fep, "input": inp, "topology": f"benzene_water_{rule}.top",
+    record = {"case": "standard_offset", "fep": fep, "input": inp, "topology": f"na_benzene_water_{rule}.top",
               "q_revisions": {"branch": SOFTCORE_REVISION, "main": REVISION},
               "note": "frame 0 only (steps 1); same Maxwell start in both builds", **out}
     (OUT / "standard_offset.json").write_text(json.dumps(record, indent=1) + "\n")
@@ -385,12 +400,13 @@ def standard_offset(src, main_executable):
 
 
 def main():
-    q = Path(sys.argv[1]).resolve()
+    global Q_PATH
+    q = Q_PATH = Path(sys.argv[1]).resolve()
     only = sys.argv[2:]
     src, compiler = build(q)
     OUT.mkdir(parents=True, exist_ok=True)
-    for rule in ("arithmetic", "geometric"):
-        (OUT / f"benzene_water_{rule}.top").write_text(topology(rule))
+    for rule in ("arithmetic", "geometric", "3atom"):
+        (OUT / f"na_benzene_water_{rule}.top").write_text(topology(rule))
     grid = subprocess.run([str(src / "softcore_grid")], check=True, capture_output=True, text=True).stdout
     (OUT / "softcore_grid.txt").write_text(grid)
     tests = subprocess.run([str(src / "test_softcore")], capture_output=True, text=True)
