@@ -16,13 +16,17 @@ class QfepError(RuntimeError):
         self.output = output
 
 
-def qfep(inp, energies: Mapping[str, object] | None = None, workdir=None) -> str:
+def qfep(inp, energies: Mapping[str, object] | None = None, workdir=None,
+         energies_csv=True) -> str:
     """Run qfep and return its standard output (banner and report).
 
     inp:      the qfep input (its text, or a path to it).
     energies: energy files by the names the input lists, each a RunResult, bytes, or a
               path; names not given are read from workdir (default: the current folder).
-    The text equals `rustfep qfep < input` byte for byte.
+    energies_csv: True (the command's default): Q dev's qfep, which writes energies.csv
+              into workdir as `rustfep qfep` does in its folder; a path: write it there;
+              False: Q main's qfep and no energies.csv (`rustfep qfep --no-energies-csv`).
+    The text equals `rustfep qfep [--no-energies-csv] < input` byte for byte.
     """
     if isinstance(inp, os.PathLike) or (isinstance(inp, str) and "\n" not in inp):
         inp = Path(inp).read_text()
@@ -34,7 +38,11 @@ def qfep(inp, energies: Mapping[str, object] | None = None, workdir=None) -> str
             files[name] = bytes(e)
         else:
             files[name] = Path(e).read_bytes()
-    out, error = _native.qfep(inp, files, str(workdir or Path.cwd()))
+    folder = Path(workdir or Path.cwd())
+    out, csv, error = _native.qfep(inp, files, str(folder), bool(energies_csv))
+    if csv is not None:
+        target = folder / "energies.csv" if energies_csv is True else folder / Path(energies_csv)
+        target.write_text(csv)
     if error is not None:
         raise QfepError(error, out)
     return out

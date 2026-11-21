@@ -10,95 +10,12 @@
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
-use rustfep::energy_file::{QStateEnergies, put_ene, q_state_energies, read_frames};
+use rustfep::energy_file::{put_ene, q_state_energies, read_frames};
+use rustfep::energy_table::{self, Frame as Table};
 use rustfep::input::{self, QdynInput};
-use rustfep::md::{Energies, Temperatures};
+use rustfep::md::Temperatures;
 use rustfep::qdyn::{self, Frame, Loaded, Outputs, Start, State};
 use std::path::{Path, PathBuf};
-
-/// The system terms of a frame, in the energy table's column order.
-const SYSTEM_TERMS: [&str; 21] = [
-    "solute_el",
-    "solute_vdw",
-    "solute_bond",
-    "solute_angle",
-    "solute_torsion",
-    "solute_improper",
-    "solvent_el",
-    "solvent_vdw",
-    "solvent_bond",
-    "solvent_angle",
-    "solvent_torsion",
-    "solvent_improper",
-    "solute_solvent_el",
-    "solute_solvent_vdw",
-    "lrf",
-    "restraint_total",
-    "restraint_fix",
-    "restraint_shell",
-    "restraint_protein",
-    "restraint_radial",
-    "restraint_water_pol",
-];
-
-/// The per-state Q terms (the energy file's `EQ` without `lambda`, `total`
-/// and the sums `qx`), in the energy table's column order.
-const Q_TERMS: [&str; 11] = [
-    "Qbond",
-    "Qangle",
-    "Qtorsion",
-    "Qimproper",
-    "QQ_el",
-    "QQ_vdw",
-    "QP_el",
-    "QP_vdw",
-    "QW_el",
-    "QW_vdw",
-    "Qrestraint",
-];
-
-fn system_terms(e: &Energies, lambdas: &[f64]) -> [f64; 21] {
-    let t = e.totals(lambdas);
-    [
-        e.pp_el,
-        e.pp_vdw,
-        e.bond,
-        e.angle,
-        e.torsion,
-        e.improper,
-        e.ww_el,
-        e.ww_vdw,
-        e.w_bond,
-        e.w_angle,
-        e.w_torsion,
-        e.w_improper,
-        e.pw_el,
-        e.pw_vdw,
-        e.lrf,
-        t.restraint,
-        e.fix,
-        e.shell,
-        t.protein,
-        e.radial,
-        e.water_pol,
-    ]
-}
-
-fn q_terms(s: &QStateEnergies) -> [f64; 11] {
-    [
-        s.q[0],
-        s.q[1],
-        s.q[2],
-        s.q[3],
-        s.qq.0,
-        s.qq.1,
-        s.qp.0,
-        s.qp.1,
-        s.qw.0,
-        s.qw.1,
-        s.restraint,
-    ]
-}
 
 fn le_bytes(v: &[f64]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
@@ -117,81 +34,70 @@ fn from_le(b: &[u8], what: &str) -> PyResult<Vec<f64>> {
         .collect())
 }
 
-/// One frame's values: everything a `RunResult` row and an energy-table
-/// row hold.
-#[derive(Default)]
-struct Rows {
-    steps: Vec<f64>,
-    lambdas: Vec<f64>,
-    q_energy: Vec<f64>,
-    q_terms: Vec<f64>,
-    system_terms: Vec<f64>,
-    /// upot, ukin, utot, temperature, tfree, tfree_solute, tfree_solvent.
-    totals: [Vec<f64>; 7],
-    /// The energy-file bytes of these frames.
-    en: Vec<u8>,
+/// Energy-table frames (`rustfep::energy_table::Frame`, the records
+/// `rustfep qdyn --energy-table` writes) held for Python: the arrays of a
+/// `RunResult` come from them, and `append` writes them with the library's
+/// writer.
+#[pyclass(module = "rustfep._native", frozen)]
+struct Frames {
+    frames: Vec<Table>,
+    nstates: usize,
 }
 
-impl Rows {
-    fn push(
-        &mut self,
-        istep: usize,
-        e: &Energies,
-        eq: &[QStateEnergies],
-        t: &Temperatures,
-        lambdas: &[f64],
-        en: bool,
-    ) {
-        self.steps.push(istep as f64);
-        self.lambdas.extend_from_slice(lambdas);
-        for s in eq {
-            self.q_energy.push(s.total);
-            self.q_terms.extend_from_slice(&q_terms(s));
-        }
-        self.system_terms
-            .extend_from_slice(&system_terms(e, lambdas));
-        let upot = e.totals(lambdas).potential;
-        for (col, v) in self.totals.iter_mut().zip([
-            upot,
-            t.kinetic,
-            upot + t.kinetic,
-            t.temp,
-            t.tfree,
-            t.tfree_solute,
-            t.tfree_solvent,
-        ]) {
-            col.push(v);
-        }
-        if en {
-            put_ene(&mut self.en, eq, &e.offd).expect("writing to memory");
-        }
+impl Frames {
+    fn new(frames: Vec<Table>, nstates: usize) -> Frames {
+        Frames { frames, nstates }
+    }
+}
+
+#[pymethods]
+impl Frames {
+    fn __len__(&self) -> usize {
+        self.frames.len()
     }
 
-    fn into_dict<'py>(self, py: Python<'py>, d: &Bound<'py, PyDict>, prefix: &str) -> PyResult<()> {
-        let b = |v: &[f64]| PyBytes::new(py, &le_bytes(v));
-        d.set_item(format!("{prefix}steps"), b(&self.steps))?;
-        d.set_item(format!("{prefix}lambdas"), b(&self.lambdas))?;
-        d.set_item(format!("{prefix}q_energy"), b(&self.q_energy))?;
-        d.set_item(format!("{prefix}q_terms"), b(&self.q_terms))?;
-        d.set_item(format!("{prefix}system_terms"), b(&self.system_terms))?;
+    /// `{steps, time_ps, lambdas, energy_and_temperature, system, q}` as
+    /// float64 bytes, frame-major (`q`: frame, state, term).
+    fn arrays<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let mut cols: [Vec<f64>; 6] = Default::default();
+        for f in &self.frames {
+            cols[0].push(f.step as f64);
+            cols[1].push(f.time_ps);
+            cols[2].extend(&f.lambdas);
+            cols[3].extend(f.energy_and_temperature);
+            cols[4].extend(f.system);
+            for s in &f.q {
+                cols[5].extend(s);
+            }
+        }
+        let d = PyDict::new(py);
         for (name, col) in [
-            "upot",
-            "ukin",
-            "utot",
-            "temperature",
-            "tfree",
-            "tfree_solute",
-            "tfree_solvent",
+            "steps",
+            "time_ps",
+            "lambdas",
+            "energy_and_temperature",
+            "system",
+            "q",
         ]
         .iter()
-        .zip(&self.totals)
+        .zip(&cols)
         {
-            d.set_item(format!("{prefix}{name}"), b(col))?;
+            d.set_item(*name, PyBytes::new(py, &le_bytes(col)))?;
         }
-        if prefix.is_empty() {
-            d.set_item("energy_file_bytes", PyBytes::new(py, &self.en))?;
-        }
-        Ok(())
+        d.set_item("n_states", self.nstates)?;
+        Ok(d)
+    }
+
+    /// Appends the frames labelled `run` to the table at `path`
+    /// (`rustfep::energy_table::append`: header once, refusal of another
+    /// header, `{:?}` reals).
+    fn append(&self, path: &str, run: &str) -> PyResult<()> {
+        energy_table::append(Path::new(path), run, &self.frames).map_err(invalid)
+    }
+
+    /// The table rows (with newlines), as `append` writes them.
+    fn rows(&self, run: &str) -> String {
+        energy_table::rows(run, &self.frames)
     }
 }
 
@@ -415,8 +321,7 @@ impl NativeEngine {
             restart: file(write_restart, Some(&inp.xfin_file)),
         };
         let (loaded, state) = (&self.loaded, self.state.clone());
-        let mut rows = Rows::default();
-        let mut log = Vec::new();
+        let (mut frames, mut en, mut log) = (Vec::new(), Vec::new(), Vec::new());
         let fin = py
             .detach(|| {
                 qdyn::run_loaded(
@@ -425,32 +330,29 @@ impl NativeEngine {
                     Start::State(state),
                     &outputs,
                     |f: Frame<'_>| {
-                        rows.push(
-                            f.istep,
-                            f.energies,
-                            f.q,
-                            f.temperatures,
-                            &f.system.lambdas,
-                            true,
-                        );
+                        // The CLI's `--energy-table` record and `.en` record.
+                        frames.push(qdyn::table_frame(inp, &f));
+                        put_ene(&mut en, f.q, &f.energies.offd).expect("writing to memory");
                     },
                     &mut log,
                 )
             })
             .map_err(runtime)?;
-        let mut last = Rows::default();
-        last.push(
-            fin.summary.steps,
+        let n = fin.summary.steps;
+        // The final values (qdyn's FINAL block), not a table row.
+        let last = Table::new(
+            n,
+            n as f64 * (inp.dt / input::time_unit()) / 1000.0,
+            &fin.system.lambdas,
             &fin.energies,
             &fin.q,
             &fin.temperatures,
-            &fin.system.lambdas,
-            false,
         );
         self.state = fin.state;
         let d = PyDict::new(py);
-        rows.into_dict(py, &d, "")?;
-        last.into_dict(py, &d, "final_")?;
+        d.set_item("frames", Frames::new(frames, self.nstates))?;
+        d.set_item("final", Frames::new(vec![last], self.nstates))?;
+        d.set_item("energy_file_bytes", PyBytes::new(py, &en))?;
         d.set_item("log", String::from_utf8_lossy(&log).into_owned())?;
         d.set_item("n_steps", fin.summary.steps)?;
         d.set_item("volume_moves", fin.summary.volume_moves.len())?;
@@ -473,25 +375,28 @@ impl NativeEngine {
             .map_err(runtime)?;
         let d = PyDict::new(py);
         let t = Temperatures::default();
-        let mut rows = Rows::default();
-        rows.push(istep, &e, &eq, &t, &lambdas, false);
-        rows.into_dict(py, &d, "")?;
+        let frame = Table::new(istep, 0.0, &lambdas, &e, &eq, &t);
+        d.set_item("frame", Frames::new(vec![frame], self.nstates))?;
         d.set_item("gradient", PyBytes::new(py, &le_bytes(&grad)))?;
         Ok(d)
     }
 }
 
 /// `rustfep qfep`'s standard output for `input`: energy files come from
-/// `files` (name → bytes) first, then from `dir`. Returns `(output, error)`;
-/// `error` is `None` on success (qfep's partial output is kept otherwise).
+/// `files` (name → bytes) first, then from `dir`. With `energies_csv` (the
+/// command's default) it is Q dev's qfep, which also produces
+/// `energies.csv` (returned; the caller writes it); without, Q main's
+/// (`--no-energies-csv`). Returns `(output, energies_csv, error)`; `error`
+/// is `None` on success (qfep's partial output is kept otherwise).
 #[pyfunction]
-#[pyo3(signature = (input, files, dir))]
+#[pyo3(signature = (input, files, dir, energies_csv))]
 fn qfep(
     py: Python<'_>,
     input: &str,
     files: std::collections::HashMap<String, Vec<u8>>,
     dir: &str,
-) -> (String, Option<String>) {
+    energies_csv: bool,
+) -> (String, Option<String>, Option<String>) {
     let dir = Path::new(dir);
     py.detach(|| {
         let open = |name: &str| match files.get(name) {
@@ -499,14 +404,20 @@ fn qfep(
             None => std::fs::read(dir.join(name)),
         };
         let mut out = rustfep::qfep::banner();
-        match rustfep::qfep::run(input, open) {
+        let (report, csv) = if energies_csv {
+            let run = rustfep::qfep::run_dev(input, open);
+            (run.report, run.energies_csv)
+        } else {
+            (rustfep::qfep::run(input, open), None)
+        };
+        match report {
             Ok(report) => {
                 out.push_str(&report);
-                (out, None)
+                (out, csv, None)
             }
             Err(e) => {
                 out.push_str(&e.output);
-                (out, Some(e.message))
+                (out, csv, Some(e.message))
             }
         }
     })
@@ -538,14 +449,10 @@ fn read_energy_file<'py>(
     ))
 }
 
-/// The reals of float64 `data` in Rust's shortest round-trip form
-/// (`Display`: no exponent; `float(text)` gives the value back).
+/// The energy table's header line for `n_states` states (with newline).
 #[pyfunction]
-fn format_reals(data: &[u8]) -> PyResult<Vec<String>> {
-    Ok(from_le(data, "reals")?
-        .iter()
-        .map(|v| format!("{v}"))
-        .collect())
+fn table_header(n_states: usize) -> String {
+    energy_table::header(n_states)
 }
 
 /// Sets the thread count before the first run (process-wide).
@@ -621,15 +528,20 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeEngine>()?;
     m.add_function(wrap_pyfunction!(qfep, m)?)?;
     m.add_function(wrap_pyfunction!(read_energy_file, m)?)?;
-    m.add_function(wrap_pyfunction!(format_reals, m)?)?;
     m.add_function(wrap_pyfunction!(set_threads, m)?)?;
     m.add_function(wrap_pyfunction!(threads, m)?)?;
     m.add_function(wrap_pyfunction!(set_fast, m)?)?;
     m.add_function(wrap_pyfunction!(fast, m)?)?;
     m.add("Q_REVISION", rustfep::Q_REVISION)?;
     m.add("METAL_AVAILABLE", rustfep::METAL_AVAILABLE)?;
-    m.add("SYSTEM_TERMS", SYSTEM_TERMS.to_vec())?;
-    m.add("Q_TERMS", Q_TERMS.to_vec())?;
+    m.add_class::<Frames>()?;
+    m.add_function(wrap_pyfunction!(table_header, m)?)?;
+    m.add("SYSTEM_TERMS", energy_table::SYSTEM_TERMS.to_vec())?;
+    m.add("Q_TERMS", energy_table::Q_TERMS.to_vec())?;
+    m.add(
+        "ENERGY_AND_TEMPERATURE",
+        energy_table::ENERGY_AND_TEMPERATURE.to_vec(),
+    )?;
     m.add("QFEP_BANNER", rustfep::qfep::banner())?;
     Ok(())
 }

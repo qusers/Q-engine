@@ -56,19 +56,19 @@ def case_text(case):
     return (REFERENCE / CASES[case][0]).read_text()
 
 
-def run_cli(directory, inp="run.inp", env=None):
-    """`rustfep qdyn inp` in `directory`; returns the log without the timing line."""
+def run_cli(directory, inp="run.inp", env=None, args=()):
+    """`rustfep qdyn inp [args]` in `directory`; returns the log without the timing line."""
     e = dict(os.environ)
     e.update(env or {})
-    p = subprocess.run([str(BIN), "qdyn", inp], cwd=directory, env=e,
+    p = subprocess.run([str(BIN), "qdyn", inp, *args], cwd=directory, env=e,
                        capture_output=True, text=True)
     assert p.returncode == 0, p.stderr
     return "".join(line + "\n" for line in p.stdout.splitlines()
                    if not line.startswith("MD loop:"))
 
 
-def run_qfep_cli(directory, inp):
-    p = subprocess.run([str(BIN), "qfep"], cwd=directory, input=Path(inp).read_text(),
+def run_qfep_cli(directory, inp, *args):
+    p = subprocess.run([str(BIN), "qfep", *args], cwd=directory, input=Path(inp).read_text(),
                        capture_output=True, text=True)
     assert p.returncode == 0, p.stderr
     return p.stdout

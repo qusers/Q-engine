@@ -11,4 +11,5 @@ def test_example_runs(tmp_path):
                        text=True)
     assert p.returncode == 0, p.stderr
     assert "# Part 1: Free energy perturbation summary" in p.stdout
-    assert (tmp_path / "energies.csv").is_file() and (tmp_path / "after_windows.re").is_file()
+    for name in ("energy_table.csv", "energies.csv", "after_windows.re"):
+        assert (tmp_path / name).is_file(), name

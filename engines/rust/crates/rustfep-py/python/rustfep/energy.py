@@ -2,11 +2,14 @@
 
 RunResult has the fields of QGPU's `qgpu.energy.RunResult` (Q branch
 feature/qgpu_support_python_api @ cd41722fde) with the same names, shapes and
-meanings, plus the extras of the energy table (docs/python-api.md).
+meanings, plus the extras of the energy table (docs/energy-table.md,
+rustfep::energy_table).
 All energies in kcal/mol, temperatures in K.
 """
 
+import csv
 from dataclasses import dataclass, field
+import io
 import os
 
 import numpy as np
@@ -15,11 +18,25 @@ from . import _native
 
 SYSTEM_TERM_NAMES = tuple(_native.SYSTEM_TERMS)
 Q_TERM_NAMES = tuple(_native.Q_TERMS)
-_TOTALS = ("Utot", "Upot", "Ukin", "T", "Tfree", "Tfree_solute", "Tfree_solvent")
+ENERGY_AND_TEMPERATURE_NAMES = tuple(_native.ENERGY_AND_TEMPERATURE)
 
 
 def _f64(b, shape):
     return np.frombuffer(b, dtype="<f8").astype(np.float64).reshape(shape)
+
+
+def _arrays(frames):
+    """numpy arrays of a native Frames object (rustfep::energy_table::Frame records)."""
+    d = frames.arrays()
+    n, s = len(frames), d["n_states"]
+    return {
+        "steps": _f64(d["steps"], (n,)).astype(np.int64),
+        "time_ps": _f64(d["time_ps"], (n,)),
+        "lambdas": _f64(d["lambdas"], (n, s)),
+        "et": _f64(d["energy_and_temperature"], (n, len(ENERGY_AND_TEMPERATURE_NAMES))),
+        "system": _f64(d["system"], (n, len(SYSTEM_TERM_NAMES))),
+        "q": _f64(d["q"], (n, s, len(Q_TERM_NAMES))),
+    }
 
 
 @dataclass(frozen=True, eq=False)
@@ -27,8 +44,10 @@ class RunResult:
     """Energies of one Engine.run().
 
     q_energy[f, s] is the Q energy of state s at frame f, unweighted (as in the .en
-    file). Frames are the energy-file steps: step > 0 and step % energy == 0.
-    The final_* values are Q's energies after the last step (qdyn's FINAL block).
+    file). Frames are the energy-file steps: step > 0 and step % energy == 0; they are
+    the rows `rustfep qdyn --energy-table` writes (rustfep::energy_table::Frame).
+    The final_* values are Q's energies after the last step (qdyn's FINAL block); they
+    are not a table row.
     """
 
     # QGPU's RunResult
@@ -42,23 +61,25 @@ class RunResult:
     final_upot: float
     final_ukin: float
     final_utot: float
-    # extras
-    temperature: np.ndarray      # (n_frames,) Q's Temp (all atoms)
+    # extras (the energy table's columns)
+    time_ps: np.ndarray          # (n_frames,)
+    temperature: np.ndarray      # (n_frames,) Q's Temp (all atoms), the table's Temp
     tfree: np.ndarray
     tfree_solute: np.ndarray
     tfree_solvent: np.ndarray
-    q_terms: np.ndarray          # (n_frames, n_states, n_q_terms)
-    system_terms: np.ndarray     # (n_frames, n_sys_terms)
+    q_terms: np.ndarray          # (n_frames, n_states, n_q_terms): SUM_k, Ubond_k, ...
+    system_terms: np.ndarray     # (n_frames, n_sys_terms): p_Ubond, ..., Urestr
     final_temperature: float
     final_tfree: float
     final_tfree_solute: float
     final_tfree_solvent: float
     final_q_terms: np.ndarray    # (n_states, n_q_terms)
     final_system_terms: np.ndarray  # (n_sys_terms,)
-    n_steps: int                 # steps of the run (the final row's step)
+    n_steps: int
     stepsize: float              # fs
     log: str = field(repr=False)
     _energy_file: bytes = field(repr=False)
+    _frames: object = field(repr=False)
     q_term_names: tuple = Q_TERM_NAMES
     system_term_names: tuple = SYSTEM_TERM_NAMES
 
@@ -80,77 +101,50 @@ class RunResult:
 
     @classmethod
     def _from_native(cls, d, stepsize):
-        n_states = len(d["final_q_energy"]) // 8
-        steps = _f64(d["steps"], (-1,))
-        n = len(steps)
-        nq, ns = len(Q_TERM_NAMES), len(SYSTEM_TERM_NAMES)
-        col = {k: _f64(d[k], (n,)) for k in
-               ("upot", "ukin", "utot", "temperature", "tfree", "tfree_solute", "tfree_solvent")}
-        fin = {k: float(_f64(d["final_" + k], (1,))[0]) for k in
-               ("upot", "ukin", "utot", "temperature", "tfree", "tfree_solute", "tfree_solvent")}
+        a, f = _arrays(d["frames"]), _arrays(d["final"])
+        et, fet = a["et"], f["et"][0]
         return cls(
-            lambdas=_f64(d["final_lambdas"], (n_states,)),
-            steps=steps.astype(np.int64),
-            q_energy=_f64(d["q_energy"], (n, n_states)),
-            upot=col["upot"], ukin=col["ukin"], utot=col["utot"],
-            final_q=_f64(d["final_q_energy"], (n_states,)),
-            final_upot=fin["upot"], final_ukin=fin["ukin"], final_utot=fin["utot"],
-            temperature=col["temperature"], tfree=col["tfree"],
-            tfree_solute=col["tfree_solute"], tfree_solvent=col["tfree_solvent"],
-            q_terms=_f64(d["q_terms"], (n, n_states, nq)),
-            system_terms=_f64(d["system_terms"], (n, ns)),
-            final_temperature=fin["temperature"], final_tfree=fin["tfree"],
-            final_tfree_solute=fin["tfree_solute"], final_tfree_solvent=fin["tfree_solvent"],
-            final_q_terms=_f64(d["final_q_terms"], (n_states, nq)),
-            final_system_terms=_f64(d["final_system_terms"], (ns,)),
+            lambdas=f["lambdas"][0],
+            steps=a["steps"],
+            q_energy=a["q"][:, :, 0],
+            upot=et[:, 1], ukin=et[:, 2], utot=et[:, 0],
+            final_q=f["q"][0, :, 0],
+            final_upot=float(fet[1]), final_ukin=float(fet[2]), final_utot=float(fet[0]),
+            time_ps=a["time_ps"],
+            temperature=et[:, 3], tfree=et[:, 4], tfree_solute=et[:, 5],
+            tfree_solvent=et[:, 6],
+            q_terms=a["q"], system_terms=a["system"],
+            final_temperature=float(fet[3]), final_tfree=float(fet[4]),
+            final_tfree_solute=float(fet[5]), final_tfree_solvent=float(fet[6]),
+            final_q_terms=f["q"][0], final_system_terms=f["system"][0],
             n_steps=int(d["n_steps"]),
             stepsize=float(stepsize),
             log=d["log"],
             _energy_file=bytes(d["energy_file_bytes"]),
+            _frames=d["frames"],
         )
 
-    # ---- the energy table
+    # ---- the energy table (rustfep::energy_table, the writer of `--energy-table`)
 
     def table_columns(self):
-        """The energy table's column names (docs/python-api.md)."""
+        """The energy table's column names (rustfep::energy_table::header)."""
         return table_columns(self.n_states)
 
-    def table_rows(self, run):
-        """The table rows: one per frame, then the final state (step = n_steps).
-
-        Each row is a list: run label, step (int), then floats.
-        """
-        rows = []
-        n = self.n_frames
-        for f in range(n + 1):
-            final = f == n
-            step = self.n_steps if final else int(self.steps[f])
-            if final:
-                totals = [self.final_utot, self.final_upot, self.final_ukin, self.final_temperature,
-                          self.final_tfree, self.final_tfree_solute, self.final_tfree_solvent]
-                sysv, qv, eq = self.final_system_terms, self.final_q_terms, self.final_q
-            else:
-                totals = [self.utot[f], self.upot[f], self.ukin[f], self.temperature[f],
-                          self.tfree[f], self.tfree_solute[f], self.tfree_solvent[f]]
-                sysv, qv, eq = self.system_terms[f], self.q_terms[f], self.q_energy[f]
-            reals = [step * self.stepsize / 1000.0, *self.lambdas, *totals, *sysv]
-            for s in range(self.n_states):
-                reals += [eq[s], *qv[s]]
-            rows.append([str(run), step, *[float(x) for x in reals]])
-        return rows
-
     def append_csv(self, path, run):
-        """Appends this run's rows to the energy table at `path` (header written once).
-
-        Appending to a file whose header differs raises ValueError (nothing is written).
-        Reals are written in Rust's shortest round-trip form: float(text) is the value.
-        """
-        append_csv(path, self.table_columns(), self.table_rows(run))
+        """Appends this run's frames to the energy table at `path`, with the library's
+        writer (as `rustfep qdyn --energy-table path --run run`): header once, refusal
+        (ValueError, file untouched) of a file with another header, reals in Rust's {:?}
+        form. Writes nothing for a run without energy frames."""
+        self._frames.append(os.fspath(path), str(run))
 
     def to_records(self, run):
-        """The table as a list of dicts (pandas: DataFrame.from_records)."""
+        """The table rows as dicts (pandas: DataFrame.from_records)."""
         cols = self.table_columns()
-        return [dict(zip(cols, row)) for row in self.table_rows(run)]
+        out = []
+        for row in csv.reader(io.StringIO(self._frames.rows(str(run)))):
+            out.append({c: (v if c == "run" else int(v) if c == "step" else float(v))
+                        for c, v in zip(cols, row)})
+        return out
 
     def to_dataframe(self, run):
         """The table as a pandas DataFrame (needs pandas)."""
@@ -159,35 +153,8 @@ class RunResult:
 
 
 def table_columns(n_states):
-    cols = ["run", "step", "time_ps", *[f"lambda_{k}" for k in range(1, n_states + 1)],
-            *_TOTALS, *SYSTEM_TERM_NAMES]
-    for k in range(1, n_states + 1):
-        cols += [f"EQ_{k}", *[f"{name}_{k}" for name in Q_TERM_NAMES]]
-    return cols
-
-
-def _csv_field(text):
-    if any(c in text for c in ',"\n\r'):
-        return '"' + text.replace('"', '""') + '"'
-    return text
-
-
-def append_csv(path, columns, rows):
-    header = ",".join(columns)
-    exists = os.path.exists(path) and os.path.getsize(path) > 0
-    if exists:
-        with open(path, "r", newline="") as f:
-            first = f.readline().rstrip("\r\n")
-        if first != header:
-            raise ValueError(f"{path}: the header differs from this table's "
-                             f"({len(first.split(','))} vs {len(columns)} columns); not appended")
-    lines = [] if exists else [header]
-    for row in rows:
-        run, step, reals = row[0], row[1], row[2:]
-        text = _native.format_reals(np.asarray(reals, dtype="<f8").tobytes())
-        lines.append(",".join([_csv_field(run), str(step), *text]))
-    with open(path, "a", newline="") as f:
-        f.write("".join(line + "\n" for line in lines))
+    """The energy table's columns for n_states states."""
+    return _native.table_header(n_states).rstrip("\n").split(",")
 
 
 @dataclass(frozen=True, eq=False)
@@ -209,15 +176,14 @@ class FrameEnergies:
 
     @classmethod
     def _from_native(cls, d, n_atoms):
-        n_states = len(d["lambdas"]) // 8
-        nq, ns = len(Q_TERM_NAMES), len(SYSTEM_TERM_NAMES)
+        f = _arrays(d["frame"])
         grad = _f64(d["gradient"], (n_atoms, 3))
         return cls(
-            lambdas=_f64(d["lambdas"], (n_states,)),
-            q_energy=_f64(d["q_energy"], (n_states,)),
-            upot=float(_f64(d["upot"], (1,))[0]),
-            q_terms=_f64(d["q_terms"], (n_states, nq)),
-            system_terms=_f64(d["system_terms"], (ns,)),
+            lambdas=f["lambdas"][0],
+            q_energy=f["q"][0, :, 0],
+            upot=float(f["et"][0, 1]),
+            q_terms=f["q"][0],
+            system_terms=f["system"][0],
             forces=-grad,
         )
 

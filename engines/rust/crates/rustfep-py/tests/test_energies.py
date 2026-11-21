@@ -9,23 +9,25 @@ import numpy as np
 import pytest
 
 import rustfep
-from conftest import REFERENCE, case_text, read, run_cli, run_qfep_cli, set_value, setup_case
+from conftest import (REFERENCE, case_text, continuation, read, run_cli, run_qfep_cli, set_file,
+                      set_lambdas, set_value, setup_case)
 
-# The energy table's columns (energy-table brief, 2026-11-21), written out here
+# The energy table's columns (docs/energy-table.md), written out here
 # independently of the package.
-SYSTEM = ("solute_el solute_vdw solute_bond solute_angle solute_torsion solute_improper "
-          "solvent_el solvent_vdw solvent_bond solvent_angle solvent_torsion solvent_improper "
-          "solute_solvent_el solute_solvent_vdw lrf restraint_total restraint_fix "
-          "restraint_shell restraint_protein restraint_radial restraint_water_pol").split()
-QTERMS = ("Qbond Qangle Qtorsion Qimproper QQ_el QQ_vdw QP_el QP_vdw QW_el QW_vdw "
-          "Qrestraint").split()
+SYSTEM = ("p_Ubond p_Uangle p_Utor p_Uimp w_Ubond w_Uangle w_Utor w_Uimp qp_Ubond qp_Uangle "
+          "qp_Utor qp_Uimp pp_Ucoul pp_Uvdw pw_Ucoul pw_Uvdw ww_Ucoul ww_Uvdw qx_Ucoul qx_Uvdw "
+          "LRF Uradx Upolx Ushell Ufix Upres Urestr").split()
+QTERMS = ("SUM Ubond Uangle Utor Uimp Ucoul Uvdw Urestr qq_Ucoul qq_Uvdw qp_Ucoul qp_Uvdw "
+          "qw_Ucoul qw_Uvdw").split()
+# the .en record field of each per-state column (RECORD_FIELDS order)
+QFIELD = [1, 2, 3, 4, 5, 6, 7, 14, 8, 9, 10, 11, 12, 13]
 
 
 def expected_columns(n):
     cols = ["run", "step", "time_ps"] + [f"lambda_{k}" for k in range(1, n + 1)]
-    cols += ["Utot", "Upot", "Ukin", "T", "Tfree", "Tfree_solute", "Tfree_solvent"] + SYSTEM
+    cols += ["Utot", "Upot", "Ukin", "Temp", "Tfree", "Tfree_solute", "Tfree_solvent"] + SYSTEM
     for k in range(1, n + 1):
-        cols += [f"EQ_{k}"] + [f"{q}_{k}" for q in QTERMS]
+        cols += [f"{q}_{k}" for q in QTERMS]
     return cols
 
 
@@ -63,8 +65,7 @@ def test_energies_equal_energy_file(vacuum_run):
     assert rec.shape == (r.n_frames, 2, 15)
     assert np.array_equal(rec[:, :, 0], np.broadcast_to(r.lambdas, (r.n_frames, 2)))
     assert np.array_equal(rec[:, :, 1], r.q_energy)
-    # q_terms: bond angle torsion improper | qq | qp | qw | restraint
-    for t, field in enumerate([2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14]):
+    for t, field in enumerate(QFIELD):
         assert np.array_equal(rec[:, :, field], r.q_terms[:, :, t]), QTERMS[t]
 
 
@@ -108,7 +109,8 @@ def test_qfep_from_memory(tmp_path, name):
     for k, lam in enumerate(windows):
         (cli / f"w{k}.inp").write_text(text_for(k, lam))
         run_cli(cli, f"w{k}.inp")
-    want = run_qfep_cli(cli, qfep_inp)
+    want = run_qfep_cli(cli, qfep_inp)                       # Q dev: also energies.csv
+    want_main = run_qfep_cli(cli, qfep_inp, "--no-energies-csv")
 
     # one engine, every window from the same start (as the fixture's runs), in memory
     py = tmp_path / "py"
@@ -126,10 +128,13 @@ def test_qfep_from_memory(tmp_path, name):
                              energy_file="", trajectory_file="", final_file="")
         energies[f"{name}_w{k}.en"] = engine.run()
     assert not list(py.glob("*.en"))
-    ours = rustfep.qfep(qfep_inp, energies)
+    ours = rustfep.qfep(qfep_inp, energies, workdir=py)
     assert ours == want
+    assert read(py / "energies.csv") == read(cli / "energies.csv")
+    main = rustfep.qfep(qfep_inp, energies, workdir=py, energies_csv=False)
+    assert main == want_main
     q = (REFERENCE / f"windows/{name}.qfep.out").read_text()
-    assert ours.endswith(q[q.index("--> Number of energy files:"):])
+    assert main.endswith(q[q.index("--> Number of energy files:"):])
 
 
 def test_compute_equals_final_and_finite_differences(vacuum_run):
@@ -162,37 +167,60 @@ def test_compute_equals_final_and_finite_differences(vacuum_run):
 
 
 def test_energy_table(vacuum_run, tmp_path):
-    """P10: columns, header once, exact reals, EQ_k = .en totals, refusal on another header."""
+    """P10: columns, header once, the .en frames only, exact reals, refusal of another
+    header."""
     engine, r, d = vacuum_run
     path = tmp_path / "energies.csv"
     r.append_csv(path, run="w0")
     r.append_csv(path, run="w1")
     lines = path.read_text().splitlines()
-    assert lines[0].split(",") == expected_columns(2)
+    assert lines[0].split(",") == expected_columns(2) == r.table_columns()
     assert sum(line.startswith("run,") for line in lines) == 1
     rows = list(csv.DictReader(path.open()))
-    assert len(rows) == 2 * (r.n_frames + 1)
-    first = rows[: r.n_frames + 1]
-    assert [int(x["step"]) for x in first] == r.steps.tolist() + [r.n_steps]
-    for f, row in enumerate(first[:-1]):
+    assert len(rows) == 2 * r.n_frames                   # no final-state row
+    first = rows[: r.n_frames]
+    assert [int(x["step"]) for x in first] == r.steps.tolist()
+    rec = rustfep.read_energy_file(d / "run.en", 2)["records"]
+    for f, row in enumerate(first):
         assert row["run"] == "w0"
-        assert float(row["time_ps"]) == r.steps[f] * r.stepsize / 1000.0
-        assert float(row["Utot"]) == r.utot[f] and float(row["T"]) == r.temperature[f]
+        assert float(row["time_ps"]) == r.time_ps[f] == r.steps[f] * r.stepsize / 1000.0
+        assert float(row["Utot"]) == r.utot[f] and float(row["Temp"]) == r.temperature[f]
+        assert float(row["Upot"]) == r.upot[f] and float(row["Ukin"]) == r.ukin[f]
         for k in range(2):
             assert float(row[f"lambda_{k + 1}"]) == r.lambdas[k]
-            assert float(row[f"EQ_{k + 1}"]) == r.q_energy[f, k]
             for t, q in enumerate(QTERMS):
-                assert float(row[f"{q}_{k + 1}"]) == r.q_terms[f, k, t]
+                assert float(row[f"{q}_{k + 1}"]) == r.q_terms[f, k, t] == rec[f, k, QFIELD[t]]
         for t, s in enumerate(SYSTEM):
             assert float(row[s]) == r.system_terms[f, t]
-    last = first[-1]
-    assert float(last["Upot"]) == r.final_upot and float(last["EQ_1"]) == r.final_q[0]
-    # EQ_k against the energy file itself
-    rec = rustfep.read_energy_file(d / "run.en", 2)["records"]
-    assert [float(x["EQ_2"]) for x in first[:-1]] == rec[:, 1, 1].tolist()
+    assert r.to_records("w0") == [
+        {c: (v if c == "run" else int(v) if c == "step" else float(v)) for c, v in row.items()}
+        for row in first]
 
     other = tmp_path / "other.csv"
     other.write_text("run,step,foo\n")
     with pytest.raises(ValueError):
         r.append_csv(other, run="x")
     assert other.read_text() == "run,step,foo\n"
+
+
+def test_energy_table_equals_cli(tmp_path):
+    """P10: the same two runs through `rustfep qdyn --energy-table` and through
+    RunResult.append_csv give byte-identical tables."""
+    text = set_value(case_text("vacuum_seed"), "steps", 200)
+    follow = set_file(set_file(continuation(text, "final.re"), "energy", "run2.en"),
+                      "final", "final2.re")
+    follow = set_file(set_lambdas(set_value(follow, "steps", 100), (0.6, 0.4)),
+                      "trajectory", "run2.dcd")
+    cli = tmp_path / "cli"
+    setup_case(cli, "vacuum_seed", text)
+    (cli / "run2.inp").write_text(follow)
+    run_cli(cli, "run.inp", args=["--energy-table", "table.csv"])          # label: run.inp
+    run_cli(cli, "run2.inp", args=["--energy-table", "table.csv", "--run", "window 2"])
+
+    py = tmp_path / "py"
+    engine = rustfep.Engine(setup_case(py, "vacuum_seed", text))
+    engine.run().append_csv(py / "table.csv", run="run.inp")
+    engine.update_config(steps=100, lambdas=(0.6, 0.4), energy_file="run2.en",
+                         final_file="final2.re", trajectory_file="run2.dcd")
+    engine.run().append_csv(py / "table.csv", run="window 2")
+    assert read(py / "table.csv") == read(cli / "table.csv")

@@ -45,7 +45,7 @@ print(f"equilibration: {eq.n_frames} frames, final Upot {eq.final_upot:.3f}, "
 # %% FEP windows in memory, each continuing from the previous one (no files)
 lambdas = [(0.5, 0.5), (0.25, 0.75), (0.0, 1.0)]
 results = {}
-table = work / "energies.csv"
+table = work / "energy_table.csv"
 for k, lam in enumerate(lambdas):
     engine.update_config(lambdas=lam, steps=2000, energy=5)
     r = engine.run()
@@ -67,7 +67,7 @@ qfep_input = "\n".join([
     "1 -1",               # linear combination of states
     *results,             # file names: from lambda_1 = 0.5 down to 0
 ]) + "\n"
-report = rustfep.qfep(qfep_input, results)
+report = rustfep.qfep(qfep_input, results, workdir=work)   # also writes energies.csv (Q dev)
 # the same text as `rustfep qfep < qfep.inp`; Part 1 is the FEP summary
 print(report[report.index("# Part 1"):report.index("# Part 2")])
 
@@ -81,7 +81,7 @@ engine.write_restart("after_windows.re")  # a Q restart file (relative to workdi
 try:
     import pandas as pd
     df = pd.read_csv(table)
-    print(df.groupby("run")[["EQ_1", "EQ_2", "T"]].mean())
+    print(df.groupby("run")[["SUM_1", "SUM_2", "Temp"]].mean())
 except ImportError:
     print(table.read_text().splitlines()[0][:200], "...")
 print("work folder:", work)
