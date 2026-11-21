@@ -26,8 +26,11 @@ shutil.copy(system / "fep/benzene_fep_arithmetic_synthetic.fep", work / "system.
 shutil.copy(system / "qdyn/vacuum_seed/run.inp", work / "eq.inp")
 
 # Threads and the fast/exact mode are process-wide: set them before the first run
-# (or use RUSTFEP_THREADS / RUSTFEP_FAST). The default is the `rustfep qdyn` default.
-rustfep.set_threads(1)
+# (or use RUSTFEP_THREADS / RUSTFEP_FAST, which take precedence). The default mode is the
+# `rustfep qdyn` default.
+import os
+if "RUSTFEP_THREADS" not in os.environ:
+    rustfep.set_threads(1)
 
 # %% Load once: topology, FEP file and restart file are read here, and only here
 engine = rustfep.Engine(work / "eq.inp")

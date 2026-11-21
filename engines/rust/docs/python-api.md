@@ -197,6 +197,64 @@ float64 values, compared as bits where NaN could occur).
   Python crate) clean; the full test suite green at `RUSTFEP_THREADS=1`
   and `=4`; the Python suite green.
 
+## Deviations from Q and QGPU, and limitations
+
+- No numerical deviation: the engine runs `qdyn::run_loaded`, the code of
+  `rustfep qdyn`. Continuation semantics are those of a chain of qdyn runs
+  through restart files (also `FortranEngine`'s); QGPU's CUDA engine keeps
+  more state between runs, which rustFEP deliberately does not.
+- `update_config` covers the common `[MD]`, `[intervals]`, `[lambdas]` and
+  `[files]` settings by name; any other setting (restraints, cut-offs,
+  sphere, PBC, NEQ, minimisation) goes through `set_input` (whole qdyn
+  input). QGPU's restraint classes and `Config` are not reproduced.
+- Each `run()` rebuilds the per-run machinery (`System`) from the loaded
+  topology; for large systems that costs a fraction of a second per run
+  (not measured; timing deferred on the shared machine).
+- A run releases the GIL but does not check for signals: Ctrl-C takes
+  effect when the run returns.
+- Threads and the fast/exact mode are process-wide and fixed by the first
+  run (as in the library); one process cannot mix thread counts.
+- The energy table's Rust writer (PR #3) did not exist yet; see Open
+  questions. The QGPU `fep.py` lambda walk (`run_window`, `walk`) is not
+  ported: the API provides its building blocks (`run`, `update_config`,
+  `get_state`/`set_state`, `RunResult.q_energy`), and `examples/fep_windows.py`
+  shows a window sequence.
+- Untested: the Metal build of the package (`--features metal`), Linux,
+  Python versions other than 3.14 (abi3 targets ≥ 3.10), NEQ
+  (`lambda_scaling`) and minimisation through the engine (they run the same
+  code as the CLI, but no Python test covers them), EVB off-diagonal
+  energy files from memory (qfep fixtures with off-diagonals were not used).
+
+## Open questions (for the coordinator)
+
+1. Energy table rows: the brief says frames are the `.en` steps "plus the
+   final state as in RunResult.final_*"; this branch writes the final state
+   as the last row (step = the run's steps). If the CLI's
+   `--energy-table` writes no final row, one of the two should change.
+2. Real format: "Rust's shortest round-trip form" is implemented as
+   `Display` (`{}`: no exponent, `1` for 1.0). If `energy_table.rs` uses
+   `{:?}` (`1.0`, exponents), switch `_native.format_reals` to it.
+3. When `energy_table.rs` lands, replace the Python-side row assembly
+   (`energy.py`, `SYSTEM_TERMS`/`Q_TERMS` in `src/lib.rs`) with its frame
+   record and writer, so both append with one writer.
+
+## Proposed rows for docs/goal.md
+
+| Feature | Status |
+|---|---|
+| Python API: persistent in-memory engine (load once, run/continue, lambda changes, state get/set, energies and forces, restarts, qfep from memory), `RunResult` QGPU-compatible, energy table | done (feat/python-api, criteria P1–P11 in docs/python-api.md) |
+
+## Files likely to conflict with other branches
+
+- `crates/rustfep/src/qdyn.rs` (split into `load`/`run_loaded`; the
+  coordinator's energy-table collection goes into the same loop: put it in
+  the `on_frame` observer or next to it).
+- `crates/rustfep/src/par.rs` (two small accessors; `perf/phase-timers-pgo`
+  may touch the same file).
+- `Cargo.toml` (workspace `exclude`), `.gitignore`, `README.md` (new
+  section before License), `scripts/reference/q_revision.py` (appended
+  constants).
+
 ## Results
 
 (Filled in after evaluation.)
