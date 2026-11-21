@@ -263,3 +263,31 @@ fn softcore_method_guard() {
         assert!(fep::load(&with(m), &top).is_err(), "{m} accepted");
     }
 }
+
+#[test]
+fn packed_water_list_preserves_sparse_rows_and_inclusive_cutoff() {
+    let top = topology::read(&fixture("solvent/na_water_geometric_cut.top")).unwrap();
+    let mut sp = SolutePairs::new(&top, &[]);
+    let sv = Solvent::new(&top);
+    let mut x = top.xtop;
+    let oxygen = |w| sv.nat_solute + 3 * w;
+    sp.excl.fill(true);
+    for (w, pos) in [(0, 0.0), (1, 5.0), (256, 3.0), (257, 4.0), (258, f64::NAN)] {
+        let o = oxygen(w);
+        sp.excl[o] = false;
+        x[3 * o..3 * o + 3].copy_from_slice(&[pos, 0.0, 0.0]);
+    }
+    let mut expected = Vec::new();
+    for w in 0..sv.nwat {
+        let partners: &[usize] = match w {
+            0 => &[256],
+            1 => &[0, 257],
+            256 => &[1],
+            257 => &[0, 256],
+            _ => &[],
+        };
+        expected.extend(partners.iter().map(|&j| Some(oxygen(j))));
+        expected.push(None);
+    }
+    assert_eq!(sv.ww_list(&sp, &x, 5.0), expected);
+}
