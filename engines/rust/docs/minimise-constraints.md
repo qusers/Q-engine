@@ -193,6 +193,43 @@ docs/lincs-settle.md.
   --include-ignored`, `python3 scripts/reference/verify_fixtures.py`,
   `scripts/python/test.sh`.
 
+### Amendment 1 (2026-11-22, after the first M4 evaluation, before the fix is evaluated)
+
+The first run of `minconstr_oracle` (rustFEP then bit-identical to patched
+Q dev in every case, including the two below) failed M4 on `na_fire_lincs`:
+LINCS relative error 5.87e-5 in phase 2, above LINCS's tolerance 1e-6
+(Q's fatal threshold is 1e-4, so Q continues silently). Cause, from the
+Fortran: `apply_constraints` (3176–3227) runs LINCS, then SETTLE, then
+SHAKE, each once. Under Q dev's rules the three sets never share an atom
+in MD, but FIRE's phase-2 hydrogen group (`fire_constrain_hydrogens`) adds
+every bond to hydrogen that LINCS did not claim. With `LINCS` owning
+only the FEP C1–C2 constraint (`constrain_hydrogens off`), the group SHAKEs
+C1–H and C2–H; SHAKE runs after LINCS and moves C1/C2 again, so C1–C2 is
+left at SHAKE-level accuracy, not LINCS's. Affected fixtures:
+`na_fire_lincs` and `na_fire_lincs_settle` (all other cases have no
+shared atom: with `constrain_hydrogens on` LINCS owns the hydrogen bonds;
+thrombin has no FEP constraint).
+
+Fix (rustFEP only; Q dev and the local patch unchanged): after SHAKE, if
+LINCS's largest relative error exceeds its tolerance (1e-6), LINCS and
+then SHAKE are applied again (same reference positions), at most 100
+rounds; if LINCS still exceeds its tolerance, FIRE stops with an error.
+Without a shared atom LINCS's error is unchanged by SHAKE, so no extra
+round runs and the arithmetic is Q's.
+
+Criteria changed accordingly (M1, M4 otherwise unchanged):
+- **M1′** bit-identical to patched Q dev for every FIRE case except
+  `na_fire_lincs` and `na_fire_lincs_settle`. For those two (deliberate
+  deviation): FIRE completes, the MD after it completes, M4 holds, and the
+  phase-2 "Energy after minimization" is within 1 % of Q's. Justification
+  for 1 %: the two programs run the same algorithm and differ by
+  constraint corrections of order 1e-4 Å; FIRE's path (freezes, Δt) can
+  amplify such differences, so only agreement of the reached energy is
+  meaningful, and 200 unconverged steps leave a few-percent spread at most.
+- **M9′** the Na restart case starts from rustFEP's own
+  `na_fire_lincs_settle_h` output, which is not affected (no shared atom),
+  so M9 is unchanged.
+
 ## Results
 
 (to be filled in after evaluation)
