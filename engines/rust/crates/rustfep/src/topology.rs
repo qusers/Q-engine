@@ -947,3 +947,306 @@ impl Topology {
         o
     }
 }
+
+/// Real in round-trip form for list-directed reads (`1.5`, `-2e-7`).
+fn r8(v: f64) -> String {
+    let s = format!("{v:?}");
+    if s.contains('.') || s.contains('e') || s.contains("inf") || s.contains("NaN") {
+        s
+    } else {
+        format!("{s}.0")
+    }
+}
+
+fn r4(v: f32) -> String {
+    r8_text(format!("{v:?}"))
+}
+
+fn r8_text(s: String) -> String {
+    if s.contains('.') || s.contains('e') {
+        s
+    } else {
+        format!("{s}.0")
+    }
+}
+
+/// `items` joined by spaces, `per` per line.
+fn rows<T>(out: &mut String, items: &[T], per: usize, f: impl Fn(&T) -> String) {
+    for chunk in items.chunks(per) {
+        let line: Vec<String> = chunk.iter().map(&f).collect();
+        let _ = writeln!(out, "{}", line.join(" "));
+    }
+}
+
+/// Fixed-width fields (`n` characters, `sep` blanks after each), `per` per line.
+fn fixed_rows(out: &mut String, items: &[String], width: usize, sep: usize, per: usize) {
+    for chunk in items.chunks(per) {
+        let mut line = String::new();
+        for s in chunk {
+            let s: String = s.chars().take(width).collect();
+            let _ = write!(line, "{s:<width$}{:sep$}", "");
+        }
+        let _ = writeln!(out, "{}", line.trim_end());
+    }
+}
+
+fn bit_rows(out: &mut String, list: &[[bool; MAX_NBR_RANGE]]) {
+    let bits: Vec<char> = list
+        .iter()
+        .flat_map(|row| row.iter().map(|&b| if b { '1' } else { '0' }))
+        .collect();
+    for chunk in bits.chunks(80) {
+        let _ = writeln!(out, "{}", chunk.iter().collect::<String>());
+    }
+}
+
+impl Topology {
+    /// Q topology text in the layout of `topo.f90::topo_save` (Q main
+    /// `ebb00769`, version line 6.01 there; this writes `self.version`).
+    /// Real numbers are written in round-trip precision instead of qprep's
+    /// rounded fixed formats; Q reads these records list-directed, so the
+    /// file means the same to Q and [`parse`] returns `self` unchanged.
+    /// Fixed-format records (bit lists, names, exclusion flags) keep Q's
+    /// widths.
+    pub fn write(&self) -> String {
+        let mut o = String::new();
+        let w = &mut o;
+        let _ = writeln!(w, "Q topology file");
+        let hdr = |w: &mut String, k: &str, v: &str| {
+            let _ = writeln!(w, "{k:<11}{v}");
+        };
+        if !self.title.is_empty() {
+            hdr(w, "TITLE", &self.title);
+        }
+        hdr(w, "DATE", &self.date);
+        hdr(w, "VERSION", &format!("{:5.2}", self.version));
+        if !self.pdb_file.is_empty() {
+            hdr(w, "PDB_FILE", &self.pdb_file);
+        }
+        if !self.lib_files.is_empty() {
+            hdr(w, "LIB_FILES", &self.lib_files);
+        }
+        if !self.forcefield.is_empty() {
+            hdr(w, "FORCEFIELD", &self.forcefield);
+        }
+        hdr(w, "FF_TYPE", &self.ff_type.to_string());
+        hdr(w, "PRM_FILE", &self.prm_file);
+        hdr(w, "END", "of header");
+        let n = self.nat_pro;
+        let _ = writeln!(
+            w,
+            "{n:8}{:8} = Total no. of atoms, no. of solute atoms. Coordinates: (2*3 per line)",
+            self.nat_solute
+        );
+        rows(w, &self.xtop[..3 * n], 6, |&x| r8(x));
+        let _ = writeln!(w, "{n:8} = No. of integer atom codes. iac's: ");
+        rows(w, &self.iac[..n], 16, |c| c.to_string());
+        let _ = writeln!(
+            w,
+            "{:8}{:8} = No. of bonds, no. of solute bonds. i - j - icode: (5 per line)",
+            self.bonds.len(),
+            self.nbonds_solute
+        );
+        rows(w, &self.bonds, 5, |b| format!("{} {} {}", b.i, b.j, b.cod));
+        let _ = writeln!(w, "{:8} = No. of bond codes. Parameters: ", self.bond_types.len());
+        for (k, b) in self.bond_types.iter().enumerate() {
+            let sybyl = if b.sybyl.is_empty() { String::new() } else { format!(" {}", b.sybyl) };
+            let _ = writeln!(w, "{} {} {}{sybyl}", k + 1, r8(b.fk), r8(b.bnd0));
+        }
+        let _ = writeln!(
+            w,
+            "{:8}{:8} = No. of angles, no. of solute angles. i - j - k - icode: (3 per line)",
+            self.angles.len(),
+            self.nangles_solute
+        );
+        rows(w, &self.angles, 3, |a| format!("{} {} {} {}", a.i, a.j, a.k, a.cod));
+        let _ = writeln!(w, "{:8} = No. of angle codes. Parameters:", self.angle_types.len());
+        for (k, a) in self.angle_types.iter().enumerate() {
+            let _ = writeln!(
+                w,
+                "{} {} {} {} {}",
+                k + 1,
+                r8(a.fk),
+                r8(a.ang0),
+                r8(a.ureyfk),
+                r8(a.ureyr0)
+            );
+        }
+        let dihedral = |d: &Dihedral| format!("{} {} {} {} {}", d.i, d.j, d.k, d.l, d.cod);
+        let _ = writeln!(
+            w,
+            "{:8}{:8} = No. of torsions, solute torsions. i - j - k - l - icode: (2 per line)",
+            self.torsions.len(),
+            self.ntors_solute
+        );
+        rows(w, &self.torsions, 2, dihedral);
+        let _ = writeln!(w, "{:8} = No. of torsion codes. Parameters:", self.torsion_types.len());
+        for (k, t) in self.torsion_types.iter().enumerate() {
+            let _ = writeln!(
+                w,
+                "{} {} {} {} {}",
+                k + 1,
+                r4(t.fk),
+                r4(t.rmult),
+                r4(t.deltor),
+                r4(t.paths)
+            );
+        }
+        let _ = writeln!(
+            w,
+            "{:8}{:8} = No. of impropers, solute impr. i - j - k - l - icode: (2 per line)",
+            self.impropers.len(),
+            self.nimps_solute
+        );
+        rows(w, &self.impropers, 2, dihedral);
+        let _ = writeln!(
+            w,
+            "{:8}{:8} = No. of improper codes, type (1=harmonic,2=periodic). Parameters:",
+            self.improper_types.len(),
+            self.imp_type
+        );
+        for (k, t) in self.improper_types.iter().enumerate() {
+            let _ = writeln!(w, "{} {} {}", k + 1, r4(t.fk), r4(t.imp0));
+        }
+        let _ = writeln!(w, "{n:8} = No. of atomic charges");
+        rows(w, &self.crg[..n], 10, |&c| r4(c));
+        let _ = writeln!(
+            w,
+            "{:8}{:8}{:8} = No. of charge groups, no of solvent cgps, switch atoms flag. nat_cgp, iswitch / atom list: ",
+            self.charge_groups.len(),
+            self.ncgp_solute,
+            self.iuse_switch_atom
+        );
+        for g in &self.charge_groups {
+            let members = &self.cgpatom[(g.first - 1) as usize..g.last as usize];
+            let _ = writeln!(w, "{} {}", members.len(), g.iswitch);
+            if members.is_empty() {
+                let _ = writeln!(w);
+            }
+            rows(w, members, 13, |a| a.to_string());
+        }
+        let nt = self.atom_types.len();
+        let _ = writeln!(w, "{nt:8} = No. of atom types");
+        let _ = writeln!(w, "{:8} = vdW combination rule (1 = Geom. / 2 = Arit.)", self.ivdw_rule);
+        let _ = writeln!(
+            w,
+            "{} {} = Electrostatic 1-4 scaling factor and  Coulomb constant",
+            r8(self.el14_scale),
+            r8(self.coulomb_constant)
+        );
+        let _ = writeln!(w, "Masses: ");
+        rows(w, &self.atom_types, 10, |t| r8(t.mass));
+        let labels = if self.ivdw_rule == 1 {
+            ["sqrt (Aii)", "sqrt (Bii)"]
+        } else {
+            ["R*", "epsilon"]
+        };
+        for (j, kind) in ["normal", "polar", "1-4"].iter().enumerate() {
+            let _ = writeln!(w, "{} {kind}:", labels[0]);
+            rows(w, &self.atom_types, 8, |t| r8(t.avdw[j]));
+            let _ = writeln!(w, "{} {kind}:", labels[1]);
+            rows(w, &self.atom_types, 8, |t| r8(t.bvdw[j]));
+        }
+        let _ = writeln!(w, "{:8} = No. of type-2 vdW interactions. pairs: ", self.lj2.len());
+        for (a, b) in &self.lj2 {
+            let _ = writeln!(w, "{a} {b}");
+        }
+        let ns = self.nat_solute;
+        let _ = writeln!(
+            w,
+            "{:8} = No. of 1-4 neighbours. nborlist (range=max_nbr_range): ",
+            self.n14nbrs
+        );
+        bit_rows(w, &self.list14[..ns]);
+        let _ = writeln!(
+            w,
+            "{:8} = No. of long 1-4 nbrs (>max_nbr_range). pairlist: ",
+            self.list14long.len()
+        );
+        for (a, b) in &self.list14long {
+            let _ = writeln!(w, "{a} {b}");
+        }
+        let _ = writeln!(
+            w,
+            "{:8} = No. of exclusions. exclusion list (range=max_nbr_range): ",
+            self.nexnbrs
+        );
+        bit_rows(w, &self.listex[..ns]);
+        let _ = writeln!(
+            w,
+            "{:8} = No. of long exclusions (>max_nbr_range). pairlist: ",
+            self.listexlong.len()
+        );
+        for (a, b) in &self.listexlong {
+            let _ = writeln!(w, "{a} {b}");
+        }
+        let nres = self.residues.len();
+        if (self.nres_solute as usize) < nres {
+            let _ = writeln!(
+                w,
+                "{nres:8}{:8} = No. of residues, No of solute residues. start atoms: ",
+                self.nres_solute
+            );
+        } else {
+            let _ = writeln!(w, "{nres:8} = No. of residues. start atoms: ");
+        }
+        rows(w, &self.residues, 13, |r| r.start.to_string());
+        let _ = writeln!(w, "Sequence: ");
+        let names: Vec<String> = self.residues.iter().map(|r| r.name.clone()).collect();
+        fixed_rows(w, &names, 4, 1, 16);
+        let _ = writeln!(
+            w,
+            "{:8} = No. of separate molecules. start atoms:",
+            self.istart_mol.len()
+        );
+        rows(w, &self.istart_mol, 13, |m| m.to_string());
+        let _ = writeln!(w, "{nt:8} = No. of atom types:");
+        let tac: Vec<String> = self.atom_types.iter().map(|t| t.name.clone()).collect();
+        fixed_rows(w, &tac, 8, 1, 8);
+        let _ = writeln!(w, "{nt:8} = No. of SYBYL atom types:");
+        let syb: Vec<String> = self.atom_types.iter().map(|t| t.sybyl.clone()).collect();
+        fixed_rows(w, &syb, 5, 1, 13);
+        let _ = writeln!(w, "{:8} = solvent type (0=SPC,1=3-atom,2=general)", self.solvent_type);
+        match &self.boundary {
+            Boundary::Periodic { boxlength, boxcenter } => {
+                let _ = writeln!(w, "{:>8} = kind of boundary", "PBC");
+                let _ = writeln!(
+                    w,
+                    "{} {} {} = Size of box, x y z",
+                    r8(boxlength[0]),
+                    r8(boxlength[1]),
+                    r8(boxlength[2])
+                );
+                let _ = writeln!(
+                    w,
+                    "{} {} {} = Center coordinate of box",
+                    r8(boxcenter[0]),
+                    r8(boxcenter[1]),
+                    r8(boxcenter[2])
+                );
+            }
+            Boundary::Sphere { rexcl_o, rexcl_i, rwat, xpcent, xwcent, nexats, nexwat, excl } => {
+                match rexcl_i {
+                    Some(ri) => {
+                        let _ = writeln!(w, "{} {} {} = Exclusion, solvent radii", r8(*rexcl_o), r8(*ri), r8(*rwat));
+                    }
+                    None => {
+                        let _ = writeln!(w, "{} {} = Exclusion, solvent radii", r8(*rexcl_o), r8(*rwat));
+                    }
+                }
+                let v3 = |v: &[f64; 3]| format!("{} {} {}", r8(v[0]), r8(v[1]), r8(v[2]));
+                let _ = writeln!(w, "{} = Solute center", v3(xpcent));
+                let _ = writeln!(w, "{} = Solvent center", v3(xwcent));
+                let _ = writeln!(
+                    w,
+                    "{nexats:8}{nexwat:8} = No. of excluded atoms (incl. water), no. of excluded waters"
+                );
+                let flags: Vec<char> = excl[..n].iter().map(|&b| tf(b)).collect();
+                for chunk in flags.chunks(80) {
+                    let _ = writeln!(w, "{}", chunk.iter().collect::<String>());
+                }
+            }
+        }
+        o
+    }
+}
