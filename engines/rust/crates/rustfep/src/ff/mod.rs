@@ -4,3 +4,4 @@
 //! `docs/forcefield-formats-research.md`.
 
 pub mod chem;
+pub mod sdf;
