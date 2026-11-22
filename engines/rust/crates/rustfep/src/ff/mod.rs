@@ -9,5 +9,8 @@ pub mod lower;
 pub mod openmm_system;
 pub mod openmm_xml;
 pub mod pdb;
+pub mod perception;
+pub mod sdf;
+pub mod smarts;
 pub mod system;
 pub mod units;

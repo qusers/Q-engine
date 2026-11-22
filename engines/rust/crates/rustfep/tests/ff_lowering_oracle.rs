@@ -19,12 +19,12 @@ use serde_json::Value;
 
 fn load(case: &str) -> (rustfep::ff::system::System, Value) {
     let json: Value = serde_json::from_str(
-        &std::fs::read_to_string(fixture(&format!("ff/{case}.json"))).unwrap(),
+        &std::fs::read_to_string(fixture(&format!("ff_openmm/{case}.json"))).unwrap(),
     )
     .unwrap();
     let p =
-        pdb::parse(&std::fs::read_to_string(fixture(&format!("ff/{case}.pdb"))).unwrap()).unwrap();
-    let xml = std::fs::read_to_string(fixture(&format!("ff/{case}_system.xml"))).unwrap();
+        pdb::parse(&std::fs::read_to_string(fixture(&format!("ff_openmm/{case}.pdb"))).unwrap()).unwrap();
+    let xml = std::fs::read_to_string(fixture(&format!("ff_openmm/{case}_system.xml"))).unwrap();
     (openmm_system::read(&xml, &p).unwrap(), json)
 }
 
@@ -132,7 +132,7 @@ fn check(case: &str) -> Vec<String> {
 }
 
 fn sage_cases() -> Vec<String> {
-    let dir = fixture("ff/water_ions.json")
+    let dir = fixture("ff_openmm/water_ions.json")
         .parent()
         .unwrap()
         .to_path_buf();

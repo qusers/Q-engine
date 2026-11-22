@@ -1,7 +1,7 @@
 //! Criterion F3 (docs/forcefield-import.md): systems imported from OpenMM
 //! System XML reproduce OpenMM Reference energies and forces per component,
 //! and the evaluator's forces match finite differences.
-//! Fixtures: `scripts/forcefield/openmm_reference.py` → `reference/system/ff`.
+//! Fixtures: `scripts/forcefield/openmm_reference.py` → `reference/system/ff_openmm`.
 
 use rustfep::ff::energy::{self, Energies};
 use rustfep::ff::{openmm_system, pdb};
@@ -10,12 +10,12 @@ use serde_json::Value;
 
 pub fn load_case(case: &str) -> (rustfep::ff::system::System, Value) {
     let json: Value = serde_json::from_str(
-        &std::fs::read_to_string(fixture(&format!("ff/{case}.json"))).unwrap(),
+        &std::fs::read_to_string(fixture(&format!("ff_openmm/{case}.json"))).unwrap(),
     )
     .unwrap();
     let p =
-        pdb::parse(&std::fs::read_to_string(fixture(&format!("ff/{case}.pdb"))).unwrap()).unwrap();
-    let xml = std::fs::read_to_string(fixture(&format!("ff/{case}_system.xml"))).unwrap();
+        pdb::parse(&std::fs::read_to_string(fixture(&format!("ff_openmm/{case}.pdb"))).unwrap()).unwrap();
+    let xml = std::fs::read_to_string(fixture(&format!("ff_openmm/{case}_system.xml"))).unwrap();
     let sys = openmm_system::read(&xml, &p).unwrap_or_else(|e| panic!("{case}: {e}"));
     (sys, json)
 }
@@ -145,7 +145,7 @@ pub fn check_case(case: &str) -> Vec<String> {
 }
 
 fn cases(prefix: &str) -> Vec<String> {
-    let dir = fixture("ff/water_ions.json")
+    let dir = fixture("ff_openmm/water_ions.json")
         .parent()
         .unwrap()
         .to_path_buf();

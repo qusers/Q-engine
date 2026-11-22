@@ -4,7 +4,7 @@ Criteria F3-F5 in docs/forcefield-import.md. Run with the reference
 environment (OpenMM 8.4, OpenFF Toolkit 0.19.0, PDBFixer 1.12):
 
     ~/micromamba/envs/qligfep_new_ref/bin/python -I \
-        scripts/forcefield/openmm_reference.py reference/system/ff
+        scripts/forcefield/openmm_reference.py reference/system/ff_openmm_openmm
 
 For every case it writes, into the output directory:
   <case>.pdb          coordinates with OpenMM's (force-field) names

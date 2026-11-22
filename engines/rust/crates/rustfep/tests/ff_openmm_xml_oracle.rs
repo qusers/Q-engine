@@ -14,7 +14,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 fn ff() -> ForceFieldXml {
-    let dir = fixture("ff/protein.ff14SB.xml")
+    let dir = fixture("ff_openmm/protein.ff14SB.xml")
         .parent()
         .unwrap()
         .to_path_buf();
@@ -23,12 +23,12 @@ fn ff() -> ForceFieldXml {
 
 fn load(case: &str) -> (pdb::Pdb, System, Value) {
     let json: Value = serde_json::from_str(
-        &std::fs::read_to_string(fixture(&format!("ff/{case}.json"))).unwrap(),
+        &std::fs::read_to_string(fixture(&format!("ff_openmm/{case}.json"))).unwrap(),
     )
     .unwrap();
     let p =
-        pdb::parse(&std::fs::read_to_string(fixture(&format!("ff/{case}.pdb"))).unwrap()).unwrap();
-    let xml = std::fs::read_to_string(fixture(&format!("ff/{case}_system.xml"))).unwrap();
+        pdb::parse(&std::fs::read_to_string(fixture(&format!("ff_openmm/{case}.pdb"))).unwrap()).unwrap();
+    let xml = std::fs::read_to_string(fixture(&format!("ff_openmm/{case}_system.xml"))).unwrap();
     let reference = openmm_system::read(&xml, &p).unwrap();
     (p, reference, json)
 }
