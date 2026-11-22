@@ -1140,7 +1140,21 @@ fn match_partial(
 pub struct BuildOptions {
     /// Force a template for residues (index into the PDB's residue list).
     pub residue_templates: HashMap<usize, String>,
+    /// Keep Q's ion residue names (SOD, CHL, …) and with them the Q
+    /// library's ion parameters; by default they are renamed to Amber's
+    /// (NA, CL, …) and take the XML's ion parameters.
+    pub q_ion_names: bool,
 }
+
+/// Q library ion residue names and their Amber/OpenMM equivalents.
+pub const Q_TO_AMBER_IONS: [(&str, &str); 6] = [
+    ("SOD", "NA"),
+    ("CHL", "CL"),
+    ("POT", "K"),
+    ("MAG", "MG"),
+    ("ZIN", "ZN"),
+    ("CAL", "CA"),
+];
 
 /// Report of a build: what each residue was recognised as.
 #[derive(Debug, Clone, Default)]
@@ -1154,6 +1168,8 @@ pub struct BuildReport {
     /// Residues with fewer inter-residue bonds than their template (chain
     /// breaks left open, as Q allows).
     pub open_connections: Vec<String>,
+    /// Q ion residues renamed to Amber names.
+    pub renamed_ions: usize,
 }
 
 /// Parameterise `pdb` with `ff`. Returns the system (atoms renamed to the
@@ -1165,6 +1181,23 @@ pub fn build(
 ) -> Result<(System, BuildReport), String> {
     let mut sys = skeleton(pdb)?;
     let n = sys.atoms.len();
+    let mut renamed_ions = 0;
+    if !opts.q_ion_names {
+        for r in 0..sys.residues.len() {
+            let size = sys.residues.get(r + 1).map_or(n, |x| x.start) - sys.residues[r].start;
+            if size != 1 {
+                continue;
+            }
+            if let Some((_, amber)) = Q_TO_AMBER_IONS
+                .iter()
+                .find(|(q, _)| sys.residues[r].name.eq_ignore_ascii_case(q))
+            {
+                sys.residues[r].name = (*amber).to_string();
+                sys.atoms[sys.residues[r].start].name = (*amber).to_string();
+                renamed_ions += 1;
+            }
+        }
+    }
     let graph = name_checked_bonds(ff, &sys, perceive_bonds(&sys, &pdb.conect), &pdb.conect);
     let mut nb = vec![Vec::new(); n];
     for &(a, b) in &graph {
@@ -1183,7 +1216,10 @@ pub fn build(
         sig.sort_unstable();
         by_sig.entry(sig).or_default().push(k);
     }
-    let mut report = BuildReport::default();
+    let mut report = BuildReport {
+        renamed_ions,
+        ..BuildReport::default()
+    };
     // Phase 1: a template for every residue.
     struct Choice {
         template: usize,

@@ -111,7 +111,10 @@ python3 scripts/reference/sphere_cases.py $Q              # sphere fixtures for 
 python3 scripts/reference/verify_fixtures.py
 ```
 
-## Preparing systems from OpenMM/OpenFF force fields
+## Preparing systems from OpenMM/OpenFF force fields (experimental)
+
+> Experimental, not merged: see the note at the top of
+> [docs/forcefield-import.md](docs/forcefield-import.md).
 
 `rustfep prep` writes a Q topology (readable by rustFEP and Fortran qdyn)
 from a protein PDB with OpenMM ForceField XML (e.g. Amber ff14SB + TIP3P)
@@ -128,6 +131,7 @@ available by default.
 rustfep prep --pdb protein.pdb --ligand lig.sdf:LIG --offxml openff-2.2.1 \
     --sphere 25 -o complex.top        # also writes complex.pdb
 rustfep prep --help
+rustfep offxml2q --ligand lig.sdf -o LIG   # internal: Q .lib/.prm/.pdb from .offxml
 ```
 
 Bundled force fields are in [forcefields/](forcefields/README.md). Design,

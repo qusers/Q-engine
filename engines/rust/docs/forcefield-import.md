@@ -1,5 +1,11 @@
 # Force-field import: SMIRNOFF `.offxml` and OpenMM ForceField XML
 
+> **EXPERIMENTAL — do not merge yet (user, 2026-11-22).** `rustfep prep`
+> and `rustfep offxml2q` are validated on the cases below, but the user
+> wants residue recognition to be agnostic to the kind of protein and it is
+> not yet clear how far that holds beyond the 18 QligFEP benchmark proteins
+> tested. `offxml2q` is an internal tool, not a user-facing feature.
+
 **Request (user, 2026-11-22).** Besides Q's own `.lib`/`.prm` route (qprep),
 let rustFEP build topologies from the force-field formats used by OpenMM and
 OpenFF, so preparation is less cumbersome and users of those engines can
@@ -330,6 +336,54 @@ once our charges are rounded the same way). TYK2 prepared from its PDB with
 a 25 Å sphere runs in rustFEP and the reference Fortran qdyn with identical
 printed energies over 10 steps.
 
+## Ion names (user, 2026-11-22): Amber's by default
+
+Single-atom residues with Q library ion names (SOD, CHL, POT, MAG, ZIN,
+CAL) are renamed to Amber's (NA, CL, K, MG, ZN, CA) and take the XML's
+parameters (OpenMM amber14 `tip3p.xml`: Joung–Cheatham monovalent and
+Li–Merz divalent ions). `--q-ions` keeps Q's names and AMBER14sb.prm's
+parameters (Li–Merz HFE/CM sets), which is what qprep uses; the F7b
+comparison runs with `--q-ions`. On thrombin's two Na⁺ the two choices
+differ by 0.89 kcal/mol in vdW (single point).
+
+## Q force-field export, internal (user, 2026-11-22): F8
+
+The user asked for functions that create Q-formatted force fields from
+`.offxml`, taking qtools (`mpurg/qtools`, MIT, `q_ffld2q.py`/`Qpyl`) into
+account. `ff::qformat` / `rustfep offxml2q` writes `.lib`/`.prm`/`.pdb`
+for qprep with qtools' one-type-per-atom convention and QligFEP's atom
+naming (element + index; optional type prefix such as QligFEP's "X").
+Unlike QligFEP's `openff2Q.py` (Q `b890a1d2`) it keeps full precision and
+writes SMIRNOFF's improper trefoil (three `.lib` impropers per centre, centre
+first, `k/3`) instead of one improper with the full `k`, and one
+`[torsions]` row per Fourier term with positive periodicity (openff2Q marks
+continuation terms with negative periodicity, harmless only for 0°/180°
+phases).
+
+- **F8a** (`--test ff_qformat`): on the 40 Sage fixtures, the written files
+  parse back to the system's charges, LJ parameters, bonds, angles, torsion
+  terms and impropers exactly.
+- **F8b** (`scripts/forcefield/offxml2q_check.py`): qprep on the exported
+  files gives topologies whose energies with rustFEP's Q kernels equal
+  rustFEP's own Sage topology (validated against OpenMM, F4) exactly for
+  all 40 ligands, at the fixture geometry and with every coordinate
+  displaced by up to ±0.15 Å, once qprep's own output rounding is mimicked
+  (`compare_topologies --round-like-qprep`); without that the largest total
+  difference is 0.043 kcal/mol.
+- QligFEP's `openff2Q.py` on the same ligands (SDF charges substituted for
+  NAGL so only parameters differ): largest |Δ| against the same reference
+  0.043 kcal/mol (0.056 with displaced coordinates); bonds 0.054, vdW 0.019,
+  torsions 0.012, impropers 0.001 kcal/mol. Its simplifications are small
+  for these ligands.
+- **Q bug found:** qprep (`topo.f90::topo_set_max`) sizes the improper array
+  as `max_imps = nat_pro`. A ligand prepared alone in vacuum with more
+  impropers than atoms (three per sp2 centre) overruns it: silently
+  corrupted impropers (e.g. `C20 H35 C15 C19` became `C20 H35 C1 C1` with an
+  invalid parameter code) or a crash, depending on memory layout
+  (`-fcheck=all`: index 39 above bound 38 at `prep.f90:2187`). F8b uses
+  qprep built with `max_imps = 3*max`; with protein and water in the system
+  the limit is far away.
+
 ## Limitations (follow-ups)
 
 - **Hydrogen building needs a decided protonation state.** Missing
@@ -361,3 +415,5 @@ printed energies over 10 steps.
   template matching with a message naming the residue.
 - Amber `prmtop`/GROMACS inputs are not read (an OpenMM System XML export
   covers them).
+- `offxml2q` exports one molecule at a time; merging its `.prm` with a
+  protein `.prm` (as QligFEP does) is left to the caller.

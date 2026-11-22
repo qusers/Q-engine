@@ -12,7 +12,7 @@ use std::process::ExitCode;
 
 fn usage() {
     println!(
-        "rustfep {} (Q reference {})\n\nusage:\n  rustfep qdyn inputfile.inp [--energy-table FILE [--run LABEL]]\n  rustfep qfep [--no-energies-csv] < inputfile.inp > outputfile.out\n  rustfep prep [options] -o system.top   (rustfep prep --help)\n\nqfep writes energies.csv (Q dev) unless --no-energies-csv (Q main output).",
+        "rustfep {} (Q reference {})\n\nusage:\n  rustfep qdyn inputfile.inp [--energy-table FILE [--run LABEL]]\n  rustfep qfep [--no-energies-csv] < inputfile.inp > outputfile.out\n  rustfep prep [options] -o system.top   (EXPERIMENTAL; rustfep prep --help)\n  rustfep offxml2q --ligand lig.sdf -o OUT   (EXPERIMENTAL; Q .lib/.prm from .offxml)\n\nqfep writes energies.csv (Q dev) unless --no-energies-csv (Q main output).",
         env!("CARGO_PKG_VERSION"),
         rustfep::Q_REVISION
     );
@@ -135,7 +135,8 @@ fn qdyn(args: &[String]) -> ExitCode {
 }
 
 const PREP_HELP: &str = "\
-rustfep prep: build a Q topology from modern force-field formats.
+rustfep prep (EXPERIMENTAL; see docs/forcefield-import.md): build a Q
+topology from modern force-field formats.
 
   rustfep prep [--pdb protein.pdb] [--ligand lig.sdf[:RES]]... -o system.top
 
@@ -152,6 +153,9 @@ inputs
                         which adds e.g. neutral arginine ARN); --no-qlib disables.
                         A residue named after a Q residue uses it (e.g. SOD: Q's
                         Li-Merz Na+); otherwise the XML's templates win
+  --q-ions              keep Q ion names (SOD, CHL, MAG, ZIN, CAL, POT) and Q's
+                        Li-Merz parameters; by default they become Amber's NA, CL,
+                        MG, ZN, CA, K with the XML's (OpenMM amber14) parameters
   --qprm FILE|NAME      Q parameter file for atom types missing from --ff (ions);
                         default q/AMBER14sb.prm with the default --qlib
   --system-xml FILE     serialized OpenMM System for --pdb instead of --ff
@@ -230,6 +234,7 @@ fn prep(args: &[String]) -> ExitCode {
                 "--offxml" => input.offxml.push(value(&mut it, a)?),
                 "--qlib" => input.qlib.push(value(&mut it, a)?),
                 "--qprm" => input.qprm.push(value(&mut it, a)?),
+                "--q-ions" => input.q_ion_names = true,
                 "--no-qlib" => no_qlib = true,
                 "--sphere" => {
                     radius = Some(
@@ -323,12 +328,99 @@ fn prep(args: &[String]) -> ExitCode {
     }
 }
 
+const OFFXML2Q_HELP: &str = "\
+rustfep offxml2q (EXPERIMENTAL, internal): write a ligand parameterised with
+a SMIRNOFF force field as Q force-field files for qprep.
+
+  rustfep offxml2q --ligand lig.sdf [--offxml NAME|FILE] [--residue LIG]
+                   [--prefix X] [--keep-names] -o OUT
+
+writes OUT.lib, OUT.prm and OUT.pdb. One atom type per atom (named after the
+atom, lower case, with the optional prefix; at most 8 characters), full-
+precision parameters, three trefoil impropers per SMIRNOFF improper (k/3),
+one [torsions] row per Fourier term. Atoms are renamed element + index
+(C1, Cl11, H25) as QligFEP does unless --keep-names.
+";
+
+fn offxml2q(args: &[String]) -> ExitCode {
+    use rustfep::ff::{prep, qformat, sdf, smirnoff};
+    let (mut ligand, mut offxml, mut out) = (None, Vec::new(), None);
+    let mut opts = qformat::QffOptions::default();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = || it.next().cloned();
+        match a.as_str() {
+            "-h" | "--help" => {
+                print!("{OFFXML2Q_HELP}");
+                return ExitCode::SUCCESS;
+            }
+            "--ligand" => ligand = val(),
+            "--offxml" => offxml.extend(val()),
+            "--residue" => opts.residue = val().unwrap_or_default(),
+            "--prefix" => opts.type_prefix = val().unwrap_or_default(),
+            "--keep-names" => opts.qligfep_names = false,
+            "-o" | "--out" => out = val(),
+            other => {
+                eprintln!("offxml2q: unknown option {other}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let (Some(ligand), Some(out)) = (ligand, out) else {
+        eprint!("{OFFXML2Q_HELP}");
+        return ExitCode::FAILURE;
+    };
+    if offxml.is_empty() {
+        offxml.push("openff-2.2.1".into());
+    }
+    let run = || -> Result<String, String> {
+        let dirs = prep::search_dirs();
+        let files = offxml
+            .iter()
+            .map(|f| {
+                let p = prep::resolve(f, &dirs)?;
+                Ok((
+                    p.display().to_string(),
+                    std::fs::read_to_string(&p).map_err(|e| e.to_string())?,
+                ))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let ff = smirnoff::SmirnoffForceField::parse(&files)?;
+        let text = std::fs::read_to_string(&ligand).map_err(|e| format!("{ligand}: {e}"))?;
+        let mols = sdf::read_sdf(&text)?;
+        if mols.len() != 1 {
+            return Err(format!("{ligand}: {} molecules; give one", mols.len()));
+        }
+        let (sys, _) = smirnoff::parameterize(&ff, &mols[0], &opts.residue)?;
+        let q = qformat::write(&sys, &opts)?;
+        for (ext, body) in [("lib", &q.lib), ("prm", &q.prm), ("pdb", &q.pdb)] {
+            std::fs::write(format!("{out}.{ext}"), body)
+                .map_err(|e| format!("{out}.{ext}: {e}"))?;
+        }
+        Ok(format!(
+            "wrote {out}.lib, {out}.prm, {out}.pdb ({} atoms)",
+            sys.atoms.len()
+        ))
+    };
+    match run() {
+        Ok(m) => {
+            println!("{m}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("offxml2q: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("qfep") => qfep(&args[1..]),
         Some("qdyn") => qdyn(&args[1..]),
         Some("prep") => prep(&args[1..]),
+        Some("offxml2q") => offxml2q(&args[1..]),
         _ => {
             usage();
             ExitCode::SUCCESS

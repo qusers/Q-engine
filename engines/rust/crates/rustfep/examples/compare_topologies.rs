@@ -5,7 +5,7 @@
 //! Coulomb constant and 1-4 electrostatic scale (conventions, not
 //! parameters), so the remaining differences are force-field parameters.
 //!
-//! cargo run --release --example compare_topologies -- q.top ours.top [--harmonise] [--round-charges] [--own-coords] [--impropers]
+//! cargo run --release --example compare_topologies -- q.top ours.top [--harmonise] [--round-charges] [--own-coords] [--impropers] [--round-like-qprep] [--jitter AMP]
 
 use rustfep::bonded::BondedTerms;
 use rustfep::nonbonded::SolutePairs;
@@ -90,6 +90,40 @@ fn main() {
         b.coulomb_constant = a.coulomb_constant;
         b.el14_scale = a.el14_scale;
     }
+    if args.iter().any(|x| x == "--round-like-qprep") {
+        // topo.f90::topo_save formats: bonds f9.3/f10.4, angles f9.3,
+        // torsions and impropers f9.3/f10.3, R* f7.4, epsilon f10.7,
+        // el14 f8.5, charges f7.4.
+        let r = |v: f64, d: i32| (v * 10f64.powi(d)).round() / 10f64.powi(d);
+        let r4 = |v: f32, d: i32| r(f64::from(v), d) as f32;
+        for t in &mut b.bond_types {
+            t.fk = r(t.fk, 3);
+            t.bnd0 = r(t.bnd0, 4);
+        }
+        for t in &mut b.angle_types {
+            t.fk = r(t.fk, 3);
+            t.ang0 = r(t.ang0, 3);
+        }
+        for t in &mut b.torsion_types {
+            t.fk = r4(t.fk, 3);
+            t.rmult = r4(t.rmult, 3);
+            t.deltor = r4(t.deltor, 3);
+        }
+        for t in &mut b.improper_types {
+            t.fk = r4(t.fk, 3);
+            t.imp0 = r4(t.imp0, 3);
+        }
+        for t in &mut b.atom_types {
+            for j in 0..3 {
+                t.avdw[j] = r(t.avdw[j], 4);
+                t.bvdw[j] = r(t.bvdw[j], 7);
+            }
+        }
+        b.el14_scale = r(b.el14_scale, 5);
+        for q in &mut b.crg {
+            *q = r4(*q, 4);
+        }
+    }
     if args.iter().any(|x| x == "--round-charges") {
         // qprep writes charges with four decimals (f7.4).
         for q in &mut b.crg {
@@ -156,7 +190,20 @@ fn main() {
         }
         println!("{shown} improper differences");
     }
-    let x = a.xtop.clone();
+    let mut x = a.xtop.clone();
+    // --jitter AMP: displace every coordinate deterministically by up to
+    // ±AMP Å (both topologies see the same coordinates), to probe terms
+    // that vanish near equilibrium (out-of-plane impropers).
+    if let Some(k) = args.iter().position(|v| v == "--jitter") {
+        let amp: f64 = args[k + 1].parse().expect("--jitter AMP");
+        let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
+        for v in &mut x {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            *v += amp * ((s >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0);
+        }
+    }
     let ea = energies(&a, &x);
     // --own-coords: each topology at its own coordinates (same topology,
     // different hydrogen positions).

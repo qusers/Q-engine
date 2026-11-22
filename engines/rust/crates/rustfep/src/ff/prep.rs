@@ -91,6 +91,8 @@ pub struct Input {
     /// Q parameter files whose atom types missing from `openmm_ff` (ions)
     /// are added, read before `qlib`.
     pub qprm: Vec<String>,
+    /// Keep Q ion names and parameters (see `BuildOptions::q_ion_names`).
+    pub q_ion_names: bool,
     /// Serialized OpenMM System for the PDB instead of `openmm_ff`.
     pub system_xml: Option<PathBuf>,
     pub ligands: Vec<Ligand>,
@@ -168,7 +170,18 @@ pub fn run(input: &Input) -> Result<Output, String> {
                 let (added, _) = ff.add_q_library(&read(&path)?, &path.display().to_string())?;
                 extra.extend(added);
             }
-            let (sys, rep) = openmm_xml::build(&ff, &p, &BuildOptions::default())?;
+            let opts = BuildOptions {
+                q_ion_names: input.q_ion_names,
+                ..BuildOptions::default()
+            };
+            let (sys, rep) = openmm_xml::build(&ff, &p, &opts)?;
+            if rep.renamed_ions > 0 {
+                let _ = writeln!(
+                    report,
+                    "  {} ions renamed from Q to Amber names (SOD->NA, CHL->CL, ...) with the XML's parameters; --q-ions keeps Q's",
+                    rep.renamed_ions
+                );
+            }
             let _ = writeln!(
                 report,
                 "{}: {} residues recognised with {}",

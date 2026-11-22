@@ -119,7 +119,7 @@ def main():
         (d / "AMBER14sb.lib").write_text(lib.read_text())
         (d / "AMBER14sb.prm").write_text(prm.read_text())
         entry = {"removed_atoms": skipped}
-        r = run([str(RUSTFEP), "prep", "--pdb", "protein.pdb", "--sphere", "999", "-o", "ours.top"], d)
+        r = run([str(RUSTFEP), "prep", "--pdb", "protein.pdb", "--sphere", "999", "--q-ions", "-o", "ours.top"], d)
         entry["ours_report"] = r.stdout + r.stderr
         if r.returncode:
             entry["error"] = "rustfep prep failed"
@@ -145,7 +145,7 @@ def main():
             summary[name] = entry
             print(name, "qprep failed")
             continue
-        r = run([str(RUSTFEP), "prep", "--pdb", "q.pdb", "--sphere", "999", "-o", "ours_q.top", "--out-pdb", "ours_q.pdb"], d)
+        r = run([str(RUSTFEP), "prep", "--pdb", "q.pdb", "--sphere", "999", "--q-ions", "-o", "ours_q.top", "--out-pdb", "ours_q.pdb"], d)
         if r.returncode:
             entry["error"] = "rustfep prep on q.pdb failed: " + r.stderr.strip()[:300]
             summary[name] = entry

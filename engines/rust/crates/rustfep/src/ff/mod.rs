@@ -12,6 +12,7 @@ pub mod openmm_xml;
 pub mod pdb;
 pub mod perception;
 pub mod prep;
+pub mod qformat;
 pub mod sdf;
 pub mod smarts;
 pub mod smirnoff;
