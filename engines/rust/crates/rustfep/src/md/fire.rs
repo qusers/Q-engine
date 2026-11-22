@@ -9,14 +9,14 @@
 //! plus the SCAAS `fix_shell` restraint, then the full force field with
 //! every non-Q bond to hydrogen added to the SHAKE set as one extra group.
 //! Every atom moves (optionally not the Q-atoms). Q dev's SHAKE
-//! ([`crate::shake::shake_q_dev`]) is used throughout, with the gradient
+//! ([`crate::shake::shake_strict`]) is used throughout, with the gradient
 //! and velocities projected exactly onto the constraints
 //! ([`ConstraintProjector`]); LINCS and SETTLE, which patched Q dev also
 //! projects, are not part of rustFEP yet. The MD velocities and the
 //! water-polarisation shell state are restored afterwards.
 
 use super::*;
-use crate::shake::{Constraint, shake_q_dev};
+use crate::shake::{Constraint, shake_strict};
 
 /// Q dev's `FS_TO_INTERNAL`: fs → Q's internal time unit.
 pub const FS_TO_INTERNAL: f64 = 0.020462;
@@ -216,7 +216,7 @@ impl System {
         let constrained = set.iter().any(|m| !m.is_empty());
         let mobile3 = 3 * frozen.iter().filter(|&&fz| !fz).count();
         let shake = |reference: &[f64], candidate: &mut [f64]| {
-            shake_q_dev(set.iter().map(Vec::as_slice), &winv32, reference, candidate)
+            shake_strict(set.iter().map(Vec::as_slice), &winv32, reference, candidate)
         };
         let mut dt = FS_TO_INTERNAL * f.dt_start_fs;
         let dt_max = FS_TO_INTERNAL * f.dt_max_fs;
