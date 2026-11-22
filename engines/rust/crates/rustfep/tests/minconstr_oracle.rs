@@ -37,7 +37,7 @@ fn fire_block(log: &str) -> Option<String> {
 
 /// The input files of a case, as the fixture script gave them to Q.
 fn inputs(case: &str) -> Vec<(&'static str, PathBuf)> {
-    let sys = |rel: &str| repository_root().join("reference/system").join(rel);
+    let sys = |rel: &str| fixture(rel);
     let mut files = if case.starts_with("thr_") {
         vec![
             ("system.top", sys("solvated/thrombin.top")),

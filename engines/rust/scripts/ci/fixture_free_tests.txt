@@ -1,6 +1,7 @@
 # Tests that pass without reference/system (scripts/ci/fixture_free.py).
 # Each entry was inspected: it builds its inputs in memory.
 build_profile::overflow_checks_follow_debug_assertions
+constraints_input::dev_minimisation_defaults_to_fire
 constraints_input::dev_rejections
 constraints_input::rules_and_algorithms
 fire_fix::exact_projection_c2
