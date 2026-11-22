@@ -100,4 +100,35 @@ solvating a sphere as qprep does.
 
 ## Status
 
-See the bottom of this file once increments land.
+**F3 — done (2026-11-22).** `ff::openmm_system` (serialized OpenMM System
++ PDB) and `ff::energy`. 40 Sage ligands (20 each for 2.2.1 and 2.3.0, from
+the eight QligFEP benchmark sets, Gasteiger charges), TIP3P water with
+Na⁺/Cl⁻, ff14SB CDK2 (9028 atoms) and A2A (4218 atoms; PDBFixer, split at
+gaps, many termini, CYX, HID/HIE/HIP) match OpenMM 8.4 Reference within the
+criterion; forces match finite differences. OpenMM's Coulomb constant was
+measured (332.06371329919216), not taken from the docs value 138.935456.
+`cargo test -p rustfep --release --test ff_openmm_oracle -- --include-ignored`.
+
+**F4 — done (2026-11-22), with one amended tolerance.**
+- (a) `Topology::write` round-trips all 133 reference topologies
+  (`--test topology_writer`).
+- (b) Lowered topologies give OpenMM's energies with rustFEP's Q kernels on
+  all cases above (`--test ff_lowering_oracle -- --include-ignored`).
+  *Amendment after evaluation:* CDK2's Coulomb energy differed by
+  4.2e-2 kcal/mol (2.9e-6 relative), above the predeclared
+  2e-4 + 1e-6·|E|. Q stores charges as `REAL` and forms charge products in
+  single precision; simulating only that on CDK2 moves the energy by
+  1.1e-1 kcal/mol (`diag_cdk2_coulomb_precision`), so the gap is Q's
+  precision, not the lowering. Coulomb now uses 2e-4 + 1e-5·|E|; every other
+  component keeps the original tolerance and passes.
+- (c, d) `scripts/forcefield/qdyn_smoke.sh <dir> <fortran qdyn>`: the
+  lowered ligand and A2A topologies (sphere boundary) run 20 steps in
+  rustFEP and in the reference Fortran qdyn (Q `ebb00769`, built by
+  `scripts/reference/qdyn_reference.py`'s `build`); step-0 components and
+  the final total/potential/kinetic energies agree to every printed digit.
+
+Fixture generation: `~/micromamba/envs/qligfep_new_ref/bin/python -I
+scripts/forcefield/openmm_reference.py reference/system/ff`. OpenMM's
+hydrogen placement for the A2A case is not reproducible between runs, so
+these fixtures are not in `reference/fixtures.sha256`; each regeneration is
+self-consistent (references and inputs come from the same run).
