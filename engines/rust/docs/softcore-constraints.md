@@ -38,7 +38,8 @@ Na⁺/benzene/SPC water sphere, arithmetic rule unless stated. The FEP is the
 go to DUM, and the two carbons go to −0.5 e in state 2 (net −1 e), with the
 per-state Born term (`perstate_born_correction on`, `charge_correction off`,
 `polarization_adaptation off`, `polarization_zero_offsets on`). Runs are 50
-steps of 1 fs with energy output every 5 steps, trajectory every 25,
+steps of 1 fs with pair lists, trajectory and dumps every 25 steps
+(`non_bond 25`, so dumped frames fall on list updates), energy every 5,
 `[foreign_lambdas]` 0, 0.25, 0.5, 0.75 and 1, and the default
 correction-only foreign mode unless stated. Constraint sets, all written with
 Q dev keys:
@@ -54,12 +55,13 @@ Cases:
 
 - `{gapsys,beutler}_{set}_l{000,025,050,075,100}`: 40 window runs. Windows
   0, 0.5 and 1 are also dumped (x and total gradient at steps 0 and 25,
-  with per-state energies).
+  with v and per-state energies).
 - `{gapsys,beutler}_geometric_lincs_settle_l050`: the geometric rule, dumped.
 - `gapsys_lincs_settle_validate_l050`, `beutler_shake_direct_l050`: the other
   two foreign modes.
 - Restarts. `rst_seed` is Gapsys `lincs_settle` at 0.5 with **adaptive**
-  polarisation, so its `final.re` carries nonzero offsets. Starting from that
+  polarisation, run for 100 steps (Q adapts the offsets every
+  `itdis_update` = 100 steps), so its `final.re` carries nonzero offsets. Starting from that
   file with no new velocities: `rst_adaptive` (adaptive, so the offsets are
   read) and `rst_zero` (the Born settings, so `polarization_zero_offsets`
   discards them).
@@ -127,3 +129,75 @@ rustFEP runs in its library default (exact mode).
 - **SC11 Unchanged.** All existing oracles pass unchanged, plus the common
   checks (fmt, clippy, tests at 1 and 4 threads, release with ignored tests,
   fixture verification, the Python tests).
+
+## Results (2026-11-22, Apple M4, shared machine)
+
+Commands:
+- `cargo test --release -p rustfep --test softcore_constraints -- --include-ignored`,
+  at `RUSTFEP_THREADS=1` and `=4`.
+- `python3 scripts/bench/locked.py uv run --no-project --with numpy --with scipy python scripts/reference/softcore_constraint_threads.py $Q`,
+  run after `cargo build --release -p rustfep-cli`.
+
+| Criterion | Status | Evidence |
+| --- | --- | --- |
+| SC1 reference | met | `cases.json` `reference_checks`: dev is an ancestor; 20 commits after dev; no change to `lincs.f90`, `lincs_mpi.f90` or `settle.f90`; `apply_constraints`, `shake`, `init_lincs` and `init_settle` identical; only `feature/softcore-charge-changing` contains the pin. Not a constructed merge |
+| SC2 echo | met | `sc2_constraint_echo_matches_q`: all 52 cases (the two SC9 cases with `constraint_rules dev`) |
+| SC3 static terms | met | `sc3_static_terms_match_q`: 26 cases × 3 frames (steps 0, 25, 50): per-state EQ, E%potential, every nonbonded, bonded and restraint energy, the total gradient and the nbqp/nbqw sizes, all bit-identical |
+| SC4 files | met | `sc4_all_cases_match_q` (44 cases: 40 windows, 2 geometric, validate, direct) and `sc4_one_window_per_constraint_set_matches_q` (default suite): `run.en`, `run.en.fhe`, `run.dcd`, `final.re` identical |
+| SC5 finite differences | met | `sc5_forces_match_finite_differences`: 1560 components (2 methods × 4 sets × 5 weights × 13 solute atoms × 3) within 1e-6·max(1,\|g\|) |
+| SC6 restart | met | `sc6_restarts_match_q`: the seed's offsets are nonzero, and `rst_seed`, `rst_adaptive` and `rst_zero` are identical to Q; `sc6_restarts_from_state_match_q`: the same through `Start::State` |
+| SC7 threads | met | everything above passes at 1 and 4 threads; fast mode: all 40 windows write identical `run.en`/`run.en.fhe` on 1 and 4 threads |
+| SC8 BAR | met | `analyze_fhe` result dicts equal Q's for all 8 method × set series (total ΔG, for example, Gapsys/SHAKE −79.50664429743223 kcal/mol on both); fast mode is within 8e-13 kcal/mol |
+| SC9 rule selection | **defect found, fixed by refusal** | see below; `sc9_rule_selection_matches_the_branch` |
+| SC10 merge points | met | mutation checks below |
+| SC11 unchanged | met | fmt, clippy, `cargo test --workspace` (1 and 4 threads), release `--include-ignored` and `scripts/python/test.sh` all pass. `verify_fixtures.py` matches all listed files but exits 1 only on unlisted files of other agents' branches (`minconstr/`, `qfep-dev/`) in the shared directory |
+
+**SC9 defect.** The soft-core branch is Q dev plus soft-core. So for an input
+with the legacy keys (`shake_solvent on`, `shake_solute on`) it runs dev's
+strict SHAKE, and for an input with no constraint key it runs dev's default
+(SETTLE water). rustFEP reads such inputs with Q main's rules, so it ran
+Q main's SHAKE: `run.en` differed from the branch, and with no keys it
+constrained the water by SHAKE instead of SETTLE. Fix (`md/nonlinear.rs`,
+`check`): a nonlinear soft-core input read with Q main rules is
+refused when any constraint is on or `excluded_thermostat frozen` is set.
+The message names `constraint_rules dev`. With that key both inputs
+reproduce the branch's four files. Refusing was chosen over switching the
+rules automatically. `input::parse` decides the rules before the FEP file is
+read, so switching would need the input re-read inside `System`. The refusal
+is local, and rustFEP never runs silently with rules that differ from the
+branch. Inputs with every constraint off (all existing soft-core fixtures)
+are unaffected.
+
+**SC10 mutation checks.** Each resolution was undone in turn and
+`cargo test --release --test softcore_constraints` was run. The listed tests
+failed each time, and the file was then restored:
+
+| Merge point (file) | Mutation | Failing tests |
+| --- | --- | --- |
+| `.fhe` from `Outputs::energy` (`qdyn.rs`) | name from `inp.ene_file` | `sc10_fhe_named_from_energy_output` |
+| zero offsets, `Start::RestartFile` (`qdyn.rs`) | condition dropped | `sc6_restarts_match_q` (`rst_zero/run.en`) |
+| zero offsets, `Start::State` (`qdyn.rs`) | condition dropped | `sc6_restarts_from_state_match_q` (`rst_zero/run.en`) |
+| `constraints.removed_bonds` (`md/mod.rs`) | chain dropped | SC3, SC4, SC6, SC9, SC10 |
+| `constraints.cleared_angles` (`md/mod.rs`) | chain dropped | SC3, SC4, SC6, SC9, SC10 |
+| `bonded.qgpu_singularity` (`md/mod.rs`) | set to false | SC3 (8 gradient components at step 25), SC4, SC6, SC9, SC10 |
+
+**Fixture design changes made during evaluation** (to the fixture inputs,
+not to the criteria). Pair lists every 25 steps instead of 10, so dumped
+frames fall on list updates. Velocities added to the dumps: the radial
+restraint uses the current temperature, and the first SC3 run failed only on
+`r_solvent_radial` without them. The restart seed was lengthened to 100
+steps after the first SC6 run found zero offsets at 50 steps.
+
+**Untested.** Nonlinear soft-core with minimisation: the branch carries
+`7d2342bc`, which keeps minimisation out of the polarisation statistics;
+it was not ported and is not refused. Periodic boxes (refused for the
+nonlinear methods). The Metal path. Q-state bonded terms and LINCS failures
+under soft-core. Long-run ΔG statistics against independent Q replicas: the
+50-step windows check reproducibility only, not convergence.
+
+## Proposed goal.md rows
+
+| Area | Status |
+| --- | --- |
+| Nonlinear soft-core with Q dev constraints (strict SHAKE, LINCS, SETTLE, LINCS+SETTLE), Q 998f7498 (contains dev 74f4739c) | done: energies, forces, `.en`/`.fhe`/`.dcd`/`.re` and BAR bit-identical, restarts with polarisation offsets, 1/4 threads; `docs/softcore-constraints.md` |
+| Nonlinear soft-core input read with Q main constraint rules | refused (needs `constraint_rules dev`), because the branch uses dev rules |

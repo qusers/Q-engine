@@ -256,8 +256,16 @@ fn static_terms(case: &str) -> usize {
         sys.make_pair_lists(x);
         let sizes = sys.list_sizes();
         let counts = &frame["pair_counts"];
-        assert_eq!(sizes[4] as u64, counts["nbqp"].as_u64().unwrap(), "{tag} nbqp");
-        assert_eq!(sizes[5] as u64, counts["nbqw"].as_u64().unwrap(), "{tag} nbqw");
+        assert_eq!(
+            sizes[4] as u64,
+            counts["nbqp"].as_u64().unwrap(),
+            "{tag} nbqp"
+        );
+        assert_eq!(
+            sizes[5] as u64,
+            counts["nbqw"].as_u64().unwrap(),
+            "{tag} nbqw"
+        );
         let (e, d) = sys.pot_energy(step, x);
         let eq = rustfep::energy_file::q_state_energies(&e, &sys.lambdas);
         for (s, want) in frame["eq"].as_array().unwrap().iter().enumerate() {
@@ -425,7 +433,11 @@ fn theta(restart: &Path, natom: usize, shells: usize) -> Vec<f32> {
 fn sc6_restarts_match_q() {
     // The seed's offsets are nonzero, so the zero-offset override matters.
     let top = topology::read(&fixture(&format!("{DIR}/arithmetic.top"))).unwrap();
-    let t = theta(&fixture(&format!("{DIR}/rst_seed/final.re")), top.nat_pro, 3);
+    let t = theta(
+        &fixture(&format!("{DIR}/rst_seed/final.re")),
+        top.nat_pro,
+        3,
+    );
     assert!(t.iter().any(|&v| v != 0.0), "seed offsets {t:?}");
     run("rst_seed");
     run("rst_adaptive");
@@ -497,7 +509,10 @@ fn sc10_fhe_named_from_energy_output() {
         &mut std::io::sink(),
     )
     .unwrap();
-    assert!(!dir.join("run.en.fhe").exists(), "sidecar named from the input");
+    assert!(
+        !dir.join("run.en.fhe").exists(),
+        "sidecar named from the input"
+    );
     compare(
         case,
         &dir,
