@@ -3,14 +3,16 @@
 //! `rustfep qdyn input.inp` runs one MD run from a Q input file (see
 //! `rustfep::qdyn`); `rustfep qfep < input > output` runs Q's qfep analysis
 //! (see `rustfep::qfep`): the same interactive input, energy files and
-//! report.
+//! report. `rustfep prep` builds a Q topology from a PDB and/or ligand
+//! SDFs with OpenMM ForceField XML and SMIRNOFF `.offxml` force fields
+//! (`docs/forcefield-import.md`).
 
 use std::io::{Read, Write};
 use std::process::ExitCode;
 
 fn usage() {
     println!(
-        "rustfep {} (Q reference {})\n\nusage:\n  rustfep qdyn inputfile.inp [--energy-table FILE [--run LABEL]]\n  rustfep qfep [--no-energies-csv] < inputfile.inp > outputfile.out\n\nqfep writes energies.csv (Q dev) unless --no-energies-csv (Q main output).",
+        "rustfep {} (Q reference {})\n\nusage:\n  rustfep qdyn inputfile.inp [--energy-table FILE [--run LABEL]]\n  rustfep qfep [--no-energies-csv] < inputfile.inp > outputfile.out\n  rustfep prep [options] -o system.top   (rustfep prep --help)\n\nqfep writes energies.csv (Q dev) unless --no-energies-csv (Q main output).",
         env!("CARGO_PKG_VERSION"),
         rustfep::Q_REVISION
     );
@@ -132,11 +134,179 @@ fn qdyn(args: &[String]) -> ExitCode {
     }
 }
 
+const PREP_HELP: &str = "\
+rustfep prep: build a Q topology from modern force-field formats.
+
+  rustfep prep [--pdb protein.pdb] [--ligand lig.sdf[:RES]]... -o system.top
+
+inputs
+  --pdb FILE            protein/complex PDB with hydrogens (waters, ions allowed).
+                        Residues are recognised from their bonds (from the
+                        coordinates), so atom names and HIS/CYS/terminal variants
+                        need not be right; the output PDB has the force-field names.
+  --ff FILE|NAME        OpenMM ForceField XML for --pdb (repeatable; default
+                        amber14/protein.ff14SB.xml amber14/tip3p.xml)
+  --system-xml FILE     serialized OpenMM System for --pdb instead of --ff
+  --ligand FILE[:RES]   ligand SDF (explicit H, Kekule bonds, partial charges in
+                        the atom.dprop.PartialCharge property); repeatable
+  --offxml FILE|NAME    SMIRNOFF force field for ligands (repeatable; default
+                        openff-2.2.1)
+boundary (default: sphere of radius 25 A around the solute's heavy atoms)
+  --sphere R            sphere radius (A)
+  --center X,Y,Z        sphere centre (A)
+  --pbc [A,B,C]         periodic box (edges in A; default from CRYST1)
+other
+  --coulomb K           Coulomb constant (default OpenMM's 332.0637133)
+  --all-solute          keep waters in the solute instead of Q solvent
+  --title TEXT          topology title
+  -o, --out FILE        Q topology to write (required)
+  --out-pdb FILE        PDB with the topology's atoms and names (default: next to -o)
+
+Bundled force-field names: openff-2.2.1, openff-2.3.0, openff_unconstrained-*,
+amber14/protein.ff14SB.xml, amber14/tip3p.xml (forcefields/; also searched:
+$RUSTFEP_FORCEFIELDS).
+";
+
+fn prep(args: &[String]) -> ExitCode {
+    use rustfep::ff::lower::BoundaryChoice;
+    use rustfep::ff::prep::{Input, Ligand};
+    let mut input = Input::default();
+    let (mut out, mut out_pdb) = (None, None);
+    let mut radius: Option<f64> = None;
+    let mut center: Option<[f64; 3]> = None;
+    // `--pbc` given (Some), with explicit edges or from CRYST1 (None).
+    let mut pbc: Option<Option<[f64; 3]>> = None;
+    let triple = |v: &str| -> Result<[f64; 3], String> {
+        let p: Vec<f64> = v
+            .split(',')
+            .map(|x| x.trim().parse::<f64>())
+            .collect::<Result<_, _>>()
+            .map_err(|_| format!("expected X,Y,Z, got '{v}'"))?;
+        <[f64; 3]>::try_from(p).map_err(|_| format!("expected three numbers, got '{v}'"))
+    };
+    let fail = |m: String| {
+        eprintln!("prep: {m}");
+        ExitCode::FAILURE
+    };
+    let mut it = args.iter().peekable();
+    while let Some(a) = it.next() {
+        let a = a.as_str();
+        fn value<'a>(it: &mut impl Iterator<Item = &'a String>, a: &str) -> Result<String, String> {
+            it.next()
+                .cloned()
+                .ok_or_else(|| format!("{a} needs a value"))
+        }
+        let r: Result<(), String> = (|| {
+            match a {
+                "-h" | "--help" => {
+                    print!("{PREP_HELP}");
+                    std::process::exit(0);
+                }
+                "--pdb" => input.pdb = Some(value(&mut it, a)?.into()),
+                "--ff" => input.openmm_ff.push(value(&mut it, a)?),
+                "--system-xml" => input.system_xml = Some(value(&mut it, a)?.into()),
+                "--ligand" => {
+                    let v = value(&mut it, a)?;
+                    let (path, res) = match v.rsplit_once(':') {
+                        Some((p, r)) if !r.contains('/') && r.len() <= 4 && !r.is_empty() => {
+                            (p.to_string(), Some(r.to_string()))
+                        }
+                        _ => (v.clone(), None),
+                    };
+                    input.ligands.push(Ligand {
+                        sdf_path: path.into(),
+                        residue: res,
+                    });
+                }
+                "--offxml" => input.offxml.push(value(&mut it, a)?),
+                "--sphere" => {
+                    radius = Some(
+                        value(&mut it, a)?
+                            .parse()
+                            .map_err(|_| "bad --sphere radius".to_string())?,
+                    )
+                }
+                "--center" => center = Some(triple(&value(&mut it, a)?)?),
+                "--pbc" => {
+                    pbc = Some(match it.peek().filter(|v| !v.starts_with('-')) {
+                        Some(v) => {
+                            let t = triple(v)?;
+                            it.next();
+                            Some(t)
+                        }
+                        None => None,
+                    });
+                }
+                "--coulomb" => {
+                    input.lower.coulomb_constant = value(&mut it, a)?
+                        .parse()
+                        .map_err(|_| "bad --coulomb".to_string())?
+                }
+                "--all-solute" => input.lower.solvent = false,
+                "--title" => input.lower.title = value(&mut it, a)?,
+                "-o" | "--out" => out = Some(value(&mut it, a)?),
+                "--out-pdb" => out_pdb = Some(value(&mut it, a)?),
+                other => return Err(format!("unknown option {other} (see rustfep prep --help)")),
+            }
+            Ok(())
+        })();
+        if let Err(e) = r {
+            return fail(e);
+        }
+    }
+    let Some(out) = out else {
+        return fail("-o FILE is required (see rustfep prep --help)".into());
+    };
+    if input.pdb.is_some() && input.system_xml.is_none() && input.openmm_ff.is_empty() {
+        input.openmm_ff = vec![
+            "amber14/protein.ff14SB.xml".into(),
+            "amber14/tip3p.xml".into(),
+        ];
+    }
+    if !input.ligands.is_empty() && input.offxml.is_empty() {
+        input.offxml = vec!["openff-2.2.1".into()];
+    }
+    input.lower.boundary = match pbc {
+        Some(lengths) => BoundaryChoice::Periodic {
+            lengths,
+            center: None,
+        },
+        None => BoundaryChoice::Sphere {
+            center,
+            radius: radius.unwrap_or(25.0),
+        },
+    };
+    input.lower.pdb_file = input
+        .pdb
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    match rustfep::ff::prep::run(&input) {
+        Ok(o) => {
+            let out_pdb = out_pdb.unwrap_or_else(|| {
+                let p = std::path::Path::new(&out);
+                p.with_extension("pdb").display().to_string()
+            });
+            if let Err(e) = std::fs::write(&out, o.topology.write()) {
+                return fail(format!("{out}: {e}"));
+            }
+            if let Err(e) = std::fs::write(&out_pdb, &o.pdb) {
+                return fail(format!("{out_pdb}: {e}"));
+            }
+            print!("{}", o.report);
+            println!("wrote {out} and {out_pdb}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("qfep") => qfep(&args[1..]),
         Some("qdyn") => qdyn(&args[1..]),
+        Some("prep") => prep(&args[1..]),
         _ => {
             usage();
             ExitCode::SUCCESS

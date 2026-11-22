@@ -168,11 +168,13 @@ impl System {
         }
     }
 
-    /// Append `other`, offsetting its atom indices. Scale factors must agree.
+    /// Append `other`, offsetting its atom indices. Scale factors must agree
+    /// within 1e-6 (Sage writes 0.8333333333, ff14SB 0.8333333333333334; Q
+    /// stores one factor, the first system's is kept).
     pub fn append(&mut self, other: System) -> Result<(), String> {
         if !self.atoms.is_empty()
-            && (self.coulomb14_scale != other.coulomb14_scale
-                || self.lj14_scale != other.lj14_scale)
+            && ((self.coulomb14_scale - other.coulomb14_scale).abs() > 1e-6
+                || (self.lj14_scale - other.lj14_scale).abs() > 1e-6)
         {
             return Err(format!(
                 "cannot combine force fields with different 1-4 scaling \
@@ -231,6 +233,89 @@ impl System {
             }
         }
         Ok(())
+    }
+
+    /// Select and reorder whole residues: `order` lists old residue indices
+    /// in their new order; residues not listed are dropped with every term
+    /// that involves their atoms. Atoms keep their order within a residue.
+    pub fn reorder_residues(&self, order: &[usize]) -> System {
+        let n = self.atoms.len();
+        let end = |r: usize| self.residues.get(r + 1).map_or(n, |x| x.start);
+        let mut atom_order = Vec::with_capacity(n);
+        let mut residues = Vec::with_capacity(order.len());
+        for &r in order {
+            let mut res = self.residues[r].clone();
+            res.start = atom_order.len();
+            residues.push(res);
+            atom_order.extend(self.residues[r].start..end(r));
+        }
+        let mut inv = vec![usize::MAX; n];
+        for (new, &old) in atom_order.iter().enumerate() {
+            inv[old] = new;
+        }
+        let mut res_inv = vec![usize::MAX; self.residues.len()];
+        for (new, &old) in order.iter().enumerate() {
+            res_inv[old] = new;
+        }
+        let keep = |a: usize| inv[a] != usize::MAX;
+        let mut s = self.clone();
+        s.atoms = atom_order
+            .iter()
+            .map(|&o| {
+                let mut a = self.atoms[o].clone();
+                a.residue = res_inv[a.residue];
+                a
+            })
+            .collect();
+        s.coords = atom_order.iter().map(|&o| self.coords[o]).collect();
+        s.residues = residues;
+        s.bonds = self
+            .bonds
+            .iter()
+            .filter(|b| keep(b.i) && keep(b.j))
+            .map(|b| {
+                let (i, j) = (inv[b.i], inv[b.j]);
+                Bond {
+                    i: i.min(j),
+                    j: i.max(j),
+                    ..b.clone()
+                }
+            })
+            .collect();
+        s.angles = self
+            .angles
+            .iter()
+            .filter(|a| keep(a.i) && keep(a.j) && keep(a.k_atom))
+            .map(|a| Angle {
+                i: inv[a.i],
+                j: inv[a.j],
+                k_atom: inv[a.k_atom],
+                ..a.clone()
+            })
+            .collect();
+        let tors = |list: &[Torsion]| -> Vec<Torsion> {
+            list.iter()
+                .filter(|t| t.atoms.iter().all(|&a| keep(a)))
+                .map(|t| Torsion {
+                    atoms: t.atoms.map(|a| inv[a]),
+                    ..t.clone()
+                })
+                .collect()
+        };
+        s.propers = tors(&self.propers);
+        s.impropers = tors(&self.impropers);
+        s.constraints = self
+            .constraints
+            .iter()
+            .filter(|c| keep(c.i) && keep(c.j))
+            .map(|c| Constraint {
+                i: inv[c.i],
+                j: inv[c.j],
+                ..c.clone()
+            })
+            .collect();
+        s.molecules = Vec::new();
+        s
     }
 
     /// Connected components of the bond graph, as first atoms. Requires

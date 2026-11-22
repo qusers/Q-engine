@@ -108,6 +108,11 @@ fn is_water(sys: &System, start: usize, end: usize) -> bool {
         && sys.atoms[start + 2].element == 1
 }
 
+/// At most 240 characters (Q reads 256 per header line, key included).
+fn header_field(s: &str) -> String {
+    s.chars().take(240).collect()
+}
+
 pub fn to_topology(sys: &System, opts: &Options) -> Result<Topology, String> {
     let n = sys.atoms.len();
     if n == 0 {
@@ -157,7 +162,11 @@ pub fn to_topology(sys: &System, opts: &Options) -> Result<Topology, String> {
     // Unique, at most 8-character type names.
     let mut used: HashMap<String, usize> = HashMap::new();
     for t in &mut atom_types {
-        let base: String = t.name.chars().take(8).collect();
+        // OpenMM type names carry a file prefix ("protein-CT", "tip3p-O").
+        let short = t.name.rsplit_once('-').map_or(t.name.as_str(), |(_, b)| {
+            if b.is_empty() { t.name.as_str() } else { b }
+        });
+        let base: String = short.chars().take(8).collect();
         let k = used.entry(base.clone()).or_insert(0);
         *k += 1;
         t.name = if *k == 1 {
@@ -456,9 +465,21 @@ pub fn to_topology(sys: &System, opts: &Options) -> Result<Topology, String> {
             opts.title.chars().take(80).collect()
         },
         date: opts.date.clone(),
-        pdb_file: opts.pdb_file.clone(),
+        pdb_file: header_field(&opts.pdb_file),
         lib_files: String::new(),
-        forcefield: sys.sources.join(";"),
+        // Q's header fields hold 256 characters including the key: record
+        // file names only.
+        forcefield: header_field(
+            &sys.sources
+                .iter()
+                .map(|p| {
+                    std::path::Path::new(p)
+                        .file_name()
+                        .map_or(p.clone(), |f| f.to_string_lossy().into_owned())
+                })
+                .collect::<Vec<_>>()
+                .join(";"),
+        ),
         prm_file: String::new(),
         ff_type: crate::bonded::FF_AMBER,
         nat_pro: n,

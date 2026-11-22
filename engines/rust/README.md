@@ -104,8 +104,30 @@ python3 scripts/reference/pbc_cases.py $Q                 # periodic-box fixture
 python3 scripts/reference/sphere_cases.py $Q              # sphere fixtures for T8 (~25 s)
 # Force-field SMARTS/aromaticity oracle (RDKit 2025.09.6, OpenFF Toolkit 0.19.0; ~15 s)
 ~/micromamba/envs/qligfep_new_ref/bin/python -I scripts/forcefield/smarts_reference.py /Users/davidararipe/projects/Q-firefix
+~/micromamba/envs/qligfep_new_ref/bin/python -I scripts/forcefield/smirnoff_labels.py    # OpenFF labels (~1 min)
+# OpenMM/Interchange systems and energies (not checksummed; see docs/forcefield-import.md)
+~/micromamba/envs/qligfep_new_ref/bin/python -I scripts/forcefield/openmm_reference.py reference/system/ff_openmm
 python3 scripts/reference/verify_fixtures.py
 ```
+
+## Preparing systems from OpenMM/OpenFF force fields
+
+`rustfep prep` writes a Q topology (readable by rustFEP and Fortran qdyn)
+from a protein PDB with OpenMM ForceField XML (e.g. Amber ff14SB + TIP3P)
+and ligand SDFs with SMIRNOFF `.offxml` force fields (OpenFF Sage), or from
+a serialized OpenMM System. Residues are recognised from their bonds, so
+atom names and HIS/CYS/terminal variants need not be right; the output PDB
+carries the force-field names. Ligand SDFs need explicit hydrogens and
+partial charges (`atom.dprop.PartialCharge`). Hydrogens are not added.
+
+```bash
+rustfep prep --pdb protein.pdb --ligand lig.sdf:LIG --offxml openff-2.2.1 \
+    --sphere 25 -o complex.top        # also writes complex.pdb
+rustfep prep --help
+```
+
+Bundled force fields are in [forcefields/](forcefields/README.md). Design,
+validation and limitations: [docs/forcefield-import.md](docs/forcefield-import.md).
 
 ## Python API
 

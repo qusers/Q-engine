@@ -231,3 +231,57 @@ expressions via `ff::units`) and assigns with the F1 matcher.
   model but not written to Q topologies (Q's SHAKE settings decide).
 - `default_idivf="auto"` for propers is rejected (Sage always gives idivf);
   impropers default to 3, as Interchange.
+
+**F6 — done (2026-11-22).** `rustfep prep` (`ff::prep`) assembles the PDB's
+non-water residues, the ligands and the PDB's waters (moved last, as Q
+solvent) into one topology and a PDB with the force-field names; bundled
+force fields resolve by name (`forcefields/`, `$RUSTFEP_FORCEFIELDS`).
+`cargo test -p rustfep --release --test ff_prep`. End to end, the CDK2
+benchmark PDB (Maestro names; 1594 atoms renamed, HID/HIE recognised) with a
+Sage 2.2.1 ligand (Gasteiger charges, for the test only) gives a
+9079-atom sphere topology on which rustFEP and the reference Fortran qdyn
+agree to every printed digit at step 0 and after 5 steps.
+
+## Using it
+
+```bash
+rustfep prep --pdb protein.pdb --ligand lig1.sdf:LIG --sphere 25 -o complex.top
+# periodic box from CRYST1, two ligands, Sage 2.3.0
+rustfep prep --pdb complex.pdb --ligand a.sdf:LGA --ligand b.sdf:LGB \
+    --offxml openff-2.3.0 --pbc -o system.top
+# any OpenMM-parameterised system (GAFF, espaloma, …): serialize it first
+rustfep prep --pdb system.pdb --system-xml system.xml -o system.top
+```
+
+Then write the FEP file against the atom numbers of the output PDB and run
+`rustfep qdyn` (or Fortran qdyn) as usual. SHAKE/constraints come from the
+qdyn input, not the force field.
+
+## Limitations (follow-ups)
+
+- **No hydrogen building.** Inputs must have all hydrogens. Q's `genH` or
+  OpenMM's `Modeller.addHydrogens` (with HIS tautomer choice) is the next
+  step; a residue missing hydrogens fails with a composition message.
+- **No charge calculation.** Ligands need partial charges in the SDF
+  (AM1-BCC from antechamber/OpenFF, or NAGL); water and ions use library
+  charges.
+- **Templates are those of the files given.** ff14SB has no neutral
+  arginine; Q's neutralised proteins (residue `ARN`, e.g. QligFEP's
+  `protein_neutralized.pdb`) are rejected until such templates are added
+  (a small extra XML file would do).
+- **Not representable in Q, rejected:** virtual sites (TIP4P/OPC), CMAP
+  (CHARMM36), custom forces, GBSA, patches, non-uniform 1-4 scaling,
+  scale12/13/15 ≠ 0/0/1, bond-order-interpolated parameters. Improper
+  periodicities other than 2 become Q torsions (same formula).
+- **Physics choices.** Q's charge groups are one per residue (switching
+  atom: heavy atom nearest the residue centre) and one per water; Q's
+  cut-off, LRF and sphere/PBC treatment replace OpenMM's PME/switching, so
+  dynamics are Q's dynamics with these parameters, not OpenMM's. The
+  Coulomb constant defaults to OpenMM's (332.0637133) rather than Q's
+  332.0716 (`--coulomb` changes it). Sage and ff14SB 1-4 scales differ in
+  the 11th digit; the first file's is used.
+- **Bond perception from geometry** needs sensible coordinates (covalent
+  radii + 0.45 Å); CONECT records are added. Badly clashing structures fail
+  template matching with a message naming the residue.
+- Amber `prmtop`/GROMACS inputs are not read (an OpenMM System XML export
+  covers them).
