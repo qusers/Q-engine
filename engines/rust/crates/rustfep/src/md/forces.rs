@@ -763,11 +763,13 @@ impl System {
     fn pot_energy_rest(&mut self, istep: usize, x: &[f64], d: &mut [f64], e: &mut Energies) {
         let full = !self.min_bonded_only;
         let t = std::time::Instant::now();
-        // Q: fix_shell, restrain_solvent and watpol only without PBC.
+        // Q: fix_shell, restrain_solvent and watpol only without PBC. Q dev's
+        // FIRE keeps fix_shell in its bonded-only phase (e47d5f17); Q main's
+        // steepest descent skips it.
+        if (full || self.fire_fix_shell) && self.pbc.is_none() {
+            (e.fix, e.shell) = self.restraints.fix_shell(x, d);
+        }
         if full {
-            if self.pbc.is_none() {
-                (e.fix, e.shell) = self.restraints.fix_shell(x, d);
-            }
             e.restraints = self.input_restraints.energy(&self.lambdas, x, d);
             if self.sv.nwat > 0 && self.pbc.is_none() {
                 e.radial = self.restraints.radial(self.last_tfree, x, d);

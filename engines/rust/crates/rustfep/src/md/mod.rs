@@ -21,8 +21,8 @@
 //! Q main (since `c783d270`): `temperature` zeroes the velocity of any atom
 //! whose kinetic energy exceeds `Ekinmax` (and takes it back out of the
 //! sums), and excluded atoms follow `[MD] excluded_thermostat`: `separate`
-//! (default, own Berendsen bath over `Ndegf − Ndegfree`), `none`, `frozen`
-//! (zero inverse mass and velocity; SHAKE skips frozen pairs) or `legacy`
+//! (default, own Berendsen bath over `Ndegf − Ndegfree`), `none` or `legacy`
+//! (Q dev `344d17cc` removed Q main's `frozen`; the input reader rejects it)
 //! (the free-atom factor, as before).
 //!
 //! Periodic boxes (T7.5): box lists and kernels, `put_back_in_box`, LRF,
@@ -49,11 +49,13 @@ use crate::shake::Shake;
 use crate::solvent::Solvent;
 use crate::topology::{Boundary, Topology};
 
+mod fire;
 mod forces;
 mod minimize;
 mod nonlinear;
 mod periodic;
 
+pub use fire::{ConstraintProjector, FS_TO_INTERNAL, Fire};
 use forces::ParState;
 pub use minimize::Minimize;
 pub use nonlinear::{Foreign, ForeignRow};
@@ -288,6 +290,14 @@ pub struct System {
     pub npt: Option<Npt>,
     /// Q main's `min_bonded_only` (phase 1 of the minimisation).
     min_bonded_only: bool,
+    /// Q dev's FIRE phase 1: `fix_shell` stays on with `min_bonded_only`.
+    fire_fix_shell: bool,
+    /// Per FIRE phase of the last `fire_minimize`: the largest relative
+    /// residuals of the gradient projection (|J W g|/|J W g_raw|) and of the
+    /// velocity projection (|J v|/|v|max) over its steps (validation only).
+    pub fire_residuals: Vec<(f64, f64)>,
+    /// Q's `heavy` (FIRE's bonds to hydrogen).
+    heavy: Vec<bool>,
     /// Threaded kernels (`par`): accumulation orders and buffers.
     par: ParState,
     /// Q main's non-equilibrium switching (`[lambda_scaling]`), with the
@@ -414,8 +424,6 @@ pub enum ExcludedThermostat {
     Separate,
     /// Not velocity-scaled.
     None,
-    /// Fixed: zero inverse mass and zero velocity.
-    Frozen,
     /// Scaled with the free-atom factor (Q before `b746b594`).
     Legacy,
 }
@@ -424,7 +432,6 @@ impl ExcludedThermostat {
     pub fn parse(s: &str) -> ExcludedThermostat {
         match s {
             "none" => ExcludedThermostat::None,
-            "frozen" => ExcludedThermostat::Frozen,
             "legacy" => ExcludedThermostat::Legacy,
             _ => ExcludedThermostat::Separate,
         }
@@ -543,15 +550,6 @@ impl System {
             "Topology contains mixed or non-3-atomic solvent. This feature is not implemented yet."
         );
         let excluded_thermostat = ExcludedThermostat::parse(&inp.excluded_thermostat);
-        let mut shake = shake;
-        if excluded_thermostat == ExcludedThermostat::Frozen {
-            // prep_sim: frozen excluded atoms get zero inverse mass.
-            for (w, &e) in shake.winv.iter_mut().zip(&sp.excl) {
-                if e {
-                    *w = 0.0;
-                }
-            }
-        }
         let nexats = sp.excl.iter().filter(|&&e| e).count();
         let off_diagonals = fep.map_or(Vec::new(), |f| {
             f.off_diagonals
@@ -603,6 +601,9 @@ impl System {
             hot_atoms: Vec::new(),
             randm: None,
             min_bonded_only: false,
+            fire_fix_shell: false,
+            fire_residuals: Vec::new(),
+            heavy: top.heavy.clone(),
             par: ParState {
                 on: crate::par::threads() > 1,
                 fast: crate::par::fast(),
@@ -667,17 +668,10 @@ impl System {
         })
     }
 
-    /// Start of `md_run` (Q main): with `excluded_thermostat frozen` the
-    /// excluded atoms' velocities are zeroed before the first temperature.
-    pub fn begin_md_run(&self, v: &mut [f64]) {
-        if self.excluded_thermostat == ExcludedThermostat::Frozen {
-            for i in 0..self.natom {
-                if self.sp.excl[i] {
-                    v[3 * i..3 * i + 3].fill(0.0);
-                }
-            }
-        }
-    }
+    /// Start of `md_run`. Q main zeroed the excluded atoms' velocities here
+    /// for `excluded_thermostat frozen`; Q dev `344d17cc` removed that
+    /// option, so nothing remains to do. Kept so callers need no change.
+    pub fn begin_md_run(&self, _v: &mut [f64]) {}
 
     /// `temperature`: Tfree and the Berendsen factors.
     /// `Ekinmax` as `md_run` sets it before the first `temperature` call:

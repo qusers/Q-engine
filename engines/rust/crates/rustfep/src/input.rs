@@ -145,8 +145,9 @@ pub struct QdynInput {
     pub temp0: f64,
     pub tau_t: f64,
     pub separate_scaling: bool,
-    /// Q main's `excluded_thermostat` (lower case): `separate` (default),
-    /// `none`, `frozen` or `legacy`.
+    /// Q's `excluded_thermostat` (lower case): `separate` (default),
+    /// `none` or `legacy`. Q main also accepted `frozen`; Q dev `344d17cc`
+    /// removed it and rejects it, as rustFEP does (docs/fire-minimiser.md).
     pub excluded_thermostat: String,
     pub iseed: i32,
     pub tmaxw: f64,
@@ -206,6 +207,21 @@ pub struct QdynInput {
     pub max_min_steps: Option<i32>,
     pub min_tol: Option<f64>,
     pub min_step: Option<f64>,
+    /// Q dev's `[MD] minimize_method` (`FIRE`, `SD` or `STEEPEST_DESCENT`,
+    /// any case; read only with `minimize on`). `None` when absent: rustFEP
+    /// then runs Q main's steepest descent, whereas Q dev defaults to FIRE
+    /// (docs/fire-minimiser.md, "Default minimiser").
+    pub min_method: Option<MinMethod>,
+    /// Q dev's `minimize_freeze_qatoms` (default off).
+    pub min_freeze_qatoms: bool,
+    /// Q dev's FIRE settings, read only with `minimize_method FIRE`:
+    /// `fire_dt_start` (fs, 0.1), `fire_dt_max` (fs, 1.0), `fire_nmin` (5),
+    /// `fire_maxmove` (Å, 0.1), `fire_list_skin` (Å, 0.1).
+    pub fire_dt_start: f64,
+    pub fire_dt_max: f64,
+    pub fire_nmin: i64,
+    pub fire_maxmove: f64,
+    pub fire_list_skin: f64,
     /// Q main's `[lambda_scaling]` (non-equilibrium switching); `None`
     /// without the section (`equilibrium_simulation`).
     pub lambda_scaling: Option<LambdaScaling>,
@@ -241,6 +257,15 @@ pub enum ForeignMode {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct InputError(pub String);
+
+/// The minimiser of `[MD] minimize on` (Q dev's `minimize_method`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MinMethod {
+    /// Q main's two-phase steepest descent (`md::Minimize`).
+    SteepestDescent,
+    /// Q dev's FIRE (`md::Fire`).
+    Fire,
+}
 
 impl std::fmt::Display for InputError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -385,9 +410,9 @@ pub fn parse(text: &str) -> R<QdynInput> {
         .to_ascii_lowercase();
     if !matches!(
         q.excluded_thermostat.as_str(),
-        "separate" | "none" | "frozen" | "legacy"
+        "separate" | "none" | "legacy"
     ) {
-        return err("excluded_thermostat must be separate, none, frozen or legacy");
+        return err("excluded_thermostat must be separate, none or legacy");
     }
     if let Some(mode) = prm.string_by_key("foreign_hamiltonian_mode", 200) {
         q.foreign_mode = match mode.trim().to_ascii_uppercase().as_str() {
@@ -427,6 +452,15 @@ pub fn parse(text: &str) -> R<QdynInput> {
         return err("energy minimization is not supported with Q dev constraint rules");
     }
     q.min_reset_wpol = flag(&mut prm, "minimize_reset_polarisation", false, true)?;
+    // The opt-in `fire_corrected` of an unmerged rustFEP branch: FIRE is now
+    // always corrected, so the key is rejected rather than silently ignored
+    // (docs/fire-fix.md, Part 2).
+    if prm.string_by_key("fire_corrected", 80).is_some() {
+        return err(
+            "fire_corrected was removed: minimize_method FIRE always uses exact \
+             constraint projection (docs/fire-fix.md)",
+        );
+    }
     if q.minimize {
         q.max_min_steps = Some(
             prm.integer_by_key("max_minimize_steps")
@@ -441,6 +475,22 @@ pub fn parse(text: &str) -> R<QdynInput> {
             prm.real8_by_key("minimize_step_size")
                 .unwrap_or(f64::from(0.001f32)),
         );
+        // Q dev (74f4739c2a): minimiser selection and FIRE settings.
+        if let Some(s) = prm.string_by_key("minimize_method", 80) {
+            q.min_method = Some(match s.trim_end().to_ascii_uppercase().as_str() {
+                "FIRE" => MinMethod::Fire,
+                "SD" | "STEEPEST_DESCENT" => MinMethod::SteepestDescent,
+                other => return err(format!("unknown minimize_method: {other}")),
+            });
+        }
+        q.min_freeze_qatoms = flag(&mut prm, "minimize_freeze_qatoms", false, false)?;
+        if q.min_method == Some(MinMethod::Fire) {
+            q.fire_dt_start = prm.real8_by_key("fire_dt_start").unwrap_or(0.1);
+            q.fire_dt_max = prm.real8_by_key("fire_dt_max").unwrap_or(1.0);
+            q.fire_nmin = prm.integer_by_key("fire_nmin").unwrap_or(5);
+            q.fire_maxmove = prm.real8_by_key("fire_maxmove").unwrap_or(0.1);
+            q.fire_list_skin = prm.real8_by_key("fire_list_skin").unwrap_or(0.1);
+        }
     }
 
     if !prm.find_section("cut-offs") {
