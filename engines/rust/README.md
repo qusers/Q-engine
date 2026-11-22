@@ -23,7 +23,7 @@ Rust is pinned in `rust-toolchain.toml` and managed by Homebrew's keg-only
 export PATH=/opt/homebrew/opt/rustup/bin:$PATH
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace     # needs the regenerated fixtures below
+cargo test --workspace     # needs the regenerated fixtures below; optimised, with debug assertions and overflow checks (docs/test-profile.md)
 cargo test --release --test dynamics_oracle -- --ignored   # solvated thrombin dynamics (~2 min)
 cargo test --release --test energy_file_oracle            # 35 FEP windows, energy files vs Q
 cargo test --release --test geometric_solvent_oracle -- --include-ignored  # geometric water, SPC and 3-atom
