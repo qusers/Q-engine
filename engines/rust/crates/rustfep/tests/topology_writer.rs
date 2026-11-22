@@ -7,7 +7,10 @@ use rustfep::reference::fixture;
 use rustfep::topology;
 
 fn corpus() -> Vec<std::path::PathBuf> {
-    let root = fixture("benzene_geometric.top").parent().unwrap().to_path_buf();
+    let root = fixture("benzene_geometric.top")
+        .parent()
+        .unwrap()
+        .to_path_buf();
     let mut out = Vec::new();
     let mut stack = vec![root];
     while let Some(dir) = stack.pop() {
@@ -29,7 +32,9 @@ fn write_then_parse_is_identity() {
     let mut checked = 0;
     let mut fails = Vec::new();
     for path in corpus() {
-        let Ok(top) = topology::read(&path) else { continue };
+        let Ok(top) = topology::read(&path) else {
+            continue;
+        };
         let text = top.write();
         match topology::parse(&text) {
             Ok(back) if back == top => checked += 1,

@@ -162,6 +162,22 @@ def split_at_gaps(topology, positions, max_cn=2.0, min_len=3):
     return new, newpos
 
 
+def place_oxt(topology, positions):
+    """PDBFixer puts OXT almost on top of O for these gap-split chains
+    (O-OXT ~1.0 A). Rebuild OXT trigonal-planar at C: opposite the
+    bisector of C->O and C->CA, 1.25 A from C."""
+    pos = np.array(positions.value_in_unit(u.angstrom))
+    for res in topology.residues():
+        at = {a.name: a.index for a in res.atoms()}
+        if {"C", "O", "CA", "OXT"} <= at.keys():
+            c = pos[at["C"]]
+            e1 = (pos[at["O"]] - c) / np.linalg.norm(pos[at["O"]] - c)
+            e2 = (pos[at["CA"]] - c) / np.linalg.norm(pos[at["CA"]] - c)
+            d = -(e1 + e2)
+            pos[at["OXT"]] = c + 1.25 * d / np.linalg.norm(d)
+    return u.Quantity([openmm.Vec3(*p) for p in pos], u.angstrom)
+
+
 def protein_case(out, name, pdb_path, fixer=False, keep=None):
     ff = app.ForceField(*FF_FILES)
     if fixer:
@@ -176,7 +192,7 @@ def protein_case(out, name, pdb_path, fixer=False, keep=None):
         f.replaceNonstandardResidues()
         f.findMissingAtoms()
         f.addMissingAtoms()
-        top, pos = f.topology, f.positions
+        top, pos = f.topology, place_oxt(f.topology, f.positions)
         m = app.Modeller(top, pos)
         m.delete([a for a in m.topology.atoms() if a.element.symbol == "H"])
         m.addHydrogens(ff, pH=7.0, platform=openmm.Platform.getPlatformByName("Reference"))

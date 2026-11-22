@@ -36,8 +36,14 @@ fn col(line: &str, a: usize, b: usize) -> &str {
 pub fn guess_element(name_field: &str, res_name: &str) -> String {
     let raw = name_field;
     let trimmed = raw.trim();
-    let two = trimmed.chars().take(2).collect::<String>().to_ascii_uppercase();
-    let ions = ["NA", "CL", "MG", "ZN", "CA", "FE", "BR", "LI", "MN", "CU", "CO", "NI", "CS", "RB"];
+    let two = trimmed
+        .chars()
+        .take(2)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    let ions = [
+        "NA", "CL", "MG", "ZN", "CA", "FE", "BR", "LI", "MN", "CU", "CO", "NI", "CS", "RB",
+    ];
     // Column-13 two-letter names (e.g. "CL  ", "NA  ") or single-atom residues.
     if ions.contains(&two.as_str())
         && (!raw.starts_with(' ') || res_name.trim().eq_ignore_ascii_case(trimmed))
@@ -113,7 +119,11 @@ pub fn parse(text: &str) -> Result<Pdb, String> {
             "CRYST1" => {
                 let mut c = [0.0; 6];
                 for (k, v) in c.iter_mut().enumerate() {
-                    let (a, b) = if k < 3 { (6 + 9 * k, 15 + 9 * k) } else { (33 + 7 * (k - 3), 40 + 7 * (k - 3)) };
+                    let (a, b) = if k < 3 {
+                        (6 + 9 * k, 15 + 9 * k)
+                    } else {
+                        (33 + 7 * (k - 3), 40 + 7 * (k - 3))
+                    };
                     *v = col(line, a, b).trim().parse().unwrap_or(0.0);
                 }
                 pdb.cryst1 = Some(c);
@@ -184,27 +194,51 @@ pub fn write(atoms: &[PdbAtom], ter_after: &[usize], cryst1: Option<[f64; 6]>) -
     out
 }
 
+const SYMBOLS: [&str; 118] = [
+    "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne", "Na", "Mg", "Al", "Si", "P", "S", "Cl",
+    "Ar", "K", "Ca", "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn", "Ga", "Ge", "As",
+    "Se", "Br", "Kr", "Rb", "Sr", "Y", "Zr", "Nb", "Mo", "Tc", "Ru", "Rh", "Pd", "Ag", "Cd", "In",
+    "Sn", "Sb", "Te", "I", "Xe", "Cs", "Ba", "La", "Ce", "Pr", "Nd", "Pm", "Sm", "Eu", "Gd", "Tb",
+    "Dy", "Ho", "Er", "Tm", "Yb", "Lu", "Hf", "Ta", "W", "Re", "Os", "Ir", "Pt", "Au", "Hg", "Tl",
+    "Pb", "Bi", "Po", "At", "Rn", "Fr", "Ra", "Ac", "Th", "Pa", "U", "Np", "Pu", "Am", "Cm", "Bk",
+    "Cf", "Es", "Fm", "Md", "No", "Lr", "Rf", "Db", "Sg", "Bh", "Hs", "Mt", "Ds", "Rg", "Cn", "Nh",
+    "Fl", "Mc", "Lv", "Ts", "Og",
+];
+
 /// Atomic number of an element symbol (case-insensitive).
 pub fn atomic_number(symbol: &str) -> Option<u8> {
-    const SYMBOLS: [&str; 54] = [
-        "H", "HE", "LI", "BE", "B", "C", "N", "O", "F", "NE", "NA", "MG", "AL", "SI", "P", "S",
-        "CL", "AR", "K", "CA", "SC", "TI", "V", "CR", "MN", "FE", "CO", "NI", "CU", "ZN", "GA",
-        "GE", "AS", "SE", "BR", "KR", "RB", "SR", "Y", "ZR", "NB", "MO", "TC", "RU", "RH", "PD",
-        "AG", "CD", "IN", "SN", "SB", "TE", "I", "XE",
-    ];
-    let s = symbol.trim().to_ascii_uppercase();
-    if s == "CS" {
-        return Some(55);
-    }
-    SYMBOLS.iter().position(|&e| e == s).map(|p| p as u8 + 1)
+    let s = symbol.trim();
+    SYMBOLS
+        .iter()
+        .position(|e| e.eq_ignore_ascii_case(s))
+        .map(|p| p as u8 + 1)
 }
 
 pub fn element_symbol(z: u8) -> &'static str {
-    const SYMBOLS: [&str; 55] = [
-        "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne", "Na", "Mg", "Al", "Si", "P", "S",
-        "Cl", "Ar", "K", "Ca", "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn", "Ga",
-        "Ge", "As", "Se", "Br", "Kr", "Rb", "Sr", "Y", "Zr", "Nb", "Mo", "Tc", "Ru", "Rh", "Pd",
-        "Ag", "Cd", "In", "Sn", "Sb", "Te", "I", "Xe", "Cs",
-    ];
-    SYMBOLS.get(usize::from(z).wrapping_sub(1)).copied().unwrap_or("X")
+    SYMBOLS
+        .get(usize::from(z).wrapping_sub(1))
+        .copied()
+        .unwrap_or("X")
+}
+
+/// Standard atomic weight (for OpenMM's improper tie-breaking only).
+pub fn element_mass(z: u8) -> f64 {
+    match z {
+        1 => 1.008,
+        6 => 12.011,
+        7 => 14.007,
+        8 => 15.999,
+        9 => 18.998,
+        11 => 22.990,
+        12 => 24.305,
+        15 => 30.974,
+        16 => 32.06,
+        17 => 35.45,
+        19 => 39.098,
+        20 => 40.078,
+        30 => 65.38,
+        35 => 79.904,
+        53 => 126.90,
+        _ => f64::from(z) * 2.0,
+    }
 }

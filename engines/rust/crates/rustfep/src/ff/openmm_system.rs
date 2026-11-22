@@ -18,14 +18,21 @@ fn attr(n: roxmltree::Node, name: &str) -> Result<f64, String> {
     let v = n
         .attribute(name)
         .ok_or_else(|| format!("<{}> lacks attribute {name}", n.tag_name().name()))?;
-    v.parse()
-        .map_err(|_| format!("<{}> attribute {name}: bad number '{v}'", n.tag_name().name()))
+    v.parse().map_err(|_| {
+        format!(
+            "<{}> attribute {name}: bad number '{v}'",
+            n.tag_name().name()
+        )
+    })
 }
 
 fn idx(n: roxmltree::Node, name: &str, natoms: usize) -> Result<usize, String> {
     let v = attr(n, name)?;
     if v < 0.0 || v.fract() != 0.0 || v as usize >= natoms {
-        return Err(format!("<{}> {name}={v} is not an atom index", n.tag_name().name()));
+        return Err(format!(
+            "<{}> {name}={v} is not an atom index",
+            n.tag_name().name()
+        ));
     }
     Ok(v as usize)
 }
@@ -60,8 +67,14 @@ pub fn skeleton(pdb: &Pdb) -> Result<System, String> {
             });
             prev = Some(key);
         }
-        let element = atomic_number(&a.element)
-            .ok_or_else(|| format!("atom {} ({}): unknown element '{}'", k + 1, a.name, a.element))?;
+        let element = atomic_number(&a.element).ok_or_else(|| {
+            format!(
+                "atom {} ({}): unknown element '{}'",
+                k + 1,
+                a.name,
+                a.element
+            )
+        })?;
         sys.atoms.push(Atom {
             name: a.name.clone(),
             element,
@@ -94,11 +107,17 @@ pub fn read(xml: &str, pdb: &Pdb) -> Result<System, String> {
         .map(|p| attr(p, "mass"))
         .collect::<Result<_, _>>()?;
     if masses.len() != n {
-        return Err(format!("System has {} particles, PDB has {n} atoms", masses.len()));
+        return Err(format!(
+            "System has {} particles, PDB has {n} atoms",
+            masses.len()
+        ));
     }
     for (a, m) in sys.atoms.iter_mut().zip(&masses) {
         if *m == 0.0 {
-            return Err(format!("atom {} has zero mass (virtual sites are not supported)", a.name));
+            return Err(format!(
+                "atom {} has zero mass (virtual sites are not supported)",
+                a.name
+            ));
         }
         a.mass = *m;
     }
@@ -144,7 +163,12 @@ pub fn read(xml: &str, pdb: &Pdb) -> Result<System, String> {
             }
             "PeriodicTorsionForce" => {
                 for t in children(f, "Torsions", "Torsion") {
-                    let atoms = [idx(t, "p1", n)?, idx(t, "p2", n)?, idx(t, "p3", n)?, idx(t, "p4", n)?];
+                    let atoms = [
+                        idx(t, "p1", n)?,
+                        idx(t, "p2", n)?,
+                        idx(t, "p3", n)?,
+                        idx(t, "p4", n)?,
+                    ];
                     let per = attr(t, "periodicity")?;
                     if per < 0.0 || per.fract() != 0.0 {
                         return Err(format!("torsion {atoms:?}: periodicity {per}"));
@@ -167,8 +191,11 @@ pub fn read(xml: &str, pdb: &Pdb) -> Result<System, String> {
         }
     }
     // Bond graph: bonds, plus constraints that are not 1-3 (rigid water H-H).
-    let bonded: HashSet<(usize, usize)> =
-        sys.bonds.iter().map(|b| (b.i.min(b.j), b.i.max(b.j))).collect();
+    let bonded: HashSet<(usize, usize)> = sys
+        .bonds
+        .iter()
+        .map(|b| (b.i.min(b.j), b.i.max(b.j)))
+        .collect();
     let mut nb: Vec<HashSet<usize>> = vec![HashSet::new(); n];
     for &(i, j) in &bonded {
         nb[i].insert(j);
@@ -222,7 +249,13 @@ pub fn read(xml: &str, pdb: &Pdb) -> Result<System, String> {
         let key = (i.min(j), i.max(j));
         let (qq, sig, eps) = (attr(e, "q")?, attr(e, "sig")? * 10.0, attr(e, "eps")? * KJ);
         let (ai, aj) = (&sys.atoms[key.0], &sys.atoms[key.1]);
-        let what = format!("exception {}-{} ({} {})", key.0 + 1, key.1 + 1, ai.name, aj.name);
+        let what = format!(
+            "exception {}-{} ({} {})",
+            key.0 + 1,
+            key.1 + 1,
+            ai.name,
+            aj.name
+        );
         if excluded.contains(&key) {
             if qq != 0.0 || eps != 0.0 {
                 return Err(format!("{what}: a 1-2/1-3 pair with a nonzero interaction"));

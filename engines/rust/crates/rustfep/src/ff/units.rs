@@ -34,7 +34,9 @@ fn unit(name: &str) -> Option<(f64, Dim)> {
         d
     };
     let name = name.trim();
-    let base = name.strip_suffix('s').filter(|b| unit(b).is_some() && !name.ends_with("ss"));
+    let base = name
+        .strip_suffix('s')
+        .filter(|b| unit(b).is_some() && !name.ends_with("ss"));
     Some(match name {
         "angstrom" => (1.0, ang),
         "nanometer" | "nanometre" | "nm" => (10.0, ang),
@@ -145,8 +147,8 @@ impl Parser<'_> {
                 self.p += 1;
                 while self.p < self.s.len() {
                     let c = self.s[self.p];
-                    let exp_sign = matches!(c, b'-' | b'+')
-                        && matches!(self.s[self.p - 1], b'e' | b'E');
+                    let exp_sign =
+                        matches!(c, b'-' | b'+') && matches!(self.s[self.p - 1], b'e' | b'E');
                     if c.is_ascii_digit() || c == b'.' || c == b'e' || c == b'E' || exp_sign {
                         self.p += 1;
                     } else {
@@ -168,7 +170,8 @@ impl Parser<'_> {
                     self.p += 1;
                 }
                 let name = std::str::from_utf8(&self.s[start..self.p]).unwrap();
-                let (value, dim) = unit(name).ok_or_else(|| self.err(&format!("unknown unit '{name}'")))?;
+                let (value, dim) =
+                    unit(name).ok_or_else(|| self.err(&format!("unknown unit '{name}'")))?;
                 Ok(Quantity { value, dim })
             }
             _ => Err(self.err("expected a number, unit or '('")),
@@ -182,7 +185,11 @@ fn mul(a: Quantity, b: Quantity, sign: i32) -> Quantity {
         *d += sign * e;
     }
     Quantity {
-        value: if sign > 0 { a.value * b.value } else { a.value / b.value },
+        value: if sign > 0 {
+            a.value * b.value
+        } else {
+            a.value / b.value
+        },
         dim,
     }
 }
@@ -221,18 +228,42 @@ mod tests {
 
     #[test]
     fn smirnoff_spellings() {
-        let k = convert("1.5 * angstrom**-2 * mole**-1 * kilocalorie", "kilocalorie_per_mole/angstrom**2").unwrap();
+        let k = convert(
+            "1.5 * angstrom**-2 * mole**-1 * kilocalorie",
+            "kilocalorie_per_mole/angstrom**2",
+        )
+        .unwrap();
         assert!(close(k, 1.5));
-        let k = convert("2 * kilocalorie_per_mole ** 1 * radian ** -2", "kilocalorie/mole/radian**2").unwrap();
+        let k = convert(
+            "2 * kilocalorie_per_mole ** 1 * radian ** -2",
+            "kilocalorie/mole/radian**2",
+        )
+        .unwrap();
         assert!(close(k, 2.0));
-        assert!(close(convert("180.0 * degree ** 1", "degree").unwrap(), 180.0));
-        assert!(close(convert("180.0 * degree ** 1", "radian").unwrap(), std::f64::consts::PI));
+        assert!(close(
+            convert("180.0 * degree ** 1", "degree").unwrap(),
+            180.0
+        ));
+        assert!(close(
+            convert("180.0 * degree ** 1", "radian").unwrap(),
+            std::f64::consts::PI
+        ));
         assert!(close(convert("0.1 * nanometer", "angstrom").unwrap(), 1.0));
-        assert!(close(convert("4.184 * kilojoules_per_mole", "kilocalories_per_mole").unwrap(), 1.0));
-        assert!(close(convert("-1.0 * elementary_charge ** 1", "elementary_charge").unwrap(), -1.0));
+        assert!(close(
+            convert("4.184 * kilojoules_per_mole", "kilocalories_per_mole").unwrap(),
+            1.0
+        ));
+        assert!(close(
+            convert("-1.0 * elementary_charge ** 1", "elementary_charge").unwrap(),
+            -1.0
+        ));
         assert!(close(convert("1e-1*nanometer", "angstrom").unwrap(), 1.0));
         // Degrees in inverse-square units.
-        let k = convert("1 * kilocalorie/mole/degree**2", "kilocalorie/mole/radian**2").unwrap();
+        let k = convert(
+            "1 * kilocalorie/mole/degree**2",
+            "kilocalorie/mole/radian**2",
+        )
+        .unwrap();
         assert!(close(k, (180.0 / std::f64::consts::PI).powi(2)));
     }
 

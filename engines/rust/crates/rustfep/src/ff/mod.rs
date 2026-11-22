@@ -7,6 +7,7 @@ pub mod chem;
 pub mod energy;
 pub mod lower;
 pub mod openmm_system;
+pub mod openmm_xml;
 pub mod pdb;
 pub mod system;
 pub mod units;

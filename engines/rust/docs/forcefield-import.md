@@ -132,3 +132,29 @@ scripts/forcefield/openmm_reference.py reference/system/ff`. OpenMM's
 hydrogen placement for the A2A case is not reproducible between runs, so
 these fixtures are not in `reference/fixtures.sha256`; each regeneration is
 self-consistent (references and inputs come from the same run).
+
+**F5 — done (2026-11-22), with one amended expectation.**
+`ff::openmm_xml` loads ff14SB + TIP3P and builds systems from PDBs with
+bonds perceived from geometry (covalent radii + 0.45 Å; hydrogens keep
+their nearest partner; heavy atoms only across residues; CONECT added).
+Template matching ports OpenMM 8.4's `matchResidueToTemplate` search order,
+so symmetric atoms map as OpenMM maps them.
+- Correctly named inputs (CDK2, A2A, water/ions): every residue's template,
+  every atom's mass/charge/σ/ε and the full interaction inventory (bonds,
+  angles, propers and impropers in their evaluated atom order) equal
+  OpenMM's `createSystem`.
+- Generic atom names, HIS/CYS base names and shuffled atom order within
+  residues: same templates (HID/HIE/HIP, CYX, N/C termini recognised from
+  connectivity), per-atom parameters and bond/angle/proper inventory;
+  bond, angle, proper, Coulomb and LJ energies equal OpenMM's.
+  *Amendment after evaluation:* improper energies differ slightly
+  (A2A 21.028 vs 21.059, CDK2 21.025 vs 21.035 kcal/mol). ff14SB's
+  `ordering="amber"` breaks ties by the template index of symmetric atoms
+  (e.g. ASN HD21/HD22), so which of two equivalent hydrogens is "HD21"
+  changes the improper's atom order and energy; with scrambled names that
+  label cannot be recovered (OpenMM itself gives different energies if the
+  input's atom order changes). The improper sets (centre and outer atoms)
+  are identical.
+- The A2A fixture now rebuilds C-terminal OXT positions: PDBFixer had put
+  OXT about 1.0 Å from O on these gap-split chains.
+`cargo test -p rustfep --release --test ff_openmm_xml_oracle -- --include-ignored`.

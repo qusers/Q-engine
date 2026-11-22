@@ -190,11 +190,13 @@ impl System {
             a.residue += roff;
             a
         }));
-        self.residues.extend(other.residues.into_iter().map(|mut r| {
-            r.start += off;
-            r
-        }));
-        self.molecules.extend(other.molecules.iter().map(|m| m + off));
+        self.residues
+            .extend(other.residues.into_iter().map(|mut r| {
+                r.start += off;
+                r
+            }));
+        self.molecules
+            .extend(other.molecules.iter().map(|m| m + off));
         self.bonds.extend(other.bonds.into_iter().map(|mut b| {
             b.i += off;
             b.j += off;
@@ -211,12 +213,14 @@ impl System {
             t
         };
         self.propers.extend(other.propers.into_iter().map(shift));
-        self.impropers.extend(other.impropers.into_iter().map(shift));
-        self.constraints.extend(other.constraints.into_iter().map(|mut c| {
-            c.i += off;
-            c.j += off;
-            c
-        }));
+        self.impropers
+            .extend(other.impropers.into_iter().map(shift));
+        self.constraints
+            .extend(other.constraints.into_iter().map(|mut c| {
+                c.i += off;
+                c.j += off;
+                c
+            }));
         self.coords.extend(other.coords);
         if self.box_lengths.is_none() {
             self.box_lengths = other.box_lengths;

@@ -97,7 +97,10 @@ pub fn evaluate(sys: &System, x: &[[f64; 3]], coulomb: f64) -> (Energies, Vec<[f
         add_to(&mut f, a.k_atom, gk, -dedth);
         add_to(&mut f, a.j, [0, 1, 2].map(|q| gi[q] + gk[q]), dedth);
     }
-    for (list, out) in [(&sys.propers, &mut e.proper), (&sys.impropers, &mut e.improper)] {
+    for (list, out) in [
+        (&sys.propers, &mut e.proper),
+        (&sys.impropers, &mut e.improper),
+    ] {
         for t in list {
             let (phi, g) = dihedral(x, t.atoms);
             let mut dedphi = 0.0;

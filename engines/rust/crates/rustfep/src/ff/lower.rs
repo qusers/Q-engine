@@ -32,10 +32,16 @@ pub const TOPOLOGY_VERSION: f32 = 6.01;
 pub enum BoundaryChoice {
     /// Simulation sphere: centre (Å; `None` = centre of the solute's heavy
     /// atoms) and radius (Å).
-    Sphere { center: Option<[f64; 3]>, radius: f64 },
+    Sphere {
+        center: Option<[f64; 3]>,
+        radius: f64,
+    },
     /// Periodic box: edge lengths (Å; `None` = from the input's CRYST1) and
     /// centre (`None` = half the edges, as for a PDB box starting at 0).
-    Periodic { lengths: Option<[f64; 3]>, center: Option<[f64; 3]> },
+    Periodic {
+        lengths: Option<[f64; 3]>,
+        center: Option<[f64; 3]>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,7 +60,10 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             title: String::new(),
-            boundary: BoundaryChoice::Sphere { center: None, radius: 99.0 },
+            boundary: BoundaryChoice::Sphere {
+                center: None,
+                radius: 99.0,
+            },
             coulomb_constant: OPENMM_COULOMB,
             solvent: true,
             pdb_file: String::new(),
@@ -71,7 +80,10 @@ struct Table<K, V> {
 
 impl<K: std::hash::Hash + Eq, V> Table<K, V> {
     fn new() -> Self {
-        Table { index: HashMap::new(), values: Vec::new() }
+        Table {
+            index: HashMap::new(),
+            values: Vec::new(),
+        }
     }
     fn code(&mut self, key: K, value: impl FnOnce() -> V) -> i32 {
         if let Some(&c) = self.index.get(&key) {
@@ -121,7 +133,11 @@ pub fn to_topology(sys: &System, opts: &Options) -> Result<Topology, String> {
     let mut iac = Vec::with_capacity(n);
     let rstar = 2f64.powf(1.0 / 6.0) / 2.0;
     for a in &sys.atoms {
-        let r = if a.epsilon == 0.0 { 0.0 } else { rstar * a.sigma };
+        let r = if a.epsilon == 0.0 {
+            0.0
+        } else {
+            rstar * a.sigma
+        };
         let name = if a.type_name.is_empty() {
             super::pdb::element_symbol(a.element).to_string()
         } else {
@@ -164,7 +180,11 @@ pub fn to_topology(sys: &System, opts: &Options) -> Result<Topology, String> {
                 bnd0: b.r0,
                 sybyl: String::new(),
             });
-            Bond { i: b.i.min(b.j) as i32 + 1, j: b.i.max(b.j) as i32 + 1, cod }
+            Bond {
+                i: b.i.min(b.j) as i32 + 1,
+                j: b.i.max(b.j) as i32 + 1,
+                cod,
+            }
         })
         .collect();
     bonds.sort_by_key(|b| (b.i, b.j));
@@ -182,7 +202,12 @@ pub fn to_topology(sys: &System, opts: &Options) -> Result<Topology, String> {
                 ureyfk: 0.0,
                 ureyr0: 0.0,
             });
-            crate::topology::Angle { i: a.i as i32 + 1, j: a.j as i32 + 1, k: a.k_atom as i32 + 1, cod }
+            crate::topology::Angle {
+                i: a.i as i32 + 1,
+                j: a.j as i32 + 1,
+                k: a.k_atom as i32 + 1,
+                cod,
+            }
         })
         .collect();
     angles.sort_by_key(|a| (!solute(a.j), a.j, a.i, a.k));
@@ -199,22 +224,25 @@ pub fn to_topology(sys: &System, opts: &Options) -> Result<Topology, String> {
         l: a[3] as i32 + 1,
         cod,
     };
-    let mut add_torsion = |atoms: [usize; 4], t: &super::system::TorsionTerm| -> Result<(), String> {
-        if t.periodicity == 0 {
-            return Err(format!("torsion {atoms:?} has periodicity 0"));
-        }
-        let fk = t.k as f32;
-        let rmult = t.periodicity as f32;
-        let deltor = t.phase as f32;
-        let cod = tor_tab.code((fk.to_bits(), rmult.to_bits(), deltor.to_bits()), || TorsionType {
-            fk,
-            rmult,
-            deltor,
-            paths: 1.0,
-        });
-        torsions.push(dih(atoms, cod));
-        Ok(())
-    };
+    let mut add_torsion =
+        |atoms: [usize; 4], t: &super::system::TorsionTerm| -> Result<(), String> {
+            if t.periodicity == 0 {
+                return Err(format!("torsion {atoms:?} has periodicity 0"));
+            }
+            let fk = t.k as f32;
+            let rmult = t.periodicity as f32;
+            let deltor = t.phase as f32;
+            let cod = tor_tab.code((fk.to_bits(), rmult.to_bits(), deltor.to_bits()), || {
+                TorsionType {
+                    fk,
+                    rmult,
+                    deltor,
+                    paths: 1.0,
+                }
+            });
+            torsions.push(dih(atoms, cod));
+            Ok(())
+        };
     for t in &sys.propers {
         for term in &t.terms {
             add_torsion(t.atoms, term)?;
@@ -225,7 +253,8 @@ pub fn to_topology(sys: &System, opts: &Options) -> Result<Topology, String> {
             if term.periodicity == 2 {
                 let fk = term.k as f32;
                 let imp0 = term.phase as f32;
-                let cod = imp_tab.code((fk.to_bits(), imp0.to_bits()), || ImproperType { fk, imp0 });
+                let cod =
+                    imp_tab.code((fk.to_bits(), imp0.to_bits()), || ImproperType { fk, imp0 });
                 impropers.push(dih(t.atoms, cod));
             } else {
                 add_torsion(t.atoms, term)?;
@@ -269,7 +298,10 @@ pub fn to_topology(sys: &System, opts: &Options) -> Result<Topology, String> {
     let residues: Vec<Residue> = sys
         .residues
         .iter()
-        .map(|r| Residue { start: r.start as i32 + 1, name: r.name.chars().take(4).collect() })
+        .map(|r| Residue {
+            start: r.start as i32 + 1,
+            name: r.name.chars().take(4).collect(),
+        })
         .collect();
     let mut istart_mol: Vec<i32> = Vec::new();
     for &m in &sys.molecules {
@@ -300,7 +332,11 @@ pub fn to_topology(sys: &System, opts: &Options) -> Result<Topology, String> {
                 c[k] += sys.coords[a][k] / members.len() as f64;
             }
         }
-        let d2 = |a: usize| (0..3).map(|k| (sys.coords[a][k] - c[k]).powi(2)).sum::<f64>();
+        let d2 = |a: usize| {
+            (0..3)
+                .map(|k| (sys.coords[a][k] - c[k]).powi(2))
+                .sum::<f64>()
+        };
         let switch = members
             .iter()
             .copied()
@@ -316,7 +352,13 @@ pub fn to_topology(sys: &System, opts: &Options) -> Result<Topology, String> {
                 .or(sys.box_lengths)
                 .ok_or("a periodic boundary needs box lengths (CRYST1 or an option)")?;
             let c = center.unwrap_or([l[0] / 2.0, l[1] / 2.0, l[2] / 2.0]);
-            (Boundary::Periodic { boxlength: l, boxcenter: c }, groups)
+            (
+                Boundary::Periodic {
+                    boxlength: l,
+                    boxcenter: c,
+                },
+                groups,
+            )
         }
         BoundaryChoice::Sphere { center, radius } => {
             let c = match center {
@@ -372,7 +414,11 @@ pub fn to_topology(sys: &System, opts: &Options) -> Result<Topology, String> {
     for (switch, members, solvent) in &kept {
         let first = cgpatom.len() as i32 + 1;
         cgpatom.extend(members.iter().map(|&a| a as i32 + 1));
-        charge_groups.push(ChargeGroup { iswitch: *switch as i32 + 1, first, last: cgpatom.len() as i32 });
+        charge_groups.push(ChargeGroup {
+            iswitch: *switch as i32 + 1,
+            first,
+            last: cgpatom.len() as i32,
+        });
         if !solvent {
             ncgp_solute += 1;
         }

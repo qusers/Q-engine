@@ -9,9 +9,12 @@ use rustfep::reference::fixture;
 use serde_json::Value;
 
 pub fn load_case(case: &str) -> (rustfep::ff::system::System, Value) {
-    let json: Value =
-        serde_json::from_str(&std::fs::read_to_string(fixture(&format!("ff/{case}.json"))).unwrap()).unwrap();
-    let p = pdb::parse(&std::fs::read_to_string(fixture(&format!("ff/{case}.pdb"))).unwrap()).unwrap();
+    let json: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture(&format!("ff/{case}.json"))).unwrap(),
+    )
+    .unwrap();
+    let p =
+        pdb::parse(&std::fs::read_to_string(fixture(&format!("ff/{case}.pdb"))).unwrap()).unwrap();
     let xml = std::fs::read_to_string(fixture(&format!("ff/{case}_system.xml"))).unwrap();
     let sys = openmm_system::read(&xml, &p).unwrap_or_else(|e| panic!("{case}: {e}"));
     (sys, json)
@@ -47,7 +50,12 @@ fn vecs(v: &Value) -> Vec<[f64; 3]> {
 }
 
 /// Our forces for one component: evaluate with only that component's terms.
-fn component(sys: &rustfep::ff::system::System, x: &[[f64; 3]], which: &str, kc: f64) -> (f64, Vec<[f64; 3]>) {
+fn component(
+    sys: &rustfep::ff::system::System,
+    x: &[[f64; 3]],
+    which: &str,
+    kc: f64,
+) -> (f64, Vec<[f64; 3]>) {
     let mut s = sys.clone();
     match which {
         "HarmonicBondForce" => {
@@ -93,12 +101,20 @@ pub fn check_case(case: &str) -> Vec<String> {
     let x = positions(&json);
     let kc = json["coulomb_constant"].as_f64().unwrap();
     let mut fails = Vec::new();
-    for which in ["HarmonicBondForce", "HarmonicAngleForce", "PeriodicTorsionForce", "NonbondedForce"] {
+    for which in [
+        "HarmonicBondForce",
+        "HarmonicAngleForce",
+        "PeriodicTorsionForce",
+        "NonbondedForce",
+    ] {
         let (eref, fref) = reference(&json, which);
         let (e, f) = component(&sys, &x, which, kc);
         let tol = 1e-6 + 1e-9 * eref.abs();
         if (e - eref).abs() > tol {
-            fails.push(format!("{case} {which}: E {e:.10} vs OpenMM {eref:.10} (Δ {:.3e})", e - eref));
+            fails.push(format!(
+                "{case} {which}: E {e:.10} vs OpenMM {eref:.10} (Δ {:.3e})",
+                e - eref
+            ));
         }
         let mut worst = (0.0f64, 0usize);
         for (k, (a, b)) in f.iter().zip(&fref).enumerate() {
@@ -110,7 +126,11 @@ pub fn check_case(case: &str) -> Vec<String> {
             }
         }
         if worst.0 > 1e-5 {
-            fails.push(format!("{case} {which}: max |ΔF| {:.3e} at atom {}", worst.0, worst.1 + 1));
+            fails.push(format!(
+                "{case} {which}: max |ΔF| {:.3e} at atom {}",
+                worst.0,
+                worst.1 + 1
+            ));
         }
     }
     // Coulomb and LJ separately.
@@ -125,9 +145,17 @@ pub fn check_case(case: &str) -> Vec<String> {
 }
 
 fn cases(prefix: &str) -> Vec<String> {
-    let dir = fixture("ff/water_ions.json").parent().unwrap().to_path_buf();
+    let dir = fixture("ff/water_ions.json")
+        .parent()
+        .unwrap()
+        .to_path_buf();
     let mut v: Vec<String> = std::fs::read_dir(&dir)
-        .unwrap_or_else(|e| panic!("{}: {e} (run scripts/forcefield/openmm_reference.py)", dir.display()))
+        .unwrap_or_else(|e| {
+            panic!(
+                "{}: {e} (run scripts/forcefield/openmm_reference.py)",
+                dir.display()
+            )
+        })
         .filter_map(|e| {
             let n = e.unwrap().file_name().to_string_lossy().into_owned();
             n.strip_suffix("_system.xml").map(str::to_string)
@@ -147,7 +175,12 @@ fn small_systems_match_openmm() {
         n += 1;
     }
     assert!(n >= 41, "only {n} cases");
-    assert!(fails.is_empty(), "{} failures:\n{}", fails.len(), fails.join("\n"));
+    assert!(
+        fails.is_empty(),
+        "{} failures:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
 }
 
 #[test]
@@ -202,12 +235,21 @@ fn torsion_sign_convention() {
             atoms: vec![atom.clone(); 4],
             propers: vec![Torsion {
                 atoms: [0, 1, 2, 3],
-                terms: vec![TorsionTerm { periodicity: 1, phase: 60.0, k: 1.0 }],
+                terms: vec![TorsionTerm {
+                    periodicity: 1,
+                    phase: 60.0,
+                    k: 1.0,
+                }],
                 id: String::new(),
             }],
             ..System::default()
         };
-        let x = [[0.0, 1.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, z]];
+        let x = [
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, z],
+        ];
         let (e, _) = energy::evaluate(&sys, &x, 0.0);
         assert!((e.proper - want).abs() < 1e-12, "z={z}: {}", e.proper);
     }

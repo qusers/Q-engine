@@ -1048,9 +1048,17 @@ impl Topology {
             self.nbonds_solute
         );
         rows(w, &self.bonds, 5, |b| format!("{} {} {}", b.i, b.j, b.cod));
-        let _ = writeln!(w, "{:8} = No. of bond codes. Parameters: ", self.bond_types.len());
+        let _ = writeln!(
+            w,
+            "{:8} = No. of bond codes. Parameters: ",
+            self.bond_types.len()
+        );
         for (k, b) in self.bond_types.iter().enumerate() {
-            let sybyl = if b.sybyl.is_empty() { String::new() } else { format!(" {}", b.sybyl) };
+            let sybyl = if b.sybyl.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", b.sybyl)
+            };
             let _ = writeln!(w, "{} {} {}{sybyl}", k + 1, r8(b.fk), r8(b.bnd0));
         }
         let _ = writeln!(
@@ -1059,8 +1067,14 @@ impl Topology {
             self.angles.len(),
             self.nangles_solute
         );
-        rows(w, &self.angles, 3, |a| format!("{} {} {} {}", a.i, a.j, a.k, a.cod));
-        let _ = writeln!(w, "{:8} = No. of angle codes. Parameters:", self.angle_types.len());
+        rows(w, &self.angles, 3, |a| {
+            format!("{} {} {} {}", a.i, a.j, a.k, a.cod)
+        });
+        let _ = writeln!(
+            w,
+            "{:8} = No. of angle codes. Parameters:",
+            self.angle_types.len()
+        );
         for (k, a) in self.angle_types.iter().enumerate() {
             let _ = writeln!(
                 w,
@@ -1080,7 +1094,11 @@ impl Topology {
             self.ntors_solute
         );
         rows(w, &self.torsions, 2, dihedral);
-        let _ = writeln!(w, "{:8} = No. of torsion codes. Parameters:", self.torsion_types.len());
+        let _ = writeln!(
+            w,
+            "{:8} = No. of torsion codes. Parameters:",
+            self.torsion_types.len()
+        );
         for (k, t) in self.torsion_types.iter().enumerate() {
             let _ = writeln!(
                 w,
@@ -1127,7 +1145,11 @@ impl Topology {
         }
         let nt = self.atom_types.len();
         let _ = writeln!(w, "{nt:8} = No. of atom types");
-        let _ = writeln!(w, "{:8} = vdW combination rule (1 = Geom. / 2 = Arit.)", self.ivdw_rule);
+        let _ = writeln!(
+            w,
+            "{:8} = vdW combination rule (1 = Geom. / 2 = Arit.)",
+            self.ivdw_rule
+        );
         let _ = writeln!(
             w,
             "{} {} = Electrostatic 1-4 scaling factor and  Coulomb constant",
@@ -1147,7 +1169,11 @@ impl Topology {
             let _ = writeln!(w, "{} {kind}:", labels[1]);
             rows(w, &self.atom_types, 8, |t| r8(t.bvdw[j]));
         }
-        let _ = writeln!(w, "{:8} = No. of type-2 vdW interactions. pairs: ", self.lj2.len());
+        let _ = writeln!(
+            w,
+            "{:8} = No. of type-2 vdW interactions. pairs: ",
+            self.lj2.len()
+        );
         for (a, b) in &self.lj2 {
             let _ = writeln!(w, "{a} {b}");
         }
@@ -1206,9 +1232,16 @@ impl Topology {
         let _ = writeln!(w, "{nt:8} = No. of SYBYL atom types:");
         let syb: Vec<String> = self.atom_types.iter().map(|t| t.sybyl.clone()).collect();
         fixed_rows(w, &syb, 5, 1, 13);
-        let _ = writeln!(w, "{:8} = solvent type (0=SPC,1=3-atom,2=general)", self.solvent_type);
+        let _ = writeln!(
+            w,
+            "{:8} = solvent type (0=SPC,1=3-atom,2=general)",
+            self.solvent_type
+        );
         match &self.boundary {
-            Boundary::Periodic { boxlength, boxcenter } => {
+            Boundary::Periodic {
+                boxlength,
+                boxcenter,
+            } => {
                 let _ = writeln!(w, "{:>8} = kind of boundary", "PBC");
                 let _ = writeln!(
                     w,
@@ -1225,13 +1258,33 @@ impl Topology {
                     r8(boxcenter[2])
                 );
             }
-            Boundary::Sphere { rexcl_o, rexcl_i, rwat, xpcent, xwcent, nexats, nexwat, excl } => {
+            Boundary::Sphere {
+                rexcl_o,
+                rexcl_i,
+                rwat,
+                xpcent,
+                xwcent,
+                nexats,
+                nexwat,
+                excl,
+            } => {
                 match rexcl_i {
                     Some(ri) => {
-                        let _ = writeln!(w, "{} {} {} = Exclusion, solvent radii", r8(*rexcl_o), r8(*ri), r8(*rwat));
+                        let _ = writeln!(
+                            w,
+                            "{} {} {} = Exclusion, solvent radii",
+                            r8(*rexcl_o),
+                            r8(*ri),
+                            r8(*rwat)
+                        );
                     }
                     None => {
-                        let _ = writeln!(w, "{} {} = Exclusion, solvent radii", r8(*rexcl_o), r8(*rwat));
+                        let _ = writeln!(
+                            w,
+                            "{} {} = Exclusion, solvent radii",
+                            r8(*rexcl_o),
+                            r8(*rwat)
+                        );
                     }
                 }
                 let v3 = |v: &[f64; 3]| format!("{} {} {}", r8(v[0]), r8(v[1]), r8(v[2]));
