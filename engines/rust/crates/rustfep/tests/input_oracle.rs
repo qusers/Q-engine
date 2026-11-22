@@ -27,6 +27,7 @@ fn input_reader_matches_q_initialize() {
     cases.dedup();
     assert!(cases.len() >= 2380, "corpus too small: {}", cases.len());
     let (mut compared, mut rejected, mut deviations, mut failures) = (0, 0, 0, Vec::new());
+    let mut frozen_removed = 0;
     for (blob, status) in &cases {
         let text =
             String::from_utf8_lossy(&std::fs::read(dir.join(format!("{blob}.inp"))).unwrap())
@@ -57,14 +58,23 @@ fn input_reader_matches_q_initialize() {
             // unreadable sequence-restraint line and keeps uninitialised
             // values (observed as zeros); rustFEP rejects it.
             ("ok", Err(e)) if e.0.starts_with("incomplete sequence restraint") => deviations += 1,
+            // Q dev `344d17cc` (docs/fire-minimiser.md, F2): `excluded_thermostat
+            // frozen` was removed; Q main accepts it, Q dev and rustFEP reject it.
+            ("ok", Err(e)) if e.0 == "excluded_thermostat must be separate, none or legacy" => {
+                frozen_removed += 1
+            }
             ("ok", Err(e)) => failures.push(format!("{blob}: Q accepts, rustFEP rejects: {e}")),
             (_, Ok(_)) => failures.push(format!("{blob}: Q {status}, rustFEP accepts")),
             (_, Err(_)) => rejected += 1,
         }
     }
     assert_eq!(
-        compared + rejected + deviations + failures.len(),
+        compared + rejected + deviations + frozen_removed + failures.len(),
         cases.len()
+    );
+    assert_eq!(
+        frozen_removed, 1,
+        "Q main inputs with excluded_thermostat frozen"
     );
     assert!(deviations <= 2, "unexpected deviations: {deviations}");
     assert!(
