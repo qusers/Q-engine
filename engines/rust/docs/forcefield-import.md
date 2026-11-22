@@ -101,3 +101,56 @@ solvating a sphere as qprep does.
 ## Status
 
 See the bottom of this file once increments land.
+
+### F1 status (2026-11-22): met
+
+`ff::sdf` (V2000 reader), `ff::perception` (RDKit's symmetrized SSSR and
+`AROMATICITY_MDL`, ported step by step from RDKit `Release_2025_09_6`
+`FindRings.cpp`/`Aromaticity.cpp`) and `ff::smarts` (parser and
+backtracking matcher with RDKit's SMARTS semantics).
+
+- Fixtures: `~/micromamba/envs/qligfep_new_ref/bin/python -I
+  scripts/forcefield/smarts_reference.py [Q-firefix checkout]` writes
+  `reference/system/ff/` (corpus SDF, reference JSON, the four Sage
+  `.offxml` files, `provenance.json` with versions and SHA-256). The
+  output is deterministic; its hashes are in `reference/fixtures.sha256`.
+- Corpus: 564 molecules. 462 are ligands from the 16
+  `Q-firefix/test/qligfep/resources/*_ligands.sdf` sets (revision
+  `3932ff16`). The other 102 are SMILES edge cases: heteroaromatics,
+  fused, bridged and spiro rings, cubane, azulene, charged species, ions
+  and macrocycles. The SMIRKS are the 502 distinct strings in Sage 2.2.1
+  and 2.3.0, constrained and unconstrained. The reference is RDKit
+  `GetSubstructMatches(uniquify=False)` on the molecule prepared by
+  `RDKitToolkitWrapper._connection_table_to_rdkit`, exactly as
+  `find_smarts_matches` does.
+- Result: `cargo test -p rustfep --release --test ff_smarts_oracle`
+  compares 283,128 (molecule, SMIRKS) pairs, 404,829 reference tuples and
+  6,362 aromatic atoms. It finds **0 mismatches** in aromatic atoms,
+  aromatic bonds and tagged matches. Two mutations were each detected: `-`
+  also matching aromatic bonds (2,112 mismatches), and dropping the MDL
+  exocyclic-double-bond exclusion (11 mismatches). The full set of 283,128
+  pairs runs in about 1 s.
+- RDKit behaviours reproduced:
+  - `r<n>` is the *smallest* ring size of the atom, `R<n>` the number of
+    rings and `x<n>` the number of incident ring bonds. All three are
+    counted in the symmetrized SSSR; cubane has six rings.
+  - `-`, `=`, `#` and `:` compare the bond type after MDL perception, so
+    an aromatic bond is neither single nor double. An unspecified bond
+    means single or aromatic.
+  - `[H]` is a hydrogen atom; `H<n>` elsewhere is an H count.
+  - MDL perception accepts only C and N one-electron donors, rejects
+    exocyclic multiple bonds and needs at least 6 atoms with 4n+2
+    electrons. It covers fused systems of up to 6 rings that share one
+    bond. Bonds shared inside an aromatic fused combination are not marked
+    unless a sub-combination is aromatic: the azulene fusion bond stays
+    non-aromatic while all ten atoms become aromatic.
+- Limitations:
+  - SMARTS chirality, isotopes, ranges, `D`/`h`/`z` variants beyond
+    those listed, and quadruple bonds are rejected.
+  - Radicals are assumed absent (explicit-H, full-valence inputs).
+  - RDKit's `fastFindRings` fallback, which RDKit uses only when SSSR
+    fails, is not ported; we panic instead.
+  - Equal-size rings are ordered with a stable sort, where RDKit uses
+    `std::sort`. This can matter only for highly symmetric cages and
+    produced no corpus mismatch.
+  - SDF: V2000 only; Kekulé bond orders 1-3 only.

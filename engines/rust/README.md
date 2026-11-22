@@ -102,6 +102,8 @@ python3 scripts/reference/qatom_cases.py $Q               # Q-atom option fixtur
 python3 scripts/reference/evb_md_cases.py $Q              # EVB fixtures (~5 s)
 python3 scripts/reference/pbc_cases.py $Q                 # periodic-box fixtures via Q's qprep, NPT/control_box (~1 min)
 python3 scripts/reference/sphere_cases.py $Q              # sphere fixtures for T8 (~25 s)
+# Force-field SMARTS/aromaticity oracle (RDKit 2025.09.6, OpenFF Toolkit 0.19.0; ~15 s)
+~/micromamba/envs/qligfep_new_ref/bin/python -I scripts/forcefield/smarts_reference.py /Users/davidararipe/projects/Q-firefix
 python3 scripts/reference/verify_fixtures.py
 ```
 
