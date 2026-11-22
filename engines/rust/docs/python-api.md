@@ -55,7 +55,8 @@ existing oracles; the Python engine runs the same code as `rustfep qdyn`.
 The package is `crates/rustfep-py` (PyO3 0.30.1, abi3 for CPython ≥ 3.10,
 built with maturin 1.16.0; its only Python dependency is numpy, pandas is
 optional). It is outside the Cargo workspace, so `cargo test --workspace`
-needs no Python.
+needs no Python; `scripts/check.sh` runs fmt and clippy on it separately
+(docs/test-infra.md).
 
 ```sh
 export PATH=/opt/homebrew/opt/rustup/bin:$PATH
