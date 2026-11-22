@@ -208,9 +208,10 @@ pub struct QdynInput {
     pub min_tol: Option<f64>,
     pub min_step: Option<f64>,
     /// Q dev's `[MD] minimize_method` (`FIRE`, `SD` or `STEEPEST_DESCENT`,
-    /// any case; read only with `minimize on`). `None` when absent: rustFEP
-    /// then runs Q main's steepest descent, whereas Q dev defaults to FIRE
-    /// (docs/fire-minimiser.md, "Default minimiser").
+    /// any case; read only with `minimize on`). When absent: FIRE under Q
+    /// dev's constraint rules (Q dev's default), `None` under Q main's rules,
+    /// where rustFEP runs Q main's steepest descent (docs/fire-minimiser.md,
+    /// docs/minimise-constraints.md).
     pub min_method: Option<MinMethod>,
     /// Q dev's `minimize_freeze_qatoms` (default off).
     pub min_freeze_qatoms: bool,
@@ -447,10 +448,6 @@ pub fn parse(text: &str) -> R<QdynInput> {
     q.use_lrf = flag(&mut prm, "lrf", false, false)?;
     q.force_rms = flag(&mut prm, "force_rms", false, false)?;
     q.minimize = flag(&mut prm, "minimize", false, false)?;
-    if q.minimize && q.constraint_rules == ConstraintRules::Dev {
-        // Q dev minimises with FIRE, projected onto the constraints.
-        return err("energy minimization is not supported with Q dev constraint rules");
-    }
     q.min_reset_wpol = flag(&mut prm, "minimize_reset_polarisation", false, true)?;
     // The opt-in `fire_corrected` of an unmerged rustFEP branch: FIRE is now
     // always corrected, so the key is rejected rather than silently ignored
@@ -482,6 +479,11 @@ pub fn parse(text: &str) -> R<QdynInput> {
                 "SD" | "STEEPEST_DESCENT" => MinMethod::SteepestDescent,
                 other => return err(format!("unknown minimize_method: {other}")),
             });
+        } else if q.constraint_rules == ConstraintRules::Dev {
+            // Q dev's default minimiser (docs/minimise-constraints.md,
+            // decision 1); under Q main's rules the default stays Q main's
+            // steepest descent.
+            q.min_method = Some(MinMethod::Fire);
         }
         q.min_freeze_qatoms = flag(&mut prm, "minimize_freeze_qatoms", false, false)?;
         if q.min_method == Some(MinMethod::Fire) {

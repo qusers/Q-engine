@@ -269,6 +269,7 @@ fn minimization(case: &str) {
         max_steps: c.inp.max_min_steps.unwrap() as usize,
         tolerance: c.inp.min_tol.unwrap(),
         step: c.inp.min_step.unwrap(),
+        q_dev: false,
     };
     let lambdas = sys.lambdas.clone();
     let mut k = 0;

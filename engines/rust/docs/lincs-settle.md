@@ -65,8 +65,9 @@ get Q `dev`'s strict SHAKE (or, with no keys, `dev`'s LINCS/SETTLE default).
 - Degrees of freedom as in `init_constraints` (separate scaling and detailed
   temperatures are decided from the SHAKE set alone, as in Q `dev`).
 - `excluded_thermostat frozen` is rejected (Q `dev` removed it).
-- Energy minimisation is rejected under `dev` rules (Q `dev` minimises with
-  FIRE and projects onto the constraints; that belongs to the FIRE port).
+- Energy minimisation under `dev` rules: FIRE by default, steepest descent
+  only when no constraint involves an atom it moves
+  (docs/minimise-constraints.md; this branch rejected it at first).
 
 **Threads.** Q's MPI-distributed LINCS (`lincs_mpi.f90`, overlapping graph
 partitions) is replaced by a threaded path that performs exactly the serial
@@ -215,8 +216,7 @@ starting from unequilibrated topology coordinates. Open question below.
 - Q dev's rules apply only when the input asks for them (`constraint_rules
   dev`, or any dev-only key); without that, legacy inputs keep Q main's
   SHAKE (see Semantics).
-- Minimisation under dev rules is rejected (Q dev minimises with FIRE;
-  that port belongs to `feat/fire-minimiser`).
+- Minimisation under dev rules: see docs/minimise-constraints.md.
 - Q's MPI LINCS (`lincs_mpi.f90`) is not ported as such; the threaded path
   is bit-identical to serial Q dev, which Q's MPI build is not required to
   be.

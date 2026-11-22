@@ -45,6 +45,7 @@ fn run(reset: bool, min_steps: usize) -> (Vec<(f32, f32)>, f64, f64) {
         max_steps: min_steps,
         tolerance: 0.0,
         step: inp.min_step.unwrap(),
+        q_dev: false,
     };
     sys.minimize(&mut x, &m, |_, _, _| {}, &mut Vec::new());
     if inp.min_reset_wpol {

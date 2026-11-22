@@ -58,6 +58,24 @@ fn clamp_unit(v: f64) -> f64 {
 }
 
 impl Settle {
+    /// The largest relative distance error |d/d0 − 1| over the O–H1, O–H2
+    /// and H1–H2 distances of every water at `x` (validation).
+    pub fn max_error(&self, x: &[f64]) -> f64 {
+        let at = |a: usize| [x[3 * a], x[3 * a + 1], x[3 * a + 2]];
+        let mut worst = 0.0f64;
+        for &o in &self.oxygens {
+            for (i, j, d0) in [
+                (o, o + 1, self.distance_oh),
+                (o, o + 2, self.distance_oh),
+                (o + 1, o + 2, self.distance_hh),
+            ] {
+                let r = sub(&at(i), &at(j));
+                worst = worst.max((dot(&r, &r).sqrt() / d0 - 1.0).abs());
+            }
+        }
+        worst
+    }
+
     /// `setup_settle`.
     pub fn new(
         d_oh: f64,

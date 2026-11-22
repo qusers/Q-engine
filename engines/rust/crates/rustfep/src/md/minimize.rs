@@ -8,6 +8,10 @@ pub struct Minimize {
     pub max_steps: usize,
     pub tolerance: f64,
     pub step: f64,
+    /// Q dev's steepest descent (`minimize_method SD` under Q dev's
+    /// constraint rules): the SCAAS `fix_shell` restraint stays on in the
+    /// bonded-only phase (`e47d5f17`); otherwise as Q main.
+    pub q_dev: bool,
 }
 
 /// Displacement cap per coordinate and force cap of Q's minimisation.
@@ -56,6 +60,7 @@ impl System {
                 "--- Phase 2: Full force field minimization ---".into()
             });
             self.min_bonded_only = phase == 1;
+            self.fire_fix_shell = phase == 1 && m.q_dev;
             let alpha = m.step;
             if phase == 2 {
                 self.make_pair_lists(x);
@@ -131,5 +136,35 @@ impl System {
             lines.push(String::new());
         }
         self.min_bonded_only = false;
+        self.fire_fix_shell = false;
+    }
+
+    /// Constraints that steepest descent would leave unheld under Q dev's
+    /// rules: (LINCS, SHAKE) constraints with an atom it moves (a non-Q
+    /// solute atom). Q dev's steepest descent calls no constraint solver, and
+    /// the bond terms of constrained bonds are removed, so such atoms drift
+    /// freely (docs/minimise-constraints.md, A and decision 3). SETTLE waters
+    /// never move.
+    pub fn sd_unheld_constraints(&self) -> (usize, usize) {
+        let mut mobile = vec![false; self.natom];
+        mobile[..self.nat_solute].fill(true);
+        if let Some((qp, _)) = &self.q {
+            for &a in &qp.iqseq {
+                mobile[a] = false;
+            }
+        }
+        let lincs = self.constraints.lincs.as_ref().map_or(0, |l| {
+            (0..l.len())
+                .filter(|&k| mobile[l.atom_i[k]] || mobile[l.atom_j[k]])
+                .count()
+        });
+        let shake = self
+            .shake
+            .molecules
+            .iter()
+            .flatten()
+            .filter(|c| mobile[c.i] || mobile[c.j])
+            .count();
+        (lincs, shake)
     }
 }

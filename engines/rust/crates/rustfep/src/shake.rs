@@ -35,7 +35,7 @@ const SHAKE_TOL: f32 = 0.0001;
 const SHAKE_MAX_ITER: usize = 1000;
 /// Q `dev`'s strict SHAKE (`shake_tol = 0.0001d0`, `shake_min_projection`,
 /// `shake_max_correction_scale`).
-const STRICT_TOL: f64 = 0.0001;
+pub const STRICT_TOL: f64 = 0.0001;
 const STRICT_MIN_PROJECTION: f64 = 1.0e-6;
 const STRICT_MAX_CORRECTION: f64 = 1.0;
 

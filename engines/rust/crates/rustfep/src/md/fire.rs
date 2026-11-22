@@ -8,12 +8,14 @@
 //! Two phases of at most `max_steps` `pot_energy` calls each: bonded terms
 //! plus the SCAAS `fix_shell` restraint, then the full force field with
 //! every non-Q bond to hydrogen added to the SHAKE set as one extra group.
-//! Every atom moves (optionally not the Q-atoms). Q dev's SHAKE
-//! ([`crate::shake::shake_strict`]) is used throughout, with the gradient
-//! and velocities projected exactly onto the constraints
-//! ([`ConstraintProjector`]); LINCS and SETTLE, which patched Q dev also
-//! projects, are not part of rustFEP yet. The MD velocities and the
-//! water-polarisation shell state are restored afterwards.
+//! Every atom moves (optionally not the Q-atoms). After every step the
+//! constraints of Q dev's `apply_constraints` hold the structure: LINCS and
+//! SETTLE (Q dev's rules, docs/minimise-constraints.md), then Q dev's strict
+//! SHAKE ([`crate::shake::shake_strict`]) over the MD SHAKE set plus the
+//! phase-2 hydrogen group. The gradient and velocities are projected
+//! exactly onto the rows of all three solvers ([`ConstraintProjector`]).
+//! The MD velocities and the water-polarisation shell state are restored
+//! afterwards.
 
 use super::*;
 use crate::shake::{Constraint, shake_strict};
@@ -24,6 +26,8 @@ const FINC: f64 = 1.1;
 const FDEC: f64 = 0.5;
 const ALPHA_START: f64 = 0.1;
 const FALPHA: f64 = 0.99;
+/// Rounds of LINCS + SHAKE after `apply_constraints` when they share atoms.
+const MAX_SHARED_ROUNDS: usize = 100;
 
 /// Σ aₖbₖ accumulated in order from 0.0, as patched Q dev's loops do.
 fn dot(a: &[f64], b: &[f64]) -> f64 {
@@ -110,6 +114,7 @@ impl System {
         self.fire_fix_shell = true;
         let md_set: Vec<Vec<Constraint>> = self.shake.molecules.clone();
         self.fire_residuals.clear();
+        self.fire_violations.clear();
         let result = self.fire_descend(x, v, f, &md_set, lines);
         self.min_bonded_only = false;
         self.fire_fix_shell = false;
@@ -213,10 +218,78 @@ impl System {
                     .collect()
             })
             .collect();
-        let constrained = set.iter().any(|m| !m.is_empty());
+        if f.freeze_qatoms {
+            // fire_freeze_begin (patched Q dev): LINCS and SETTLE fix their
+            // masses at setup, so their atoms cannot be frozen.
+            if let Some(l) = &self.constraints.lincs
+                && (0..l.len()).any(|k| frozen[l.atom_i[k]] || frozen[l.atom_j[k]])
+            {
+                return Err(
+                    "minimize_freeze_qatoms: a Q-atom is in a LINCS constraint (use SHAKE)".into(),
+                );
+            }
+            if self.constraints.settle.is_some() && frozen[self.nat_solute..].iter().any(|&z| z) {
+                return Err(
+                    "minimize_freeze_qatoms: a Q-atom is in a SETTLE water (use SHAKE)".into(),
+                );
+            }
+        }
+        // Rows of every active solver, in patched Q dev's order
+        // (fire_constraint_rows): LINCS, SETTLE (O-H1, O-H2, H1-H2), SHAKE.
+        let mut rows: Vec<(usize, usize)> = Vec::new();
+        if let Some(l) = &self.constraints.lincs {
+            rows.extend((0..l.len()).map(|k| (l.atom_i[k], l.atom_j[k])));
+        }
+        if let Some(s) = &self.constraints.settle {
+            for &o in &s.oxygens {
+                rows.extend([(o, o + 1), (o, o + 2), (o + 1, o + 2)]);
+            }
+        }
+        rows.extend(set.iter().flatten().map(|c| (c.i, c.j)));
+        let constrained = !rows.is_empty();
         let mobile3 = 3 * frozen.iter().filter(|&&fz| !fz).count();
-        let shake = |reference: &[f64], candidate: &mut [f64]| {
-            shake_strict(set.iter().map(Vec::as_slice), &winv32, reference, candidate)
+        // apply_constraints: LINCS, SETTLE, then strict SHAKE on FIRE's set.
+        // FIRE's hydrogen group can share atoms with a LINCS constraint or
+        // another SHAKE group (FEP constraints not owned with the bonds to
+        // hydrogen); the later solver or group then undoes the earlier one,
+        // which Q dev leaves unchecked. rustFEP re-applies LINCS and SHAKE
+        // until every constraint meets its own tolerance again; without
+        // shared atoms no extra round runs (docs/minimise-constraints.md,
+        // amendments 1 and 2).
+        let shake = |sys: &mut System, reference: &[f64], candidate: &mut [f64]| {
+            sys.constraints.apply(reference, candidate)?;
+            let groups = || set.iter().map(Vec::as_slice);
+            shake_strict(groups(), &winv32, reference, candidate)?;
+            let mut round = 0;
+            loop {
+                let lincs_error = sys.constraints.lincs.as_ref().map_or(0.0, |l| {
+                    let e = l.measure(candidate).0;
+                    if e > l.tolerance { e } else { 0.0 }
+                });
+                let shake_held = set.iter().flatten().all(|c| {
+                    let (i3, j3) = (3 * c.i, 3 * c.j);
+                    let d2 = sq(candidate[i3] - candidate[j3])
+                        + sq(candidate[i3 + 1] - candidate[j3 + 1])
+                        + sq(candidate[i3 + 2] - candidate[j3 + 2]);
+                    (c.dist2 - d2).abs() < crate::shake::STRICT_TOL * c.dist2
+                });
+                if lincs_error == 0.0 && shake_held {
+                    break;
+                }
+                if round == MAX_SHARED_ROUNDS {
+                    return Err(format!(
+                        "constraints sharing atoms did not converge together in FIRE \
+                         (maximum LINCS relative error = {}, SHAKE held: {shake_held})",
+                        crate::lincs::es12_4(lincs_error)
+                    ));
+                }
+                if let Some(l) = sys.constraints.lincs.as_mut() {
+                    l.positions(reference, candidate).map_err(|f| f.message())?;
+                }
+                shake_strict(groups(), &winv32, reference, candidate)?;
+                round += 1;
+            }
+            Ok::<(), String>(())
         };
         let mut dt = FS_TO_INTERNAL * f.dt_start_fs;
         let dt_max = FS_TO_INTERNAL * f.dt_max_fs;
@@ -228,11 +301,13 @@ impl System {
         let (mut frms, mut fmax) = (0.0f64, 0.0f64);
         let mut epot = 0.0;
         let (mut max_grad_residual, mut max_vel_residual) = (0.0f64, 0.0f64);
+        let mut violations = [0.0f64; 3];
 
         v.fill(0.0);
         let mut xx = x.to_vec();
         if constrained {
-            shake(&xx.clone(), x)?;
+            shake(self, &xx.clone(), x)?;
+            self.note_violations(&set, x, &mut violations);
         }
         self.make_pair_lists(x);
         let mut x_ref = x.to_vec();
@@ -283,7 +358,7 @@ impl System {
                 }
             }
             if constrained {
-                let p = ConstraintProjector::new(set.iter().flatten(), &winv, x);
+                let p = ConstraintProjector::new(&rows, &winv, x);
                 let wg: Vec<f64> = (0..nat3).map(|k| d[k] * winv[k / 3]).collect();
                 let scale = p.residual(&wg);
                 p.project_gradient(&mut d);
@@ -370,11 +445,12 @@ impl System {
                 }
             }
             if constrained {
-                shake(&xx, x)?;
+                shake(self, &xx, x)?;
+                self.note_violations(&set, x, &mut violations);
                 for k in 0..nat3 {
                     v[k] = (x[k] - xx[k]) / dt;
                 }
-                let p = ConstraintProjector::new(set.iter().flatten(), &winv, x);
+                let p = ConstraintProjector::new(&rows, &winv, x);
                 p.project_velocity(v);
                 let vmax = v.iter().fold(0.0f64, |m, a| m.max(a.abs()));
                 if vmax > 0.0 {
@@ -411,8 +487,27 @@ impl System {
         // Not printed (Q prints no such line): kept for validation.
         self.fire_residuals
             .push((max_grad_residual, max_vel_residual));
+        self.fire_violations.push(violations);
         lines.push(String::new());
         Ok(())
+    }
+}
+
+impl System {
+    /// Raises `worst` to the constraint violations at `x` (validation of
+    /// docs/minimise-constraints.md M4; no effect on the trajectory).
+    fn note_violations(&self, set: &[Vec<Constraint>], x: &[f64], worst: &mut [f64; 3]) {
+        if let Some(l) = &self.constraints.lincs {
+            worst[0] = worst[0].max(l.measure(x).0);
+        }
+        if let Some(s) = &self.constraints.settle {
+            worst[1] = worst[1].max(s.max_error(x));
+        }
+        for c in set.iter().flatten() {
+            let (i3, j3) = (3 * c.i, 3 * c.j);
+            let d2 = sq(x[i3] - x[j3]) + sq(x[i3 + 1] - x[j3 + 1]) + sq(x[i3 + 2] - x[j3 + 2]);
+            worst[2] = worst[2].max((d2 - c.dist2).abs() / c.dist2);
+        }
     }
 }
 
@@ -424,23 +519,20 @@ impl System {
 /// A constraint whose atoms both have zero inverse mass must not be passed
 /// (its row of J W Jᵀ is zero).
 pub struct ConstraintProjector<'a> {
-    cons: Vec<&'a Constraint>,
+    cons: Vec<(usize, usize)>,
     winv: &'a [f64],
     u: Vec<[f64; 3]>,
 }
 
 impl<'a> ConstraintProjector<'a> {
-    /// The projector at positions `x`.
-    pub fn new(
-        cons: impl IntoIterator<Item = &'a Constraint>,
-        winv: &'a [f64],
-        x: &[f64],
-    ) -> ConstraintProjector<'a> {
-        let cons: Vec<&Constraint> = cons.into_iter().collect();
+    /// The projector at positions `x` for the constrained atom pairs
+    /// `cons` (0-based), in row order.
+    pub fn new(cons: &[(usize, usize)], winv: &'a [f64], x: &[f64]) -> ConstraintProjector<'a> {
+        let cons = cons.to_vec();
         let u = cons
             .iter()
-            .map(|c| {
-                let (i3, j3) = (3 * c.i, 3 * c.j);
+            .map(|&(i, j)| {
+                let (i3, j3) = (3 * i, 3 * j);
                 let r = [x[i3] - x[j3], x[i3 + 1] - x[j3 + 1], x[i3 + 2] - x[j3 + 2]];
                 let n = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
                 [r[0] / n, r[1] / n, r[2] / n]
@@ -451,9 +543,9 @@ impl<'a> ConstraintProjector<'a> {
 
     /// J·y.
     fn jac(&self, y: &[f64], out: &mut [f64]) {
-        for (k, c) in self.cons.iter().enumerate() {
+        for (k, &(ci, cj)) in self.cons.iter().enumerate() {
             let u = &self.u[k];
-            let (i3, j3) = (3 * c.i, 3 * c.j);
+            let (i3, j3) = (3 * ci, 3 * cj);
             out[k] = u[0] * (y[i3] - y[j3])
                 + u[1] * (y[i3 + 1] - y[j3 + 1])
                 + u[2] * (y[i3 + 2] - y[j3 + 2]);
@@ -463,9 +555,9 @@ impl<'a> ConstraintProjector<'a> {
     /// z = Jᵀ·λ (z overwritten).
     fn jac_t(&self, lambda: &[f64], z: &mut [f64]) {
         z.fill(0.0);
-        for (k, c) in self.cons.iter().enumerate() {
+        for (k, &(ci, cj)) in self.cons.iter().enumerate() {
             let u = &self.u[k];
-            let (i3, j3) = (3 * c.i, 3 * c.j);
+            let (i3, j3) = (3 * ci, 3 * cj);
             for a in 0..3 {
                 z[i3 + a] += lambda[k] * u[a];
                 z[j3 + a] -= lambda[k] * u[a];
@@ -485,7 +577,7 @@ impl<'a> ConstraintProjector<'a> {
         let diag: Vec<f64> = self
             .cons
             .iter()
-            .map(|c| self.winv[c.i] + self.winv[c.j])
+            .map(|&(ci, cj)| self.winv[ci] + self.winv[cj])
             .collect();
         let mut z3 = vec![0.0; natom3];
         let apply = |p: &[f64], out: &mut [f64], z3: &mut Vec<f64>| {

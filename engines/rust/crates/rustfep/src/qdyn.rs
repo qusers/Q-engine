@@ -35,6 +35,9 @@
 //! With `minimize_method FIRE` it is Q dev's FIRE instead
 //! (docs/fire-minimiser.md); without `minimize_method` rustFEP keeps Q
 //! main's steepest descent (Q dev's default is FIRE) and says so in the log.
+//! Under Q dev's constraint rules FIRE is the default, and steepest descent
+//! is Q dev's; it is refused when constraints involve atoms it moves
+//! (docs/minimise-constraints.md).
 //!
 //! Not covered: Q's own text log (`write_out`), including its volume-move
 //! report.
@@ -70,6 +73,9 @@ pub struct Summary {
     /// Energy-table frames at the `.en` steps (docs/energy-table.md), when
     /// [`Options::energy_table`] is set.
     pub energy_table: Vec<crate::energy_table::Frame>,
+    /// Per FIRE phase: the largest constraint violation after any step,
+    /// per solver (LINCS, SETTLE, SHAKE; see `System::fire_violations`).
+    pub fire_violations: Vec<[f64; 3]>,
 }
 
 /// Optional outputs beyond Q's.
@@ -402,6 +408,20 @@ pub fn run_loaded(
     }
     // init_constraints (Q dev rules): initial LINCS projection.
     sys.project_initial(&mut x)?;
+    let dev_rules = inp.constraint_rules == crate::input::ConstraintRules::Dev;
+    if dev_rules && inp.minimize && inp.min_method == Some(crate::input::MinMethod::SteepestDescent)
+    {
+        // Q dev's steepest descent applies no constraint solver: refuse
+        // rather than leave constraints unheld (docs/minimise-constraints.md,
+        // decision 3).
+        let (lincs, shake) = sys.sd_unheld_constraints();
+        if lincs + shake > 0 {
+            return Err(format!(
+                "steepest descent does not hold constraints on moving solute atoms \
+                 ({lincs} LINCS, {shake} SHAKE); use minimize_method FIRE"
+            ));
+        }
+    }
     qgpu_log::startup(log, &sys).map_err(logerr)?;
     if sys.fast() {
         // Not part of QGPU's log: the opt-in mode must be visible in the record.
@@ -495,6 +515,7 @@ pub fn run_loaded(
             lines.push("Q-atoms (ligands) held fixed during minimization.".into());
         }
         let r = sys.fire_minimize(&mut x, &mut v, &f, &mut lines);
+        summary.fire_violations = sys.fire_violations.clone();
         if inp.min_reset_wpol {
             // FIRE already restores the shell state; the rustFEP key is a
             // no-op here and is reported as such.
@@ -512,11 +533,14 @@ pub fn run_loaded(
                 "Minimizer            = steepest descent (Q main; minimize_method not given, Q dev would run FIRE)"
             )
             .map_err(logerr)?;
+        } else if dev_rules {
+            writeln!(log, "Minimizer            = steepest descent (Q dev)").map_err(logerr)?;
         }
         let m = crate::md::Minimize {
             max_steps: inp.max_min_steps.unwrap_or(1000).max(0) as usize,
             tolerance: inp.min_tol.unwrap_or(f64::from(0.1f32)),
             step: inp.min_step.unwrap_or(f64::from(0.001f32)),
+            q_dev: dev_rules,
         };
         let mut lines = Vec::new();
         sys.minimize(&mut x, &m, |_, _, _| {}, &mut lines);

@@ -101,6 +101,10 @@ fn energy(x: &[f64]) -> (f64, Vec<f64>) {
     (e, g)
 }
 
+fn pairs(cons: &[Constraint]) -> Vec<(usize, usize)> {
+    cons.iter().map(|c| (c.i, c.j)).collect()
+}
+
 fn weighted(winv: &[f64], y: &[f64]) -> Vec<f64> {
     y.iter().enumerate().map(|(k, a)| a * winv[k / 3]).collect()
 }
@@ -114,7 +118,7 @@ fn norm(y: &[f64]) -> f64 {
 #[test]
 fn exact_projection_c2() {
     let (x, winv, cons) = geometry();
-    let p = ConstraintProjector::new(cons.iter(), &winv, &x);
+    let p = ConstraintProjector::new(&pairs(&cons), &winv, &x);
     let (_, g) = energy(&x);
     let before = p.residual(&weighted(&winv, &g)) / norm(&weighted(&winv, &g));
     let mut gp = g.clone();
@@ -134,7 +138,7 @@ fn exact_projection_c2() {
     ) / norm(&gp);
     println!("C2: idempotence {idem:.3e}");
     assert!(idem < 1e-12, "projection not idempotent: {idem:e}");
-    let none = ConstraintProjector::new([].iter(), &winv, &x);
+    let none = ConstraintProjector::new(&[], &winv, &x);
     let mut g0 = g.clone();
     none.project_gradient(&mut g0);
     assert!(
@@ -166,7 +170,7 @@ fn exact_projection_c2() {
 #[test]
 fn velocity_projection_c3() {
     let (x, winv, cons) = geometry();
-    let p = ConstraintProjector::new(cons.iter(), &winv, &x);
+    let p = ConstraintProjector::new(&pairs(&cons), &winv, &x);
     let mut rng = Lcg(99);
     let mut v: Vec<f64> = (0..x.len()).map(|_| rng.next()).collect();
     let vmax = v.iter().fold(0.0f64, |m, a| m.max(a.abs()));
@@ -179,7 +183,7 @@ fn velocity_projection_c3() {
     // Zero inverse mass: a frozen atom's velocity is left untouched.
     let mut wz = winv.clone();
     wz[9] = 0.0;
-    let pz = ConstraintProjector::new(cons.iter(), &wz, &x);
+    let pz = ConstraintProjector::new(&pairs(&cons), &wz, &x);
     let mut v2: Vec<f64> = (0..x.len()).map(|_| rng.next()).collect();
     v2[27..30].fill(0.0);
     pz.project_velocity(&mut v2);
