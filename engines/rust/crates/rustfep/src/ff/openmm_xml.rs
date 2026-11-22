@@ -614,7 +614,13 @@ pub struct ResidueMatch {
 /// ties) and continues through a priority queue of atoms bonded to placed
 /// ones, keyed by (candidate count, index); candidates are tried in template
 /// order. Names are not used, so symmetric atoms map as OpenMM maps them.
-fn match_template(ff: &ForceFieldXml, t: &Template, elems: &[u8], adj: &[Vec<usize>], ext: &[usize]) -> Option<Vec<usize>> {
+fn match_template(
+    ff: &ForceFieldXml,
+    t: &Template,
+    elems: &[u8],
+    adj: &[Vec<usize>],
+    ext: &[usize],
+) -> Option<Vec<usize>> {
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
     let n = elems.len();
@@ -631,7 +637,9 @@ fn match_template(ff: &ForceFieldXml, t: &Template, elems: &[u8], adj: &[Vec<usi
         .map(|i| {
             (0..n)
                 .filter(|&j| {
-                    telem[j].is_none_or(|e| e == elems[i]) && tadj[j].len() == adj[i].len() && t.external[j] == ext[i]
+                    telem[j].is_none_or(|e| e == elems[i])
+                        && tadj[j].len() == adj[i].len()
+                        && t.external[j] == ext[i]
                 })
                 .collect()
         })
@@ -669,7 +677,10 @@ fn match_template(ff: &ForceFieldXml, t: &Template, elems: &[u8], adj: &[Vec<usi
     for (k, &a) in order.iter().enumerate() {
         pos[a] = k;
     }
-    let bonded: Vec<Vec<usize>> = order.iter().map(|&a| adj[a].iter().map(|&b| pos[b]).collect()).collect();
+    let bonded: Vec<Vec<usize>> = order
+        .iter()
+        .map(|&a| adj[a].iter().map(|&b| pos[b]).collect())
+        .collect();
     let ordered: Vec<&Vec<usize>> = order.iter().map(|&a| &cands[a]).collect();
     let mut matches = vec![0usize; n];
     let mut used = vec![false; n];
@@ -688,7 +699,10 @@ fn match_template(ff: &ForceFieldXml, t: &Template, elems: &[u8], adj: &[Vec<usi
             if used[c] {
                 continue;
             }
-            if bonded[k].iter().all(|&b| b > k || tadj[c].contains(&matches[b])) {
+            if bonded[k]
+                .iter()
+                .all(|&b| b > k || tadj[c].contains(&matches[b]))
+            {
                 matches[k] = c;
                 used[c] = true;
                 if rec(k + 1, ordered, bonded, tadj, matches, used) {
@@ -888,9 +902,9 @@ pub fn build(
     }
     // Angles: OpenMM's unique (i, j, k) with i < k.
     let mut angles = std::collections::BTreeSet::new();
-    for j in 0..n {
-        for (x, &i) in nb[j].iter().enumerate() {
-            for &k in &nb[j][x + 1..] {
+    for (j, bonded) in nb.iter().enumerate() {
+        for (x, &i) in bonded.iter().enumerate() {
+            for &k in &bonded[x + 1..] {
                 angles.insert((i.min(k), j, i.max(k)));
             }
         }
@@ -901,8 +915,10 @@ pub fn build(
                 && ((d.t[0].has(ty(i)) && d.t[2].has(ty(k)))
                     || (d.t[0].has(ty(k)) && d.t[2].has(ty(i))))
         });
-        if let Some(d) = def {
-            if d.k != 0.0 {
+        if let Some(d) = def
+            && d.k != 0.0
+        {
+            {
                 sys.angles.push(Angle {
                     i,
                     j,
@@ -978,8 +994,7 @@ pub fn build(
     // Impropers.
     let residue_of = |a: usize| sys.atoms[a].residue;
     let mut icache: HashMap<[usize; 4], Option<([usize; 4], usize)>> = HashMap::new();
-    for center in 0..n {
-        let bonded = &nb[center];
+    for (center, bonded) in nb.iter().enumerate() {
         if bonded.len() < 3 {
             continue;
         }
@@ -1083,9 +1098,10 @@ fn match_improper(
             let center_third = |a1: usize, a2: usize| {
                 let (mut a1, mut a2) = (a1, a2);
                 let (e1, e2) = (element(a1), element(a2));
-                if e1 == e2 && a1 > a2 {
-                    std::mem::swap(&mut a1, &mut a2);
-                } else if e1 != 6 && (e2 == 6 || mass(a1) < mass(a2)) {
+                // OpenMM: `if e1 == e2 and a1 > a2: swap` /
+                // `elif e1 != C and (e2 == C or m1 < m2): swap`.
+                let same = e1 == e2;
+                if (same && a1 > a2) || (!same && e1 != 6 && (e2 == 6 || mass(a1) < mass(a2))) {
                     std::mem::swap(&mut a1, &mut a2);
                 }
                 (a1, a2)

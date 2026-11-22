@@ -211,3 +211,23 @@ so symmetric atoms map as OpenMM maps them.
 - The A2A fixture now rebuilds C-terminal OXT positions: PDBFixer had put
   OXT about 1.0 Å from O on these gap-split chains.
 `cargo test -p rustfep --release --test ff_openmm_xml_oracle -- --include-ignored`.
+
+**F2 — done (2026-11-22).** `ff::smirnoff` reads `.offxml` (unit
+expressions via `ff::units`) and assigns with the F1 matcher.
+- `cargo test -p rustfep --release --test ff_smirnoff_oracle`:
+  641,628 labels (bonds, angles, propers, impropers, vdW, constraints) for
+  all 564 corpus molecules under Sage 2.2.1 and 2.3.0, constrained and
+  unconstrained, equal OpenFF Toolkit 0.19.0's `label_molecules`
+  (`scripts/forcefield/smirnoff_labels.py` → `ff/smirnoff_labels.json`,
+  deterministic, in `reference/fixtures.sha256`). Zero mismatches.
+- The 40 Interchange-built Sage systems: identical per-atom mass, charge,
+  σ, ε, identical bond/angle/torsion inventory (impropers as Interchange's
+  trefoil with k/3) and energies within 1e-6 kcal/mol. The fixtures use the
+  constrained Sage files, where Interchange drops the harmonic term of
+  constrained X–H bonds; the test does the same.
+- Charges: from the SDF (`atom.dprop.PartialCharge`), else
+  `LibraryCharges` covering the molecule (water, ions); otherwise a clear
+  error, since AM1-BCC/NAGL are not computed. Constraints are kept in the
+  model but not written to Q topologies (Q's SHAKE settings decide).
+- `default_idivf="auto"` for propers is rejected (Sage always gives idivf);
+  impropers default to 3, as Interchange.

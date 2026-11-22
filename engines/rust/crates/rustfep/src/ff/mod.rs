@@ -12,5 +12,6 @@ pub mod pdb;
 pub mod perception;
 pub mod sdf;
 pub mod smarts;
+pub mod smirnoff;
 pub mod system;
 pub mod units;

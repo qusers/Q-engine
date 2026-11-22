@@ -27,7 +27,8 @@ fn load(case: &str) -> (pdb::Pdb, System, Value) {
     )
     .unwrap();
     let p =
-        pdb::parse(&std::fs::read_to_string(fixture(&format!("ff_openmm/{case}.pdb"))).unwrap()).unwrap();
+        pdb::parse(&std::fs::read_to_string(fixture(&format!("ff_openmm/{case}.pdb"))).unwrap())
+            .unwrap();
     let xml = std::fs::read_to_string(fixture(&format!("ff_openmm/{case}_system.xml"))).unwrap();
     let reference = openmm_system::read(&xml, &p).unwrap();
     (p, reference, json)
@@ -156,7 +157,9 @@ fn check_named(case: &str) -> Vec<String> {
             "{case}: inventory differs; ours: {only_ours:?}; OpenMM: {only_ref:?}"
         ));
     }
-    if !close(sys.coulomb14_scale, reference.coulomb14_scale) || !close(sys.lj14_scale, reference.lj14_scale) {
+    if !close(sys.coulomb14_scale, reference.coulomb14_scale)
+        || !close(sys.lj14_scale, reference.lj14_scale)
+    {
         fails.push(format!("{case}: 1-4 scales"));
     }
     fails
@@ -224,10 +227,16 @@ fn remap(s: &System, order: &[usize]) -> System {
 fn check_scrambled(case: &str) -> Vec<String> {
     let (p, reference, json) = load(case);
     let (sp, order) = scrambled(&p);
-    let (sys, report) = openmm_xml::build(&ff(), &sp, &BuildOptions::default()).unwrap_or_else(|e| panic!("{case} scrambled: {e}"));
+    let (sys, report) = openmm_xml::build(&ff(), &sp, &BuildOptions::default())
+        .unwrap_or_else(|e| panic!("{case} scrambled: {e}"));
     let mut fails = Vec::new();
     if let Some(t) = json.get("templates") {
-        let want: Vec<String> = t.as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+        let want: Vec<String> = t
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
         if report.templates != want {
             fails.push(format!("{case} scrambled: templates differ"));
         }
@@ -235,7 +244,13 @@ fn check_scrambled(case: &str) -> Vec<String> {
     for (k, &o) in order.iter().enumerate() {
         let (a, b) = (&sys.atoms[k], &reference.atoms[o]);
         if !(close(a.charge, b.charge) && close(a.sigma, b.sigma) && close(a.epsilon, b.epsilon)) {
-            fails.push(format!("{case} scrambled: atom {} (orig {}): q {} vs {}", k + 1, o + 1, a.charge, b.charge));
+            fails.push(format!(
+                "{case} scrambled: atom {} (orig {}): q {} vs {}",
+                k + 1,
+                o + 1,
+                a.charge,
+                b.charge
+            ));
             break;
         }
     }
@@ -248,18 +263,33 @@ fn check_scrambled(case: &str) -> Vec<String> {
             let c = m.remove(&k).unwrap();
             // "i [a, b, c, d] rest": keep the centre (third) and the sorted set.
             let (atoms, rest) = k[2..].split_once(']').unwrap();
-            let v: Vec<usize> = atoms.trim_start_matches('[').split(", ").map(|x| x.parse().unwrap()).collect();
+            let v: Vec<usize> = atoms
+                .trim_start_matches('[')
+                .split(", ")
+                .map(|x| x.parse().unwrap())
+                .collect();
             let mut outer = vec![v[0], v[1], v[3]];
             outer.sort();
-            *out.entry(format!("centre {} outer {outer:?}{rest}", v[2])).or_insert(0) += c;
+            *out.entry(format!("centre {} outer {outer:?}{rest}", v[2]))
+                .or_insert(0) += c;
         }
         out
     };
     let (io, it) = (impropers(&mut ours), impropers(&mut theirs));
     if ours != theirs {
-        let d: Vec<&String> = ours.keys().filter(|k| ours.get(*k) != theirs.get(*k)).take(5).collect();
-        let e: Vec<&String> = theirs.keys().filter(|k| ours.get(*k) != theirs.get(*k)).take(5).collect();
-        fails.push(format!("{case} scrambled: inventory differs; ours {d:?}; OpenMM {e:?}"));
+        let d: Vec<&String> = ours
+            .keys()
+            .filter(|k| ours.get(*k) != theirs.get(*k))
+            .take(5)
+            .collect();
+        let e: Vec<&String> = theirs
+            .keys()
+            .filter(|k| ours.get(*k) != theirs.get(*k))
+            .take(5)
+            .collect();
+        fails.push(format!(
+            "{case} scrambled: inventory differs; ours {d:?}; OpenMM {e:?}"
+        ));
     }
     if io != it {
         fails.push(format!("{case} scrambled: improper sets differ"));
@@ -277,7 +307,9 @@ fn check_scrambled(case: &str) -> Vec<String> {
         ("lj", e.lj, eref.lj),
     ] {
         if (ours - theirs).abs() > 1e-6 + 1e-9 * theirs.abs() {
-            fails.push(format!("{case} scrambled {what}: {ours:.8} vs OpenMM {theirs:.8}"));
+            fails.push(format!(
+                "{case} scrambled {what}: {ours:.8} vs OpenMM {theirs:.8}"
+            ));
         }
     }
     eprintln!(

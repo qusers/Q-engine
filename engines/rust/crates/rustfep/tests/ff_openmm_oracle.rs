@@ -14,7 +14,8 @@ pub fn load_case(case: &str) -> (rustfep::ff::system::System, Value) {
     )
     .unwrap();
     let p =
-        pdb::parse(&std::fs::read_to_string(fixture(&format!("ff_openmm/{case}.pdb"))).unwrap()).unwrap();
+        pdb::parse(&std::fs::read_to_string(fixture(&format!("ff_openmm/{case}.pdb"))).unwrap())
+            .unwrap();
     let xml = std::fs::read_to_string(fixture(&format!("ff_openmm/{case}_system.xml"))).unwrap();
     let sys = openmm_system::read(&xml, &p).unwrap_or_else(|e| panic!("{case}: {e}"));
     (sys, json)

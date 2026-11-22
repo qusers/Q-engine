@@ -23,7 +23,8 @@ fn load(case: &str) -> (rustfep::ff::system::System, Value) {
     )
     .unwrap();
     let p =
-        pdb::parse(&std::fs::read_to_string(fixture(&format!("ff_openmm/{case}.pdb"))).unwrap()).unwrap();
+        pdb::parse(&std::fs::read_to_string(fixture(&format!("ff_openmm/{case}.pdb"))).unwrap())
+            .unwrap();
     let xml = std::fs::read_to_string(fixture(&format!("ff_openmm/{case}_system.xml"))).unwrap();
     (openmm_system::read(&xml, &p).unwrap(), json)
 }
@@ -285,7 +286,11 @@ fn diag_cdk2_coulomb_precision() {
 #[test]
 #[ignore = "writes files for scripts/forcefield/qdyn_smoke.sh"]
 fn write_smoke_topologies() {
-    let out = std::path::PathBuf::from(std::env::var("RUSTFEP_FF_OUT").expect("RUSTFEP_FF_OUT"));
+    let Ok(out) = std::env::var("RUSTFEP_FF_OUT") else {
+        eprintln!("RUSTFEP_FF_OUT not set; nothing written");
+        return;
+    };
+    let out = std::path::PathBuf::from(out);
     std::fs::create_dir_all(&out).unwrap();
     for (case, radius) in [("sage_openff-2.2.1_00", 20.0), ("a2a_fixed", 25.0)] {
         let (sys, _) = load(case);
