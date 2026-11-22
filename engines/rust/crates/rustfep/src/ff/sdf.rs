@@ -56,7 +56,7 @@ fn read_record(lines: &[&str]) -> Result<Molecule, String> {
     let name = lines[0].trim().to_string();
     let counts = lines[3];
     if counts.contains("V3000") {
-        return Err("V3000 molfiles are not supported; write V2000".into());
+        return read_v3000(name, &lines[4..]);
     }
     let n_atoms = parse_int(field(counts, 0, 3), "atom count")? as usize;
     let n_bonds = parse_int(field(counts, 3, 6), "bond count")? as usize;
@@ -164,8 +164,22 @@ fn read_record(lines: &[&str]) -> Result<Molecule, String> {
         atom.formal_charge = q;
     }
 
+    let rest: Vec<&str> = rest.copied().collect();
+    let partial_charges = sd_partial_charges(&rest, n_atoms)?;
+
+    Ok(Molecule {
+        name,
+        atoms,
+        bonds,
+        coords,
+        partial_charges,
+    })
+}
+
+/// The `atom.dprop.PartialCharge` SD data item, if present.
+fn sd_partial_charges(lines: &[&str], n_atoms: usize) -> Result<Option<Vec<f64>>, String> {
     let mut partial_charges = None;
-    let mut rest = rest.peekable();
+    let mut rest = lines.iter().peekable();
     while let Some(line) = rest.next() {
         let Some(header) = line.strip_prefix('>') else {
             continue;
@@ -202,6 +216,114 @@ fn read_record(lines: &[&str]) -> Result<Molecule, String> {
         }
     }
 
+    Ok(partial_charges)
+}
+
+/// A V3000 connection table (`M  V30` lines; continuation lines end in
+/// `-`), as RDKit writes for more than 999 atoms. Atoms: element,
+/// coordinates and `CHG=`; bonds: orders 1-3.
+fn read_v3000(name: String, lines: &[&str]) -> Result<Molecule, String> {
+    let mut logical: Vec<String> = Vec::new();
+    let mut end = None;
+    let mut pending = String::new();
+    for (k, line) in lines.iter().enumerate() {
+        if line.starts_with("M  END") {
+            end = Some(k + 1);
+            break;
+        }
+        let Some(body) = line.strip_prefix("M  V30 ") else {
+            continue;
+        };
+        pending.push_str(body.trim_end());
+        if pending.ends_with('-') {
+            pending.pop();
+            continue;
+        }
+        logical.push(std::mem::take(&mut pending));
+    }
+    let end = end.ok_or("missing M  END")?;
+    let mut section = "";
+    let (mut atoms, mut coords, mut bonds) = (Vec::new(), Vec::new(), Vec::new());
+    let mut index = std::collections::HashMap::new();
+    let mut per_element = [0usize; 256];
+    for l in &logical {
+        let t = l.trim();
+        if let Some(sec) = t.strip_prefix("BEGIN ") {
+            section = if sec.starts_with("ATOM") {
+                "atom"
+            } else if sec.starts_with("BOND") {
+                "bond"
+            } else {
+                ""
+            };
+            continue;
+        }
+        if t.starts_with("END ") {
+            section = "";
+            continue;
+        }
+        let f: Vec<&str> = t.split_whitespace().collect();
+        match section {
+            "atom" => {
+                if f.len() < 6 {
+                    return Err(format!("V3000 atom line {t:?}"));
+                }
+                let element =
+                    atomic_number(f[1]).ok_or_else(|| format!("unknown element {:?}", f[1]))?;
+                let mut xyz = [0.0; 3];
+                for d in 0..3 {
+                    xyz[d] = f[2 + d]
+                        .parse()
+                        .map_err(|_| format!("V3000 coordinate in {t:?}"))?;
+                }
+                let charge = f[6..]
+                    .iter()
+                    .find_map(|kv| kv.strip_prefix("CHG="))
+                    .map_or(Ok(0), |v| {
+                        v.parse::<i8>()
+                            .map_err(|_| format!("V3000 charge in {t:?}"))
+                    })?;
+                index.insert(f[0].to_string(), atoms.len());
+                per_element[element as usize] += 1;
+                atoms.push(Atom {
+                    element,
+                    formal_charge: charge,
+                    name: format!(
+                        "{}{}",
+                        element_symbol(element),
+                        per_element[element as usize]
+                    ),
+                });
+                coords.push(xyz);
+            }
+            "bond" => {
+                if f.len() < 4 {
+                    return Err(format!("V3000 bond line {t:?}"));
+                }
+                let order: u8 = match f[1] {
+                    "1" => 1,
+                    "2" => 2,
+                    "3" => 3,
+                    "4" => return Err("aromatic bond order 4; the input must be Kekulé".into()),
+                    o => return Err(format!("unsupported bond order {o}")),
+                };
+                let at = |s: &str| {
+                    index
+                        .get(s)
+                        .copied()
+                        .ok_or_else(|| format!("V3000 bond to unknown atom {s}"))
+                };
+                bonds.push(Bond {
+                    i: at(f[2])?,
+                    j: at(f[3])?,
+                    order,
+                });
+            }
+            _ => {}
+        }
+    }
+    let n_atoms = atoms.len();
+    let partial_charges = sd_partial_charges(&lines[end..], n_atoms)?;
     Ok(Molecule {
         name,
         atoms,
@@ -283,11 +405,15 @@ $$$$
     }
 
     #[test]
-    fn rejects_aromatic_bonds_and_v3000() {
+    fn rejects_aromatic_bonds_reads_v3000() {
         let text = WATER_ACETATE.replacen("  1  2  1  0", "  1  2  4  0", 1);
         assert!(read_sdf(&text).unwrap_err().contains("Kekulé"));
-        let text = WATER_ACETATE.replacen("0999 V2000", "0999 V3000", 1);
-        assert!(read_sdf(&text).unwrap_err().contains("V3000"));
+        let v3000 = "w\n  t\n\n  0  0  0     0  0            999 V3000\nM  V30 BEGIN CTAB\nM  V30 COUNTS 3 2 0 0 0\nM  V30 BEGIN ATOM\nM  V30 1 O 0 0 0 0 CHG=-1\nM  V30 2 H 0.96 0 0 0\nM  V30 3 C -0.24 0.93 -\nM  V30 0 0\nM  V30 END ATOM\nM  V30 BEGIN BOND\nM  V30 1 1 1 2\nM  V30 2 1 1 3\nM  V30 END BOND\nM  V30 END CTAB\nM  END\n$$$$\n";
+        let m = &read_sdf(v3000).unwrap()[0];
+        assert_eq!(m.atoms.len(), 3);
+        assert_eq!(m.atoms[0].formal_charge, -1);
+        assert_eq!(m.bonds.len(), 2);
+        assert!((m.coords[2][1] - 0.93).abs() < 1e-12);
         let text = WATER_ACETATE.replacen("-0.834 0.417 0.417", "-0.834 0.417", 1);
         assert!(read_sdf(&text).unwrap_err().contains("PartialCharge"));
     }

@@ -31,7 +31,7 @@ pub fn search_dirs() -> Vec<PathBuf> {
     dirs.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../forcefields"));
     let mut out = Vec::new();
     for d in dirs {
-        for sub in ["", "openff", "openmm"] {
+        for sub in ["", "openff", "openmm", "q"] {
             let p = if sub.is_empty() {
                 d.clone()
             } else {
@@ -85,6 +85,12 @@ pub struct Input {
     pub pdb: Option<PathBuf>,
     /// OpenMM ForceField XML files for the PDB.
     pub openmm_ff: Vec<String>,
+    /// Q libraries whose residues missing from `openmm_ff` are added as
+    /// templates (e.g. QligFEP's neutral arginine ARN).
+    pub qlib: Vec<String>,
+    /// Q parameter files whose atom types missing from `openmm_ff` (ions)
+    /// are added, read before `qlib`.
+    pub qprm: Vec<String>,
     /// Serialized OpenMM System for the PDB instead of `openmm_ff`.
     pub system_xml: Option<PathBuf>,
     pub ligands: Vec<Ligand>,
@@ -151,7 +157,17 @@ pub fn run(input: &Input) -> Result<Output, String> {
                 .iter()
                 .map(|f| resolve(f, &dirs).map(|p| p.display().to_string()))
                 .collect::<Result<_, _>>()?;
-            let ff = ForceFieldXml::load(&files, &dirs)?;
+            let mut ff = ForceFieldXml::load(&files, &dirs)?;
+            let mut extra: Vec<String> = Vec::new();
+            for prm in &input.qprm {
+                let path = resolve(prm, &dirs)?;
+                ff.add_q_atom_types(&read(&path)?, &path.display().to_string())?;
+            }
+            for lib in &input.qlib {
+                let path = resolve(lib, &dirs)?;
+                let (added, _) = ff.add_q_library(&read(&path)?, &path.display().to_string())?;
+                extra.extend(added);
+            }
             let (sys, rep) = openmm_xml::build(&ff, &p, &BuildOptions::default())?;
             let _ = writeln!(
                 report,
@@ -166,11 +182,35 @@ pub fn run(input: &Input) -> Result<Output, String> {
             }
             let summary: Vec<String> = counts.iter().map(|(k, v)| format!("{k}×{v}")).collect();
             let _ = writeln!(report, "  templates: {}", summary.join(" "));
+            let from_q: Vec<&str> = counts
+                .keys()
+                .copied()
+                .filter(|k| extra.iter().any(|e| e == k))
+                .collect();
+            if !from_q.is_empty() {
+                let _ = writeln!(report, "  from the Q library: {}", from_q.join(" "));
+            }
             let _ = writeln!(
                 report,
                 "  renamed to force-field names: {} atoms, {} residues",
                 rep.renamed_atoms, rep.renamed_residues
             );
+            if rep.built_hydrogens > 0 {
+                let _ = writeln!(
+                    report,
+                    "  built {} missing hydrogens in {} residues: {}",
+                    rep.built_hydrogens,
+                    rep.residues_with_built_h.len(),
+                    rep.residues_with_built_h.join(" ")
+                );
+            }
+            if !rep.open_connections.is_empty() {
+                let _ = writeln!(
+                    report,
+                    "  open connections (chain breaks left unbonded, as in Q): {}",
+                    rep.open_connections.join(" ")
+                );
+            }
             sys
         };
         let order: Vec<usize> = (0..sys.residues.len())
@@ -251,6 +291,61 @@ pub fn run(input: &Input) -> Result<Output, String> {
     }
     if solute.atoms.is_empty() {
         return Err("nothing to prepare: give a PDB and/or ligands".into());
+    }
+    // Close contacts between non-bonded atoms usually mean a damaged input.
+    {
+        let lists = solute.pair_lists();
+        let near: std::collections::HashSet<(usize, usize)> = lists
+            .excluded
+            .iter()
+            .chain(&lists.pairs14)
+            .copied()
+            .collect();
+        let x = &solute.coords;
+        let mut close = Vec::new();
+        let cell = 1.0;
+        let mut grid: std::collections::HashMap<[i64; 3], Vec<usize>> =
+            std::collections::HashMap::new();
+        for (a, p) in x.iter().enumerate() {
+            grid.entry([0, 1, 2].map(|c| (p[c] / cell).floor() as i64))
+                .or_default()
+                .push(a);
+        }
+        for (a, p) in x.iter().enumerate() {
+            let k = [0, 1, 2].map(|c| (p[c] / cell).floor() as i64);
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        for &b in grid
+                            .get(&[k[0] + dx, k[1] + dy, k[2] + dz])
+                            .map_or(&[][..], |v| &v[..])
+                        {
+                            let d2: f64 = (0..3).map(|c| (x[b][c] - p[c]).powi(2)).sum();
+                            if b > a && d2 < 0.8 * 0.8 && !near.contains(&(a, b)) {
+                                close.push((a, b, d2.sqrt()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !close.is_empty() {
+            let label = |a: usize| {
+                let r = &solute.residues[solute.atoms[a].residue];
+                format!("{}{}:{}", r.name, r.number, solute.atoms[a].name)
+            };
+            let shown: Vec<String> = close
+                .iter()
+                .take(5)
+                .map(|&(a, b, d)| format!("{}-{} {d:.2} A", label(a), label(b)))
+                .collect();
+            let _ = writeln!(
+                report,
+                "warning: {} non-bonded atom pairs closer than 0.8 A (minimise before dynamics): {}",
+                close.len(),
+                shown.join(", ")
+            );
+        }
     }
     let mut lower_opts = input.lower.clone();
     if lower_opts.date.is_empty() {

@@ -257,18 +257,94 @@ Then write the FEP file against the atom numbers of the output PDB and run
 `rustfep qdyn` (or Fortran qdyn) as usual. SHAKE/constraints come from the
 qdyn input, not the force field.
 
+## Real proteins (user, 2026-11-22): F1b and F7
+
+The user asked for tests on the QligFEP benchmark proteins
+(`qligfepv2-BenchmarkExperiments/perturbations/*/protein.pdb`, 18 files).
+All of them failed at first: Q-only residues (neutral arginine `ARN`), no
+element column (`CA` read as calcium), residues named after a protonation
+state whose hydrogens Q builds (`GLH`/`ASH` without `HE2`/`HD2`, which graph
+matching silently turned into charged GLU/ASP), open chain-break
+connections, a damaged geometry (carbonyl O 1.73 Å from the next N), and
+pfkfb3's cofactors. Changes:
+
+- **Q libraries as templates.** `ForceFieldXml::add_q_library` reads Q
+  `.lib` residues (types mapped to the XML's atom classes, Q's charges,
+  head/tail as external bonds); `add_q_atom_types` reads LJ parameters of
+  types the XML lacks from a Q `.prm` (ions). QligFEP's `AMBER14sb.lib`/
+  `.prm` (Q `ebb00769`) are bundled (`forcefields/q/`) and loaded by default
+  with ff14SB (`--qlib`, `--qprm`, `--no-qlib`).
+- **The residue name decides, as in Q.** A residue named after a template
+  it fits uses it; it may lack hydrogens (built) or connections (chain
+  breaks left open, reported). A Q-library residue named in the PDB (e.g.
+  `SOD`) wins over an XML template with the same graph; otherwise XML
+  templates win. Unnamed residues are matched by graph as before; a bare
+  `HIS` without ring hydrogens is rejected with a request for HID/HIE/HIP.
+- **Bonds.** Residues whose atom names all belong to their named template
+  take the template's bonds and may bond to other residues only through
+  the template's external atoms; others keep geometric bonds. No H–H bonds.
+  Non-bonded pairs closer than 0.8 Å are reported.
+- **Hydrogen building** (`ff::hydrogens`): ideal placement from the force
+  field's bond lengths and the parent's geometry, then relaxation of the new
+  hydrogens with the force field (other atoms fixed, 10 Å environment);
+  rotors (OH, SH, NH3, CH3) start from 12 dihedrals, lowest energy wins.
+- PDB element guess (two-letter only for one-atom residues; Q ion names),
+  V3000 SDF reading, PDB writer for four-letter residue names.
+
+**F1b — SMARTS on a protein (met).** CDK2 chain A as an OpenFF molecule
+(4825 atoms, `scripts/forcefield/protein_smarts_reference.py`): all 502
+Sage SMIRKS give exactly RDKit's tagged matches (88,351; count and SHA-256
+per SMIRKS). Perception 0.007 s, matching 0.10 s; RDKit 0.17 s
+(`--test ff_protein_smarts`).
+
+**F7a — hydrogen building (met).** `--test ff_hydrogens`: 342 hydrogens
+stripped from CDK2 residues 20–60 (all types but histidine) are rebuilt
+with the reference names and parameters; RMSD to OpenMM's positions 0.10 Å
+for hydrogens fixed by geometry and 0.25 Å for rotors; the rebuilt
+structure's energy is 37 kcal/mol below the original. A GLU renamed GLH
+gains HE2 at 0.974 Å from OE2 and becomes neutral.
+
+**F7b — agreement with Q's qprep on the 18 benchmark proteins.** Thresholds
+were set after a first exploratory run (the harness was built while fixing
+the failures above): `scripts/forcefield/q_protein_compare.py
+<perturbations> <qprep> <out> forcefields/q/AMBER14sb.lib
+forcefields/q/AMBER14sb.prm` with qprep built from Q `ebb00769`.
+
+| Check (all 18 proteins; pfkfb3 without its cofactors) | Result |
+|---|---|
+| `rustfep prep` builds the PDB as given | 18/18, < 1 s each |
+| Atom count and net charge equal qprep's | 18/18 (charges within qprep's 4-decimal rounding) |
+| Hydrogens built: same number as qprep | 18/18 (cmet-25A's NME `H1` is `HH31` in ff14SB) |
+| Per-atom charge (|Δ| ≤ 1e-4) and LJ/mass identical, on qprep's own PDB | 18/18 |
+| Bond, angle, torsion, Coulomb (charges rounded as qprep) and vdW energies with rustFEP's Q kernels at identical coordinates | identical within 1e-3 kcal/mol, 18/18 |
+| Improper energies | differ by 0.004–1.68 kcal/mol (mostly < 0.35) |
+| Q's own energy with rustFEP's built hydrogens instead of qprep's | lower by 58–454 kcal/mol (proteins with built H) |
+
+The improper differences are atom order only: Q evaluates the explicit
+impropers of its library in their listed order (e.g. `-C N CA H`, centre
+second) with its own parameter lookup, while the XML follows LEaP's order
+(centre third); the atom sets and multiplicities agree, so the gap grows
+with how far the structure is from planar (thrombin, ptp1b). Coulomb
+differs only through qprep's rounding of charges to four decimals (exact
+once our charges are rounded the same way). TYK2 prepared from its PDB with
+a 25 Å sphere runs in rustFEP and the reference Fortran qdyn with identical
+printed energies over 10 steps.
+
 ## Limitations (follow-ups)
 
-- **No hydrogen building.** Inputs must have all hydrogens. Q's `genH` or
-  OpenMM's `Modeller.addHydrogens` (with HIS tautomer choice) is the next
-  step; a residue missing hydrogens fails with a composition message.
+- **Hydrogen building needs a decided protonation state.** Missing
+  hydrogens are built for residues whose state the name or the remaining
+  atoms fix; a bare HIS without ring hydrogens must be named HID/HIE/HIP
+  (no pKa or H-bond-based tautomer choice, as in Q).
 - **No charge calculation.** Ligands need partial charges in the SDF
   (AM1-BCC from antechamber/OpenFF, or NAGL); water and ions use library
   charges.
-- **Templates are those of the files given.** ff14SB has no neutral
-  arginine; Q's neutralised proteins (residue `ARN`, e.g. QligFEP's
-  `protein_neutralized.pdb`) are rejected until such templates are added
-  (a small extra XML file would do).
+- **Cofactors need parameters.** Residues neither in the XML nor in a Q
+  library whose types the XML knows (pfkfb3's CFA/CFB/CFC, defined with
+  their own Q `.prm` bonded types) are rejected; give them as `--ligand`
+  SDFs with charges, or remove them. Reading bonded parameters from Q
+  `.prm` files is a possible follow-up.
+- **Impropers follow Amber/OpenMM, not Q's library order** (see F7b).
 - **Not representable in Q, rejected:** virtual sites (TIP4P/OPC), CMAP
   (CHARMM36), custom forces, GBSA, patches, non-uniform 1-4 scaling,
   scale12/13/15 ≠ 0/0/1, bond-order-interpolated parameters. Improper

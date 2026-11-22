@@ -118,7 +118,10 @@ and ligand SDFs with SMIRNOFF `.offxml` force fields (OpenFF Sage), or from
 a serialized OpenMM System. Residues are recognised from their bonds, so
 atom names and HIS/CYS/terminal variants need not be right; the output PDB
 carries the force-field names. Ligand SDFs need explicit hydrogens and
-partial charges (`atom.dprop.PartialCharge`). Hydrogens are not added.
+partial charges (`atom.dprop.PartialCharge`). Missing hydrogens are built
+where the residue name or atoms fix the protonation state (e.g. `GLH`
+without `HE2`, as in Q); Q's `AMBER14sb.lib` residues such as `ARN` are
+available by default.
 
 ```bash
 rustfep prep --pdb protein.pdb --ligand lig.sdf:LIG --offxml openff-2.2.1 \

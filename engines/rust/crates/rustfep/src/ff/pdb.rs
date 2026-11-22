@@ -36,6 +36,21 @@ fn col(line: &str, a: usize, b: usize) -> &str {
 pub fn guess_element(name_field: &str, res_name: &str) -> String {
     let raw = name_field;
     let trimmed = raw.trim();
+    // Q library ion names (AMBER14sb.lib, OPLS libraries).
+    let q_ions = [
+        ("SOD", "NA"),
+        ("POT", "K"),
+        ("CHL", "CL"),
+        ("ZIN", "ZN"),
+        ("MAG", "MG"),
+        ("CAL", "CA"),
+        ("CLA", "CL"),
+    ];
+    for (q, el) in q_ions {
+        if trimmed.eq_ignore_ascii_case(q) && res_name.trim().eq_ignore_ascii_case(q) {
+            return el.to_string();
+        }
+    }
     let two = trimmed
         .chars()
         .take(2)
@@ -61,6 +76,7 @@ pub fn parse(text: &str) -> Result<Pdb, String> {
     let mut pdb = Pdb::default();
     let mut serial_index = std::collections::HashMap::new();
     let mut seen_alt = std::collections::HashSet::new();
+    let mut guessed: Vec<usize> = Vec::new();
     for (ln, line) in text.lines().enumerate() {
         let rec = col(line, 0, 6);
         match rec.trim_end() {
@@ -88,6 +104,9 @@ pub fn parse(text: &str) -> Result<Pdb, String> {
                         .map_err(|_| format!("PDB line {}: bad coordinate", ln + 1))?;
                 }
                 let el = col(line, 76, 78).trim();
+                if el.is_empty() {
+                    guessed.push(pdb.atoms.len());
+                }
                 let element = if el.is_empty() {
                     guess_element(&name, &res_name)
                 } else {
@@ -148,6 +167,21 @@ pub fn parse(text: &str) -> Result<Pdb, String> {
     }
     pdb.conect.sort_unstable();
     pdb.conect.dedup();
+    // Without an element column, a two-letter element (ion) is only
+    // plausible for a single-atom residue: in a residue of several atoms,
+    // left-justified names such as "CA  " (Q-written PDBs) are carbon.
+    let key = |a: &PdbAtom| (a.chain.clone(), a.res_seq, a.insertion, a.res_name.clone());
+    let mut counts: std::collections::HashMap<_, usize> = std::collections::HashMap::new();
+    for a in &pdb.atoms {
+        *counts.entry(key(a)).or_insert(0) += 1;
+    }
+    for k in guessed {
+        let a = &pdb.atoms[k];
+        if a.element.len() == 2 && counts[&key(a)] > 1 {
+            let first = a.element[..1].to_string();
+            pdb.atoms[k].element = first;
+        }
+    }
     Ok(pdb)
 }
 
@@ -171,11 +205,17 @@ pub fn write(atoms: &[PdbAtom], ter_after: &[usize], cryst1: Option<[f64; 6]>) -
         };
         let _ = writeln!(
             out,
-            "{:<6}{:>5} {} {:>3} {}{:>4}{}   {:8.3}{:8.3}{:8.3}{:6.2}{:6.2}          {:>2}",
+            "{:<6}{:>5} {} {}{}{:>4}{}   {:8.3}{:8.3}{:8.3}{:6.2}{:6.2}          {:>2}",
             if a.hetatm { "HETATM" } else { "ATOM" },
             (k + 1) % 100_000,
             name,
-            a.res_name,
+            // Columns 18-21: three-letter names right-justified in 18-20,
+            // four-letter names (NALA, CGLY, …) fill 18-21.
+            if a.res_name.len() >= 4 {
+                a.res_name.chars().take(4).collect::<String>()
+            } else {
+                format!("{:>3} ", a.res_name)
+            },
             a.chain.chars().next().unwrap_or(' '),
             a.res_seq % 10_000,
             a.insertion,
@@ -219,6 +259,14 @@ pub fn element_symbol(z: u8) -> &'static str {
         .get(usize::from(z).wrapping_sub(1))
         .copied()
         .unwrap_or("X")
+}
+
+/// Whether [`element_mass`] has a tabulated value for `z`.
+pub fn element_mass_known(z: u8) -> bool {
+    matches!(
+        z,
+        1 | 6 | 7 | 8 | 9 | 11 | 12 | 15 | 16 | 17 | 19 | 20 | 30 | 35 | 53
+    )
 }
 
 /// Standard atomic weight (for OpenMM's improper tie-breaking only).

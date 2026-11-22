@@ -146,6 +146,14 @@ inputs
                         need not be right; the output PDB has the force-field names.
   --ff FILE|NAME        OpenMM ForceField XML for --pdb (repeatable; default
                         amber14/protein.ff14SB.xml amber14/tip3p.xml)
+  --qlib FILE|NAME      Q residue library whose residues missing from --ff are
+                        added as templates, with Q's charges and the XML's types
+                        (repeatable; default q/AMBER14sb.lib with the default --ff,
+                        which adds e.g. neutral arginine ARN); --no-qlib disables.
+                        A residue named after a Q residue uses it (e.g. SOD: Q's
+                        Li-Merz Na+); otherwise the XML's templates win
+  --qprm FILE|NAME      Q parameter file for atom types missing from --ff (ions);
+                        default q/AMBER14sb.prm with the default --qlib
   --system-xml FILE     serialized OpenMM System for --pdb instead of --ff
   --ligand FILE[:RES]   ligand SDF (explicit H, Kekule bonds, partial charges in
                         the atom.dprop.PartialCharge property); repeatable
@@ -163,7 +171,7 @@ other
   --out-pdb FILE        PDB with the topology's atoms and names (default: next to -o)
 
 Bundled force-field names: openff-2.2.1, openff-2.3.0, openff_unconstrained-*,
-amber14/protein.ff14SB.xml, amber14/tip3p.xml (forcefields/; also searched:
+amber14/protein.ff14SB.xml, amber14/tip3p.xml, AMBER14sb.lib (forcefields/; also searched:
 $RUSTFEP_FORCEFIELDS).
 ";
 
@@ -172,6 +180,7 @@ fn prep(args: &[String]) -> ExitCode {
     use rustfep::ff::prep::{Input, Ligand};
     let mut input = Input::default();
     let (mut out, mut out_pdb) = (None, None);
+    let mut no_qlib = false;
     let mut radius: Option<f64> = None;
     let mut center: Option<[f64; 3]> = None;
     // `--pbc` given (Some), with explicit edges or from CRYST1 (None).
@@ -219,6 +228,9 @@ fn prep(args: &[String]) -> ExitCode {
                     });
                 }
                 "--offxml" => input.offxml.push(value(&mut it, a)?),
+                "--qlib" => input.qlib.push(value(&mut it, a)?),
+                "--qprm" => input.qprm.push(value(&mut it, a)?),
+                "--no-qlib" => no_qlib = true,
                 "--sphere" => {
                     radius = Some(
                         value(&mut it, a)?
@@ -262,6 +274,16 @@ fn prep(args: &[String]) -> ExitCode {
             "amber14/protein.ff14SB.xml".into(),
             "amber14/tip3p.xml".into(),
         ];
+        if input.qlib.is_empty() {
+            input.qlib = vec!["AMBER14sb.lib".into()];
+            if input.qprm.is_empty() {
+                input.qprm = vec!["AMBER14sb.prm".into()];
+            }
+        }
+    }
+    if no_qlib {
+        input.qlib.clear();
+        input.qprm.clear();
     }
     if !input.ligands.is_empty() && input.offxml.is_empty() {
         input.offxml = vec!["openff-2.2.1".into()];

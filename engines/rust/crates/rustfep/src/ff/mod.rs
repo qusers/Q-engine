@@ -5,6 +5,7 @@
 
 pub mod chem;
 pub mod energy;
+pub mod hydrogens;
 pub mod lower;
 pub mod openmm_system;
 pub mod openmm_xml;
