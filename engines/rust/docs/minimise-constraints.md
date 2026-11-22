@@ -313,8 +313,8 @@ hash, binary hashes, compiler and flags in
 - Periodic boxes with minimisation and LINCS/SETTLE (no fixture).
 - Geometric vs. arithmetic LJ: Na is geometric, thrombin arithmetic; both
   covered, but only one system each.
-- `minimize_freeze_qatoms` with a Q-atom in a SETTLE water (same check as
-  LINCS, unit-level only through the code path; no fixture).
+- `minimize_freeze_qatoms` with a Q-atom in a SETTLE water: the check
+  exists (patched Q dev's message) but no input exercises it.
 - The Metal path with minimisation under dev rules.
 - Free energies after minimisation with LINCS/SETTLE.
 
