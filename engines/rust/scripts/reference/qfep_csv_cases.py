@@ -131,6 +131,16 @@ def main():
             "qfep_source_blob": qr.git(q, "rev-parse", f"{DEV_REVISION}:src/q6/qfep.f90").strip(),
             "cases": cases}
     (OUT / "cases.json").write_text(json.dumps(meta, indent=1) + "\n")
+    # The run writes into the existing directory without clearing it, so a
+    # file left by an earlier (draft) run would survive as an unlisted
+    # fixture (docs/test-infra.md, I1). Refuse loudly instead.
+    written = {"f06_values.txt", "cases.json", "skip_too_many.qfep.inp"}
+    for c in cases:
+        written |= {f"{c['case']}.qfep.out", f"{c['case']}.energies.csv"}
+    stale = sorted(p.name for p in OUT.iterdir() if p.name not in written)
+    if stale:
+        sys.exit(f"{OUT} holds files this run did not write: {', '.join(stale)}; "
+                 "delete them by hand, then run scripts/reference/verify_fixtures.py")
 
 
 if __name__ == "__main__":
