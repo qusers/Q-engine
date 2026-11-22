@@ -19,11 +19,23 @@ long-running goals that refer to `docs/goal.md`.
 Rust is pinned in `rust-toolchain.toml` and managed by Homebrew's keg-only
 `rustup` (`brew install rustup`), so put it on PATH first:
 
+The standard verification is one command (details and the decisions
+behind it in [docs/test-infra.md](docs/test-infra.md)):
+
+```sh
+scripts/check.sh                  # fmt, clippy (workspace + rustfep-py), fixtures, debug pass (RUSTFEP_THREADS=1, 4), release pass, Python suite
+scripts/check.sh fmt clippy       # or chosen steps: fmt clippy fixtures debug release python
+```
+
+Both test passes run `-- --include-ignored`: the debug pass (optimised test
+profile with debug assertions and overflow checks, docs/test-profile.md)
+and the release pass (the profile users run). Tests need the regenerated
+fixtures below; without them they fail naming the missing fixture. CI
+(`.github/workflows/ci.yml`, macOS arm64) runs only fmt, clippy and the
+fixture-free tests (`scripts/check.sh fixture-free`). Single oracles:
+
 ```sh
 export PATH=/opt/homebrew/opt/rustup/bin:$PATH
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace     # needs the regenerated fixtures below; optimised, with debug assertions and overflow checks (docs/test-profile.md)
 cargo test --release --test dynamics_oracle -- --ignored   # solvated thrombin dynamics (~2 min)
 cargo test --release --test energy_file_oracle            # 35 FEP windows, energy files vs Q
 cargo test --release --test geometric_solvent_oracle -- --include-ignored  # geometric water, SPC and 3-atom
