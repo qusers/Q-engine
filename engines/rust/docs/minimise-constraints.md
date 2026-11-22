@@ -230,6 +230,33 @@ Criteria changed accordingly (M1, M4 otherwise unchanged):
   `na_fire_lincs_settle_h` output, which is not affected (no shared atom),
   so M9 is unchanged.
 
+### Amendment 2 (2026-11-22, after the evaluation of amendment 1's fix, before the extended fix is evaluated)
+
+With amendment 1's fix, `na_fire_lincs` and `na_fire_lincs_settle` met
+M1′ and M4, but `na_fire_settle` (still bit-identical to patched Q dev)
+failed M4: strict SHAKE |d² − d0²|/d0² = 1.75e-4 in phase 2. Same root
+cause inside SHAKE: Q dev's `shake` (17226–17345) checks convergence per
+group, and FIRE's hydrogen group is one extra group appended after the MD
+groups. When an MD group (here the solute group holding the FEP C1–C2
+constraint) shares atoms with it, SHAKE-ing the hydrogen group undoes the
+MD group's convergence and nothing rechecks it. Q dev's comment in
+`fire_constrain_hydrogens` ("SHAKE only uses the grouping to bound its
+iteration") does not hold when groups share atoms. Affected: every FIRE
+case where an FEP `[shake_constraints]` pair is not owned by LINCS
+together with the bonds to hydrogen, i.e. `na_fire_shake` and
+`na_fire_settle` in addition to amendment 1's two cases.
+
+Extended fix: after `apply_constraints`, while LINCS exceeds its tolerance
+**or any SHAKE constraint of FIRE's set violates |d² − d0²| < 1e-4·d0²**
+(checked over all groups), LINCS (if active) and SHAKE are applied again,
+at most 100 rounds, else FIRE stops with an error. Without shared atoms
+the check passes at once and the arithmetic stays Q's.
+
+M1′ is extended to these four cases (`na_fire_shake`, `na_fire_settle`,
+`na_fire_lincs`, `na_fire_lincs_settle`) with the same tolerance
+(minimised energy within 1 % of Q's, completion, M4); all other cases stay
+bit-identical.
+
 ## Results
 
 (to be filled in after evaluation)
