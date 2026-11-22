@@ -103,7 +103,17 @@ pub struct BondedTerms {
     pub impropers: Vec<DihedralTerm>,
     pub nimps_solute: usize,
     pub improper_params: Vec<ImproperParams>,
+    /// Q branch `feature/softcore-charge-changing` (`1ba96fe8`, QGPU's
+    /// singularity handling): angle cosines clamped at ±0.999 for the
+    /// energy, and torsions/periodic impropers with |sin φ| < 1e-6 take the
+    /// analytic limit of −dU/dφ / sin φ. Set for nonlinear soft-core runs
+    /// only (they follow that branch); Q main otherwise.
+    pub qgpu_singularity: bool,
 }
+
+/// `angle_cosine_limit`, `dihedral_sin_threshold` (Q branch).
+const ANGLE_COSINE_LIMIT: f64 = 0.999;
+const DIHEDRAL_SIN_THRESHOLD: f64 = 1.0e-6;
 
 /// `shrink_topology`'s removal: swap with the last solute term, then the
 /// last term, keeping solute terms first.
@@ -257,6 +267,7 @@ impl BondedTerms {
 
         BondedTerms {
             ff_type: top.ff_type,
+            qgpu_singularity: false,
             bonds,
             nbonds_solute,
             bond_params: top.bond_types.iter().map(|b| (b.fk, b.bnd0)).collect(),
@@ -332,16 +343,24 @@ impl BondedTerms {
             let bjkinv = bjk2inv.sqrt();
             let mut scp = rji[0] * rjk[0] + rji[1] * rjk[1] + rji[2] * rjk[2];
             scp = scp * bjiinv * bjkinv;
-            scp = scp.clamp(-1.0, 1.0);
+            let scp_force = scp;
+            let limit = if self.qgpu_singularity {
+                ANGLE_COSINE_LIMIT
+            } else {
+                1.0
+            };
+            scp = scp.clamp(-limit, limit);
             let angv = scp.acos();
             let da = angv - p.ang0;
             e += 0.5 * p.fk * (da * da);
             let dv = p.fk * da;
             let s = angv.sin();
-            let f1 = if s.abs() < f64::from(SMALL) {
-                -f64::from(LARGE)
+            let (f1, scp) = if self.qgpu_singularity {
+                (-1.0 / s, scp_force)
+            } else if s.abs() < f64::from(SMALL) {
+                (-f64::from(LARGE), scp)
             } else {
-                -1.0 / s
+                (-1.0 / s, scp)
             };
             let mut di = [0.0; 3];
             let mut dk = [0.0; 3];
@@ -403,7 +422,13 @@ impl BondedTerms {
             let (sin, cos) = sin_cos(arg);
             e += fk * (1.0 + cos) * paths;
             let dv = -(f64::from(p.rmult * p.fk) * sin * paths);
-            g.apply(t, dv, d, true);
+            if self.qgpu_singularity {
+                // fk*rmult**2*paths in default REAL, then *cos(arg)/limit.
+                let k = f64::from(p.fk * (p.rmult * p.rmult) * p.paths);
+                g.apply_limit(t, dv, |c| k * cos / c, d, true);
+            } else {
+                g.apply(t, dv, d, true);
+            }
         }
         e
     }
@@ -421,7 +446,12 @@ impl BondedTerms {
                 let arg = 2.0 * g.phi - imp0;
                 let (sin, cos) = sin_cos(arg);
                 e += fk * (1.0 + cos);
-                -(f64::from(2.0 * p.fk) * sin)
+                let dv = -(f64::from(2.0 * p.fk) * sin);
+                if self.qgpu_singularity {
+                    g.apply_limit(t, dv, |c| 4.0 * fk * cos / c, d, false);
+                    continue;
+                }
+                dv
             } else {
                 let mut arg = g.phi - imp0;
                 let two_pi = 2.0 * pi();
@@ -540,13 +570,28 @@ impl Geometry {
         }
     }
 
+    /// The bracket of `di`, `dl` (before any `-1/sin φ` factor).
+    fn brackets(&self, c: usize, torsion_form: bool) -> (f64, f64) {
+        let (rnj, rnk) = (self.rnj, self.rnk);
+        let (bjinv, bkinv, bj2inv, bk2inv, scp) =
+            (self.bjinv, self.bkinv, self.bj2inv, self.bk2inv, self.scp);
+        if torsion_form {
+            (
+                rnk[c] * (bjinv * bkinv) - scp * rnj[c] * bj2inv,
+                rnj[c] * (bjinv * bkinv) - scp * rnk[c] * bk2inv,
+            )
+        } else {
+            (
+                rnk[c] * bjinv * bkinv - scp * rnj[c] * bj2inv,
+                rnj[c] * bjinv * bkinv - scp * rnk[c] * bk2inv,
+            )
+        }
+    }
+
     /// Add `dv * dphi/dx` to the gradient. `torsion_form` uses the torsion
     /// routine's grouping `rnk*(bjinv*bkinv)`; the improper routines use
     /// `rnk*bjinv*bkinv`.
     fn apply(&self, t: &DihedralTerm, dv: f64, d: &mut [f64], torsion_form: bool) {
-        let (rji, rjk, rkl, rnj, rnk) = (self.rji, self.rjk, self.rkl, self.rnj, self.rnk);
-        let (bjinv, bkinv, bj2inv, bk2inv, scp) =
-            (self.bjinv, self.bkinv, self.bj2inv, self.bk2inv, self.scp);
         let s = self.phi.sin();
         let s = if s.abs() < f64::from(SMALL) {
             f64::from(SMALL)
@@ -557,14 +602,40 @@ impl Geometry {
         let mut di = [0.0; 3];
         let mut dl = [0.0; 3];
         for c in 0..3 {
-            if torsion_form {
-                di[c] = f1 * (rnk[c] * (bjinv * bkinv) - scp * rnj[c] * bj2inv);
-                dl[c] = f1 * (rnj[c] * (bjinv * bkinv) - scp * rnk[c] * bk2inv);
-            } else {
-                di[c] = f1 * (rnk[c] * bjinv * bkinv - scp * rnj[c] * bj2inv);
-                dl[c] = f1 * (rnj[c] * bjinv * bkinv - scp * rnk[c] * bk2inv);
-            }
+            let (a, b) = self.brackets(c, torsion_form);
+            di[c] = f1 * a;
+            dl[c] = f1 * b;
         }
+        self.add(t, dv, di, dl, d);
+    }
+
+    /// Q branch (QGPU) form: `force = −dv/sin φ`, or `limit(±1)` (the
+    /// analytic limit with `cos φ → ±1`) when |sin φ| < 1e-6; the brackets
+    /// carry no `1/sin φ` factor.
+    fn apply_limit(
+        &self,
+        t: &DihedralTerm,
+        dv: f64,
+        limit: impl Fn(f64) -> f64,
+        d: &mut [f64],
+        torsion_form: bool,
+    ) {
+        let s = self.phi.sin();
+        let force = if s.abs() < DIHEDRAL_SIN_THRESHOLD {
+            limit(if self.scp < 0.0 { -1.0 } else { 1.0 })
+        } else {
+            -dv / s
+        };
+        let mut di = [0.0; 3];
+        let mut dl = [0.0; 3];
+        for c in 0..3 {
+            (di[c], dl[c]) = self.brackets(c, torsion_form);
+        }
+        self.add(t, force, di, dl, d);
+    }
+
+    fn add(&self, t: &DihedralTerm, dv: f64, di: [f64; 3], dl: [f64; 3], d: &mut [f64]) {
+        let (rji, rjk, rkl) = (self.rji, self.rjk, self.rkl);
         let rki = [rji[0] - rjk[0], rji[1] - rjk[1], rji[2] - rjk[2]];
         let rlj = [-rjk[0] - rkl[0], -rjk[1] - rkl[1], -rjk[2] - rkl[2]];
         let dp = [

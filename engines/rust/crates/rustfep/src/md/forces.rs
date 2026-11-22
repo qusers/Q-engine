@@ -252,6 +252,8 @@ impl System {
             // exclusion radius.
             if !self.qlists_built || self.rcq <= self.rexcl_o {
                 self.qp_list = qp.qp_list(&self.sp, x, self.rcq);
+                // The nonlinear soft-core kernels run serially.
+                let rows = rows && qp.nonlinear.is_none();
                 self.par.qp = rows.then(|| qp.qp_rows(self.natom, &self.qp_list));
                 self.qw_list = self
                     .sv
@@ -485,18 +487,25 @@ impl System {
             + (el2 - el1)
             + (vdw2 - vdw1)
             + (r2 - r1);
+        // Q branch: the per-state Born term enters dU (with the term on).
+        let du = if let [b1, b2] = self.born[..] {
+            du + b2 - b1
+        } else {
+            du
+        };
         self.du_dlambda = -du;
         self.lambdas = old;
         (e, d)
     }
 
-    fn pot_energy_at(&mut self, istep: usize, x: &[f64]) -> (Energies, Vec<f64>) {
+    pub(super) fn pot_energy_at(&mut self, istep: usize, x: &[f64]) -> (Energies, Vec<f64>) {
         let n = x.len();
         let mut d = vec![0.0; n];
         let ns = self.lambdas.len();
         let mut e = Energies {
             q: vec![QEnergies::default(); ns],
             qw: vec![(0.0, 0.0); ns],
+            born: self.born.clone(),
             ..Energies::default()
         };
         // Q main: bonded-only minimisation skips nonbonds, restraints and Q-Q.
@@ -741,8 +750,12 @@ impl System {
         (e.fix, e.shell, e.radial, e.water_pol) = (er.fix, er.shell, er.radial, er.water_pol);
         e.restraints = er.restraints;
         e.q_bonded = er.q_bonded;
+        // The Q-Q kernel also adds its Q-solute entries to `EQ%qp` (after
+        // the Q-ordinary kernel, as in Q's order).
         for (a, v) in e.q.iter_mut().zip(&er.q) {
             (a.qq_el, a.qq_vdw) = (v.qq_el, v.qq_vdw);
+            a.qp_el += v.qp_el;
+            a.qp_vdw += v.qp_vdw;
         }
     }
 

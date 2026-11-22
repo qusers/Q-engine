@@ -1,0 +1,1053 @@
+//! Nonlinear soft-core (Gapsys, Beutler) for Q-atom nonbonded pairs, from Q
+//! branch `feature/softcore-charge-changing` at `998f7498a4`
+//! (`qsoftcore.f90`; `qatom.f90`: `softcore_lj_pair`,
+//! `softcore_init_nonlinear`; `md.f90`: the nonlinear branch of
+//! `nonbon2_qq`, `nonbon2_qp_nonlinear`, `nonbon2_qw_softcore`,
+//! `foreign_shape_qq/qp/qw`, `evaluate_foreign_correction_work`). See
+//! `docs/softcore-nonlinear.md`.
+//!
+//! Q-specific behaviour reproduced exactly:
+//! - **State convention.** Each state's soft length uses its own
+//!   decoupling `max(0, 1 − λ_s)`: a fully coupled state has no soft core.
+//! - **Two radius paths.** For LJ code 1 pairs in the ordinary force call,
+//!   the radii come from the start-up table (LJ set 1, the Coulomb factor
+//!   `α_Q (1−λ)^{1/6}` times the partner-charge factor at run time). LJ
+//!   code 3 pairs, and every pair during a direct foreign-Hamiltonian
+//!   evaluation, use the general formulas (`α_Q (1 + σ_Q|q_i q_j|)
+//!   (1−λ)^{1/6}`), which round differently.
+//! - **Charge products.** `nonbon2_qq` multiplies charges in `real(8)`
+//!   locals; the Q–ordinary and Q–water kernels multiply the default-`REAL`
+//!   charges in single precision before widening.
+//! - **Pair LJ.** `softcore_lj_pair`: arithmetic `c12 = ε·Rmin¹²`,
+//!   `c6 = 2ε·Rmin⁶`, `σ = Rmin/2^{1/6}`; geometric `c12 = A_i A_j`,
+//!   `c6 = B_i B_j`, `σ = (c12/c6)^{1/6}`, 3 Å when only one is nonzero.
+//! - **Water.** The Q–water kernel takes the LJ code from the Q atom's
+//!   topology type, the Q atom's LJ set 1 and the water's set of that code.
+
+use crate::fep::{Fep, SoftcoreMethod};
+use crate::nonbonded::SolutePairs;
+use crate::qnonbonded::QPairs;
+
+/// `SOFTCORE_SIGMA_FALLBACK` (Å).
+const SIGMA_FALLBACK: f64 = 3.0;
+
+/// Q's `x**6` (see `fep::pow6`).
+#[inline]
+fn pow6(x: f64) -> f64 {
+    let x2 = x * x;
+    let x3 = x2 * x;
+    x3 * x3
+}
+
+#[inline]
+fn sixth_root(x: f64) -> f64 {
+    x.powf(1.0 / 6.0)
+}
+
+// ---------------------------------------------------------------------------
+// qsoftcore.f90
+
+pub fn beutler_lj_radius(alpha_lj: f64, sigma: f64, decoupling: f64) -> f64 {
+    let d = decoupling.max(0.0);
+    sigma.max(0.0) * sixth_root(alpha_lj.max(0.0) * (d * d))
+}
+
+pub fn beutler_coulomb_radius(alpha_c: f64, decoupling: f64) -> f64 {
+    alpha_c.max(0.0).sqrt() * decoupling.max(0.0)
+}
+
+/// `(energy, dV/dr/r, exact_overlap)`.
+pub fn eval_beutler_lj(c12: f64, c6: f64, r_sc: f64, r2: f64) -> (f64, f64, bool) {
+    let denominator = r2 * r2 * r2 + pow6(r_sc);
+    let overlap = denominator <= 0.0;
+    if c12 == 0.0 && c6 == 0.0 {
+        return (0.0, 0.0, overlap);
+    }
+    if overlap {
+        return (f64::MAX, 0.0, overlap);
+    }
+    let va = c12 / (denominator * denominator);
+    let vb = c6 / denominator;
+    (
+        va - vb,
+        (-12.0 * va + 6.0 * vb) * (r2 * r2) / denominator,
+        false,
+    )
+}
+
+pub fn eval_beutler_coulomb(qq: f64, r_sc: f64, r2: f64) -> (f64, f64, bool) {
+    let denominator = r2 + r_sc * r_sc;
+    let overlap = denominator <= 0.0;
+    if qq == 0.0 {
+        return (0.0, 0.0, overlap);
+    }
+    if overlap {
+        return (f64::MAX.copysign(qq), 0.0, overlap);
+    }
+    let energy = qq / denominator.sqrt();
+    (energy, -energy / denominator, false)
+}
+
+pub fn beutler_lj_energy_difference(c12: f64, c6: f64, source: f64, target: f64, r2: f64) -> f64 {
+    if source == target {
+        return 0.0;
+    }
+    eval_beutler_lj(c12, c6, target, r2).0 - eval_beutler_lj(c12, c6, source, r2).0
+}
+
+pub fn beutler_coulomb_energy_difference(qq: f64, source: f64, target: f64, r2: f64) -> f64 {
+    if source == target {
+        return 0.0;
+    }
+    eval_beutler_coulomb(qq, target, r2).0 - eval_beutler_coulomb(qq, source, r2).0
+}
+
+pub fn gapsys_lj_radius(alpha_lj: f64, sigma_lj: f64, decoupling: f64) -> f64 {
+    let omw = decoupling.max(0.0);
+    if alpha_lj <= 0.0 || sigma_lj <= 0.0 || omw <= 0.0 {
+        0.0
+    } else {
+        alpha_lj * sixth_root((26.0 / 7.0) * pow6(sigma_lj) * omw)
+    }
+}
+
+/// `qi_e`, `qj_e`: physical charges (e), without Q's `sqrt(coulomb_constant)`.
+pub fn gapsys_coulomb_radius(alpha_q: f64, sigma_q: f64, qi_e: f64, qj_e: f64, dec: f64) -> f64 {
+    let omw = dec.max(0.0);
+    if alpha_q <= 0.0 || omw <= 0.0 {
+        0.0
+    } else {
+        alpha_q * (1.0 + sigma_q * (qi_e * qj_e).abs()) * sixth_root(omw)
+    }
+}
+
+/// The soft (quadratic) LJ coefficients `a, b, c` at radius `r_sc`.
+#[inline]
+fn gapsys_lj_abc(c12: f64, c6: f64, r_sc: f64) -> (f64, f64, f64) {
+    let inv = 1.0 / r_sc;
+    let inv2 = inv * inv;
+    let inv6 = inv2 * inv2 * inv2;
+    let inv7 = inv6 * inv;
+    let inv8 = inv6 * inv2;
+    let inv12 = inv6 * inv6;
+    let inv13 = inv12 * inv;
+    let inv14 = inv12 * inv2;
+    (
+        78.0 * c12 * inv14 - 21.0 * c6 * inv8,
+        168.0 * c12 * inv13 - 48.0 * c6 * inv7,
+        91.0 * c12 * inv12 - 28.0 * c6 * inv6,
+    )
+}
+
+#[inline]
+fn gapsys_lj_contact(c12: f64, c6: f64, r_sc: f64) -> f64 {
+    let inv = 1.0 / r_sc;
+    let inv2 = inv * inv;
+    let inv6 = inv2 * inv2 * inv2;
+    let inv12 = inv6 * inv6;
+    91.0 * c12 * inv12 - 28.0 * c6 * inv6
+}
+
+pub fn eval_gapsys_lj(c12: f64, c6: f64, r_sc: f64, r2: f64) -> (f64, f64, bool) {
+    let overlap = r2 <= 0.0;
+    if c12 == 0.0 && c6 == 0.0 {
+        return (0.0, 0.0, overlap);
+    }
+    if overlap {
+        let e = if r_sc > 0.0 {
+            gapsys_lj_contact(c12, c6, r_sc)
+        } else {
+            f64::MAX
+        };
+        return (e, 0.0, overlap);
+    }
+    let r = r2.sqrt();
+    if r_sc > 0.0 && r < r_sc {
+        let (a, b, c) = gapsys_lj_abc(c12, c6, r_sc);
+        (a * r2 - b * r + c, (2.0 * a * r - b) / r, false)
+    } else {
+        let invr2 = 1.0 / r2;
+        let invr6 = invr2 * invr2 * invr2;
+        let va = c12 * invr6 * invr6;
+        let vb = c6 * invr6;
+        (va - vb, (-12.0 * va + 6.0 * vb) * invr2, false)
+    }
+}
+
+fn gapsys_lj_energy(c12: f64, c6: f64, r_sc: f64, r2: f64) -> f64 {
+    if c12 == 0.0 && c6 == 0.0 {
+        0.0
+    } else if r2 <= 0.0 {
+        if r_sc <= 0.0 {
+            f64::MAX
+        } else {
+            gapsys_lj_contact(c12, c6, r_sc)
+        }
+    } else {
+        let r = r2.sqrt();
+        if r_sc > 0.0 && r < r_sc {
+            let (a, b, c) = gapsys_lj_abc(c12, c6, r_sc);
+            a * r2 - b * r + c
+        } else {
+            let invr2 = 1.0 / r2;
+            let invr6 = invr2 * invr2 * invr2;
+            c12 * invr6 * invr6 - c6 * invr6
+        }
+    }
+}
+
+#[inline]
+fn gapsys_q_abc(qq: f64, r_sc: f64) -> (f64, f64, f64) {
+    let inv = 1.0 / r_sc;
+    let inv2 = inv * inv;
+    let inv3 = inv2 * inv;
+    (qq * inv3, 3.0 * qq * inv2, 3.0 * qq * inv)
+}
+
+fn gapsys_coulomb_energy(qq: f64, r_sc: f64, r2: f64) -> f64 {
+    if qq == 0.0 {
+        0.0
+    } else if r2 <= 0.0 {
+        if r_sc <= 0.0 {
+            f64::MAX.copysign(qq)
+        } else {
+            3.0 * qq / r_sc
+        }
+    } else {
+        let r = r2.sqrt();
+        if r_sc > 0.0 && r < r_sc {
+            let (a, b, c) = gapsys_q_abc(qq, r_sc);
+            a * r2 - b * r + c
+        } else {
+            qq * (1.0 / r)
+        }
+    }
+}
+
+pub fn gapsys_lj_energy_difference(c12: f64, c6: f64, source: f64, target: f64, r2: f64) -> f64 {
+    let m = source.max(target);
+    if (c12 == 0.0 && c6 == 0.0) || r2 >= m * m {
+        0.0
+    } else {
+        gapsys_lj_energy(c12, c6, target, r2) - gapsys_lj_energy(c12, c6, source, r2)
+    }
+}
+
+pub fn gapsys_coulomb_energy_difference(qq: f64, source: f64, target: f64, r2: f64) -> f64 {
+    let m = source.max(target);
+    if qq == 0.0 || r2 >= m * m {
+        0.0
+    } else {
+        gapsys_coulomb_energy(qq, target, r2) - gapsys_coulomb_energy(qq, source, r2)
+    }
+}
+
+pub fn eval_gapsys_coulomb(qq: f64, r_sc: f64, r2: f64) -> (f64, f64, bool) {
+    let overlap = r2 <= 0.0;
+    if qq == 0.0 {
+        return (0.0, 0.0, overlap);
+    }
+    if overlap {
+        let e = if r_sc > 0.0 {
+            3.0 * qq / r_sc
+        } else {
+            f64::MAX.copysign(qq)
+        };
+        return (e, 0.0, overlap);
+    }
+    let r = r2.sqrt();
+    if r_sc > 0.0 && r < r_sc {
+        let (a, b, c) = gapsys_q_abc(qq, r_sc);
+        (a * r2 - b * r + c, (2.0 * a * r - b) / r, false)
+    } else {
+        let invr = 1.0 / r;
+        let invr2 = 1.0 / r2;
+        let energy = qq * invr;
+        (energy, -energy * invr2, false)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Method dispatch (qatom.f90)
+
+impl SoftcoreMethod {
+    /// `nonlinear_lj_radius`.
+    pub fn lj_radius(&self, sigma: f64, decoupling: f64) -> f64 {
+        match *self {
+            SoftcoreMethod::Beutler { alpha_lj, .. } => {
+                beutler_lj_radius(alpha_lj, sigma, decoupling)
+            }
+            SoftcoreMethod::Gapsys { alpha_lj, .. } => {
+                gapsys_lj_radius(alpha_lj, sigma, decoupling)
+            }
+            SoftcoreMethod::Standard => 0.0,
+        }
+    }
+
+    /// `nonlinear_coulomb_radius`.
+    pub fn coulomb_radius(&self, qi_e: f64, qj_e: f64, decoupling: f64) -> f64 {
+        match *self {
+            SoftcoreMethod::Beutler { alpha_c, .. } => beutler_coulomb_radius(alpha_c, decoupling),
+            SoftcoreMethod::Gapsys {
+                alpha_q, sigma_q, ..
+            } => gapsys_coulomb_radius(alpha_q, sigma_q, qi_e, qj_e, decoupling),
+            SoftcoreMethod::Standard => 0.0,
+        }
+    }
+
+    /// `nonlinear_charge_factor`.
+    pub fn charge_factor(&self, qi_e: f64, qj_e: f64) -> f64 {
+        match *self {
+            SoftcoreMethod::Gapsys { sigma_q, .. } => 1.0 + sigma_q * (qi_e * qj_e).abs(),
+            _ => 1.0,
+        }
+    }
+
+    fn beutler(&self) -> bool {
+        matches!(self, SoftcoreMethod::Beutler { .. })
+    }
+
+    /// `eval_softcore_lj`.
+    pub fn eval_lj(&self, c12: f64, c6: f64, rsc: f64, r2: f64) -> (f64, f64, bool) {
+        if self.beutler() {
+            eval_beutler_lj(c12, c6, rsc, r2)
+        } else {
+            eval_gapsys_lj(c12, c6, rsc, r2)
+        }
+    }
+
+    /// `eval_softcore_coulomb`.
+    pub fn eval_coulomb(&self, qq: f64, rsc: f64, r2: f64) -> (f64, f64, bool) {
+        if self.beutler() {
+            eval_beutler_coulomb(qq, rsc, r2)
+        } else {
+            eval_gapsys_coulomb(qq, rsc, r2)
+        }
+    }
+
+    pub fn lj_difference(&self, c12: f64, c6: f64, source: f64, target: f64, r2: f64) -> f64 {
+        if self.beutler() {
+            beutler_lj_energy_difference(c12, c6, source, target, r2)
+        } else {
+            gapsys_lj_energy_difference(c12, c6, source, target, r2)
+        }
+    }
+
+    pub fn coulomb_difference(&self, qq: f64, source: f64, target: f64, r2: f64) -> f64 {
+        if self.beutler() {
+            beutler_coulomb_energy_difference(qq, source, target, r2)
+        } else {
+            gapsys_coulomb_energy_difference(qq, source, target, r2)
+        }
+    }
+}
+
+/// `softcore_lj_pair`: `(c12, c6, sigma)` from per-atom parameters (`a`,
+/// `b`: arithmetic `Rmin/2`, `sqrt ε`; geometric `sqrt C12`, `sqrt C6`).
+pub fn lj_pair(geometric: bool, ai: f64, bi: f64, aj: f64, bj: f64) -> (f64, f64, f64) {
+    if geometric {
+        let (c12, c6) = (ai * aj, bi * bj);
+        let sigma = if c12 > 0.0 && c6 > 0.0 {
+            sixth_root(c12 / c6)
+        } else if c12 != 0.0 || c6 != 0.0 {
+            SIGMA_FALLBACK
+        } else {
+            0.0
+        };
+        (c12, c6, sigma)
+    } else {
+        let rmin = ai + aj;
+        let a6 = pow6(rmin);
+        (
+            bi * bj * a6 * a6,
+            2.0 * bi * bj * a6,
+            rmin / sixth_root(2.0),
+        )
+    }
+}
+
+fn overlap_die(what: &str) -> ! {
+    panic!("nonlinear softcore encountered exact overlap in an active {what} pair")
+}
+
+// ---------------------------------------------------------------------------
+// Start-up tables and kernels
+
+/// Nonlinear soft-core state of the Q atoms (two states).
+#[derive(Debug, Clone)]
+pub struct Nonlinear {
+    pub method: SoftcoreMethod,
+    /// `softcore_enabled[q][state]`.
+    pub enabled: Vec<Vec<bool>>,
+    /// `softcore_lj_rsc(q, column, state)` at the start-up λ, column a
+    /// topology type (0-based) or `natyps + q`.
+    lj_rsc: Vec<f64>,
+    /// `softcore_q_lambda_factor(q, state)`.
+    q_factor: Vec<f64>,
+    /// `sqrt(coulomb_constant)`.
+    sqrt_cc: f64,
+    natyps: usize,
+    nstates: usize,
+    geometric: bool,
+    /// Per (q, topology type, state, LJ code 1 or 3): `(c12, c6, sigma)`
+    /// (`ensure_softcore_pair_tables`).
+    qp_pairs: Vec<(f64, f64, f64)>,
+    /// `foreign_hamiltonian_evaluation`: the general radius path for every
+    /// pair (direct foreign-Hamiltonian evaluation).
+    pub general: bool,
+}
+
+impl Nonlinear {
+    /// `softcore_init_nonlinear` and `ensure_softcore_pair_tables`.
+    pub fn new(fep: &Fep, qp: &QPairs, sp: &SolutePairs, lambdas: &[f64], cc: f64) -> Nonlinear {
+        let nqat = qp.iqseq.len();
+        let natyps = qp.natyps;
+        let nstates = qp.nstates;
+        let enabled = fep.softcore_enabled();
+        let geometric = sp.geometric;
+        let width = natyps + nqat;
+        let mut lj_rsc = vec![0.0; nqat * width * nstates];
+        let mut q_factor = vec![0.0; nqat * nstates];
+        let method = fep.softcore_method;
+        let pair_enabled = |iq: usize, col: usize, s: usize| {
+            if col < natyps {
+                enabled[iq][s]
+            } else {
+                enabled[iq][s] || enabled[col - natyps][s]
+            }
+        };
+        for s in 0..nstates {
+            let decoupling = (1.0 - lambdas[s]).max(0.0);
+            for iq in 0..nqat {
+                q_factor[iq * nstates + s] = method.coulomb_radius(0.0, 0.0, decoupling);
+                let ti = qp.qiac[iq][s];
+                for col in 0..width {
+                    if !pair_enabled(iq, col, s) {
+                        continue;
+                    }
+                    let (aj, bj) = if col < natyps {
+                        (sp.avdw[col][0], sp.bvdw[col][0])
+                    } else {
+                        let tj = qp.qiac[col - natyps][s];
+                        (qp.qavdw[tj][0], qp.qbvdw[tj][0])
+                    };
+                    let (_, _, sigma) =
+                        lj_pair(geometric, qp.qavdw[ti][0], qp.qbvdw[ti][0], aj, bj);
+                    lj_rsc[(iq * width + col) * nstates + s] = method.lj_radius(sigma, decoupling);
+                }
+            }
+        }
+        let mut qp_pairs = vec![(0.0, 0.0, 0.0); nqat * natyps * nstates * 2];
+        for (code_slot, code) in [(0usize, 0usize), (1, 2)] {
+            for s in 0..nstates {
+                for jt in 0..natyps {
+                    for iq in 0..nqat {
+                        let ti = qp.qiac[iq][s];
+                        qp_pairs[((iq * natyps + jt) * nstates + s) * 2 + code_slot] = lj_pair(
+                            geometric,
+                            qp.qavdw[ti][code],
+                            qp.qbvdw[ti][code],
+                            sp.avdw[jt][code],
+                            sp.bvdw[jt][code],
+                        );
+                    }
+                }
+            }
+        }
+        Nonlinear {
+            method,
+            enabled,
+            lj_rsc,
+            q_factor,
+            sqrt_cc: cc.sqrt(),
+            natyps,
+            nstates,
+            geometric,
+            qp_pairs,
+            general: false,
+        }
+    }
+
+    fn rsc_table(&self, iq: usize, col: usize, s: usize) -> f64 {
+        let width = self.natyps + self.enabled.len();
+        self.lj_rsc[(iq * width + col) * self.nstates + s]
+    }
+
+    fn q_factor(&self, iq: usize, s: usize) -> f64 {
+        self.q_factor[iq * self.nstates + s]
+    }
+
+    fn pair_enabled(&self, iq: usize, jq: Option<usize>, s: usize) -> bool {
+        self.enabled[iq][s] || jq.is_some_and(|jq| self.enabled[jq][s])
+    }
+
+    /// Radii of one pair: table path (LJ code 1, ordinary force call) or
+    /// general path, `(r_sc_lj, r_sc_q)`.
+    #[allow(clippy::too_many_arguments)]
+    fn radii(
+        &self,
+        iq: usize,
+        col: usize,
+        s: usize,
+        code: u8,
+        sigma: f64,
+        qi_e: f64,
+        qj_e: f64,
+        lambda: f64,
+    ) -> (f64, f64) {
+        if self.general || code != 1 {
+            let decoupling = (1.0 - lambda).max(0.0);
+            (
+                self.method.lj_radius(sigma, decoupling),
+                self.method.coulomb_radius(qi_e, qj_e, decoupling),
+            )
+        } else {
+            (
+                self.rsc_table(iq, col, s),
+                self.q_factor(iq, s) * self.method.charge_factor(qi_e, qj_e),
+            )
+        }
+    }
+
+    /// The nonlinear branch of `nonbon2_qq` (Q–Q and Q–solute entries of
+    /// the Q–Q list, both rules).
+    pub fn qq_energy(
+        &self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        lambdas: &[f64],
+        x: &[f64],
+        d: &mut [f64],
+        eq: &mut [crate::qnonbonded::QEnergies],
+    ) {
+        let x = x.as_chunks::<3>().0;
+        let d = d.as_chunks_mut::<3>().0;
+        for s in 0..self.nstates {
+            for p in &qp.qq[s] {
+                let i = qp.iqseq[p.iq];
+                let code = p.ljcod;
+                assert!(
+                    code != 2,
+                    "nonlinear softcore does not support exponential Q-Q nonbonded pairs"
+                );
+                let c = usize::from(code - 1);
+                let ti = qp.qiac[p.iq][s];
+                let qi = f64::from(qp.qcrg[p.iq][s]);
+                let (c12, c6, sigma, qj, col) = match p.jq {
+                    Some(jq) => {
+                        let tj = qp.qiac[jq][s];
+                        let (a, b, sg) = lj_pair(
+                            self.geometric,
+                            qp.qavdw[ti][c],
+                            qp.qbvdw[ti][c],
+                            qp.qavdw[tj][c],
+                            qp.qbvdw[tj][c],
+                        );
+                        (a, b, sg, f64::from(qp.qcrg[jq][s]), self.natyps + jq)
+                    }
+                    None => {
+                        let tj = sp.iac[p.j];
+                        let (a, b, sg) = lj_pair(
+                            self.geometric,
+                            qp.qavdw[ti][c],
+                            qp.qbvdw[ti][c],
+                            sp.avdw[tj][c],
+                            sp.bvdw[tj][c],
+                        );
+                        (a, b, sg, f64::from(sp.atoms[p.j].crg), tj)
+                    }
+                };
+                let (rsc_lj, rsc_q) = if self.pair_enabled(p.iq, p.jq, s) {
+                    let (qi_e, qj_e) = (qi / self.sqrt_cc, qj / self.sqrt_cc);
+                    self.radii(p.iq, col, s, code, sigma, qi_e, qj_e, lambdas[s])
+                } else {
+                    (0.0, 0.0)
+                };
+                let (xi, xj) = (x[i], x[p.j]);
+                let dx = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
+                let r2 = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
+                let mut qq = qi * qj * p.el_scale;
+                if code == 3 {
+                    qq *= sp.el14_scale;
+                }
+                let (va, dv_lj, ov_lj) = self.method.eval_lj(c12, c6, rsc_lj, r2);
+                let (vel, dv_el, ov_q) = self.method.eval_coulomb(qq, rsc_q, r2);
+                if (ov_lj || ov_q) && lambdas[s] > 1.0e-12 && (c12 != 0.0 || c6 != 0.0 || qq != 0.0)
+                {
+                    overlap_die("Q-Q/Q-solute");
+                }
+                let dv = (dv_lj + dv_el) * lambdas[s];
+                for k in 0..3 {
+                    d[i][k] -= dv * dx[k];
+                }
+                for k in 0..3 {
+                    d[p.j][k] += dv * dx[k];
+                }
+                let e = &mut eq[s];
+                if p.jq.is_some() {
+                    e.qq_el += vel;
+                    e.qq_vdw = e.qq_vdw + va - 0.0;
+                } else {
+                    e.qp_el += vel;
+                    e.qp_vdw = e.qp_vdw + va - 0.0;
+                }
+            }
+        }
+    }
+
+    fn qp_pair(&self, iq: usize, jt: usize, s: usize, code: u8) -> (f64, f64, f64) {
+        let slot = usize::from(code == 3);
+        self.qp_pairs[((iq * self.natyps + jt) * self.nstates + s) * 2 + slot]
+    }
+
+    /// `nonbon2_qp_nonlinear` (sphere, both rules).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qp_energy(
+        &self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        list: &[crate::qnonbonded::QPPair],
+        lambdas: &[f64],
+        x: &[f64],
+        d: &mut [f64],
+        eq: &mut [crate::qnonbonded::QEnergies],
+    ) {
+        let x = x.as_chunks::<3>().0;
+        let d = d.as_chunks_mut::<3>().0;
+        for p in list {
+            let code = p.ljcod;
+            assert!(
+                code != 2,
+                "nonlinear softcore does not support exponential Q-protein pairs"
+            );
+            let i = qp.iqseq[p.iq];
+            let jt = sp.iac[p.j];
+            let (xi, xj) = (x[i], x[p.j]);
+            let dx = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
+            let r2 = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
+            let crg_j = sp.atoms[p.j].crg;
+            let qj_e = f64::from(crg_j) / self.sqrt_cc;
+            for s in 0..self.nstates {
+                let (c12, c6, sigma) = self.qp_pair(p.iq, jt, s, code);
+                let qcrg = qp.qcrg[p.iq][s];
+                let (rsc_lj, rsc_q) = if self.enabled[p.iq][s] {
+                    let qi_e = f64::from(qcrg) / self.sqrt_cc;
+                    self.radii(p.iq, jt, s, code, sigma, qi_e, qj_e, lambdas[s])
+                } else {
+                    (0.0, 0.0)
+                };
+                let mut qq = f64::from(qcrg * crg_j);
+                if code == 3 {
+                    qq *= sp.el14_scale;
+                }
+                let (va, dv_lj, ov_lj) = self.method.eval_lj(c12, c6, rsc_lj, r2);
+                let (vel, dv_el, ov_q) = self.method.eval_coulomb(qq, rsc_q, r2);
+                if (ov_lj || ov_q) && lambdas[s] > 1.0e-12 && (c12 != 0.0 || c6 != 0.0 || qq != 0.0)
+                {
+                    overlap_die("Q-protein");
+                }
+                let dv = (dv_lj + dv_el) * lambdas[s];
+                for k in 0..3 {
+                    d[i][k] -= dv * dx[k];
+                }
+                for k in 0..3 {
+                    d[p.j][k] += dv * dx[k];
+                }
+                eq[s].qp_el += vel;
+                eq[s].qp_vdw += va;
+            }
+        }
+    }
+
+    /// Per (q, state) and site (oxygen, hydrogen): `(c12, c6, sigma, qq,
+    /// r_lj, r_q, enabled, qfactor)` of `nonbon2_qw_softcore` and
+    /// `foreign_shape_qw`.
+    fn water_params(
+        &self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        sv: &crate::solvent::Solvent,
+        lambdas: &[f64],
+    ) -> Vec<[WaterSite; 2]> {
+        let ns = sp.nat_solute;
+        let (iac_ow, iac_hw) = (sp.iac[ns], sp.iac[ns + 1]);
+        let nqat = qp.iqseq.len();
+        let mut out = Vec::with_capacity(nqat * self.nstates);
+        for iq in 0..nqat {
+            for s in 0..self.nstates {
+                let ti_top = sp.iac[qp.iqseq[iq]];
+                let qcrg = qp.qcrg[iq][s];
+                let qi_e = f64::from(qcrg) / self.sqrt_cc;
+                let tq = qp.qiac[iq][s];
+                let site = |iac_w: usize, crg_w: f32| {
+                    let code = sp.ljcod[iac_w][ti_top];
+                    let c = usize::from(code - 1);
+                    let (c12, c6, sigma) = lj_pair(
+                        self.geometric,
+                        qp.qavdw[tq][0],
+                        qp.qbvdw[tq][0],
+                        sp.avdw[iac_w][c],
+                        sp.bvdw[iac_w][c],
+                    );
+                    let qj_e = f64::from(crg_w) / self.sqrt_cc;
+                    let on = self.enabled[iq][s];
+                    let (rlj, rq) = if on {
+                        self.radii(iq, iac_w, s, code, sigma, qi_e, qj_e, lambdas[s])
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    WaterSite {
+                        c12,
+                        c6,
+                        sigma,
+                        qq: f64::from(qcrg * crg_w),
+                        rlj,
+                        rq,
+                        on,
+                        qfactor: self.method.charge_factor(qi_e, qj_e),
+                    }
+                };
+                out.push([site(iac_ow, sv.crg_ow), site(iac_hw, sv.crg_hw)]);
+            }
+        }
+        out
+    }
+
+    /// `nonbon2_qw_softcore` (SPC and three-atom solvent, both rules):
+    /// per-state `(el, vdw)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qw_energy(
+        &self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        sv: &crate::solvent::Solvent,
+        list: &[usize],
+        lambdas: &[f64],
+        x: &[f64],
+        d: &mut [f64],
+    ) -> Vec<(f64, f64)> {
+        let ns = self.nstates;
+        let mut eq = vec![(0.0, 0.0); ns];
+        let params = self.water_params(qp, sp, sv, lambdas);
+        let x = x.as_chunks::<3>().0;
+        let d = d.as_chunks_mut::<3>().0;
+        for &j in list {
+            for (iq, &i) in qp.iqseq.iter().enumerate() {
+                let xi = x[i];
+                let mut dxs = [[0.0; 3]; 3];
+                let mut r2s = [0.0; 3];
+                for site in 0..3 {
+                    let xj = x[j + site];
+                    dxs[site] = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
+                    let v = dxs[site];
+                    r2s[site] = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+                }
+                let mut dvs = [0.0; 3];
+                for s in 0..ns {
+                    let mut vel = [0.0; 3];
+                    let mut vlj = [0.0; 3];
+                    for site in 0..3 {
+                        let w = &params[iq * ns + s][usize::from(site > 0)];
+                        let (e_lj, dv_lj, ov_lj) =
+                            self.method.eval_lj(w.c12, w.c6, w.rlj, r2s[site]);
+                        let (e_el, dv_el, ov_q) = self.method.eval_coulomb(w.qq, w.rq, r2s[site]);
+                        if (ov_lj || ov_q)
+                            && lambdas[s] > 1.0e-12
+                            && (w.c12 != 0.0 || w.c6 != 0.0 || w.qq != 0.0)
+                        {
+                            overlap_die(if site == 0 {
+                                "Q-water oxygen"
+                            } else {
+                                "Q-water hydrogen"
+                            });
+                        }
+                        vlj[site] = e_lj;
+                        vel[site] = e_el;
+                        dvs[site] += (dv_lj + dv_el) * lambdas[s];
+                    }
+                    eq[s].0 = eq[s].0 + vel[0] + vel[1] + vel[2];
+                    eq[s].1 = eq[s].1 + vlj[0] + vlj[1] + vlj[2];
+                }
+                for k in 0..3 {
+                    d[i][k] =
+                        d[i][k] - dvs[0] * dxs[0][k] - dvs[1] * dxs[1][k] - dvs[2] * dxs[2][k];
+                }
+                for site in 0..3 {
+                    for k in 0..3 {
+                        d[j + site][k] += dvs[site] * dxs[site][k];
+                    }
+                }
+            }
+        }
+        eq
+    }
+
+    /// `evaluate_foreign_correction_work`: the source→target work for every
+    /// target state-2 weight in `targets`, from the source `EQ%total` values.
+    #[allow(clippy::too_many_arguments)]
+    pub fn correction_work(
+        &self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        sv: &crate::solvent::Solvent,
+        qp_list: &[crate::qnonbonded::QPPair],
+        qw_list: &[usize],
+        source: &[f64],
+        totals: &[f64],
+        targets: &[f64],
+        x: &[f64],
+    ) -> Vec<f64> {
+        let ns = self.nstates;
+        let nt = targets.len();
+        let state_lambda = |k: usize, s: usize| {
+            if s == 0 { 1.0 - targets[k] } else { targets[k] }
+        };
+        let mut src_lj = vec![0.0; ns];
+        let mut src_q = vec![0.0; ns];
+        let mut tgt_lj = vec![vec![0.0; nt]; ns];
+        let mut tgt_q = vec![vec![0.0; nt]; ns];
+        for s in 0..ns {
+            let dec = (1.0 - source[s]).max(0.0);
+            src_lj[s] = self.method.lj_radius(1.0, dec);
+            src_q[s] = self.method.coulomb_radius(0.0, 0.0, dec);
+            for k in 0..nt {
+                let dec = (1.0 - state_lambda(k, s)).max(0.0);
+                tgt_lj[s][k] = self.method.lj_radius(1.0, dec);
+                tgt_q[s][k] = self.method.coulomb_radius(0.0, 0.0, dec);
+            }
+        }
+        let maxval = |v: &[f64]| v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let max_lj: Vec<f64> = (0..ns).map(|s| src_lj[s].max(maxval(&tgt_lj[s]))).collect();
+        let max_q: Vec<f64> = (0..ns).map(|s| src_q[s].max(maxval(&tgt_q[s]))).collect();
+        let gapsys = !self.method.beutler();
+        let mut corr = vec![0.0; nt];
+        let x3 = x.as_chunks::<3>().0;
+        let dist2 = |i: usize, j: usize| {
+            let (a, b) = (x3[i], x3[j]);
+            let dx = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2]
+        };
+        // Per target: weight and the pair's energy difference.
+        #[allow(clippy::too_many_arguments)]
+        let accumulate = |corr: &mut [f64],
+                          s: usize,
+                          c12: f64,
+                          c6: f64,
+                          qq: f64,
+                          sigma: f64,
+                          qfactor: f64,
+                          r2s: &[f64],
+                          what: &str| {
+            for k in 0..nt {
+                let w = if s == 0 { 1.0 - targets[k] } else { targets[k] };
+                if r2s.iter().any(|&r2| r2 <= 0.0)
+                    && w > 1.0e-12
+                    && (c12 != 0.0 || c6 != 0.0 || qq != 0.0)
+                {
+                    panic!("nonlinear softcore foreign work encountered exact {what} overlap");
+                }
+                if w == 0.0 {
+                    continue;
+                }
+                let (src_l, src_c) = (src_lj[s] * sigma, src_q[s] * qfactor);
+                let (tl, tc) = (tgt_lj[s][k] * sigma, tgt_q[s][k] * qfactor);
+                let mut delta = 0.0;
+                for (n, &r2) in r2s.iter().enumerate() {
+                    let terms = self.method.lj_difference(c12, c6, src_l, tl, r2)
+                        + self.method.coulomb_difference(qq, src_c, tc, r2);
+                    // Q's expression order: (lj + q) for one distance, then
+                    // (... + lj) + q for the second.
+                    delta = if n == 0 {
+                        terms
+                    } else {
+                        delta
+                            + self.method.lj_difference(c12, c6, src_l, tl, r2)
+                            + self.method.coulomb_difference(qq, src_c, tc, r2)
+                    };
+                }
+                corr[k] += w * delta;
+            }
+        };
+        // foreign_shape_qq
+        for s in 0..ns {
+            for p in &qp.qq[s] {
+                let code = p.ljcod;
+                assert!(
+                    code != 2,
+                    "nonlinear softcore does not support exponential Q-Q nonbonded pairs"
+                );
+                let c = usize::from(code - 1);
+                let qi = f64::from(qp.qcrg[p.iq][s]);
+                let ti = qp.qiac[p.iq][s];
+                let (c12, c6, sigma, qj) = match p.jq {
+                    Some(jq) => {
+                        let tj = qp.qiac[jq][s];
+                        let (a, b, sg) = lj_pair(
+                            self.geometric,
+                            qp.qavdw[ti][c],
+                            qp.qbvdw[ti][c],
+                            qp.qavdw[tj][c],
+                            qp.qbvdw[tj][c],
+                        );
+                        (a, b, sg, f64::from(qp.qcrg[jq][s]))
+                    }
+                    None => {
+                        let tj = sp.iac[p.j];
+                        let (a, b, sg) = lj_pair(
+                            self.geometric,
+                            qp.qavdw[ti][c],
+                            qp.qbvdw[ti][c],
+                            sp.avdw[tj][c],
+                            sp.bvdw[tj][c],
+                        );
+                        (a, b, sg, f64::from(sp.atoms[p.j].crg))
+                    }
+                };
+                if !self.pair_enabled(p.iq, p.jq, s) {
+                    continue;
+                }
+                let r2 = dist2(qp.iqseq[p.iq], p.j);
+                let mut qq = qi * qj * p.el_scale;
+                if code == 3 {
+                    qq *= sp.el14_scale;
+                }
+                let qfactor = self
+                    .method
+                    .charge_factor(qi / self.sqrt_cc, qj / self.sqrt_cc);
+                let core = (max_lj[s] * sigma).max(max_q[s] * qfactor);
+                if gapsys && r2 >= core * core {
+                    continue;
+                }
+                accumulate(
+                    &mut corr,
+                    s,
+                    c12,
+                    c6,
+                    qq,
+                    sigma,
+                    qfactor,
+                    &[r2],
+                    "Q-Q/Q-solute",
+                );
+            }
+        }
+        // foreign_shape_qp
+        for p in qp_list {
+            if !(0..ns).any(|s| self.enabled[p.iq][s]) {
+                continue;
+            }
+            let code = p.ljcod;
+            assert!(
+                code != 2,
+                "nonlinear softcore does not support exponential Q-protein pairs"
+            );
+            let jt = sp.iac[p.j];
+            let r2 = dist2(qp.iqseq[p.iq], p.j);
+            let crg_j = sp.atoms[p.j].crg;
+            let qj_e = f64::from(crg_j) / self.sqrt_cc;
+            for s in 0..ns {
+                if !self.enabled[p.iq][s] {
+                    continue;
+                }
+                let (c12, c6, sigma) = self.qp_pair(p.iq, jt, s, code);
+                let qcrg = qp.qcrg[p.iq][s];
+                let mut qq = f64::from(qcrg * crg_j);
+                if code == 3 {
+                    qq *= sp.el14_scale;
+                }
+                let qfactor = self
+                    .method
+                    .charge_factor(f64::from(qcrg) / self.sqrt_cc, qj_e);
+                let core = (max_lj[s] * sigma).max(max_q[s] * qfactor);
+                if gapsys && r2 >= core * core {
+                    continue;
+                }
+                accumulate(
+                    &mut corr,
+                    s,
+                    c12,
+                    c6,
+                    qq,
+                    sigma,
+                    qfactor,
+                    &[r2],
+                    "Q-protein",
+                );
+            }
+        }
+        // foreign_shape_qw
+        if sv.nwat > 0 {
+            let params = self.water_params(qp, sp, sv, source);
+            let core2: Vec<[f64; 2]> = params
+                .iter()
+                .enumerate()
+                .map(|(k, w)| {
+                    let s = k % ns;
+                    std::array::from_fn(|site| {
+                        let c = (max_lj[s] * w[site].sigma).max(max_q[s] * w[site].qfactor);
+                        c * c
+                    })
+                })
+                .collect();
+            for &j in qw_list {
+                for (iq, &i) in qp.iqseq.iter().enumerate() {
+                    if !(0..ns).any(|s| self.enabled[iq][s]) {
+                        continue;
+                    }
+                    let r2 = [dist2(i, j), dist2(i, j + 1), dist2(i, j + 2)];
+                    for s in 0..ns {
+                        let w = &params[iq * ns + s];
+                        let c2 = &core2[iq * ns + s];
+                        if w[0].on && (!gapsys || r2[0] < c2[0]) {
+                            let o = &w[0];
+                            accumulate(
+                                &mut corr,
+                                s,
+                                o.c12,
+                                o.c6,
+                                o.qq,
+                                o.sigma,
+                                o.qfactor,
+                                &r2[..1],
+                                "Q-water oxygen",
+                            );
+                        }
+                        if w[1].on && (!gapsys || r2[1] < c2[1] || r2[2] < c2[1]) {
+                            let h = &w[1];
+                            accumulate(
+                                &mut corr,
+                                s,
+                                h.c12,
+                                h.c6,
+                                h.qq,
+                                h.sigma,
+                                h.qfactor,
+                                &r2[1..],
+                                "Q-water hydrogen",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        (0..nt)
+            .map(|k| {
+                ((1.0 - targets[k]) - source[0]) * totals[0]
+                    + (targets[k] - source[1]) * totals[1]
+                    + corr[k]
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WaterSite {
+    c12: f64,
+    c6: f64,
+    sigma: f64,
+    qq: f64,
+    rlj: f64,
+    rq: f64,
+    on: bool,
+    qfactor: f64,
+}

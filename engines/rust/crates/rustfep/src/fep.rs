@@ -129,6 +129,39 @@ pub struct Fep {
     pub alpha_max: Option<Vec<Vec<f64>>>,
     /// `sc_lookup[(q * (natyps + nqat) + j) * nstates + state]`.
     pub sc_lookup: Vec<f64>,
+    /// `softcore_method` (Q branch `feature/softcore-charge-changing`).
+    pub softcore_method: SoftcoreMethod,
+    /// rustFEP `[FEP] softcore_qsolute_offset atom_type`: Q-solute entries
+    /// of the Q-Q list read `sc_lookup` at the partner's atom type (Q
+    /// branch `26befc72`) instead of the last type's column (Q main).
+    pub softcore_qsolute_atom_type: bool,
+    /// Lines of `[monitor_group_pairs]`.
+    pub monitor_group_pairs: usize,
+}
+
+/// `softcore_method`: Q's legacy r⁶ soft-core, or one of the nonlinear
+/// methods of Q branch `feature/softcore-charge-changing` (`998f7498a4`)
+/// with its parameters (Å; Beutler `alpha_c` in Å²).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum SoftcoreMethod {
+    #[default]
+    Standard,
+    Beutler {
+        alpha_lj: f64,
+        alpha_c: f64,
+    },
+    Gapsys {
+        alpha_lj: f64,
+        alpha_q: f64,
+        sigma_q: f64,
+    },
+}
+
+impl SoftcoreMethod {
+    /// `lambda_dependent_softcore()`.
+    pub fn nonlinear(&self) -> bool {
+        !matches!(self, SoftcoreMethod::Standard)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -196,7 +229,17 @@ pub fn load(text: &str, top: &Topology) -> R<Fep> {
 }
 
 /// Q-atom selection (`qatom_load_atoms`, new format).
-fn load_atoms(prm: &mut PrmFile, top: &Topology) -> R<(usize, i32, bool, bool, Vec<i32>)> {
+/// What `qatom_load_atoms` reads besides the Q atoms.
+struct AtomsHeader {
+    nstates: usize,
+    offset: i32,
+    qq_lib: bool,
+    max_potential: bool,
+    method: SoftcoreMethod,
+    qsolute_atom_type: bool,
+}
+
+fn load_atoms(prm: &mut PrmFile, top: &Topology) -> R<(AtomsHeader, Vec<i32>)> {
     let nat_solute = top.nat_solute as i64;
     let nres_solute = top.nres_solute as i64;
     let res_start = |r: i64| i64::from(top.residues[r as usize - 1].start);
@@ -204,6 +247,8 @@ fn load_atoms(prm: &mut PrmFile, top: &Topology) -> R<(usize, i32, bool, bool, V
     let mut offset: i64 = 0;
     let mut qq_lib = false;
     let mut max_potential = false;
+    let mut method = SoftcoreMethod::Standard;
+    let mut qsolute_atom_type = false;
     if prm.find_section("FEP") {
         nstates = prm.integer_by_key("states").unwrap_or(1);
         qq_lib = prm
@@ -214,16 +259,65 @@ fn load_atoms(prm: &mut PrmFile, top: &Topology) -> R<(usize, i32, bool, bool, V
             .logical_by_key("softcore_use_max_potential")
             .unwrap_or(None)
             .unwrap_or(false);
-        // Q main's softcore_method: STANDARD, BEUTLER_COUL, GAPSYS (upcased);
-        // anything else fails qatom_load_atoms. Only STANDARD is ported.
+        // softcore_method: STANDARD, or the nonlinear BEUTLER and GAPSYS of
+        // Q branch feature/softcore-charge-changing (998f7498a4). Q main's
+        // BEUTLER_COUL (a different potential) is unknown there, as here.
         if let Some(word) = prm.string_by_key("softcore_method", 80) {
-            match word.trim().to_ascii_uppercase().as_str() {
-                "STANDARD" => {}
-                m @ ("BEUTLER_COUL" | "GAPSYS") => {
-                    return err(format!("softcore_method {m} is not implemented yet"));
+            method = match word.trim().to_ascii_uppercase().as_str() {
+                "STANDARD" => SoftcoreMethod::Standard,
+                "GAPSYS" => {
+                    let mut get = |k: &str, d: f64| prm.real8_by_key(k).unwrap_or(d);
+                    let alpha_lj = get("gapsys_scale_linpoint_lj", 0.85);
+                    let alpha_q = get("gapsys_scale_linpoint_q", 3.0);
+                    let sigma_q = get("gapsys_sigma_q", 1.0);
+                    let finite = [alpha_lj, alpha_q, sigma_q].iter().all(|v| v.is_finite());
+                    if !finite
+                        || alpha_lj <= 0.0
+                        || alpha_lj > 1.0
+                        || alpha_q <= 0.0
+                        || sigma_q < 0.0
+                    {
+                        return err("invalid nonlinear softcore parameters \
+                             (require 0<alpha_lj<=1, alpha_q>0, sigma_q>=0)");
+                    }
+                    SoftcoreMethod::Gapsys {
+                        alpha_lj,
+                        alpha_q,
+                        sigma_q,
+                    }
+                }
+                "BEUTLER" => {
+                    let alpha_lj = prm.real8_by_key("beutler_alpha_lj").unwrap_or(0.5);
+                    let alpha_c = prm.real8_by_key("beutler_alpha_c").unwrap_or(100.0);
+                    if !(alpha_lj.is_finite() && alpha_c.is_finite())
+                        || alpha_lj <= 0.0
+                        || alpha_c <= 0.0
+                    {
+                        return err("beutler requires positive finite alpha_lj and alpha_c (A^2)");
+                    }
+                    SoftcoreMethod::Beutler { alpha_lj, alpha_c }
                 }
                 m => return err(format!("Unknown softcore_method: {m}")),
+            };
+            if method.nonlinear() && max_potential {
+                return err(
+                    "nonlinear softcore requires softcore_use_max_potential off \
+                     (activation flags)",
+                );
             }
+        }
+        // rustFEP key (Q ignores unknown keys): which sc_lookup column a
+        // Q-solute entry of the Q-Q list reads under STANDARD soft-core.
+        if let Some(word) = prm.string_by_key("softcore_qsolute_offset", 80) {
+            qsolute_atom_type = match word.trim().to_ascii_lowercase().as_str() {
+                "atom_type" => true,
+                "last_type" => false,
+                w => {
+                    return err(format!(
+                        "softcore_qsolute_offset must be atom_type or last_type, not {w}"
+                    ));
+                }
+            };
         }
         // `prm_get_integer_by_key` without a default sets its result to 0 on
         // failure, so an unknown offset_name leaves the offset at 0.
@@ -256,7 +350,15 @@ fn load_atoms(prm: &mut PrmFile, top: &Topology) -> R<(usize, i32, bool, bool, V
     prm.find_section("atoms");
     let type_count = prm.count("atoms");
     if type_count == 0 {
-        return Ok((nstates, offset as i32, qq_lib, max_potential, Vec::new()));
+        let h = AtomsHeader {
+            nstates,
+            offset: offset as i32,
+            qq_lib,
+            max_potential,
+            method,
+            qsolute_atom_type,
+        };
+        return Ok((h, Vec::new()));
     }
     let first = fstr(&prm.get_line().unwrap_or_default(), 50);
     let mut r = Records::single(&first);
@@ -352,7 +454,15 @@ fn load_atoms(prm: &mut PrmFile, top: &Topology) -> R<(usize, i32, bool, bool, V
     };
     let offset = if icase == 1 { offset } else { 0 };
     let iqseq = iqseq.into_iter().map(|a| a as i32).collect();
-    Ok((nstates, offset as i32, qq_lib, max_potential, iqseq))
+    let h = AtomsHeader {
+        nstates,
+        offset: offset as i32,
+        qq_lib,
+        max_potential,
+        method,
+        qsolute_atom_type,
+    };
+    Ok((h, iqseq))
 }
 
 /// The `get_fep` checks and charge copy shared by both formats.
@@ -430,8 +540,15 @@ fn terms(
 }
 
 fn load_new(text: &str, prm: &mut PrmFile, top: &Topology) -> R<Fep> {
-    let (nstates, offset, qq_use_library_charges, softcore_use_max_potential, iqseq) =
-        load_atoms(prm, top)?;
+    let (h, iqseq) = load_atoms(prm, top)?;
+    let AtomsHeader {
+        nstates,
+        offset,
+        qq_lib: qq_use_library_charges,
+        max_potential: softcore_use_max_potential,
+        method: softcore_method,
+        qsolute_atom_type: softcore_qsolute_atom_type,
+    } = h;
     let nqat = iqseq.len();
     let mut qcrg = charges_from_topology(&iqseq, nstates, top)?;
     let mut prm = PrmFile::open(text).ok_or_else(|| FepError("unreadable".into()))?;
@@ -760,23 +877,34 @@ fn load_new(text: &str, prm: &mut PrmFile, top: &Topology) -> R<Fep> {
             let line = fstr(&prm.get_line().unwrap_or_default(), 200);
             let v = values(&line, 1 + nstates)?;
             let q = q_index(i64::from(int4(&v[0])?))?;
-            rows[q] = Some(v[1..].iter().map(|s| r8(s)).collect::<R<Vec<_>>>()?);
+            let alpha = v[1..].iter().map(|s| r8(s)).collect::<R<Vec<_>>>()?;
+            // The branch's stricter [softcore] read (rustFEP applies it with
+            // the nonlinear methods, which read the values as flags).
+            if softcore_method.nonlinear()
+                && (rows[q].is_some() || alpha.iter().any(|a| !a.is_finite()))
+            {
+                return err("erroneous softcore section (duplicate or non-finite entry)");
+            }
+            rows[q] = Some(alpha);
         }
         let alpha: Vec<Vec<f64>> = rows
             .into_iter()
             .map(|r| r.ok_or_else(|| FepError("missing softcore line".into())))
             .collect::<R<_>>()?;
         let top_lj: Vec<_> = top.atom_types.iter().map(|t| (t.avdw, t.bvdw)).collect();
-        fill_sc_lookup(
-            &mut sc_lookup,
-            &alpha,
-            &qiac,
-            &atom_types,
-            top,
-            &top_lj,
-            softcore_use_max_potential,
-            nstates,
-        );
+        // The nonlinear methods leave the legacy table at zero.
+        if !softcore_method.nonlinear() {
+            fill_sc_lookup(
+                &mut sc_lookup,
+                &alpha,
+                &qiac,
+                &atom_types,
+                top,
+                &top_lj,
+                softcore_use_max_potential,
+                nstates,
+            );
+        }
         alpha_max = Some(alpha);
     }
 
@@ -791,7 +919,8 @@ fn load_new(text: &str, prm: &mut PrmFile, top: &Topology) -> R<Fep> {
             values(f, 1).and_then(|v| int4(&v[0]))?;
         }
     }
-    for _ in 0..prm.count("monitor_group_pairs") {
+    let monitor_group_pairs = prm.count("monitor_group_pairs");
+    for _ in 0..monitor_group_pairs {
         prm.int_int()
             .ok_or_else(|| FepError("bad monitor group pair".into()))?;
     }
@@ -826,6 +955,9 @@ fn load_new(text: &str, prm: &mut PrmFile, top: &Topology) -> R<Fep> {
         off_diagonals,
         alpha_max,
         sc_lookup,
+        softcore_method,
+        softcore_qsolute_atom_type,
+        monitor_group_pairs,
     })
 }
 
@@ -1154,6 +1286,9 @@ fn load_legacy(text: &str, top: &Topology) -> R<Fep> {
         shake,
         off_diagonals,
         alpha_max: None,
+        softcore_method: SoftcoreMethod::Standard,
+        softcore_qsolute_atom_type: false,
+        monitor_group_pairs: 0,
         sc_lookup: vec![0.0; nqat * width * nstates],
     })
 }
@@ -1198,6 +1333,17 @@ impl Fep {
                 sc
             }
             _ => self.sc_lookup.clone(),
+        }
+    }
+
+    /// `softcore_enabled(q, state)`: `[softcore]` value `|alpha| > 1e-6`.
+    pub fn softcore_enabled(&self) -> Vec<Vec<bool>> {
+        match &self.alpha_max {
+            Some(a) => a
+                .iter()
+                .map(|r| r.iter().map(|v| v.abs() > 1.0e-6).collect())
+                .collect(),
+            None => vec![vec![false; self.nstates]; self.iqseq.len()],
         }
     }
 

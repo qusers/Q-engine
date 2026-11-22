@@ -53,6 +53,7 @@ fn thrombin_sphere_restraints_match_q() {
         wpol_restr: inp.wpol_restr,
         wpol_born: inp.wpol_born,
         crg_q_tot,
+        wpol_frozen: inp.wpol_frozen,
     };
     let mut r = SphereRestraints::new(&top, &sp, &settings);
     let meta: Value = serde_json::from_str(

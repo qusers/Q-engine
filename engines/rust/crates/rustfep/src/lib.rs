@@ -31,6 +31,7 @@ pub mod restart;
 pub mod restraints;
 pub mod settle;
 pub mod shake;
+pub mod softcore;
 pub mod solvent;
 pub mod topology;
 pub mod trajectory;

@@ -609,6 +609,11 @@ fn run_inner(
         let v = rec.list_exact(1).map_err(read_err)?;
         let filnam: String = v[0].chars().take(80).collect();
         let filnam = filnam.trim_end().to_string();
+        // Q branch feature/softcore-charge-changing (d632d38e): a linear
+        // reconstruction is invalid when nonlinear foreign work exists.
+        if open(&format!("{filnam}.fhe")).is_ok() {
+            return Err("Nonlinear foreign work found: use qligfep_fhe_analyze.".into());
+        }
         w!(" \n");
         let data = match open(&filnam) {
             Ok(d) => d,

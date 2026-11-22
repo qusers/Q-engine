@@ -85,6 +85,12 @@ pub struct QPairs {
     // Three solvent sites per Q atom and state. Each stores both LJ
     // factors and Q's corresponding soft-core lookup value.
     water: Vec<[[f64; 3]; 3]>,
+    /// STANDARD soft-core: Q-solute entries of the Q-Q list read
+    /// `sc_lookup` at the partner's type (Q branch `26befc72`) instead of
+    /// column `natyps` (Q main).
+    pub qsolute_atom_type: bool,
+    /// Nonlinear soft-core (Gapsys, Beutler); set by `System` with the λ.
+    pub nonlinear: Option<Box<crate::softcore::Nonlinear>>,
 }
 
 impl QPairs {
@@ -227,6 +233,8 @@ impl QPairs {
             Boundary::Periodic { .. } => [0.0; 3],
         };
         let mut qp = QPairs {
+            qsolute_atom_type: fep.softcore_qsolute_atom_type,
+            nonlinear: None,
             qstate: Vec::new(),
             qlj: Vec::new(),
             qq_lj: Vec::new(),
@@ -434,6 +442,10 @@ impl QPairs {
         d: &mut [f64],
         eq: &mut [QEnergies],
     ) {
+        if let Some(nl) = &self.nonlinear {
+            assert!(shifts.is_none(), "nonlinear softcore is sphere-only");
+            return nl.qp_energy(self, sp, list, lambdas, x, d, eq);
+        }
         // Kernel variant (rule and Q-atom LJ) and box shift fixed per call.
         const GEO_LIB: u8 = 0;
         const GEO_Q: u8 = 1;
@@ -695,6 +707,9 @@ impl QPairs {
         d: &mut [f64],
         eq: &mut [QEnergies],
     ) {
+        if let Some(nl) = &self.nonlinear {
+            return nl.qq_energy(self, sp, lambdas, x, d, eq);
+        }
         let x = x.as_chunks::<3>().0;
         let d = d.as_chunks_mut::<3>().0;
         for s in 0..self.nstates {
@@ -725,7 +740,13 @@ impl QPairs {
                 let dx = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
                 let rr = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
                 let r6_hc = rr * rr * rr;
-                let column = self.natyps + p.jq.map_or(0, |q| q + 1) - 1;
+                let column = match p.jq {
+                    Some(q) => self.natyps + q,
+                    // Q branch 26befc72 (arithmetic kernels only): the
+                    // partner's type; Q main: column natyps (the last type).
+                    None if self.qsolute_atom_type && !sp.geometric => pj.typ as usize,
+                    None => self.natyps - 1,
+                };
                 let r6 = 1.0 / (r6_hc + self.sc(p.iq, column, s));
                 let r12 = r6 * r6;
                 let r2 = 1.0 / rr;

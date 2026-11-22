@@ -41,3 +41,9 @@ DEV_REVERTED = "1ba96fe85373cbf769dc1af9373fa0776ca46c1b"
 # at this commit when the work was assigned (2026-11-21); the pin is kept.
 QGPU_CONSTRAINTS_BRANCH = "feature/qgpu"
 QGPU_CONSTRAINTS_REVISION = "0d616a7c2518b85b4e52c53b64eb9b8e08bfc0c8"
+
+# Nonlinear soft-core (Gapsys/Beutler), per-state Born term and foreign-work
+# output: Q branch `feature/softcore-charge-changing`, pinned here
+# (docs/softcore-nonlinear.md). Used only by scripts/reference/softcore_cases.py.
+SOFTCORE_BRANCH = "feature/softcore-charge-changing"
+SOFTCORE_REVISION = "998f7498a4a0c4848b244ac68a5e763c48fdbd1b"

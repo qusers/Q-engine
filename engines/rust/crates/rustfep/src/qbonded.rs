@@ -73,6 +73,9 @@ pub struct QBonded {
     pub improper_couplings: Vec<Coupling>,
     /// CHARMM force field: Urey–Bradley terms are evaluated.
     pub charmm: bool,
+    /// Q branch `1ba96fe8` (see `BondedTerms::qgpu_singularity`) for
+    /// `qangle` and `qtorsion`; nonlinear soft-core runs only.
+    pub qgpu_singularity: bool,
 }
 
 fn terms(list: &[crate::fep::QTerm]) -> Vec<Term> {
@@ -112,6 +115,7 @@ impl QBonded {
             torsion_couplings: couplings(fep.torsion_couplings.iter().map(|&(a, b)| (a, b, 0))),
             improper_couplings: couplings(fep.improper_couplings.iter().copied()),
             charmm: ff_type == crate::bonded::FF_CHARMM,
+            qgpu_singularity: false,
         }
     }
 
@@ -224,13 +228,19 @@ impl QBonded {
             let bjk = (rjk[0] * rjk[0] + rjk[1] * rjk[1] + rjk[2] * rjk[2]).sqrt();
             let mut scp = rji[0] * rjk[0] + rji[1] * rjk[1] + rji[2] * rjk[2];
             scp /= bji * bjk;
-            scp = scp.clamp(-1.0, 1.0);
+            let scp_force = scp;
+            let limit = if self.qgpu_singularity { 0.999 } else { 1.0 };
+            scp = scp.clamp(-limit, limit);
             let ang = scp.acos();
             let da = ang - p.ang0;
             let ae = 0.5 * p.fk * (da * da);
             e += ae * gamma;
             let dv = gamma * p.fk * da * lambda;
-            let f1 = -1.0 / clamp_sin(ang.sin());
+            let (f1, scp) = if self.qgpu_singularity {
+                (-1.0 / ang.sin(), scp_force)
+            } else {
+                (-1.0 / clamp_sin(ang.sin()), scp)
+            };
             let mut di = [0.0; 3];
             let mut dk = [0.0; 3];
             for c in 0..3 {
@@ -288,7 +298,19 @@ impl QBonded {
             let pe = p.fk * (1.0 + cos);
             e += pe * gamma;
             let dv = -(p.rmult * p.fk * sin * gamma * lambda);
-            g.apply(&t.atoms, dv, d);
+            if self.qgpu_singularity {
+                // Q branch: dv/sin φ, or the analytic limit near 0 and π.
+                let sp = g.phi.sin();
+                let dv = if sp.abs() < 1.0e-6 {
+                    let c = if g.scp < 0.0 { -1.0 } else { 1.0 };
+                    p.fk * (p.rmult * p.rmult) * gamma * lambda * cos / c
+                } else {
+                    -dv / sp
+                };
+                g.apply_unit(&t.atoms, dv, d);
+            } else {
+                g.apply(&t.atoms, dv, d);
+            }
             self.add_morse(bond, pe, d, m);
         }
         e
@@ -392,14 +414,26 @@ impl Dihedral {
     }
 
     fn apply(&self, atoms: &[usize], dv: f64, d: &mut [f64]) {
+        self.apply_with(atoms, dv, d, Some(-1.0 / clamp_sin(self.phi.sin())));
+    }
+
+    /// The Q branch's `qtorsion`: brackets without the `-1/sin φ` factor.
+    fn apply_unit(&self, atoms: &[usize], dv: f64, d: &mut [f64]) {
+        self.apply_with(atoms, dv, d, None);
+    }
+
+    fn apply_with(&self, atoms: &[usize], dv: f64, d: &mut [f64], f1: Option<f64>) {
         let (rji, rjk, rkl, rnj, rnk) = (self.rji, self.rjk, self.rkl, self.rnj, self.rnk);
         let (bj, bk, scp) = (self.bj, self.bk, self.scp);
-        let f1 = -1.0 / clamp_sin(self.phi.sin());
         let mut di = [0.0; 3];
         let mut dl = [0.0; 3];
         for c in 0..3 {
-            di[c] = f1 * (rnk[c] / (bj * bk) - scp * rnj[c] / (bj * bj));
-            dl[c] = f1 * (rnj[c] / (bj * bk) - scp * rnk[c] / (bk * bk));
+            let a = rnk[c] / (bj * bk) - scp * rnj[c] / (bj * bj);
+            let b = rnj[c] / (bj * bk) - scp * rnk[c] / (bk * bk);
+            (di[c], dl[c]) = match f1 {
+                Some(f) => (f * a, f * b),
+                None => (a, b),
+            };
         }
         let rki = [rji[0] - rjk[0], rji[1] - rjk[1], rji[2] - rjk[2]];
         let rlj = [-rjk[0] - rkl[0], -rjk[1] - rkl[1], -rjk[2] - rkl[2]];
