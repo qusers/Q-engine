@@ -166,6 +166,24 @@ pub(super) fn check(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> Resul
             );
         }
     }
+    // rustFEP only: the branch contains Q dev (74f4739c), so its constraint
+    // rules are dev's. An input that rustFEP reads with Q main's rules
+    // (legacy `shake_*` keys or no constraint key) would run SHAKE, or the
+    // excluded-atom thermostat, differently from the branch: refused
+    // (docs/softcore-constraints.md, SC9).
+    if inp.constraint_rules == crate::input::ConstraintRules::Main
+        && (inp.shake_solvent
+            || inp.shake_solute
+            || inp.shake_hydrogens
+            || inp.excluded_thermostat == "frozen")
+    {
+        return Err(
+            "nonlinear softcore follows Q dev constraint rules (Q branch \
+             feature/softcore-charge-changing): add `constraint_rules dev` to [MD] or use \
+             the constrain_* keys"
+                .into(),
+        );
+    }
     Ok(())
 }
 
