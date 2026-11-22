@@ -105,6 +105,7 @@ python3 scripts/reference/sphere_cases.py $Q              # sphere fixtures for 
 # Force-field SMARTS/aromaticity oracle (RDKit 2025.09.6, OpenFF Toolkit 0.19.0; ~15 s)
 ~/micromamba/envs/qligfep_new_ref/bin/python -I scripts/forcefield/smarts_reference.py /Users/davidararipe/projects/Q-firefix
 ~/micromamba/envs/qligfep_new_ref/bin/python -I scripts/forcefield/smirnoff_labels.py    # OpenFF labels (~1 min)
+~/micromamba/envs/qligfep_new_ref/bin/python -I scripts/forcefield/protein_smarts_reference.py  # after openmm_reference.py
 # OpenMM/Interchange systems and energies (not checksummed; see docs/forcefield-import.md)
 ~/micromamba/envs/qligfep_new_ref/bin/python -I scripts/forcefield/openmm_reference.py reference/system/ff_openmm
 python3 scripts/reference/verify_fixtures.py
