@@ -6,3 +6,4 @@
 pub mod chem;
 pub mod perception;
 pub mod sdf;
+pub mod smarts;
