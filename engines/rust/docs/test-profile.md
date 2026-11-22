@@ -42,6 +42,48 @@ fixtures, otherwise idle machine.
   the extra compile time (clean build of the workspace crates, and the
   rebuild after touching one source file), which is the cost of the change.
 
-## Results
+## Results (2026-11-22, Apple Silicon, 10 cores)
 
-Pending.
+Decision: `[profile.test] opt-level = 3`, with `debug-assertions` and
+`overflow-checks` set explicitly. All four criteria pass. Logs were kept
+outside git (`../rustFEP-testprof-bench/bench-out/`, scripts `bench.sh`
+and `c3.sh` there).
+
+- **C1.** Full `cargo test --workspace` at opt-levels 0, 1 and 3: the
+  per-target `test result` lines of all 45 targets are identical (138
+  passed, 0 failed, 22 ignored), including the canary.
+- **C2.** In `cargo test -v`, the `rustfep` library and every test crate get
+  `-C opt-level=3 -C debug-assertions=on -C debuginfo=2`. Cargo does not
+  pass `-C overflow-checks` because it matches rustc's default (overflow
+  checks follow debug assertions). The canary `tests/build_profile.rs`
+  confirms at run time that overflow panics.
+- **C3.** The CLI was built from the test profile at opt-levels 0 and 3 and
+  run with `RUSTFEP_THREADS=4` on `vacuum_seed` and `thrombin_restart`, in
+  fast and exact modes. `run.en`, `run.dcd` and `final.re` are
+  byte-identical. The logs differ only in the `MD loop: … ms` timing line.
+- **C4.** Wall time in seconds. Each screen round ran the four slowest
+  binaries with the build already done. Round order rotated (0 1 3, 1 3 0,
+  3 0 1).
+
+  | opt-level | screen runs | median | full suite (run) | clean build | rebuild after `touch lib.rs` |
+  |---|---|---|---|---|---|
+  | 0 | 2164, 1953, 1957 | 1957 | 3135 | 18 | 5.6 |
+  | 1 | 72.5, 68.2, 68.2 | 68.2 | 172 | 31 | 4.2 |
+  | 3 | 57.6, 55.7, 56.7 | 56.7 | 144 | 57 | 6.2 |
+
+  opt-level 3 is 34.5× faster than 0 on the screen and 22× faster on the
+  full suite. It costs about 40 s more on a clean build. The incremental
+  rebuild cost is negligible, but a `touch` does not change code; rebuilds
+  after real edits to the large `rustfep` crate will take longer at
+  opt-level 3. opt-level 1 compiles faster but runs about 20% slower.
+
+## What is still not covered
+
+- The release pass (`--release -- --include-ignored`) is still the only run
+  of the ignored long tests, and it runs without debug assertions. The
+  optimised debug pass is now cheap enough to add
+  `-- --include-ignored` to it as well. That is not done here.
+- Stepping through tests in a debugger is less faithful at opt-level 3
+  (inlined frames, optimised-out variables). For that, use
+  `CARGO_PROFILE_TEST_OPT_LEVEL=0 cargo test …`.
+- Plain `cargo build` / `cargo run` (dev profile) remain at opt-level 0.
