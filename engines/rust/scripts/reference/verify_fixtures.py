@@ -2,7 +2,9 @@
 
 Usage: python3 scripts/reference/verify_fixtures.py
 Exit status 0 only if every listed file exists and matches, and no unlisted
-file is present under reference/system/ (except the build copies in q6/).
+file is present under reference/system/ (except the build copies in q6/ and
+the OpenMM/OpenFF force-field fixtures in ff/, which are generated together
+and checked against each other; see docs/forcefield-import.md).
 """
 import hashlib
 from pathlib import Path
@@ -18,7 +20,7 @@ def main():
         digest, name = line.split(maxsplit=1)
         expected[name] = digest
     present = {str(p.relative_to(SYSTEM)) for p in SYSTEM.rglob("*") if p.is_file()
-               and p.relative_to(SYSTEM).parts[0] != "q6"} if SYSTEM.exists() else set()
+               and p.relative_to(SYSTEM).parts[0] not in ("q6", "ff")} if SYSTEM.exists() else set()
     missing = sorted(set(expected) - present)
     extra = sorted(present - set(expected))
     wrong = sorted(n for n in set(expected) & present
