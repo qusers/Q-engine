@@ -233,10 +233,11 @@ impl System {
             profile::lap(profile::ROWS, t);
             (pairs, pp_rows, pw, ww, (pw_rows, ww_rows))
         };
+        let fast = self.par.fast;
         let fields = || {
             let t_lrf = std::time::Instant::now();
             let lrf = (shells.as_ref())
-                .map(|(rc, pp, pw)| Lrf::build_with_shells(sp, sv, x, rcww, *rc, pp, pw));
+                .map(|(rc, pp, pw)| Lrf::build_with_shells(sp, sv, x, rcww, *rc, pp, pw, fast));
             crate::par::profile::add(1, t_lrf);
             lrf
         };

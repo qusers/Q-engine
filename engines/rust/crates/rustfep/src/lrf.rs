@@ -123,6 +123,187 @@ fn accumulate(phi: &mut Phi, tile: &[Radial]) {
     plane::<2>(phi, tile);
 }
 
+/// Fast-mode LRF accumulation: exploits the symmetry of `phi2` (6 distinct
+/// entries) and `phi3` (10 distinct entries), processes two sources per
+/// iteration so LLVM emits packed 2-lane `f64` NEON (`fdiv.2d` / `fsqrt.2d`),
+/// and mirrors the symmetric entries into `phi`.
+fn accumulate_symmetric(phi: &mut Phi, cent: [f64; 3], sources: &[Source]) {
+    let mut p0 = [0.0; 2];
+    let (mut p1x, mut p1y, mut p1z) = ([0.0; 2], [0.0; 2], [0.0; 2]);
+    let (mut p2xx, mut p2xy, mut p2xz, mut p2yy, mut p2yz, mut p2zz) = (
+        [0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2],
+    );
+    let (mut p000, mut p111, mut p222) = ([0.0; 2], [0.0; 2], [0.0; 2]);
+    let (mut p001, mut p002, mut p110, mut p112, mut p220, mut p221, mut p012) = (
+        [0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2],
+    );
+    let (cx, cy, cz) = (cent[0], cent[1], cent[2]);
+    let (chunks, rem) = sources.as_chunks::<2>();
+    for pair in chunks {
+        let mut dx = [0.0; 2];
+        let mut dy = [0.0; 2];
+        let mut dz = [0.0; 2];
+        let mut q = [0.0; 2];
+        for k in 0..2 {
+            dx[k] = pair[k].x[0] - cx;
+            dy[k] = pair[k].x[1] - cy;
+            dz[k] = pair[k].x[2] - cz;
+            q[k] = pair[k].q;
+        }
+        for k in 0..2 {
+            let x2 = dx[k] * dx[k];
+            let y2 = dy[k] * dy[k];
+            let z2 = dz[k] * dz[k];
+            let r2 = x2 + y2 + z2;
+            let inv_r2 = 1.0 / r2;
+            let inv_r = inv_r2.sqrt();
+            let f0_r2 = q[k] * inv_r;
+            let f0 = f0_r2 * inv_r2;
+            let f1 = 3.0 * f0 * inv_r2;
+            let f2 = -f1 * inv_r2;
+
+            p0[k] += f0_r2;
+            p1x[k] -= f0 * dx[k];
+            p1y[k] -= f0 * dy[k];
+            p1z[k] -= f0 * dz[k];
+
+            let f1x = f1 * dx[k];
+            let f1y = f1 * dy[k];
+            p2xx[k] += f1x * dx[k] - f0;
+            p2xy[k] += f1x * dy[k];
+            p2xz[k] += f1x * dz[k];
+            p2yy[k] += f1y * dy[k] - f0;
+            p2yz[k] += f1y * dz[k];
+            p2zz[k] += f1 * z2 - f0;
+
+            let sx = f2 * dx[k];
+            let sy = f2 * dy[k];
+            let sz = f2 * dz[k];
+            let f5x2 = 5.0 * x2;
+            let f5y2 = 5.0 * y2;
+            let f5z2 = 5.0 * z2;
+            let r2_3 = 3.0 * r2;
+            p000[k] += sx * (f5x2 - r2_3);
+            p111[k] += sy * (f5y2 - r2_3);
+            p222[k] += sz * (f5z2 - r2_3);
+            p001[k] += sy * (f5x2 - r2);
+            p002[k] += sz * (f5x2 - r2);
+            p110[k] += sx * (f5y2 - r2);
+            p112[k] += sz * (f5y2 - r2);
+            p220[k] += sx * (f5z2 - r2);
+            p221[k] += sy * (f5z2 - r2);
+            p012[k] += sx * (5.0 * dy[k] * dz[k]);
+        }
+    }
+    if let [src] = rem {
+        let dx = src.x[0] - cx;
+        let dy = src.x[1] - cy;
+        let dz = src.x[2] - cz;
+        let x2 = dx * dx;
+        let y2 = dy * dy;
+        let z2 = dz * dz;
+        let r2 = x2 + y2 + z2;
+        let inv_r2 = 1.0 / r2;
+        let inv_r = inv_r2.sqrt();
+        let f0_r2 = src.q * inv_r;
+        let f0 = f0_r2 * inv_r2;
+        let f1 = 3.0 * f0 * inv_r2;
+        let f2 = -f1 * inv_r2;
+
+        p0[0] += f0_r2;
+        p1x[0] -= f0 * dx;
+        p1y[0] -= f0 * dy;
+        p1z[0] -= f0 * dz;
+
+        let f1x = f1 * dx;
+        let f1y = f1 * dy;
+        p2xx[0] += f1x * dx - f0;
+        p2xy[0] += f1x * dy;
+        p2xz[0] += f1x * dz;
+        p2yy[0] += f1y * dy - f0;
+        p2yz[0] += f1y * dz;
+        p2zz[0] += f1 * z2 - f0;
+
+        let sx = f2 * dx;
+        let sy = f2 * dy;
+        let sz = f2 * dz;
+        let f5x2 = 5.0 * x2;
+        let f5y2 = 5.0 * y2;
+        let f5z2 = 5.0 * z2;
+        let r2_3 = 3.0 * r2;
+        p000[0] += sx * (f5x2 - r2_3);
+        p111[0] += sy * (f5y2 - r2_3);
+        p222[0] += sz * (f5z2 - r2_3);
+        p001[0] += sy * (f5x2 - r2);
+        p002[0] += sz * (f5x2 - r2);
+        p110[0] += sx * (f5y2 - r2);
+        p112[0] += sz * (f5y2 - r2);
+        p220[0] += sx * (f5z2 - r2);
+        p221[0] += sy * (f5z2 - r2);
+        p012[0] += sx * (5.0 * dy * dz);
+    }
+    let s = |v: [f64; 2]| v[0] + v[1];
+    let (p0, p1x, p1y, p1z) = (s(p0), s(p1x), s(p1y), s(p1z));
+    let (p2xx, p2xy, p2xz, p2yy, p2yz, p2zz) = (
+        s(p2xx),
+        s(p2xy),
+        s(p2xz),
+        s(p2yy),
+        s(p2yz),
+        s(p2zz),
+    );
+    let (p000, p111, p222) = (s(p000), s(p111), s(p222));
+    let (p001, p002, p110, p112, p220, p221, p012) = (
+        s(p001),
+        s(p002),
+        s(p110),
+        s(p112),
+        s(p220),
+        s(p221),
+        s(p012),
+    );
+    phi[0] = p0;
+    phi[1] = p1x;
+    phi[2] = p1y;
+    phi[3] = p1z;
+    phi[4] = p2xx;
+    phi[5] = p2xy;
+    phi[6] = p2xz;
+    phi[7] = p2xy;
+    phi[8] = p2yy;
+    phi[9] = p2yz;
+    phi[10] = p2xz;
+    phi[11] = p2yz;
+    phi[12] = p2zz;
+    phi[13] = p000;
+    phi[14] = p001;
+    phi[15] = p002;
+    phi[16] = p001;
+    phi[17] = p110;
+    phi[18] = p012;
+    phi[19] = p002;
+    phi[20] = p012;
+    phi[21] = p220;
+    phi[22] = p001;
+    phi[23] = p110;
+    phi[24] = p012;
+    phi[25] = p110;
+    phi[26] = p111;
+    phi[27] = p112;
+    phi[28] = p012;
+    phi[29] = p112;
+    phi[30] = p221;
+    phi[31] = p002;
+    phi[32] = p012;
+    phi[33] = p220;
+    phi[34] = p012;
+    phi[35] = p112;
+    phi[36] = p221;
+    phi[37] = p220;
+    phi[38] = p221;
+    phi[39] = p222;
+}
+
 impl Lrf {
     // Index loops mirror Q (positions and charges share the atom index).
     #[allow(clippy::needless_range_loop)]
@@ -156,9 +337,10 @@ impl Lrf {
     ) -> Lrf {
         let pp = PpShells::new(sp, x, rcpp, rclrf);
         let pw = PwShells::new(sp, sv, x, rcpw, rclrf);
-        Self::build_with_shells(sp, sv, x, rcww, rclrf, &pp, &pw)
+        Self::build_with_shells(sp, sv, x, rcww, rclrf, &pp, &pw, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_with_shells(
         sp: &SolutePairs,
         sv: &Solvent,
@@ -167,6 +349,7 @@ impl Lrf {
         rclrf: f64,
         pp: &PpShells,
         pw: &PwShells,
+        fast: bool,
     ) -> Lrf {
         use rayon::prelude::*;
         let excl = |a: usize| sp.excl[a];
@@ -293,16 +476,22 @@ impl Lrf {
             .for_each_init(Vec::new, |list, (g, ph)| {
                 list.clear();
                 sources(g, list);
-                // A tile of 32 radial records fits in 2 KiB; the three planes
-                // replay it before moving on to the next sources in Q’s order.
-                const TILE: usize = 32;
-                let mut tile = [Radial::default(); TILE];
-                for chunk in list.chunks(TILE) {
-                    for (entry, src) in tile.iter_mut().zip(chunk) {
-                        *entry =
-                            Radial::new(std::array::from_fn(|a| src.x[a] - centre[g][a]), src.q);
+                if fast {
+                    accumulate_symmetric(ph, centre[g], list);
+                } else {
+                    // A tile of 32 radial records fits in 2 KiB; the three planes
+                    // replay it before moving on to the next sources in Q’s order.
+                    const TILE: usize = 32;
+                    let mut tile = [Radial::default(); TILE];
+                    for chunk in list.chunks(TILE) {
+                        for (entry, src) in tile.iter_mut().zip(chunk) {
+                            *entry = Radial::new(
+                                std::array::from_fn(|a| src.x[a] - centre[g][a]),
+                                src.q,
+                            );
+                        }
+                        accumulate(ph, &tile[..chunk.len()]);
                     }
-                    accumulate(ph, &tile[..chunk.len()]);
                 }
             });
         Lrf {
