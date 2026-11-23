@@ -169,6 +169,106 @@ impl PwShells {
         }
         pairs
     }
+
+    /// Build `nb` balanced [`FastPw`] blocks directly from the cached
+    /// solute–water shell masks without materialising an intermediate
+    /// `Vec<Pair>`, when every active non-Q solute atom emits all 3 water
+    /// sites (SPC/TIP3P zero-H-LJ and no charge-zero-but-O-LJ atoms under
+    /// `switch_atoms`). Returns `None` if the general path is needed.
+    pub(crate) fn fast_pw_blocks(
+        &self,
+        sp: &SolutePairs,
+        sv: &Solvent,
+        nb: usize,
+    ) -> Option<Vec<FastPw>> {
+        if !sv.pw_spc_zero_h_lj(sp) || sv.nwat == 0 || nb == 0 {
+            return None;
+        }
+        let o0 = sv.nat_solute;
+        let to = sp.iac[o0];
+        let th = sp.iac[o0 + 1];
+        let (q_o, q_h) = (sp.crg[o0], sp.crg[o0 + 1]);
+        // Verify that under `switch_atoms`, every non-Q solute atom either
+        // emits all 3 water sites or emits 0 (skipped completely).
+        let mut atom_emits = vec![false; sv.nat_solute];
+        for (_, atoms) in &sp.groups[..sp.ncgp_solute] {
+            for &i in atoms {
+                if sp.is_q[i] {
+                    continue;
+                }
+                if !sp.switch_atoms {
+                    atom_emits[i] = true;
+                    continue;
+                }
+                let ti = sp.iac[i];
+                let ci = sp.crg[i];
+                let co = (sp.ljcod[ti][to] - 1) as usize;
+                let ch = (sp.ljcod[ti][th] - 1) as usize;
+                let skip_o = ci * q_o == 0.0
+                    && sp.avdw[ti][co] * sp.avdw[to][co] == 0.0
+                    && sp.bvdw[ti][co] * sp.bvdw[to][co] == 0.0;
+                let skip_h = ci * q_h == 0.0
+                    && sp.avdw[ti][ch] * sp.avdw[th][ch] == 0.0
+                    && sp.bvdw[ti][ch] * sp.bvdw[th][ch] == 0.0;
+                if skip_o != skip_h {
+                    return None;
+                }
+                atom_emits[i] = !skip_o;
+            }
+        }
+        let ng = sp.ncgp_solute;
+        let mut weights = Vec::with_capacity(ng);
+        let mut total_w = 0usize;
+        for g in 0..ng {
+            let n_atoms = sp.groups[g].1.iter().filter(|&&i| atom_emits[i]).count();
+            let n_near: usize = self.rows[g]
+                .iter()
+                .map(|m| m.near.count_ones() as usize)
+                .sum();
+            let w = n_atoms * n_near;
+            total_w += w;
+            weights.push(w);
+        }
+        let mut ranges = Vec::with_capacity(nb);
+        let mut cur = 0usize;
+        let mut acc = 0usize;
+        for k in 0..nb {
+            let target = ((k + 1) * total_w) / nb;
+            let start = cur;
+            while cur < ng && (acc < target || k + 1 == nb) {
+                acc += weights[cur];
+                cur += 1;
+            }
+            ranges.push(start..cur);
+        }
+        let build_block = |r: std::ops::Range<usize>| -> FastPw {
+            let mut rows = Vec::new();
+            let mut waters = Vec::new();
+            let mut near_os = Vec::new();
+            for g in r {
+                near_os.clear();
+                near_os.extend(self.waters(g, false).map(|w| (o0 + 3 * w) as u32));
+                if near_os.is_empty() {
+                    continue;
+                }
+                for &i in &sp.groups[g].1 {
+                    if !atom_emits[i] {
+                        continue;
+                    }
+                    waters.extend_from_slice(&near_os);
+                    rows.push((i as u32, waters.len() as u32));
+                }
+            }
+            FastPw { rows, waters }
+        };
+        let blocks = if crate::par::threads() > 1 {
+            use rayon::prelude::*;
+            ranges.into_par_iter().map(build_block).collect()
+        } else {
+            ranges.into_iter().map(build_block).collect()
+        };
+        Some(blocks)
+    }
 }
 
 /// Water–water cut-off and LRF-shell classification computed once per rebuild
@@ -372,6 +472,102 @@ impl WwShells {
         emit_above(same_mask, &mut f);
         emit_above(opp_mask, &mut f);
     }
+
+    /// Build compact [`FastWw`] directly from the cached near water pairs,
+    /// skipping `Vec<Option<usize>>`.
+    pub(crate) fn fast_ww(&self, nb: usize) -> FastWw {
+        let mut near_lower = vec![Vec::<u32>::new(); self.nwat];
+        for (w, upper) in self.near_upper.iter().enumerate() {
+            for &jw in upper {
+                let jw = jw as usize;
+                if (w + jw) % 2 == 1 {
+                    near_lower[jw].push(w as u32);
+                }
+            }
+        }
+        let mut row_end = Vec::with_capacity(self.nwat);
+        let mut partners = Vec::with_capacity(self.nwat * 32);
+        for w in 0..self.nwat {
+            partners.extend_from_slice(&near_lower[w]);
+            for &jw in &self.near_upper[w] {
+                if (w + jw as usize).is_multiple_of(2) {
+                    partners.push(jw);
+                }
+            }
+            row_end.push(partners.len() as u32);
+        }
+        FastWw::partition(row_end, partners, nb)
+    }
+}
+
+/// Compact fast-mode water–water partner list: 4-byte `u32` partner water
+/// indices (`jw`, not atom indices) partitioned into `nb` balanced blocks.
+#[derive(Debug, Default)]
+pub(crate) struct FastWw {
+    pub(crate) row_end: Vec<u32>,
+    pub(crate) partners: Vec<u32>,
+    pub(crate) blocks: Vec<(usize, usize)>,
+}
+
+impl FastWw {
+    fn partition(row_end: Vec<u32>, partners: Vec<u32>, nb: usize) -> Self {
+        let nwat = row_end.len();
+        let total = partners.len();
+        let mut blocks = Vec::with_capacity(nb);
+        let mut cur = 0usize;
+        for k in 0..nb {
+            let target = ((k + 1) * total) / nb;
+            let start = cur;
+            while cur < nwat && ((row_end[cur] as usize) < target || k + 1 == nb) {
+                cur += 1;
+            }
+            blocks.push((start, cur));
+        }
+        Self {
+            row_end,
+            partners,
+            blocks,
+        }
+    }
+
+    pub(crate) fn from_ww_list(
+        ww: &[Option<usize>],
+        nat_solute: usize,
+        nwat: usize,
+        nb: usize,
+    ) -> Self {
+        let mut row_end = Vec::with_capacity(nwat);
+        let mut partners = Vec::with_capacity(ww.len().saturating_sub(nwat));
+        for entry in ww {
+            match entry {
+                Some(o) => partners.push(((o - nat_solute) / 3) as u32),
+                None => row_end.push(partners.len() as u32),
+            }
+        }
+        Self::partition(row_end, partners, nb)
+    }
+
+    pub(crate) fn pair_count(&self) -> usize {
+        self.partners.len()
+    }
+
+    pub(crate) fn add_counts(&self, nat_solute: usize, count: &mut [usize]) {
+        let mut start = 0usize;
+        for (iw, &end_u32) in self.row_end.iter().enumerate() {
+            let end = end_u32 as usize;
+            let n = end - start;
+            for a in 0..3 {
+                count[nat_solute + 3 * iw + a] += 3 * n;
+            }
+            for &jw in &self.partners[start..end] {
+                let o = nat_solute + 3 * jw as usize;
+                for a in 0..3 {
+                    count[o + a] += 3;
+                }
+            }
+            start = end;
+        }
+    }
 }
 
 /// Compact `i`-grouped solute–water list for one fast-mode block of SPC/TIP3P
@@ -383,6 +579,26 @@ pub(crate) struct FastPw {
 }
 
 impl FastPw {
+    pub(crate) fn pair_count(&self) -> usize {
+        3 * self.waters.len()
+    }
+
+    pub(crate) fn add_counts(&self, count: &mut [usize]) {
+        let mut start = 0usize;
+        for &(i_u32, end_u32) in &self.rows {
+            let i = i_u32 as usize;
+            let end = end_u32 as usize;
+            count[i] += 3 * (end - start);
+            for &o_u32 in &self.waters[start..end] {
+                let o = o_u32 as usize;
+                count[o] += 1;
+                count[o + 1] += 1;
+                count[o + 2] += 1;
+            }
+            start = end;
+        }
+    }
+
     pub(crate) fn from_pw_triples(pairs: &[Pair]) -> Self {
         let n = pairs.len() / 3;
         if n == 0 {
@@ -1000,6 +1216,155 @@ impl Solvent {
             start = end;
         }
         (el2[0] + el2[1] + el_rem, vdw2[0] + vdw2[1] + vdw_rem)
+    }
+
+    /// Whether arithmetic SPC/TIP3P water–water pairs have zero H LJ and can
+    /// use the compact [`FastWw`] path.
+    pub(crate) fn ww_spc_zero_h_lj(&self, sp: &SolutePairs) -> bool {
+        if sp.geometric || self.three_atom || self.nwat == 0 {
+            return false;
+        }
+        let ns = self.nat_solute;
+        let to = sp.iac[ns];
+        let th1 = sp.iac[ns + 1];
+        let th2 = sp.iac[ns + 2];
+        let [a_oh1, b_oh1] = sp.mixed(to as u32, th1 as u32, sp.ljcod[to][th1]);
+        let [a_oh2, b_oh2] = sp.mixed(to as u32, th2 as u32, sp.ljcod[to][th2]);
+        let [a_hh, b_hh] = sp.mixed(th1 as u32, th2 as u32, sp.ljcod[th1][th2]);
+        a_oh1 == 0.0 && b_oh1 == 0.0 && a_oh2 == 0.0 && b_oh2 == 0.0 && a_hh == 0.0 && b_hh == 0.0
+    }
+
+    /// Fast-mode sphere water–water kernel over compact [`FastWw`] partner
+    /// water indices (4 bytes/pair, no `Option<usize>` scanning or `/ 3`).
+    #[inline(never)]
+    pub(crate) fn ww_energy_fast_compact(
+        &self,
+        sp: &SolutePairs,
+        fw: &FastWw,
+        block_idx: usize,
+        x: &[f64],
+        d: &mut [f64],
+    ) -> (f64, f64) {
+        let ns = self.nat_solute;
+        let to = sp.iac[ns];
+        let [a_oo, b_oo] = sp.mixed(to as u32, to as u32, sp.ljcod[to][to]);
+        let q = [sp.crg[ns], sp.crg[ns + 1], sp.crg[ns + 2]];
+        let qoo = f64::from(q[0] * q[0]);
+        let qoh = f64::from(q[0] * q[1]);
+        let qhh = f64::from(q[1] * q[1]);
+        let charges = [[qoo, qoh, qoh], [qoh, qhh, qhh], [qoh, qhh, qhh]];
+
+        let waters = x.as_chunks::<3>().0[ns..].as_chunks::<3>().0;
+        let gradients = d.as_chunks_mut::<3>().0[ns..].as_chunks_mut::<3>().0;
+        let (mut el, mut vdw) = (0.0, 0.0);
+        let (iw_start, iw_end) = fw.blocks[block_idx];
+        let mut start = if iw_start == 0 {
+            0
+        } else {
+            fw.row_end[iw_start - 1] as usize
+        };
+        for iw in iw_start..iw_end {
+            let end = fw.row_end[iw] as usize;
+            let xi = waters[iw];
+            let mut di = gradients[iw];
+            let slice = &fw.partners[start..end];
+            let (chunks, rem) = slice.as_chunks::<2>();
+            for &[jw0_u32, jw1_u32] in chunks {
+                let jw0 = jw0_u32 as usize;
+                let jw1 = jw1_u32 as usize;
+                let xj = [waters[jw0], waters[jw1]];
+                let mut dj = [[[0.0; 3]; 3]; 2];
+                for a in 0..3 {
+                    for b in 0..3 {
+                        let mut dx = [[0.0; 3]; 2];
+                        let mut rr = [0.0; 2];
+                        for k in 0..2 {
+                            dx[k] = [
+                                xj[k][b][0] - xi[a][0],
+                                xj[k][b][1] - xi[a][1],
+                                xj[k][b][2] - xi[a][2],
+                            ];
+                            rr[k] = dx[k][0] * dx[k][0] + dx[k][1] * dx[k][1] + dx[k][2] * dx[k][2];
+                        }
+                        let mut r2 = [0.0; 2];
+                        let mut r = [0.0; 2];
+                        for k in 0..2 {
+                            r2[k] = 1.0 / rr[k];
+                            r[k] = r2[k].sqrt();
+                        }
+                        let qab = charges[a][b];
+                        if a == 0 && b == 0 {
+                            for k in 0..2 {
+                                let vel = qab * r[k];
+                                let r6 = r2[k] * r2[k] * r2[k];
+                                let va = a_oo * r6 * r6;
+                                let vb = b_oo * r6;
+                                let dv = r2[k] * (-vel - 12.0 * va + 6.0 * vb);
+                                el += vel;
+                                vdw += va - vb;
+                                for c in 0..3 {
+                                    let f = dv * dx[k][c];
+                                    di[0][c] -= f;
+                                    dj[k][0][c] += f;
+                                }
+                            }
+                        } else {
+                            for k in 0..2 {
+                                let vel = qab * r[k];
+                                let dv = r2[k] * (-vel);
+                                el += vel;
+                                for c in 0..3 {
+                                    let f = dv * dx[k][c];
+                                    di[a][c] -= f;
+                                    dj[k][b][c] += f;
+                                }
+                            }
+                        }
+                    }
+                }
+                for b in 0..3 {
+                    for c in 0..3 {
+                        gradients[jw0][b][c] += dj[0][b][c];
+                        gradients[jw1][b][c] += dj[1][b][c];
+                    }
+                }
+            }
+            if let &[jw_u32] = rem {
+                let jw = jw_u32 as usize;
+                let xj = waters[jw];
+                let dj = &mut gradients[jw];
+                for a in 0..3 {
+                    for b in 0..3 {
+                        let dx = [
+                            xj[b][0] - xi[a][0],
+                            xj[b][1] - xi[a][1],
+                            xj[b][2] - xi[a][2],
+                        ];
+                        let r2 = 1.0 / (dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2]);
+                        let r = r2.sqrt();
+                        let vel = charges[a][b] * r;
+                        el += vel;
+                        let dv = if a == 0 && b == 0 {
+                            let r6 = r2 * r2 * r2;
+                            let va = a_oo * r6 * r6;
+                            let vb = b_oo * r6;
+                            vdw += va - vb;
+                            r2 * (-vel - 12.0 * va + 6.0 * vb)
+                        } else {
+                            r2 * (-vel)
+                        };
+                        for c in 0..3 {
+                            let f = dv * dx[c];
+                            di[a][c] -= f;
+                            dj[b][c] += f;
+                        }
+                    }
+                }
+            }
+            gradients[iw] = di;
+            start = end;
+        }
+        (el, vdw)
     }
 
     /// Fast-mode sphere water–water kernel: for arithmetic SPC/TIP3P water

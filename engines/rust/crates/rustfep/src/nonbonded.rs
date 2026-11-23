@@ -869,11 +869,28 @@ impl SolutePairs {
 /// runs per atom `i` so `x[i]` and `d[i]` stay in registers.
 #[derive(Debug, Default)]
 pub(crate) struct FastPairs {
-    rows: Vec<(u32, u32)>,
-    entries: Vec<u32>,
+    pub(crate) rows: Vec<(u32, u32)>,
+    pub(crate) entries: Vec<u32>,
 }
 
 impl FastPairs {
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn add_counts(&self, count: &mut [usize]) {
+        let mut start = 0usize;
+        for &(i_u32, end_u32) in &self.rows {
+            let i = i_u32 as usize;
+            let end = end_u32 as usize;
+            count[i] += end - start;
+            for &e in &self.entries[start..end] {
+                count[(e >> 2) as usize] += 1;
+            }
+            start = end;
+        }
+    }
+
     pub(crate) fn from_slice(pairs: &[Pair]) -> Self {
         if pairs.is_empty() {
             return Self::default();
@@ -1057,5 +1074,96 @@ impl PpShells {
             return pairs;
         }
         range(0..sp.ncgp_solute).0
+    }
+
+    /// Build `nb` balanced [`FastPairs`] blocks directly from the cached
+    /// solute–solute shell masks without materialising an intermediate
+    /// `Vec<Pair>` or counting-sorting. Deterministic and independent of
+    /// thread count.
+    pub(crate) fn fast_pairs_blocks(&self, sp: &SolutePairs, nb: usize) -> Vec<FastPairs> {
+        let ng = sp.ncgp_solute;
+        if ng == 0 || nb == 0 {
+            return (0..nb).map(|_| FastPairs::default()).collect();
+        }
+        // Estimate work per outer group `ig` from its atom count × near partner count.
+        let mut weights = Vec::with_capacity(ng);
+        let mut total_w = 0usize;
+        for ig in 0..ng {
+            let n_near: usize = self.rows[ig]
+                .iter()
+                .map(|m| m.near.count_ones() as usize)
+                .sum();
+            let w = sp.groups[ig].1.len() * n_near;
+            total_w += w;
+            weights.push(w);
+        }
+        let mut ranges = Vec::with_capacity(nb);
+        let mut cur = 0usize;
+        let mut acc = 0usize;
+        for k in 0..nb {
+            let target = ((k + 1) * total_w) / nb;
+            let start = cur;
+            while cur < ng && (acc < target || k + 1 == nb) {
+                acc += weights[cur];
+                cur += 1;
+            }
+            ranges.push(start..cur);
+        }
+        let build_block = |r: std::ops::Range<usize>| -> FastPairs {
+            let mut rows = Vec::new();
+            let mut entries = Vec::new();
+            let mut near_jgs = Vec::new();
+            for ig in r {
+                near_jgs.clear();
+                near_jgs.extend(self.partners(ig, false));
+                if near_jgs.is_empty() {
+                    continue;
+                }
+                let mi = &sp.groups[ig].1;
+                for &i in mi {
+                    if sp.is_q[i] {
+                        continue;
+                    }
+                    let start = entries.len();
+                    let ti = sp.iac[i];
+                    let ci = sp.crg[i];
+                    for &jg in &near_jgs {
+                        let same = ig == jg;
+                        let mj = &sp.groups[jg].1;
+                        for &j in mj {
+                            if (same && i >= j) || sp.is_q[j] {
+                                continue;
+                            }
+                            let code = sp.ljcod[ti][sp.iac[j]];
+                            if sp.switch_atoms {
+                                let c = (code - 1) as usize;
+                                let tj = sp.iac[j];
+                                if ci * sp.crg[j] == 0.0
+                                    && sp.avdw[ti][c] * sp.avdw[tj][c] == 0.0
+                                    && sp.bvdw[ti][c] * sp.bvdw[tj][c] == 0.0
+                                {
+                                    continue;
+                                }
+                            }
+                            if sp.excluded(i, j) {
+                                continue;
+                            }
+                            let ljcod = if sp.one_four(i, j) { 3 } else { code };
+                            entries.push(((j as u32) << 2) | u32::from(ljcod - 1));
+                        }
+                    }
+                    if entries.len() > start {
+                        rows.push((i as u32, entries.len() as u32));
+                    }
+                }
+            }
+            FastPairs { rows, entries }
+        };
+        if crate::par::threads() > 1 {
+            use rayon::prelude::*;
+            ranges.into_par_iter().map(build_block).collect()
+        } else {
+            ranges.into_iter().map(build_block).collect()
+        }
     }
 }

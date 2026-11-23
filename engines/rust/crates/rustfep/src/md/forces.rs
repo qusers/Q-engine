@@ -135,6 +135,7 @@ pub(super) struct ParState {
     pub(super) fast_pp: Vec<crate::nonbonded::FastPairs>,
     pub(super) fast_pw: Vec<crate::solvent::FastPw>,
     pub(super) fast_pw_pairs: Vec<crate::nonbonded::FastPairs>,
+    pub(super) fast_ww: Option<crate::solvent::FastWw>,
     /// Metal path: the neighbour table of the current lists.
     pub(super) gpu_table: crate::neighbours::NeighbourTable,
     pub(super) pp: Option<crate::par::Rows>,
@@ -215,8 +216,46 @@ impl System {
             (pp, pw, ww)
         });
         profile::lap(profile::CLASSIFY, t);
+        let fast = self.par.fast;
+        let direct_fast = fast && self.gpu.is_none() && shells.is_some();
+        let nb = crate::par::blocks();
         let lists = || {
             let t = profile::start();
+            if direct_fast {
+                let (pp_s, pw_s, ww_s) = shells.as_ref().unwrap();
+                let fast_pp = pp_s.fast_pairs_blocks(sp, nb);
+                let t = profile::lap(profile::PP_LIST, t);
+                let (fast_pw, fast_pw_pairs) = match pw_s.fast_pw_blocks(sp, sv, nb) {
+                    Some(b) => (b, Vec::new()),
+                    None => {
+                        use rayon::prelude::*;
+                        let pw = pw_s.pairs(sp, sv);
+                        let block = crate::par::block_range;
+                        let fp = (0..nb)
+                            .into_par_iter()
+                            .map(|k| {
+                                crate::nonbonded::FastPairs::from_slice(&pw[block(pw.len(), k)])
+                            })
+                            .collect();
+                        (Vec::new(), fp)
+                    }
+                };
+                let t = profile::lap(profile::PW_LIST, t);
+                let (ww, fast_ww) = if sv.ww_spc_zero_h_lj(sp) {
+                    (Vec::new(), Some(ww_s.fast_ww(nb)))
+                } else {
+                    (ww_s.ww_list(sv), None)
+                };
+                profile::lap(profile::WW_LIST, t);
+                return (
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                    ww,
+                    (None, None),
+                    Some((fast_pp, fast_pw, fast_pw_pairs, fast_ww)),
+                );
+            }
             let pairs = match &shells {
                 Some((pp, _, _)) => pp.pairs(sp),
                 None => sp.list(x, rcpp),
@@ -246,9 +285,8 @@ impl System {
                 (Solvent::sequential_rows(natom, &ww_pairs), ww_pairs)
             });
             profile::lap(profile::ROWS, t);
-            (pairs, pp_rows, pw, ww, (pw_rows, ww_rows))
+            (pairs, pp_rows, pw, ww, (pw_rows, ww_rows), None)
         };
-        let fast = self.par.fast;
         let fields = || {
             let t_lrf = std::time::Instant::now();
             let lrf = (shells.as_ref())
@@ -256,19 +294,30 @@ impl System {
             crate::par::profile::add(1, t_lrf);
             lrf
         };
-        let ((pairs, pp_rows, pw, ww, solvent_rows), lrf) = if on {
+        let ((pairs, pp_rows, pw, ww, solvent_rows, direct), lrf) = if on {
             rayon::join(lists, fields)
         } else {
             (lists(), fields())
         };
         (self.pairs, self.par.pp, self.pw, self.ww) = (pairs, pp_rows, pw, ww);
-        if self.par.fast {
+        if let Some((fast_pp, fast_pw, fast_pw_pairs, fast_ww)) = direct {
+            self.par.fast_pp = fast_pp;
+            self.par.fast_pw = fast_pw;
+            self.par.fast_pw_pairs = fast_pw_pairs;
+            self.par.fast_ww = fast_ww;
+            if self.par.fast_ww.is_none() {
+                let t = profile::start();
+                self.par.ww_blocks = self.sv.ww_blocks(&self.ww);
+                profile::lap(profile::WW_BLOCKS, t);
+            } else {
+                self.par.ww_blocks.clear();
+            }
+        } else if self.par.fast {
             let t = profile::start();
             self.par.ww_blocks = self.sv.ww_blocks(&self.ww);
             profile::lap(profile::WW_BLOCKS, t);
             if self.gpu.is_none() {
                 use rayon::prelude::*;
-                let nb = crate::par::blocks();
                 let block = crate::par::block_range;
                 let pairs = &self.pairs;
                 let pw = &self.pw;
@@ -294,7 +343,19 @@ impl System {
                         .map(|k| crate::nonbonded::FastPairs::from_slice(&pw[block(pw.len(), k)]))
                         .collect();
                 }
+                self.par.fast_ww = self.sv.ww_spc_zero_h_lj(&self.sp).then(|| {
+                    crate::solvent::FastWw::from_ww_list(
+                        &self.ww,
+                        self.nat_solute,
+                        self.sv.nwat,
+                        nb,
+                    )
+                });
+            } else {
+                self.par.fast_ww = None;
             }
+        } else {
+            self.par.fast_ww = None;
         }
         if let Some(gpu) = &mut self.gpu {
             // After the lists (building it inside the list task, beside the
@@ -660,10 +721,11 @@ impl System {
             lambdas,
         };
         let (pairs, pw, ww, wwb) = (&self.pairs, &self.pw, &self.ww, &self.par.ww_blocks);
-        let (fast_pp, fast_pw, fast_pw_pairs) = (
+        let (fast_pp, fast_pw, fast_pw_pairs, fast_ww) = (
             &self.par.fast_pp,
             &self.par.fast_pw,
             &self.par.fast_pw_pairs,
+            &self.par.fast_ww,
         );
         let (qp_list, qw_list, lrf) = (&self.qp_list, &self.qw_list, &self.lrf);
         let order = PairKernel::fast_order(sp.geometric);
@@ -729,7 +791,7 @@ impl System {
                     qp: &qp_list[block(qp_list.len(), k)],
                     qw: &qw_list[block(qw_list.len(), k)],
                     ww,
-                    ww_block: wwb[k],
+                    ww_block: wwb.get(k).copied().unwrap_or((0, 0, 0)),
                     pbc: None,
                     qswitch: 0,
                     shifts: None,
@@ -761,8 +823,11 @@ impl System {
                                 };
                             }
                             PairKernel::Ww => {
-                                (o.e.ww_el, o.e.ww_vdw) =
-                                    sv.ww_energy_fast(sp, work.ww, work.ww_block, x, dd);
+                                (o.e.ww_el, o.e.ww_vdw) = if let Some(fw) = fast_ww {
+                                    sv.ww_energy_fast_compact(sp, fw, k, x, dd)
+                                } else {
+                                    sv.ww_energy_fast(sp, work.ww, work.ww_block, x, dd)
+                                };
                             }
                             PairKernel::Qp => {
                                 kernels
@@ -907,20 +972,44 @@ impl System {
             }
         }
         let mut count = vec![0usize; self.natom];
-        for p in self.pairs.iter().chain(&self.pw) {
-            count[p.i()] += 1;
-            count[p.j()] += 1;
+        if self.pairs.is_empty() && !self.par.fast_pp.is_empty() {
+            for fp in &self.par.fast_pp {
+                fp.add_counts(&mut count);
+            }
+        } else {
+            for p in &self.pairs {
+                count[p.i()] += 1;
+                count[p.j()] += 1;
+            }
         }
-        let mut iw = 0;
-        for o in &self.ww {
-            match o {
-                Some(o) => {
-                    for a in 0..3 {
-                        count[self.nat_solute + 3 * iw + a] += 3;
-                        count[o + a] += 3;
+        if self.pw.is_empty() && !self.par.fast_pw.is_empty() {
+            for fp in &self.par.fast_pw {
+                fp.add_counts(&mut count);
+            }
+        } else if self.pw.is_empty() && !self.par.fast_pw_pairs.is_empty() {
+            for fp in &self.par.fast_pw_pairs {
+                fp.add_counts(&mut count);
+            }
+        } else {
+            for p in &self.pw {
+                count[p.i()] += 1;
+                count[p.j()] += 1;
+            }
+        }
+        if let Some(fw) = &self.par.fast_ww {
+            fw.add_counts(self.nat_solute, &mut count);
+        } else {
+            let mut iw = 0;
+            for o in &self.ww {
+                match o {
+                    Some(o) => {
+                        for a in 0..3 {
+                            count[self.nat_solute + 3 * iw + a] += 3;
+                            count[o + a] += 3;
+                        }
                     }
+                    None => iw += 1,
                 }
-                None => iw += 1,
             }
         }
         if let Some((qp, _)) = &self.q {
@@ -946,6 +1035,77 @@ impl System {
         self.par.fast && self.pbc.is_none()
     }
 
+    /// Reconstruct `self.pairs`, `self.pw`, and `self.ww` from the compact
+    /// fast-mode lists when switching modes between pair-list rebuilds.
+    fn ensure_legacy_lists(&mut self) {
+        if self.pairs.is_empty() && !self.par.fast_pp.is_empty() {
+            let total: usize = self.par.fast_pp.iter().map(|f| f.len()).sum();
+            self.pairs.reserve(total);
+            for fp in &self.par.fast_pp {
+                let mut start = 0usize;
+                for &(i_u32, end_u32) in &fp.rows {
+                    let i = i_u32 as usize;
+                    let end = end_u32 as usize;
+                    for &e in &fp.entries[start..end] {
+                        self.pairs
+                            .push(Pair::new(i, (e >> 2) as usize, (e & 3) as u8 + 1, 0));
+                    }
+                    start = end;
+                }
+            }
+        }
+        if self.pw.is_empty() && !self.par.fast_pw.is_empty() {
+            let total: usize = self.par.fast_pw.iter().map(|f| f.pair_count()).sum();
+            self.pw.reserve(total);
+            for fp in &self.par.fast_pw {
+                let mut start = 0usize;
+                for &(i_u32, end_u32) in &fp.rows {
+                    let i = i_u32 as usize;
+                    let end = end_u32 as usize;
+                    let ti = self.sp.iac[i];
+                    for &o_u32 in &fp.waters[start..end] {
+                        let o = o_u32 as usize;
+                        for b in 0..3 {
+                            let j = o + b;
+                            let code = self.sp.ljcod[ti][self.sp.iac[j]];
+                            self.pw.push(Pair::new(i, j, code, 0));
+                        }
+                    }
+                    start = end;
+                }
+            }
+        } else if self.pw.is_empty() && !self.par.fast_pw_pairs.is_empty() {
+            let total: usize = self.par.fast_pw_pairs.iter().map(|f| f.len()).sum();
+            self.pw.reserve(total);
+            for fp in &self.par.fast_pw_pairs {
+                let mut start = 0usize;
+                for &(i_u32, end_u32) in &fp.rows {
+                    let i = i_u32 as usize;
+                    let end = end_u32 as usize;
+                    for &e in &fp.entries[start..end] {
+                        self.pw
+                            .push(Pair::new(i, (e >> 2) as usize, (e & 3) as u8 + 1, 0));
+                    }
+                    start = end;
+                }
+            }
+        }
+        if self.ww.is_empty()
+            && let Some(fw) = &self.par.fast_ww
+        {
+            self.ww.reserve(fw.partners.len() + fw.row_end.len());
+            let mut start = 0usize;
+            for &end_u32 in &fw.row_end {
+                let end = end_u32 as usize;
+                for &jw in &fw.partners[start..end] {
+                    self.ww.push(Some(self.nat_solute + 3 * jw as usize));
+                }
+                self.ww.push(None);
+                start = end;
+            }
+        }
+    }
+
     /// Switches the fast threaded mode (default: `par::fast`);
     /// takes effect at the next list build. Leaving the fast mode also
     /// leaves the Metal path.
@@ -953,6 +1113,7 @@ impl System {
         self.par.fast = fast;
         if !fast {
             self.gpu = None;
+            self.ensure_legacy_lists();
         }
     }
 
@@ -973,6 +1134,7 @@ impl System {
             return Err("the Metal path covers sphere runs only".into());
         }
         if self.gpu.is_none() {
+            self.ensure_legacy_lists();
             let mut gpu = Self::new_gpu(&self.sp, &self.sv, self.xpcent)?;
             // The current lists go to the GPU before it takes over, so a
             // step before the next rebuild has all its pair terms (before
@@ -1015,11 +1177,43 @@ impl System {
     /// Sizes of the current lists as Q's dump counts them: `nbpp`,
     /// `nbpw`, `nbww` (with terminators), `nbww_true`, `nbqp`, `nbqw`.
     pub fn list_sizes(&self) -> [usize; 6] {
-        let true_pairs = self.ww.iter().filter(|e| e.is_some()).count();
+        let pp = if self.pairs.is_empty() && !self.par.fast_pp.is_empty() {
+            self.par
+                .fast_pp
+                .iter()
+                .map(crate::nonbonded::FastPairs::len)
+                .sum()
+        } else {
+            self.pairs.len()
+        };
+        let pw = if self.pw.is_empty() && !self.par.fast_pw.is_empty() {
+            self.par
+                .fast_pw
+                .iter()
+                .map(crate::solvent::FastPw::pair_count)
+                .sum()
+        } else if self.pw.is_empty() && !self.par.fast_pw_pairs.is_empty() {
+            self.par
+                .fast_pw_pairs
+                .iter()
+                .map(crate::nonbonded::FastPairs::len)
+                .sum()
+        } else {
+            self.pw.len()
+        };
+        let (ww_len, true_pairs) = if let Some(fw) = &self.par.fast_ww {
+            let p = fw.pair_count();
+            (p + fw.row_end.len(), p)
+        } else {
+            (
+                self.ww.len(),
+                self.ww.iter().filter(|e| e.is_some()).count(),
+            )
+        };
         [
-            self.pairs.len(),
-            self.pw.len(),
-            self.ww.len(),
+            pp,
+            pw,
+            ww_len,
             9 * true_pairs,
             self.qp_list.len(),
             self.qw_list.len(),
