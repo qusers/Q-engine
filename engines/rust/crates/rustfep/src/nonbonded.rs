@@ -509,35 +509,42 @@ impl SolutePairs {
                 };
                 cgps.push(reference);
                 let cgp = cgps.len() - 1;
-                for &i in mi {
-                    if self.is_q[i] {
+                self.push_group_pairs(ig, jg, cgp, pairs);
+            }
+        }
+    }
+
+    /// Emit the nonbonded pairs for charge-group pair `(ig, jg)` in Q's order.
+    fn push_group_pairs(&self, ig: usize, jg: usize, cgp: usize, pairs: &mut Vec<Pair>) {
+        let mi = &self.groups[ig].1;
+        let mj = &self.groups[jg].1;
+        for &i in mi {
+            if self.is_q[i] {
+                continue;
+            }
+            for &j in mj {
+                if ig == jg && i >= j {
+                    continue;
+                }
+                if self.is_q[j] {
+                    continue;
+                }
+                let code = self.ljcod[self.iac[i]][self.iac[j]];
+                if self.switch_atoms {
+                    let c = (code - 1) as usize;
+                    let (ti, tj) = (self.iac[i], self.iac[j]);
+                    if self.crg[i] * self.crg[j] == 0.0
+                        && self.avdw[ti][c] * self.avdw[tj][c] == 0.0
+                        && self.bvdw[ti][c] * self.bvdw[tj][c] == 0.0
+                    {
                         continue;
                     }
-                    for &j in mj {
-                        if ig == jg && i >= j {
-                            continue;
-                        }
-                        if self.is_q[j] {
-                            continue;
-                        }
-                        let code = self.ljcod[self.iac[i]][self.iac[j]];
-                        if self.switch_atoms {
-                            let c = (code - 1) as usize;
-                            let (ti, tj) = (self.iac[i], self.iac[j]);
-                            if self.crg[i] * self.crg[j] == 0.0
-                                && self.avdw[ti][c] * self.avdw[tj][c] == 0.0
-                                && self.bvdw[ti][c] * self.bvdw[tj][c] == 0.0
-                            {
-                                continue;
-                            }
-                        }
-                        if self.excluded(i, j) {
-                            continue;
-                        }
-                        let ljcod = if self.one_four(i, j) { 3 } else { code };
-                        pairs.push(Pair::new(i, j, ljcod, cgp));
-                    }
                 }
+                if self.excluded(i, j) {
+                    continue;
+                }
+                let ljcod = if self.one_four(i, j) { 3 } else { code };
+                pairs.push(Pair::new(i, j, ljcod, cgp));
             }
         }
     }
@@ -729,5 +736,312 @@ impl SolutePairs {
             vdw = vdw + vaa - vba;
         }
         (el, vdw)
+    }
+
+    /// Fast-mode pair kernel over compact `i`-runs ([`FastPairs`]): keeps
+    /// `x[i]`, `atoms[i]`, atom `i`'s LJ row and `d[i]` in registers across
+    /// all partners of `i`, and processes two partners per iteration so LLVM
+    /// emits packed 2-lane `f64` NEON (`fdiv.2d` / `fsqrt.2d`).
+    pub(crate) fn energy_fast<const HAS_14: bool>(
+        &self,
+        fp: &FastPairs,
+        x: &[f64],
+        d: &mut [f64],
+    ) -> (f64, f64) {
+        let x3 = x.as_chunks::<3>().0;
+        let d3 = d.as_chunks_mut::<3>().0;
+        let atoms = &self.atoms;
+        let mixed = &self.mixed;
+        let natyps = self.avdw.len();
+        let el14 = self.el14_scale;
+        let entries = &fp.entries;
+        let (mut el, mut vdw) = (0.0, 0.0);
+        let mut start = 0usize;
+        for &(i_u32, end_u32) in &fp.rows {
+            let i = i_u32 as usize;
+            let end = end_u32 as usize;
+            let xi = x3[i];
+            let pi = atoms[i];
+            let ci = pi.crg;
+            let ti_base = (pi.typ as usize) * natyps * 3;
+            let mut di = [0.0; 3];
+
+            let (chunks, rem) = entries[start..end].as_chunks::<2>();
+            for &[e0, e1] in chunks {
+                let j0 = (e0 >> 2) as usize;
+                let j1 = (e1 >> 2) as usize;
+                let c0 = (e0 & 3) as usize;
+                let c1 = (e1 & 3) as usize;
+                let xj = [x3[j0], x3[j1]];
+                let mut dx = [[0.0; 3]; 2];
+                let mut rr = [0.0; 2];
+                for k in 0..2 {
+                    dx[k] = [xj[k][0] - xi[0], xj[k][1] - xi[1], xj[k][2] - xi[2]];
+                    rr[k] = dx[k][0] * dx[k][0] + dx[k][1] * dx[k][1] + dx[k][2] * dx[k][2];
+                }
+                let mut r2 = [0.0; 2];
+                let mut r = [0.0; 2];
+                for k in 0..2 {
+                    r2[k] = 1.0 / rr[k];
+                    r[k] = r2[k].sqrt();
+                }
+                let js = [j0, j1];
+                let cs = [c0, c1];
+                for k in 0..2 {
+                    let j = js[k];
+                    let pj = atoms[j];
+                    let r6 = r2[k] * r2[k] * r2[k];
+                    let mut vel = f64::from(ci * pj.crg) * r[k];
+                    if HAS_14 && cs[k] == 2 {
+                        vel *= el14;
+                    }
+                    let [a, b] = mixed[ti_base + (pj.typ as usize) * 3 + cs[k]];
+                    let va = a * r6 * r6;
+                    let vb = b * r6;
+                    let dv = r2[k] * (-vel - 12.0 * va + 6.0 * vb);
+                    el += vel;
+                    vdw += va - vb;
+                    let fx = dv * dx[k][0];
+                    let fy = dv * dx[k][1];
+                    let fz = dv * dx[k][2];
+                    di[0] -= fx;
+                    di[1] -= fy;
+                    di[2] -= fz;
+                    d3[j][0] += fx;
+                    d3[j][1] += fy;
+                    d3[j][2] += fz;
+                }
+            }
+            if let &[e0] = rem {
+                let j = (e0 >> 2) as usize;
+                let c = (e0 & 3) as usize;
+                let xj = x3[j];
+                let dx = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
+                let r2 = 1.0 / (dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2]);
+                let r = r2.sqrt();
+                let r6 = r2 * r2 * r2;
+                let pj = atoms[j];
+                let mut vel = f64::from(ci * pj.crg) * r;
+                if HAS_14 && c == 2 {
+                    vel *= el14;
+                }
+                let [a, b] = mixed[ti_base + (pj.typ as usize) * 3 + c];
+                let va = a * r6 * r6;
+                let vb = b * r6;
+                let dv = r2 * (-vel - 12.0 * va + 6.0 * vb);
+                el += vel;
+                vdw += va - vb;
+                let fx = dv * dx[0];
+                let fy = dv * dx[1];
+                let fz = dv * dx[2];
+                di[0] -= fx;
+                di[1] -= fy;
+                di[2] -= fz;
+                d3[j][0] += fx;
+                d3[j][1] += fy;
+                d3[j][2] += fz;
+            }
+            d3[i][0] += di[0];
+            d3[i][1] += di[1];
+            d3[i][2] += di[2];
+            start = end;
+        }
+        (el, vdw)
+    }
+}
+
+/// Compact `i`-grouped pair list for one fast-mode block: 4 bytes per pair
+/// (`(j << 2) | (ljcod - 1)`) instead of 16 bytes, sorted into contiguous
+/// runs per atom `i` so `x[i]` and `d[i]` stay in registers.
+#[derive(Debug, Default)]
+pub(crate) struct FastPairs {
+    rows: Vec<(u32, u32)>,
+    entries: Vec<u32>,
+}
+
+impl FastPairs {
+    pub(crate) fn from_slice(pairs: &[Pair]) -> Self {
+        if pairs.is_empty() {
+            return Self::default();
+        }
+        let (mut min_i, mut max_i) = (u32::MAX, 0u32);
+        for p in pairs {
+            let i = p.i() as u32;
+            min_i = min_i.min(i);
+            max_i = max_i.max(i);
+        }
+        let span = (max_i - min_i + 1) as usize;
+        let mut counts = vec![0u32; span];
+        for p in pairs {
+            counts[(p.i() as u32 - min_i) as usize] += 1;
+        }
+        let mut rows = Vec::new();
+        let mut offsets = vec![0u32; span];
+        let mut total = 0u32;
+        for (idx, &cnt) in counts.iter().enumerate() {
+            if cnt > 0 {
+                offsets[idx] = total;
+                total += cnt;
+                rows.push((min_i + idx as u32, total));
+            }
+        }
+        let mut entries = vec![0u32; pairs.len()];
+        for p in pairs {
+            let slot = (p.i() as u32 - min_i) as usize;
+            let pos = offsets[slot] as usize;
+            offsets[slot] += 1;
+            entries[pos] = ((p.j() as u32) << 2) | u32::from(p.ljcod - 1);
+        }
+        Self { rows, entries }
+    }
+}
+
+/// Ordered solute–solute charge-group neighbours for a sphere rebuild.
+/// Each outer group `ig` has one mask pair per 64 partner groups `jg` that
+/// pass Q's parity rule (`owns(ig, jg)`). The force list and both LRF field
+/// targets share the same cutoff decision, including Q's last-atom distance
+/// without switching atoms.
+pub(crate) struct PpShells {
+    rows: Vec<Vec<PpMask>>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PpMask {
+    near: u64,
+    field: u64,
+}
+
+impl PpShells {
+    pub(crate) fn new(sp: &SolutePairs, x: &[f64], rcpp: f64, rclrf: f64) -> Self {
+        use rayon::prelude::*;
+        let ng = sp.ncgp_solute;
+        let pp2 = rcpp * rcpp;
+        let lrf2 = rclrf * rclrf;
+        let bounds = (!sp.switch_atoms).then(|| sp.cgp_bounds(x));
+        let boxes = bounds.as_ref().map(|_| sp.group_boxes(x));
+        let d2 = |a: usize, b: usize| {
+            let (dx, dy, dz) = (
+                x[3 * a] - x[3 * b],
+                x[3 * a + 1] - x[3 * b + 1],
+                x[3 * a + 2] - x[3 * b + 2],
+            );
+            dx * dx + dy * dy + dz * dz
+        };
+        let rows = (0..ng)
+            .into_par_iter()
+            .map(|ig| {
+                let mut row = vec![PpMask::default(); ng.div_ceil(64)];
+                let (si, ref mi) = sp.groups[ig];
+                if sp.excl[si] {
+                    return row;
+                }
+                let g1 = ig + 1;
+                for jg in 0..ng {
+                    let g2 = jg + 1;
+                    if (g1 > g2 && (g1 + g2) % 2 == 0) || (g1 < g2 && (g1 + g2) % 2 == 1) {
+                        continue;
+                    }
+                    let (sj, ref mj) = sp.groups[jg];
+                    if sp.excl[sj] {
+                        continue;
+                    }
+                    let bit = 1u64 << (jg % 64);
+                    if sp.switch_atoms {
+                        let r2 = d2(si, sj);
+                        if r2 <= pp2 || r2.is_nan() {
+                            row[jg / 64].near |= bit;
+                        } else if !(r2 > lrf2 || r2.is_nan()) {
+                            row[jg / 64].field |= bit;
+                        }
+                    } else if let Some(b) = &bounds
+                        && SolutePairs::cgp_far(b, ig, jg, rcpp)
+                    {
+                        let r2 = d2(*mi.last().unwrap(), *mj.last().unwrap());
+                        if !(r2 <= pp2 || r2 > lrf2 || r2.is_nan()) {
+                            row[jg / 64].field |= bit;
+                        }
+                    } else if SolutePairs::first_within(
+                        mi,
+                        mj,
+                        x,
+                        boxes.as_ref().map(|b| &b[jg]),
+                        pp2,
+                        d2,
+                    )
+                    .is_some()
+                    {
+                        row[jg / 64].near |= bit;
+                    } else {
+                        let r2 = mi
+                            .last()
+                            .zip(mj.last())
+                            .map_or(f64::NAN, |(&a, &b)| d2(a, b));
+                        if !(r2 <= pp2 || r2 > lrf2 || r2.is_nan()) {
+                            row[jg / 64].field |= bit;
+                        }
+                    }
+                }
+                row
+            })
+            .collect();
+        Self { rows }
+    }
+
+    fn partners(&self, ig: usize, field: bool) -> impl Iterator<Item = usize> + '_ {
+        self.rows[ig]
+            .iter()
+            .enumerate()
+            .flat_map(move |(chunk, mask)| {
+                let mut bits = if field { mask.field } else { mask.near };
+                std::iter::from_fn(move || {
+                    if bits == 0 {
+                        return None;
+                    }
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    Some(chunk * 64 + bit)
+                })
+            })
+    }
+
+    pub(crate) fn field_partners(&self, ig: usize) -> impl Iterator<Item = usize> + '_ {
+        self.partners(ig, true)
+    }
+
+    pub(crate) fn has_field(&self, ig: usize, jg: usize) -> bool {
+        self.rows[ig][jg / 64].field & (1u64 << (jg % 64)) != 0
+    }
+
+    pub(crate) fn pairs(&self, sp: &SolutePairs) -> Vec<Pair> {
+        let range = |igs: std::ops::Range<usize>| {
+            let mut pairs = Vec::new();
+            let mut cgp = 0usize;
+            for ig in igs {
+                for jg in self.partners(ig, false) {
+                    sp.push_group_pairs(ig, jg, cgp, &mut pairs);
+                    cgp += 1;
+                }
+            }
+            (pairs, cgp)
+        };
+        if crate::par::threads() > 1 && sp.ncgp_solute >= 256 {
+            use rayon::prelude::*;
+            const CHUNK: usize = 16;
+            let parts: Vec<_> = (0..sp.ncgp_solute.div_ceil(CHUNK))
+                .into_par_iter()
+                .map(|c| range(c * CHUNK..((c + 1) * CHUNK).min(sp.ncgp_solute)))
+                .collect();
+            let mut pairs = Vec::with_capacity(parts.iter().map(|p| p.0.len()).sum());
+            let mut base = 0u32;
+            for (ps, count) in parts {
+                pairs.extend(ps.into_iter().map(|mut p| {
+                    p.cgp += base;
+                    p
+                }));
+                base += count as u32;
+            }
+            return pairs;
+        }
+        range(0..sp.ncgp_solute).0
     }
 }
