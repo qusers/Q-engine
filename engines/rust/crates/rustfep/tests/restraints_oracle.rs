@@ -20,8 +20,8 @@ fn binary(path: &str) -> Vec<f64> {
         .collect()
 }
 
-#[test]
-fn thrombin_sphere_restraints_match_q() {
+/// Thrombin's sphere restraints and topology (mid-point FEP input).
+fn thrombin_restraints() -> (SphereRestraints, topology::Topology) {
     let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
     let f = fep::load(
         &std::fs::read_to_string(fixture("solvated/thrombin_mid.fep")).unwrap(),
@@ -55,7 +55,12 @@ fn thrombin_sphere_restraints_match_q() {
         crg_q_tot,
         wpol_frozen: inp.wpol_frozen,
     };
-    let mut r = SphereRestraints::new(&top, &sp, &settings);
+    (SphereRestraints::new(&top, &sp, &settings), top)
+}
+
+#[test]
+fn thrombin_sphere_restraints_match_q() {
+    let (mut r, top) = thrombin_restraints();
     let meta: Value = serde_json::from_str(
         &std::fs::read_to_string(fixture("solvated/thrombin_restraints.json")).unwrap(),
     )
@@ -117,6 +122,74 @@ fn thrombin_sphere_restraints_match_q() {
         let bad = (0..n).filter(|&c| !same(d[c], b[4 * n + c])).count();
         assert_eq!(bad, 0, "frame {k} DWATPOL");
     }
+}
+
+/// Criterion S1 (docs/watpol-minimize.md): the polarisation force on a
+/// water whose dipole is almost radial stays bounded. Q divides vectors of
+/// length sin θ by sin(acos(cos θ)), which is wrong below θ ≈ 1e-4 and up
+/// to 1e4 times too large when cos θ rounds to 1.
+#[test]
+fn watpol_force_is_bounded_near_the_radial_direction() {
+    let (r0, top) = thrombin_restraints();
+    let n = 3 * top.nat_pro;
+    let x0 = binary("solvated/thrombin_mid.f64")[..n].to_vec();
+    // A water the restraint acts on, in the outermost shell.
+    let mut d = vec![0.0; n];
+    r0.clone().watpol(1, &x0, &mut d);
+    let radius = |iw: usize| {
+        let i3 = 3 * (r0.nat_solute + 3 * iw);
+        (0..3)
+            .map(|c| (x0[i3 + c] - r0.xwcent[c]).powi(2))
+            .sum::<f64>()
+            .sqrt()
+    };
+    let iw = (0..r0.nwat)
+        .filter(|&iw| {
+            let i3 = 3 * (r0.nat_solute + 3 * iw);
+            d[i3 + 3..i3 + 6].iter().any(|&v| v != 0.0)
+        })
+        .max_by(|&a, &b| radius(a).total_cmp(&radius(b)))
+        .unwrap();
+    let i3 = 3 * (r0.nat_solute + 3 * iw);
+    let o = [x0[i3], x0[i3 + 1], x0[i3 + 2]];
+    let rc = radius(iw);
+    let u: Vec<f64> = (0..3).map(|c| (o[c] - r0.xwcent[c]) / rc).collect();
+    // Two unit vectors perpendicular to u and to each other.
+    let k = (0..3)
+        .min_by(|&a, &b| u[a].abs().total_cmp(&u[b].abs()))
+        .unwrap();
+    let mut p: Vec<f64> = (0..3).map(|c| f64::from(c == k) - u[k] * u[c]).collect();
+    let pn = p.iter().map(|v| v * v).sum::<f64>().sqrt();
+    p.iter_mut().for_each(|v| *v /= pn);
+    let w = [
+        u[1] * p[2] - u[2] * p[1],
+        u[2] * p[0] - u[0] * p[2],
+        u[0] * p[1] - u[1] * p[0],
+    ];
+    // SPC-like geometry: dipole along m, hydrogens at ±0.8 Å across it.
+    let norm = |alpha: f64| {
+        let mut x = x0.clone();
+        for (h, side) in [(1, 0.8), (2, -0.8)] {
+            for c in 0..3 {
+                let m = alpha.cos() * u[c] + alpha.sin() * p[c];
+                x[i3 + 3 * h + c] = o[c] + 0.6 * m + side * w[c];
+            }
+        }
+        let mut d = vec![0.0; n];
+        r0.clone().watpol(1, &x, &mut d);
+        d[i3 + 3..i3 + 6].iter().map(|v| v * v).sum::<f64>().sqrt()
+    };
+    let reference = norm(1.0e-5);
+    assert!(reference > 0.0);
+    let mut bad = Vec::new();
+    for alpha in [1e-6, 1e-7, 3e-8, 2e-8, 1e-8, 3e-9, 1e-9, 1e-10, 1e-12, 0.0] {
+        let ratio = norm(alpha) / reference;
+        println!("alpha {alpha:e}: gradient norm {ratio} times the value at 1e-5");
+        if !((0.99..=1.01).contains(&ratio) || (alpha == 0.0 && ratio == 0.0)) {
+            bad.push((alpha, ratio));
+        }
+    }
+    assert!(bad.is_empty(), "unbounded or wrong force: {bad:?}");
 }
 
 /// Criterion T6.1: sequence and distance restraints (p_restrain) on thrombin.

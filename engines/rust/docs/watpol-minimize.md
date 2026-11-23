@@ -172,3 +172,20 @@ Criteria:
   turned-water case and on a minimisation run; the outcome is reported.
 
 Not covered: θ near π takes the same branch but only θ near 0 is tested.
+
+**Amendment to S1 (2026-11-23, before the repair was evaluated).** The
+reference angle is 1e-5, not 1e-3: on the first run (unrepaired code) the
+ratio at 1e-5 against 1e-3 was 1.011, because `dv` itself changes by
+about 1 % over 1e-3 rad for that water. That is not the defect. Angles
+tested: 1e-6 down to 1e-12 and 0, against the value at 1e-5 (where Q's
+expression is accurate to about 1e-6).
+
+### Results for the singular force (2026-11-23)
+
+- **S1 met:** `restraints_oracle::watpol_force_is_bounded_near_the_radial_direction`.
+  Before the repair the gradient norm, relative to its value at 1e-5 rad,
+  was 0.99 at 1e-7, 0.67 at 1e-8, 3000 at 3e-9, 1000 at 1e-9 and 0.007 at
+  1e-10; after it, 1.0001 at every angle down to 0.
+- **S2 met:** `scripts/check.sh fmt clippy debug release python`, all ok;
+  no oracle changed (none has a shell water within 1e-4 rad of radial).
+- **S3:** see below when done.

@@ -31,6 +31,10 @@ fn pi() -> f64 {
 }
 
 /// One polarisation shell (`shell_type`, default `REAL` fields).
+/// Below this sin θ (water dipole against the radial direction) `watpol`
+/// uses the bounded form of its force instead of Q's (docs/watpol-minimize.md).
+const POLE_SIN: f64 = 1.0e-4;
+
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Shell {
     pub rout: f32,
@@ -434,18 +438,39 @@ impl SphereRestraints {
                 e += 0.5 * self.fkwpol * (dev * dev);
                 let dv = self.fkwpol * dev;
                 let (rmu, rm, rcu, rc, scp) = self.orient(x, iw);
-                let s0 = scp.acos().sin();
-                let s0 = if s0.abs() < f64::from(1.0e-12f32) {
-                    f64::from(1.0e-12f32)
+                // p1, p2: the components of rcu and rmu perpendicular to the
+                // other; both have length sin θ.
+                let p1: [f64; 3] = std::array::from_fn(|c| rcu[c] - rmu[c] * scp);
+                let p2: [f64; 3] = std::array::from_fn(|c| rmu[c] - rcu[c] * scp);
+                let len = |p: &[f64; 3]| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+                let (f0, g, f1o, f2): (f64, [f64; 3], [f64; 3], [f64; 3]);
+                if len(&p1) < POLE_SIN {
+                    // Deviation from Q (docs/watpol-minimize.md, "The singular
+                    // force"): near θ = 0 or π Q's sine from the arc cosine
+                    // loses the angle and its 1e-12 clamp inflates the
+                    // force. Each vector is divided by its own length
+                    // instead: the force is dv/rm and dv/rc along unit vectors.
+                    let unit = |p: &[f64; 3]| {
+                        let l = len(p);
+                        if l > 0.0 { p.map(|v| v / l) } else { [0.0; 3] }
+                    };
+                    let (u1, u2) = (unit(&p1), unit(&p2));
+                    f0 = -dv;
+                    g = u1.map(|v| v / rm);
+                    f1o = u1.map(|v| -2.0 * v / rm);
+                    f2 = u2.map(|v| v / rc);
                 } else {
-                    s0
-                };
-                let f0 = dv * (-1.0 / s0);
-                let g: Vec<f64> = (0..3).map(|c| (rcu[c] - rmu[c] * scp) / rm).collect();
-                let f1o: Vec<f64> = (0..3)
-                    .map(|c| -2.0 * (rcu[c] - rmu[c] * scp) / rm)
-                    .collect();
-                let f2: Vec<f64> = (0..3).map(|c| (rmu[c] - rcu[c] * scp) / rc).collect();
+                    let s0 = scp.acos().sin();
+                    let s0 = if s0.abs() < f64::from(1.0e-12f32) {
+                        f64::from(1.0e-12f32)
+                    } else {
+                        s0
+                    };
+                    f0 = dv * (-1.0 / s0);
+                    g = p1.map(|v| v / rm);
+                    f1o = p1.map(|v| -2.0 * v / rm);
+                    f2 = p2.map(|v| v / rc);
+                }
                 let i3 = 3 * (self.nat_solute + 3 * iw);
                 for c in 0..3 {
                     d[i3 + c] += f0 * (f1o[c] + f2[c]);
