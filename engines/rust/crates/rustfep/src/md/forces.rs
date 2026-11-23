@@ -184,20 +184,36 @@ impl System {
         let (rcpp, rcpw, rcww, rc_lrf) = (self.rcpp, self.rcpw, self.rcww, self.rc_lrf);
         // The fast mode needs no accumulation rows.
         let rows = on && !self.par.fast;
-        // With LRF, one solute–water distance pass serves the force list and
-        // the field sources (also on one thread: the tiled field build is
-        // the faster one).
+        // With LRF, one solute–solute and one solute–water distance pass serve
+        // both the force lists and the field sources (also on one thread: the
+        // tiled field build is the faster one).
         let t = profile::start();
-        let pw_shells = rc_lrf.map(|rc| (rc, crate::solvent::PwShells::new(sp, sv, x, rcpw, rc)));
+        let shells = rc_lrf.map(|rc| {
+            let (pp, pw) = if on {
+                rayon::join(
+                    || crate::nonbonded::PpShells::new(sp, x, rcpp, rc),
+                    || crate::solvent::PwShells::new(sp, sv, x, rcpw, rc),
+                )
+            } else {
+                (
+                    crate::nonbonded::PpShells::new(sp, x, rcpp, rc),
+                    crate::solvent::PwShells::new(sp, sv, x, rcpw, rc),
+                )
+            };
+            (rc, pp, pw)
+        });
         profile::lap(profile::CLASSIFY, t);
         let lists = || {
             let t = profile::start();
-            let pairs = sp.list(x, rcpp);
+            let pairs = match &shells {
+                Some((_, pp, _)) => pp.pairs(sp),
+                None => sp.list(x, rcpp),
+            };
             let t = profile::lap(profile::PP_LIST, t);
             let pp_rows = rows.then(|| sp.rows(&pairs));
             let t = profile::lap(profile::ROWS, t);
-            let pw = match &pw_shells {
-                Some((_, shells)) => shells.pairs(sp, sv),
+            let pw = match &shells {
+                Some((_, _, pw)) => pw.pairs(sp, sv),
                 None => sv.pw_list(sp, x, rcpw),
             };
             let t = profile::lap(profile::PW_LIST, t);
@@ -219,8 +235,8 @@ impl System {
         };
         let fields = || {
             let t_lrf = std::time::Instant::now();
-            let lrf = (pw_shells.as_ref())
-                .map(|(rc, shells)| Lrf::build_with_pw(sp, sv, x, rcpp, rcww, *rc, shells));
+            let lrf = (shells.as_ref())
+                .map(|(rc, pp, pw)| Lrf::build_with_shells(sp, sv, x, rcww, *rc, pp, pw));
             crate::par::profile::add(1, t_lrf);
             lrf
         };

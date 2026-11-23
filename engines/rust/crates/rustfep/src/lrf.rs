@@ -17,7 +17,7 @@
 // Index loops mirror Q's atom loops over parallel arrays.
 #![allow(clippy::needless_range_loop)]
 
-use crate::nonbonded::SolutePairs;
+use crate::nonbonded::{PpShells, SolutePairs};
 use crate::pbc::PbcBox;
 use crate::solvent::{PwShells, Solvent};
 
@@ -154,17 +154,18 @@ impl Lrf {
         rcww: f64,
         rclrf: f64,
     ) -> Lrf {
+        let pp = PpShells::new(sp, x, rcpp, rclrf);
         let pw = PwShells::new(sp, sv, x, rcpw, rclrf);
-        Self::build_with_pw(sp, sv, x, rcpp, rcww, rclrf, &pw)
+        Self::build_with_shells(sp, sv, x, rcww, rclrf, &pp, &pw)
     }
 
-    pub(crate) fn build_with_pw(
+    pub(crate) fn build_with_shells(
         sp: &SolutePairs,
         sv: &Solvent,
         x: &[f64],
-        rcpp: f64,
         rcww: f64,
         rclrf: f64,
+        pp: &PpShells,
         pw: &PwShells,
     ) -> Lrf {
         use rayon::prelude::*;
@@ -192,8 +193,6 @@ impl Lrf {
             dx * dx + dy * dy + dz * dz
         };
         let lrf2 = rclrf * rclrf;
-        let bounds = (!sp.switch_atoms).then(|| sp.cgp_bounds(x));
-        let boxes = bounds.as_ref().map(|_| sp.group_boxes(x));
         // Q's parity rule: which of (a, b) and (b, a) its double loops visit
         // (0-based indices; `a == b` passes, as in the solute loop).
         let owns = |a: usize, b: usize| {
@@ -201,28 +200,7 @@ impl Lrf {
             !((g1 > g2 && (g1 + g2) % 2 == 0) || (g1 < g2 && (g1 + g2) % 2 == 1))
         };
         let far = |r2: f64, rc2: f64| !(r2 <= rc2 || r2 > lrf2 || r2.is_nan());
-        // The solute loop's distance for the visited pair (ig, jg).
-        let (pp2, ww2) = (rcpp * rcpp, rcww * rcww);
-        let r2_pp = |ig: usize, jg: usize| {
-            let (si, ref mi) = sp.groups[ig];
-            let (sj, ref mj) = sp.groups[jg];
-            if sp.switch_atoms {
-                d2(si, sj)
-            } else if let Some(b) = &bounds
-                && SolutePairs::cgp_far(b, ig, jg, rcpp)
-            {
-                // Q main's pre-filter: the last atom pair's distance.
-                d2(*mi.last().unwrap(), *mj.last().unwrap())
-            } else if SolutePairs::first_within(mi, mj, x, boxes.as_ref().map(|b| &b[jg]), pp2, d2)
-                .is_some()
-            {
-                pp2
-            } else {
-                mi.last()
-                    .zip(mj.last())
-                    .map_or(f64::NAN, |(&a, &b)| d2(a, b))
-            }
-        };
+        let ww2 = rcww * rcww;
         // Each water is its own charge group.
         let oxygen = |w: usize| sv.nat_solute + 3 * w;
         let mut water_of = vec![usize::MAX; ng];
@@ -263,14 +241,16 @@ impl Lrf {
                 if excl(sp.groups[g].0) {
                     return;
                 }
-                for ig in 0..sp.ncgp_solute {
-                    if ig == g {
-                        for jg in 0..sp.ncgp_solute {
-                            if owns(g, jg) && !excl(sp.groups[jg].0) && far(r2_pp(g, jg), pp2) {
-                                group(jg);
-                            }
-                        }
-                    } else if owns(ig, g) && !excl(sp.groups[ig].0) && far(r2_pp(ig, g), pp2) {
+                for ig in 0..g {
+                    if pp.has_field(ig, g) {
+                        group(ig);
+                    }
+                }
+                for jg in pp.field_partners(g) {
+                    group(jg);
+                }
+                for ig in g + 1..sp.ncgp_solute {
+                    if pp.has_field(ig, g) {
                         group(ig);
                     }
                 }

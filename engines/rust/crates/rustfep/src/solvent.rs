@@ -736,15 +736,20 @@ impl Solvent {
             for b in 0..3 {
                 // nonbon2_qw uses the first hydrogen type for both hydrogens.
                 let [a, bb, sc] = params[b.min(1)];
-                let r6 = if qp.qvdw_flag {
-                    1.0 / (1.0 / hc[b] + sc)
-                } else {
-                    hc[b]
-                };
                 let vel = f64::from(charges[b]) * r[b];
-                let va = a * r6 * r6;
-                let vb = bb * r6;
-                dv[b] += r2[b] * (-vel - (12.0 * va - 6.0 * vb) * r6 / hc[b]) * lambda;
+                let (va, vb, dv_vdw) = if a == 0.0 && bb == 0.0 {
+                    (0.0, 0.0, 0.0)
+                } else {
+                    let r6 = if qp.qvdw_flag {
+                        1.0 / (1.0 / hc[b] + sc)
+                    } else {
+                        hc[b]
+                    };
+                    let va = a * r6 * r6;
+                    let vb = bb * r6;
+                    (va, vb, (12.0 * va - 6.0 * vb) * r6 / hc[b])
+                };
+                dv[b] += r2[b] * (-vel - dv_vdw) * lambda;
                 terms[b] = vel;
                 terms[3 + b] = va;
                 terms[6 + b] = vb;
