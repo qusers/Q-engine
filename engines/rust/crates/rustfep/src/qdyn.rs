@@ -516,11 +516,8 @@ pub fn run_loaded(
         }
         let r = sys.fire_minimize(&mut x, &mut v, &f, &mut lines);
         summary.fire_violations = sys.fire_violations.clone();
-        if inp.min_reset_wpol {
-            // FIRE already restores the shell state; the rustFEP key is a
-            // no-op here and is reported as such.
-            lines.push("Water polarisation state restored after FIRE (minimize_reset_polarisation not needed).".into());
-        }
+        // FIRE restores the water-polarisation shell state itself, so
+        // `minimize_reset_polarisation` has nothing to do here.
         for line in lines {
             writeln!(log, "{line}").map_err(logerr)?;
         }
@@ -547,6 +544,12 @@ pub fn run_loaded(
         if inp.min_reset_wpol {
             sys.restraints.reset_polarisation_history();
             lines.push("Water polarisation averages reset after the minimization.".into());
+        } else {
+            lines.push(
+                "Water polarisation averages NOT reset (minimize_reset_polarisation off: \
+                 Q's defect, for comparisons with unpatched Q only)."
+                    .into(),
+            );
         }
         for line in lines {
             writeln!(log, "{line}").map_err(logerr)?;

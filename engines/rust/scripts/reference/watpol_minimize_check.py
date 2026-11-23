@@ -33,8 +33,10 @@ def prepare(src, dst, stage, steps, reset, restart):
     assert n == 1
     text, n = re.subn(r"(?m)^output\s+\d+", "output                    5", text)
     assert n == 1
-    if reset and stage == "eq1":
-        text, n = re.subn(r"(?m)^minimize\s+on\s*$", "minimize                  on\nminimize_reset_polarisation on", text)
+    if stage == "eq1":
+        # Always explicit: rustFEP defaults to on, unpatched Q ignores the key.
+        key = f"minimize_reset_polarisation {'on' if reset else 'off'}"
+        text, n = re.subn(r"(?m)^minimize\s+on\s*$", f"minimize                  on\n{key}", text)
         assert n == 1
     (dst / f"{stage}.inp").write_text(text)
     for name in ("dualtop.top", "FEP1.fep"):

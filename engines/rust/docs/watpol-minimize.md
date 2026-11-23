@@ -29,11 +29,13 @@ does the same (`watpol` runs on the master).
 
 ## The fix
 
-`[MD] minimize_reset_polarisation on` clears the two sums of every shell
-after the minimisation, so the first average covers exactly the 100 MD
-steps. `theta_corr` is not touched (the minimiser never changes it).
-**Default off**: Q's behaviour and every existing fixture are unchanged.
-The log prints `Water polarisation averages reset after the minimization.`
+rustFEP clears the two sums of every shell after the minimisation, so the
+first average covers exactly the 100 MD steps. `theta_corr` is not touched
+(the minimiser never changes it). The log prints `Water polarisation
+averages reset after the minimization.` This is the **default since
+2026-11-23** (last section); `[MD] minimize_reset_polarisation off`
+reproduces Q's defect, says so in the log, and exists only for comparisons
+with unpatched Q. Until then the key was opt-in (default off).
 
 - rustFEP: `SphereRestraints::reset_polarisation_history`, called in
   `qdyn.rs` after `System::minimize`.
@@ -113,3 +115,21 @@ Criteria:
 Not covered: Q itself is unchanged, so QligFEP runs with Fortran Q keep
 the defect until the patch (`reference/q6/minimize-reset-polarisation.patch`)
 is in Q; rustFEP and unpatched Q then differ in eq1 by design.
+
+### Results (2026-11-23)
+
+- **R1 met:** `watpol_minimize` (`key_is_on_by_default_and_checked`,
+  `qdyn_applies_the_reset_after_the_minimisation`, and the library-level
+  test) with the default and with `off`.
+- **R2 met, and weaker than it sounds:** with the default flipped and no
+  test naming the key, every other oracle passed unchanged (175 of 178
+  tests; the three failures were `watpol_minimize`'s own, which asserted
+  the old default). No oracle with a steepest descent runs to MD step 100,
+  where the first shell update would show the difference, and the restart
+  file does not hold the sums. So only `watpol_minimize` and
+  `scripts/reference/watpol_minimize_check.py` use `off`. No fixture file
+  changed.
+- **R3 not rerun:** the reset code path is unchanged; only the parsed
+  default changed. `watpol_minimize_check.py` now writes the key
+  explicitly in both settings.
+- **R4:** see the commit message.

@@ -66,8 +66,10 @@ python3 scripts/bench/thrombin_bench.py                 # speed benchmark (rustf
 python3 scripts/reference/thrombin_dg.py fast && python3 scripts/reference/thrombin_dg.py fast-report  # fast-mode ΔG replicas vs Q (~25 min)
 ```
 
-`[MD] minimize_reset_polarisation on` (default off) is a rustFEP input key
-without a counterpart in Q `ebb00769`: see [docs/watpol-minimize.md](docs/watpol-minimize.md).
+After a steepest-descent minimisation rustFEP clears the water-polarisation
+averages, which Q `ebb00769` does not (a Q defect; deliberate deviation).
+`[MD] minimize_reset_polarisation off` restores Q's behaviour for
+comparisons with unpatched Q only: see [docs/watpol-minimize.md](docs/watpol-minimize.md).
 
 `RUSTFEP_PROFILE=1` prints phase times; `RUSTFEP_SPIN=1` keeps idle
 workers polling (experimental). See [docs/4-thread-gap.md](docs/4-thread-gap.md).

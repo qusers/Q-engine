@@ -1,6 +1,8 @@
 //! Criterion T12.3 (docs/overnight-plan.md): Q's water-polarisation
-//! running averages collect the minimiser's force calls, and
-//! `[MD] minimize_reset_polarisation on` (a rustFEP extension) removes that.
+//! running averages collect the minimiser's force calls. rustFEP clears
+//! them after the minimisation by default (docs/watpol-minimize.md);
+//! `[MD] minimize_reset_polarisation off` reproduces Q's defect for
+//! comparisons with unpatched Q.
 //! Fixture: Na⁺–benzene–SPC water with minimisation (Q `ebb00769`).
 
 use rustfep::md::{Minimize, System};
@@ -31,8 +33,8 @@ fn run(reset: bool, min_steps: usize) -> (Vec<(f32, f32)>, f64, f64) {
     )
     .unwrap();
     let mut text = meta["input"].as_str().unwrap().to_string();
-    if reset {
-        text = text.replacen("[MD]\n", "[MD]\nminimize_reset_polarisation on\n", 1);
+    if !reset {
+        text = text.replacen("[MD]\n", "[MD]\nminimize_reset_polarisation off\n", 1);
     }
     let inp = input::parse(&text).unwrap();
     assert_eq!(inp.min_reset_wpol, reset);
@@ -92,13 +94,15 @@ fn minimiser_calls_enter_the_shell_average_unless_reset() {
 }
 
 #[test]
-fn key_is_off_by_default_and_checked() {
+fn key_is_on_by_default_and_checked() {
     let meta: Value = serde_json::from_str(
         &std::fs::read_to_string(fixture("sphere/na_water_minimize.json")).unwrap(),
     )
     .unwrap();
     let text = meta["input"].as_str().unwrap();
-    assert!(!input::parse(text).unwrap().min_reset_wpol);
+    assert!(input::parse(text).unwrap().min_reset_wpol);
+    let off = text.replacen("[MD]\n", "[MD]\nminimize_reset_polarisation off\n", 1);
+    assert!(!input::parse(&off).unwrap().min_reset_wpol);
     let bad = text.replacen("[MD]\n", "[MD]\nminimize_reset_polarisation maybe\n", 1);
     assert!(input::parse(&bad).is_err());
 }
@@ -135,8 +139,8 @@ fn driver(reset: bool) -> (usize, f64) {
         assert!(text.contains(old), "driver input changed: {old}");
         text = text.replacen(old, new, 1);
     }
-    if reset {
-        text = text.replacen("[MD]\n", "[MD]\nminimize_reset_polarisation on\n", 1);
+    if !reset {
+        text = text.replacen("[MD]\n", "[MD]\nminimize_reset_polarisation off\n", 1);
     }
     let mut log = Vec::new();
     qdyn::run(&text, &dir, &mut log).unwrap();
