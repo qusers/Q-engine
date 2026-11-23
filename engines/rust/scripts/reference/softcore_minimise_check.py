@@ -11,7 +11,8 @@ foreign lambdas), with `minimize on` added, 200 minimiser steps at most and
 120 MD steps (past the first water-polarisation update at step 100):
 
   method   gapsys, beutler
-  set      lincs_settle (LINCS on bonds to hydrogen, SETTLE), shake (strict SHAKE)
+  set      lincs_settle (LINCS on bonds to hydrogen, SETTLE), shake (strict SHAKE),
+           settle (solvent only: the set steepest descent is allowed with)
   minimiser FIRE, SD
   polarisation  as the fixture (non-adaptive, zero offsets), and adaptive
 
@@ -77,7 +78,7 @@ def main():
     engines = {"q": [str(qdyn), "run.inp"], "rust": [str(ROOT / "target/release/rustfep"), "qdyn", "run.inp"]}
     met = True
     for method in ("gapsys", "beutler"):
-        for cset in ("lincs_settle", "shake"):
+        for cset in ("lincs_settle", "shake", "settle"):
             for minimiser in ("FIRE", "SD"):
                 for pol in ("fixture", "adaptive"):
                     src = FIX / f"{method}_{cset}_l050"

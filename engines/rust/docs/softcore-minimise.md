@@ -35,6 +35,19 @@ one thread.
 
 Not covered here: fast mode, threads, the geometric rule, restarts.
 
+**Amendment (2026-11-23, after the first run, before the added cases
+ran).** First run: all 8 FIRE cases byte-identical. All 8 steepest-descent
+cases were refused by rustFEP by design ("steepest descent does not hold
+constraints on moving solute atoms", docs/minimise-constraints.md decision
+3), because both sets constrain solute atoms that steepest descent moves;
+Q ran the LINCS + SETTLE ones with those constraints unheld and stopped
+with "shake failure" in the strict-SHAKE ones. So those cases say nothing
+about soft-core. Added: the `settle` set (solvent constraints only), which
+steepest descent is allowed with, for both methods, minimisers and
+polarisation settings (8 more cases). N1 is judged on the 8 FIRE cases of
+the first two sets and the 8 `settle` cases; the 8 refused cases are
+reported as the documented deviation.
+
 ## Results
 
 None yet.
