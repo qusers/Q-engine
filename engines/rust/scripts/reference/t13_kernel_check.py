@@ -9,6 +9,8 @@ Builds from `git archive` of Q dev DEV_REVISION into build/t13diag/:
                change: its outputs must equal qdev0's byte for byte)
   qdev-rev-dump, qdev0-dump   qdev-rev / qdev0 plus reference/q6/qdyn.patch's
                bendfep_dump (full dump of the first force call, istep 0)
+  qdev0-settle qdev0 plus SETTLE margins per call (settle_margin.txt)
+  qdev0-wp     qdev0-settle plus watpol force/angle per call (watpol_margin.txt)
 
 Every engine runs each stage from the same input: eq1 from the topology,
 eq2 from qdev-rev's eq1 final state, each window from qdev-rev's eq2 final
@@ -16,7 +18,7 @@ state. Engines:
   qrev, q0, q0count            the Q builds above
   rx1, rx4                     rustFEP exact mode (RUSTFEP_FAST=0), 1 and 4 threads
   rf8                          rustFEP fast mode, 8 threads (the campaign's mode)
-  q0count, q0c2, qrevd, q0d    the instrumented Q builds above
+  q0count, q0c2, qrevd, q0d, q0s, q0w    the instrumented Q builds above
 Stages: eq1, eq2, windows w0500 (0.5/0.5), w1000 (1/0), w0000 (0/1), and
 100-step copies s0500, s1000, s0000 (criterion C trajectories).
 
@@ -48,10 +50,13 @@ import q_revision  # noqa: E402
 import qdyn_reference as qr  # noqa: E402
 
 BUILD = ROOT / "build/t13diag"
-RUNS = BUILD / "runs"
-INPUTS = ROOT / "build/t13/q"
+# Criterion F (another edge and seed): T13_EDGE=FEP_6e_1b T13_SEED=14380
+# T13_INPUTS=build/t13_fail/q T13_RUNS=build/t13diag/runs-6e1b-s14380.
+RUNS = ROOT / os.environ["T13_RUNS"] if "T13_RUNS" in os.environ else BUILD / "runs"
+INPUTS = ROOT / os.environ.get("T13_INPUTS", "build/t13/q")
+EDGE = os.environ.get("T13_EDGE", "FEP_1a_1c")
 LEGS = {"water": "1.water", "protein": "2.protein"}
-SEED, TEMP, FEPFILE = "2924", "298", "FEP1.fep"
+SEED, TEMP, FEPFILE = os.environ.get("T13_SEED", "2924"), "298", "FEP1.fep"
 SOURCES = ["sizes", "misc", "nrgy", "mpiglob", "prmfile", "index", "topo", "mask", "trj", "qatom",
            "lincs", "settle", "md", "qdyn"]
 RUST = ROOT / "target/release/rustfep"
@@ -159,7 +164,90 @@ def add_dump(src):
     (src / "md.f90").write_text(md)
 
 
-def build_one(q, name, revert=False, count=False, dump=False):
+SETTLE_DECL = """  real(8), save :: t13_m(3) = 0.0d0, t13_r(2) = 1.0d300, t13_c = 1.0d300
+  integer, save :: t13_calls = 0
+contains
+
+subroutine t13_settle_write(ok)
+  ! Criterion F4: closest approach to each failure test in this call.
+  logical, intent(in) :: ok
+  logical, save :: opened = .false.
+  if (.not. opened) then
+    open(96, file='settle_margin.txt', status='replace', action='write')
+    write(96, '(a)') 'call ok max_abs_sin_phi max_abs_sin_psi max_abs_sin_theta min_cos_phi min_rad_hh min_rad_theta'
+    opened = .true.
+  end if
+  t13_calls = t13_calls + 1
+  write(96, '(i0,1x,l1,6(1x,es25.17e3))') t13_calls, ok, t13_m, t13_c, t13_r
+  flush(96)
+end subroutine t13_settle_write
+"""
+
+
+def instrument_settle(src):
+    """Criterion F4: margin of every SETTLE call (no arithmetic change)."""
+    f = (src / "settle.f90").read_text()
+    edits = [
+        ("contains\n", SETTLE_DECL),
+        ("  if (.not. settle_is_active()) return\n",
+         "  if (.not. settle_is_active()) return\n  t13_m = 0.0d0; t13_r = 1.0d300; t13_c = 1.0d300\n"),
+        ("    sin_phi = za1 / radius_a\n", "    sin_phi = za1 / radius_a\n    t13_m(1) = max(t13_m(1), abs(sin_phi))\n"),
+        ("    cos_phi = sqrt(max(0.0d0, 1.0d0 - sin_phi*sin_phi))\n",
+         "    cos_phi = sqrt(max(0.0d0, 1.0d0 - sin_phi*sin_phi))\n    t13_c = min(t13_c, cos_phi)\n"),
+        ("    sin_psi = (zb1 - zc1) / (2.0d0*radius_c*cos_phi)\n",
+         "    sin_psi = (zb1 - zc1) / (2.0d0*radius_c*cos_phi)\n    t13_m(2) = max(t13_m(2), abs(sin_psi))\n"),
+        ("    radicand = 4.0d0*xb2*xb2 - hh2 + distance_hh*distance_hh\n",
+         "    radicand = 4.0d0*xb2*xb2 - hh2 + distance_hh*distance_hh\n"
+         "    t13_r(1) = min(t13_r(1), radicand/(distance_hh*distance_hh))\n"),
+        ("    radicand = alpha2_beta2 - gamma*gamma\n",
+         "    radicand = alpha2_beta2 - gamma*gamma\n    t13_r(2) = min(t13_r(2), radicand/alpha2_beta2)\n"),
+        ("    sin_theta = (alpha*gamma - beta*sqrt(max(0.0d0, radicand))) / alpha2_beta2\n",
+         "    sin_theta = (alpha*gamma - beta*sqrt(max(0.0d0, radicand))) / alpha2_beta2\n"
+         "    t13_m(3) = max(t13_m(3), abs(sin_theta))\n"),
+        ("  end do\nend function settle_positions\n", "  end do\n  call t13_settle_write(.true.)\nend function settle_positions\n"),
+        ("  if (present(failed_oxygen)) failed_oxygen = atom_o\n",
+         "  if (present(failed_oxygen)) failed_oxygen = atom_o\n  call t13_settle_write(.false.)\n"),
+    ]
+    for old, new in edits:
+        assert f.count(old) == 1, old
+        f = f.replace(old, new, 1)
+    (src / "settle.f90").write_text(f)
+
+
+def instrument_watpol(src):
+    """Criterion F: per watpol call, the largest restraint force on a water
+    oxygen, the smallest sin(theta) and the number of evaluations where the
+    1e-12 clamp acts (no arithmetic change)."""
+    md = (src / "md.f90").read_text()
+    edits = [
+        ("  real(8), parameter        :: dihedral_sin_threshold = 1.0e-6_8\n",
+         "  real(8), parameter        :: dihedral_sin_threshold = 1.0e-6_8\n"
+         "  real(8) :: t13_wp_fmax = 0.0d0, t13_wp_smin = 2.0d0, t13_wp_scp = 0.0d0, t13_wp_dv = 0.0d0\n"
+         "  integer :: t13_wp_clamped = 0, t13_wp_iw = 0, t13_wp_calls = 0\n"),
+        ("  wshell(:)%n_insh = 0\n",
+         "  wshell(:)%n_insh = 0\n  t13_wp_fmax = 0.0d0; t13_wp_smin = 2.0d0; t13_wp_clamped = 0; t13_wp_iw = 0\n"),
+        ("      d(i3+9) = d(i3+9) + f0 * ( f1(9) )\n",
+         "      d(i3+9) = d(i3+9) + f0 * ( f1(9) )\n"
+         "      if (abs(sin(acos(scp))) .lt. 1.e-12) t13_wp_clamped = t13_wp_clamped + 1\n"
+         "      t13_wp_smin = min(t13_wp_smin, abs(sin(acos(scp))))\n"
+         "      if (abs(f0)*sqrt((f1(1)+f2(1))**2+(f1(2)+f2(2))**2+(f1(3)+f2(3))**2) .gt. t13_wp_fmax) then\n"
+         "        t13_wp_fmax = abs(f0)*sqrt((f1(1)+f2(1))**2+(f1(2)+f2(2))**2+(f1(3)+f2(3))**2)\n"
+         "        t13_wp_iw = i; t13_wp_scp = scp; t13_wp_dv = dv\n"
+         "      end if\n"),
+        ("\nend subroutine watpol\n",
+         "\n  t13_wp_calls = t13_wp_calls + 1\n"
+         "  if (t13_wp_calls == 1) open(95, file='watpol_margin.txt', status='replace', action='write')\n"
+         "  write(95, '(i0,1x,i0,1x,es25.17e3,1x,i0,1x,es25.17e3,1x,i0,2(1x,es25.17e3))') t13_wp_calls, istep, &\n"
+         "    t13_wp_fmax, t13_wp_iw, t13_wp_smin, t13_wp_clamped, t13_wp_scp, t13_wp_dv\n"
+         "  flush(95)\nend subroutine watpol\n"),
+    ]
+    for old, new in edits:
+        assert md.count(old) == 1, old
+        md = md.replace(old, new, 1)
+    (src / "md.f90").write_text(md)
+
+
+def build_one(q, name, revert=False, count=False, dump=False, settle=False, wp=False):
     directory = BUILD / name
     exe = directory / "src/q6/qdyn"
     meta = directory / "build.json"
@@ -181,6 +269,10 @@ def build_one(q, name, revert=False, count=False, dump=False):
         instrument(src)
     if dump:
         add_dump(src)
+    if settle:
+        instrument_settle(src)
+    if wp:
+        instrument_watpol(src)
     compiler = shutil.which(os.environ.get("FC", "gfortran"))
     for n in SOURCES:
         subprocess.run([compiler, *qr.FLAGS, "-c", f"{n}.f90"], cwd=src, check=True, capture_output=True)
@@ -193,7 +285,8 @@ def build_one(q, name, revert=False, count=False, dump=False):
     record = {"revision": q_revision.DEV_REVISION,
               "reverted": q_revision.DEV_REVERTED if revert else None,
               "revert_sha256": hashlib.sha256(patch).hexdigest() if patch else None,
-              "counters": count, "dump": dump,
+              "counters": count, "dump": dump, "settle_margins": settle, "watpol_margins": wp,
+              "settle_f90_sha256": hashlib.sha256((src / "settle.f90").read_bytes()).hexdigest(),
               "md_f90_sha256": hashlib.sha256((src / "md.f90").read_bytes()).hexdigest(),
               "compiler": subprocess.check_output([compiler, "--version"], text=True).splitlines()[0],
               "flags": qr.FLAGS, "platform": platform.platform()}
@@ -204,7 +297,7 @@ def build_one(q, name, revert=False, count=False, dump=False):
 def stage_input(leg, stage, window_steps):
     """The campaign input with the runHABROK.sh substitutions and the
     diagnostic changes of docs/t13-kernel-check.md."""
-    src = INPUTS / LEGS[leg] / "FEP_1a_1c/inputfiles"
+    src = INPUTS / LEGS[leg] / EDGE / "inputfiles"
     if stage in SHORT:
         stage, window_steps = SHORT[stage], 100
     name = stage if stage.startswith("eq") else WINDOWS[stage]
@@ -244,7 +337,8 @@ def run_engine(engine, directory):
         env.update(BENDFEP_DUMP="dump.txt", BENDFEP_DUMP_STRIDE="1000000000")
     if engine.startswith("q"):
         name = {"qrev": "qdev-rev", "q0": "qdev0", "q0count": "qdev0-count", "q0c2": "qdev0-count2",
-                "qrevd": "qdev-rev-dump", "q0d": "qdev0-dump"}[engine]
+                "qrevd": "qdev-rev-dump", "q0d": "qdev0-dump",
+                "q0s": "qdev0-settle", "q0w": "qdev0-wp"}[engine]
         cmd = [str(BUILD / name / "src/q6/qdyn"), "run.inp"]
     else:
         threads = engine[2:]
@@ -262,7 +356,7 @@ def run(legs, window_steps, engines, stages):
     for leg in legs:
         summary_path = BUILD / f"runs-{leg}.json"
         summary = json.loads(summary_path.read_text()) if summary_path.exists() else {}
-        src = INPUTS / LEGS[leg] / "FEP_1a_1c/inputfiles"
+        src = INPUTS / LEGS[leg] / EDGE / "inputfiles"
         for stage in stages:
             for engine in engines:
                 d = RUNS / leg / stage / engine
@@ -376,7 +470,9 @@ def main():
     if cmd == "build":
         q = Path(sys.argv[2]).resolve()
         for name, kw in (("qdev-rev", {"revert": True}), ("qdev0", {}), ("qdev0-count2", {"count": True}),
-                         ("qdev-rev-dump", {"revert": True, "dump": True}), ("qdev0-dump", {"dump": True})):
+                         ("qdev-rev-dump", {"revert": True, "dump": True}), ("qdev0-dump", {"dump": True}),
+                         ("qdev0-settle", {"settle": True}),
+                         ("qdev0-wp", {"settle": True, "wp": True})):
             print(name, json.dumps(build_one(q, name, **kw)))
     elif cmd == "run":
         args = sys.argv[2:]
