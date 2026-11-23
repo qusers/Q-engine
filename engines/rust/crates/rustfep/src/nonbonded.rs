@@ -755,7 +755,9 @@ impl SolutePairs {
         let natyps = self.avdw.len();
         let el14 = self.el14_scale;
         let entries = &fp.entries;
-        let (mut el, mut vdw) = (0.0, 0.0);
+        let mut el2 = [0.0; 2];
+        let mut vdw2 = [0.0; 2];
+        let (mut el_rem, mut vdw_rem) = (0.0, 0.0);
         let mut start = 0usize;
         for &(i_u32, end_u32) in &fp.rows {
             let i = i_u32 as usize;
@@ -764,7 +766,10 @@ impl SolutePairs {
             let pi = atoms[i];
             let ci = pi.crg;
             let ti_base = (pi.typ as usize) * natyps * 3;
-            let mut di = [0.0; 3];
+            let mixed_i = &mixed[ti_base..ti_base + natyps * 3];
+            let mut dix2 = [0.0; 2];
+            let mut diy2 = [0.0; 2];
+            let mut diz2 = [0.0; 2];
 
             let (chunks, rem) = entries[start..end].as_chunks::<2>();
             for &[e0, e1] in chunks {
@@ -772,45 +777,54 @@ impl SolutePairs {
                 let j1 = (e1 >> 2) as usize;
                 let c0 = (e0 & 3) as usize;
                 let c1 = (e1 & 3) as usize;
-                let xj = [x3[j0], x3[j1]];
-                let mut dx = [[0.0; 3]; 2];
-                let mut rr = [0.0; 2];
-                for k in 0..2 {
-                    dx[k] = [xj[k][0] - xi[0], xj[k][1] - xi[1], xj[k][2] - xi[2]];
-                    rr[k] = dx[k][0] * dx[k][0] + dx[k][1] * dx[k][1] + dx[k][2] * dx[k][2];
-                }
-                let mut r2 = [0.0; 2];
-                let mut r = [0.0; 2];
-                for k in 0..2 {
-                    r2[k] = 1.0 / rr[k];
-                    r[k] = r2[k].sqrt();
-                }
-                let js = [j0, j1];
-                let cs = [c0, c1];
-                for k in 0..2 {
-                    let j = js[k];
-                    let pj = atoms[j];
-                    let r6 = r2[k] * r2[k] * r2[k];
-                    let mut vel = f64::from(ci * pj.crg) * r[k];
-                    if HAS_14 && cs[k] == 2 {
-                        vel *= el14;
+                let xj0 = x3[j0];
+                let xj1 = x3[j1];
+                let pj0 = atoms[j0];
+                let pj1 = atoms[j1];
+                let [a0, b0] = mixed_i[(pj0.typ as usize) * 3 + c0];
+                let [a1, b1] = mixed_i[(pj1.typ as usize) * 3 + c1];
+                let mut q0 = f64::from(ci * pj0.crg);
+                let mut q1 = f64::from(ci * pj1.crg);
+                if HAS_14 {
+                    if c0 == 2 {
+                        q0 *= el14;
                     }
-                    let [a, b] = mixed[ti_base + (pj.typ as usize) * 3 + cs[k]];
-                    let va = a * r6 * r6;
-                    let vb = b * r6;
-                    let dv = r2[k] * (-vel - 12.0 * va + 6.0 * vb);
-                    el += vel;
-                    vdw += va - vb;
-                    let fx = dv * dx[k][0];
-                    let fy = dv * dx[k][1];
-                    let fz = dv * dx[k][2];
-                    di[0] -= fx;
-                    di[1] -= fy;
-                    di[2] -= fz;
-                    d3[j][0] += fx;
-                    d3[j][1] += fy;
-                    d3[j][2] += fz;
+                    if c1 == 2 {
+                        q1 *= el14;
+                    }
                 }
+                let dx = [xj0[0] - xi[0], xj1[0] - xi[0]];
+                let dy = [xj0[1] - xi[1], xj1[1] - xi[1]];
+                let dz = [xj0[2] - xi[2], xj1[2] - xi[2]];
+                let qq = [q0, q1];
+                let aa = [a0, a1];
+                let bb = [b0, b1];
+                let mut fx = [0.0; 2];
+                let mut fy = [0.0; 2];
+                let mut fz = [0.0; 2];
+                for k in 0..2 {
+                    let r2 = 1.0 / (dx[k] * dx[k] + dy[k] * dy[k] + dz[k] * dz[k]);
+                    let r = r2.sqrt();
+                    let r6 = r2 * r2 * r2;
+                    let vel = qq[k] * r;
+                    let va = aa[k] * r6 * r6;
+                    let vb = bb[k] * r6;
+                    let dv = r2 * (-vel - 12.0 * va + 6.0 * vb);
+                    el2[k] += vel;
+                    vdw2[k] += va - vb;
+                    fx[k] = dv * dx[k];
+                    fy[k] = dv * dy[k];
+                    fz[k] = dv * dz[k];
+                    dix2[k] -= fx[k];
+                    diy2[k] -= fy[k];
+                    diz2[k] -= fz[k];
+                }
+                d3[j0][0] += fx[0];
+                d3[j0][1] += fy[0];
+                d3[j0][2] += fz[0];
+                d3[j1][0] += fx[1];
+                d3[j1][1] += fy[1];
+                d3[j1][2] += fz[1];
             }
             if let &[e0] = rem {
                 let j = (e0 >> 2) as usize;
@@ -825,28 +839,28 @@ impl SolutePairs {
                 if HAS_14 && c == 2 {
                     vel *= el14;
                 }
-                let [a, b] = mixed[ti_base + (pj.typ as usize) * 3 + c];
+                let [a, b] = mixed_i[(pj.typ as usize) * 3 + c];
                 let va = a * r6 * r6;
                 let vb = b * r6;
                 let dv = r2 * (-vel - 12.0 * va + 6.0 * vb);
-                el += vel;
-                vdw += va - vb;
+                el_rem += vel;
+                vdw_rem += va - vb;
                 let fx = dv * dx[0];
                 let fy = dv * dx[1];
                 let fz = dv * dx[2];
-                di[0] -= fx;
-                di[1] -= fy;
-                di[2] -= fz;
+                dix2[0] -= fx;
+                diy2[0] -= fy;
+                diz2[0] -= fz;
                 d3[j][0] += fx;
                 d3[j][1] += fy;
                 d3[j][2] += fz;
             }
-            d3[i][0] += di[0];
-            d3[i][1] += di[1];
-            d3[i][2] += di[2];
+            d3[i][0] += dix2[0] + dix2[1];
+            d3[i][1] += diy2[0] + diy2[1];
+            d3[i][2] += diz2[0] + diz2[1];
             start = end;
         }
-        (el, vdw)
+        (el2[0] + el2[1] + el_rem, vdw2[0] + vdw2[1] + vdw_rem)
     }
 }
 
