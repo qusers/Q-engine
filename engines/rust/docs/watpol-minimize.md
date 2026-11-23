@@ -133,3 +133,42 @@ is in Q; rustFEP and unpatched Q then differ in eq1 by design.
   default changed. `watpol_minimize_check.py` now writes the key
   explicitly in both settings.
 - **R4:** see the commit message.
+
+## The singular force near the radial direction (user, 2026-11-23; written before the change)
+
+Found by docs/t13-kernel-check.md (F). `watpol` (`md.f90` 18091–18097, Q
+main and dev) computes the force as `-dv/sin θ` times vectors of length
+`sin θ` (`rcu − rmu·cos θ` and `rmu − rcu·cos θ`), with
+`sin θ = sin(acos(cos θ))` clamped below at 1e-12. Near θ = 0 or π the
+arc cosine loses the angle (relative error about 1e-16/θ²: 1e-8 at
+θ = 1e-4, of order one at 1e-8) while the vectors keep it, so the quotient
+is wrong and, when the cosine rounds to ±1, inflated by up to about 1e4.
+One such force makes SETTLE (or SHAKE) fail. The true force is bounded:
+`dv/rm` and `dv/rc` along unit vectors.
+
+Repair (rustFEP default; deviation from Q; no input key): when the length
+of `rcu − rmu·cos θ` is below 1e-4, each of the two vectors is divided by
+its own length instead of by the sine from the arc cosine; a vector of
+length zero gives no force. At or above 1e-4 Q's expression is kept, so
+results there stay bit-identical to Q (its error is at most 1e-8 relative
+at the switch, which is also the size of the step in the force there).
+
+Criteria:
+
+- **S1 Bounded.** Thrombin restraint fixture, frame 0: one shell water is
+  turned rigidly about its oxygen so that its dipole makes an angle α with
+  the radial direction. For α in 1e-5, 1e-6, 1e-7, 3e-8, 2e-8, 1e-8, 3e-9,
+  1e-9, 1e-10, 1e-12: the norm of the polarisation gradient on that
+  water's first hydrogen is within 1 % of its value at α = 1e-3 (`dv`
+  changes by α only; the water stays first in its shell's ranking). At
+  α = 0 it is within 1 % or zero. The test fails before the change.
+- **S2 Unchanged elsewhere.** Every existing oracle stays bit-identical
+  (`scripts/check.sh fmt clippy debug release python`), including
+  `restraints_oracle` on unmodified frames.
+- **S3 Fortran.** The same repair, and the polarisation reset after
+  steepest descent as the default, on the local Q branch in
+  `/Users/davidararipe/projects/Q-firefix` (user: no PR to qusers/Q). With
+  both, rustFEP exact mode and that Q are compared bit for bit on a
+  turned-water case and on a minimisation run; the outcome is reported.
+
+Not covered: θ near π takes the same branch but only θ near 0 is tested.
