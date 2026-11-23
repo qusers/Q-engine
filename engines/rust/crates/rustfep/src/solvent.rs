@@ -826,6 +826,232 @@ impl Solvent {
     /// `(el, vdw)` (Q's `EQ%qw`). Arithmetic rule `nonbon2_qw`; geometric
     /// rule `nonbond_qw_spc` or `nonbond_qw_3atom`.
     #[allow(clippy::too_many_arguments)]
+    /// Fast-mode arithmetic sphere Q–water kernel for SPC/TIP3P water:
+    /// loops over pre-classified active hardcore/softcore Q atoms per state
+    /// (skipping dummy states completely), processes 2 Q atoms per iteration
+    /// (2-lane NEON `fdiv.2d` / `fsqrt.2d`), evaluates electrostatics-only on
+    /// water hydrogens, and holds each water's coordinates and force
+    /// accumulators in registers across all Q atoms.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qw_energy_fast(
+        &self,
+        sp: &SolutePairs,
+        qp: &QPairs,
+        list: &[usize],
+        lambdas: &[f64],
+        x: &[f64],
+        d: &mut [f64],
+    ) -> Vec<(f64, f64)> {
+        if qp.nonlinear.is_some() || sp.geometric || !qp.fast_qw_spc {
+            return self.qw_energy(sp, qp, list, None, lambdas, x, d);
+        }
+        let x = x.as_chunks::<3>().0;
+        let d = d.as_chunks_mut::<3>().0;
+        let (ow, hw) = (self.crg_ow, self.crg_hw);
+        let ns = lambdas.len();
+        let mut eq = vec![(0.0, 0.0); ns];
+
+        for &j in list {
+            let xw = [x[j], x[j + 1], x[j + 2]];
+            let mut dj = [[0.0; 3]; 3];
+
+            for (s, &lam) in lambdas.iter().enumerate() {
+                let mut els = eq[s].0;
+                let mut vdws = eq[s].1;
+
+                // Hardcore active Q atoms (sc_o == 0, branchless 2-lane).
+                let (chunks, rem) = qp.fast_qw_hc[s].as_chunks::<2>();
+                for pair in chunks {
+                    let xi = [x[pair[0].i], x[pair[1].i]];
+                    let mut dx = [[[0.0; 3]; 3]; 2];
+                    let mut rr = [[0.0; 3]; 2];
+                    let mut r2 = [[0.0; 3]; 2];
+                    let mut r = [[0.0; 3]; 2];
+                    for b in 0..3 {
+                        for k in 0..2 {
+                            dx[k][b] = [
+                                xw[b][0] - xi[k][0],
+                                xw[b][1] - xi[k][1],
+                                xw[b][2] - xi[k][2],
+                            ];
+                            rr[k][b] = dx[k][b][0] * dx[k][b][0]
+                                + dx[k][b][1] * dx[k][b][1]
+                                + dx[k][b][2] * dx[k][b][2];
+                        }
+                        for k in 0..2 {
+                            r2[k][b] = 1.0 / rr[k][b];
+                            r[k][b] = r2[k][b].sqrt();
+                        }
+                    }
+                    for k in 0..2 {
+                        let q = &pair[k];
+                        let co = f64::from(ow * q.crg);
+                        let ch = f64::from(hw * q.crg);
+                        // Oxygen (electrostatics + hardcore LJ).
+                        let vel0 = co * r[k][0];
+                        let hc = r2[k][0] * r2[k][0] * r2[k][0];
+                        let va = q.a_o * hc * hc;
+                        let vb = q.b_o * hc;
+                        let dv0 = r2[k][0] * (-vel0 - (12.0 * va - 6.0 * vb)) * lam;
+                        // Hydrogens (electrostatics only).
+                        let vel1 = ch * r[k][1];
+                        let dv1 = r2[k][1] * (-vel1) * lam;
+                        let vel2 = ch * r[k][2];
+                        let dv2 = r2[k][2] * (-vel2) * lam;
+                        els += vel0 + vel1 + vel2;
+                        vdws += va - vb;
+                        let i = q.i;
+                        for c in 0..3 {
+                            let f0 = dv0 * dx[k][0][c];
+                            let f1 = dv1 * dx[k][1][c];
+                            let f2 = dv2 * dx[k][2][c];
+                            d[i][c] -= f0 + f1 + f2;
+                            dj[0][c] += f0;
+                            dj[1][c] += f1;
+                            dj[2][c] += f2;
+                        }
+                    }
+                }
+                if let [q] = rem {
+                    let xi = x[q.i];
+                    let co = f64::from(ow * q.crg);
+                    let ch = f64::from(hw * q.crg);
+                    let mut dx = [[0.0; 3]; 3];
+                    let mut r2 = [0.0; 3];
+                    let mut r = [0.0; 3];
+                    for b in 0..3 {
+                        dx[b] = [xw[b][0] - xi[0], xw[b][1] - xi[1], xw[b][2] - xi[2]];
+                        let rr = dx[b][0] * dx[b][0] + dx[b][1] * dx[b][1] + dx[b][2] * dx[b][2];
+                        r2[b] = 1.0 / rr;
+                        r[b] = r2[b].sqrt();
+                    }
+                    let vel0 = co * r[0];
+                    let hc = r2[0] * r2[0] * r2[0];
+                    let va = q.a_o * hc * hc;
+                    let vb = q.b_o * hc;
+                    let dv0 = r2[0] * (-vel0 - (12.0 * va - 6.0 * vb)) * lam;
+                    let vel1 = ch * r[1];
+                    let dv1 = r2[1] * (-vel1) * lam;
+                    let vel2 = ch * r[2];
+                    let dv2 = r2[2] * (-vel2) * lam;
+                    els += vel0 + vel1 + vel2;
+                    vdws += va - vb;
+                    for c in 0..3 {
+                        let f0 = dv0 * dx[0][c];
+                        let f1 = dv1 * dx[1][c];
+                        let f2 = dv2 * dx[2][c];
+                        d[q.i][c] -= f0 + f1 + f2;
+                        dj[0][c] += f0;
+                        dj[1][c] += f1;
+                        dj[2][c] += f2;
+                    }
+                }
+
+                // Softcore active Q atoms (sc_o > 0, branchless 2-lane).
+                let (chunks, rem) = qp.fast_qw_sc[s].as_chunks::<2>();
+                for pair in chunks {
+                    let xi = [x[pair[0].i], x[pair[1].i]];
+                    let mut dx = [[[0.0; 3]; 3]; 2];
+                    let mut rr = [[0.0; 3]; 2];
+                    let mut r2 = [[0.0; 3]; 2];
+                    let mut r = [[0.0; 3]; 2];
+                    for b in 0..3 {
+                        for k in 0..2 {
+                            dx[k][b] = [
+                                xw[b][0] - xi[k][0],
+                                xw[b][1] - xi[k][1],
+                                xw[b][2] - xi[k][2],
+                            ];
+                            rr[k][b] = dx[k][b][0] * dx[k][b][0]
+                                + dx[k][b][1] * dx[k][b][1]
+                                + dx[k][b][2] * dx[k][b][2];
+                        }
+                        for k in 0..2 {
+                            r2[k][b] = 1.0 / rr[k][b];
+                            r[k][b] = r2[k][b].sqrt();
+                        }
+                    }
+                    let mut rr3 = [0.0; 2];
+                    let mut r6 = [0.0; 2];
+                    for k in 0..2 {
+                        rr3[k] = rr[k][0] * rr[k][0] * rr[k][0];
+                        r6[k] = 1.0 / (rr3[k] + pair[k].sc_o);
+                    }
+                    for k in 0..2 {
+                        let q = &pair[k];
+                        let co = f64::from(ow * q.crg);
+                        let ch = f64::from(hw * q.crg);
+                        let vel0 = co * r[k][0];
+                        let va = q.a_o * r6[k] * r6[k];
+                        let vb = q.b_o * r6[k];
+                        let dv0 =
+                            r2[k][0] * (-vel0 - (12.0 * va - 6.0 * vb) * (r6[k] * rr3[k])) * lam;
+                        let vel1 = ch * r[k][1];
+                        let dv1 = r2[k][1] * (-vel1) * lam;
+                        let vel2 = ch * r[k][2];
+                        let dv2 = r2[k][2] * (-vel2) * lam;
+                        els += vel0 + vel1 + vel2;
+                        vdws += va - vb;
+                        let i = q.i;
+                        for c in 0..3 {
+                            let f0 = dv0 * dx[k][0][c];
+                            let f1 = dv1 * dx[k][1][c];
+                            let f2 = dv2 * dx[k][2][c];
+                            d[i][c] -= f0 + f1 + f2;
+                            dj[0][c] += f0;
+                            dj[1][c] += f1;
+                            dj[2][c] += f2;
+                        }
+                    }
+                }
+                if let [q] = rem {
+                    let xi = x[q.i];
+                    let co = f64::from(ow * q.crg);
+                    let ch = f64::from(hw * q.crg);
+                    let mut dx = [[0.0; 3]; 3];
+                    let mut rr = [0.0; 3];
+                    let mut r2 = [0.0; 3];
+                    let mut r = [0.0; 3];
+                    for b in 0..3 {
+                        dx[b] = [xw[b][0] - xi[0], xw[b][1] - xi[1], xw[b][2] - xi[2]];
+                        rr[b] = dx[b][0] * dx[b][0] + dx[b][1] * dx[b][1] + dx[b][2] * dx[b][2];
+                        r2[b] = 1.0 / rr[b];
+                        r[b] = r2[b].sqrt();
+                    }
+                    let rr3 = rr[0] * rr[0] * rr[0];
+                    let r6 = 1.0 / (rr3 + q.sc_o);
+                    let vel0 = co * r[0];
+                    let va = q.a_o * r6 * r6;
+                    let vb = q.b_o * r6;
+                    let dv0 = r2[0] * (-vel0 - (12.0 * va - 6.0 * vb) * (r6 * rr3)) * lam;
+                    let vel1 = ch * r[1];
+                    let dv1 = r2[1] * (-vel1) * lam;
+                    let vel2 = ch * r[2];
+                    let dv2 = r2[2] * (-vel2) * lam;
+                    els += vel0 + vel1 + vel2;
+                    vdws += va - vb;
+                    for c in 0..3 {
+                        let f0 = dv0 * dx[0][c];
+                        let f1 = dv1 * dx[1][c];
+                        let f2 = dv2 * dx[2][c];
+                        d[q.i][c] -= f0 + f1 + f2;
+                        dj[0][c] += f0;
+                        dj[1][c] += f1;
+                        dj[2][c] += f2;
+                    }
+                }
+
+                eq[s] = (els, vdws);
+            }
+            for b in 0..3 {
+                d[j + b][0] += dj[b][0];
+                d[j + b][1] += dj[b][1];
+                d[j + b][2] += dj[b][2];
+            }
+        }
+        eq
+    }
+
     pub fn qw_energy(
         &self,
         sp: &SolutePairs,

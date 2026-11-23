@@ -58,6 +58,26 @@ pub struct QEnergies {
     pub qp_vdw: f64,
 }
 
+/// One active Q atom in a given FEP state for the fast-mode Q–ordinary kernel.
+#[derive(Debug, Clone, Copy)]
+struct ActiveQ {
+    i: usize,
+    crg: f32,
+    /// Offset into `QPairs::fast_qp_lj`; `lj_base + tj` holds `[a, b, sc]`.
+    lj_base: usize,
+}
+
+/// One active Q atom in a given FEP state for the fast-mode SPC/TIP3P Q–water
+/// kernel (water hydrogens have zero LJ).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ActiveQw {
+    pub(crate) i: usize,
+    pub(crate) crg: f32,
+    pub(crate) a_o: f64,
+    pub(crate) b_o: f64,
+    pub(crate) sc_o: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct QPairs {
     pub nstates: usize,
@@ -85,6 +105,15 @@ pub struct QPairs {
     // Three solvent sites per Q atom and state. Each stores both LJ
     // factors and Q's corresponding soft-core lookup value.
     water: Vec<[[f64; 3]; 3]>,
+    // Fast-mode pre-classified active Q-atom tables (skipping dummy states
+    // where crg == 0 and a == b == 0, and splitting hardcore vs softcore).
+    has_q14: Vec<bool>,
+    fast_qp_lj: Vec<[f64; 3]>,
+    fast_qp_hc: Vec<Vec<ActiveQ>>,
+    fast_qp_sc: Vec<Vec<ActiveQ>>,
+    pub(crate) fast_qw_hc: Vec<Vec<ActiveQw>>,
+    pub(crate) fast_qw_sc: Vec<Vec<ActiveQw>>,
+    pub(crate) fast_qw_spc: bool,
     /// STANDARD soft-core: Q-solute entries of the Q-Q list read
     /// `sc_lookup` at the partner's type (Q branch `26befc72`) instead of
     /// column `natyps` (Q main).
@@ -239,6 +268,13 @@ impl QPairs {
             qlj: Vec::new(),
             qq_lj: Vec::new(),
             water: Vec::new(),
+            has_q14: vec![false; ns],
+            fast_qp_lj: Vec::new(),
+            fast_qp_hc: vec![Vec::new(); nstates],
+            fast_qp_sc: vec![Vec::new(); nstates],
+            fast_qw_hc: vec![Vec::new(); nstates],
+            fast_qw_sc: vec![Vec::new(); nstates],
+            fast_qw_spc: true,
             nstates,
             qcrg: fep
                 .qcrg
@@ -323,6 +359,71 @@ impl QPairs {
                         [a, b, sc]
                     });
                     qp.water.push(water);
+                }
+            }
+        }
+        // Pre-classify solute 1-4 membership and active Q-atom tables for fast mode.
+        for j in 0..ns {
+            qp.has_q14[j] = (0..nqat).any(|iq| qp.qconn(0, j, iq) == 4);
+        }
+        let natyps = qp.natyps;
+        for s in 0..nstates {
+            for (iq, &i) in qp.iqseq.iter().enumerate() {
+                let state = qp.state(iq, s);
+                let ti = sp.atoms[i].typ as usize;
+                let mut any_lj = false;
+                let mut any_sc = false;
+                let base = qp.fast_qp_lj.len();
+                for tj in 0..natyps {
+                    let code = sp.ljcod[tj][ti];
+                    let ([a, b], sc) = if qp.qvdw_flag {
+                        (qp.q_lj(state.typ, tj as u32, code), qp.sc(iq, tj, s))
+                    } else {
+                        (sp.mixed(state.typ, tj as u32, code), 0.0)
+                    };
+                    if a != 0.0 || b != 0.0 {
+                        any_lj = true;
+                        if sc != 0.0 {
+                            any_sc = true;
+                        }
+                    }
+                    qp.fast_qp_lj.push([a, b, sc]);
+                }
+                if state.crg == 0.0 && !any_lj {
+                    qp.fast_qp_lj.truncate(base);
+                } else {
+                    let entry = ActiveQ {
+                        i,
+                        crg: state.crg,
+                        lj_base: base,
+                    };
+                    if any_sc {
+                        qp.fast_qp_sc[s].push(entry);
+                    } else {
+                        qp.fast_qp_hc[s].push(entry);
+                    }
+                }
+                if top.nat_pro >= ns + 3 {
+                    let w = qp.water_params(iq, s);
+                    let [a_o, b_o, sc_o] = w[0];
+                    let [a_h, b_h, _] = w[1];
+                    if a_h != 0.0 || b_h != 0.0 {
+                        qp.fast_qw_spc = false;
+                    }
+                    if state.crg != 0.0 || a_o != 0.0 || b_o != 0.0 || a_h != 0.0 || b_h != 0.0 {
+                        let entry = ActiveQw {
+                            i,
+                            crg: state.crg,
+                            a_o,
+                            b_o,
+                            sc_o,
+                        };
+                        if qp.qvdw_flag && (a_o != 0.0 || b_o != 0.0) && sc_o != 0.0 {
+                            qp.fast_qw_sc[s].push(entry);
+                        } else {
+                            qp.fast_qw_hc[s].push(entry);
+                        }
+                    }
                 }
             }
         }
@@ -427,6 +528,234 @@ impl QPairs {
             }
         }
         (out, refs)
+    }
+
+    /// Fast-mode arithmetic sphere Q–ordinary kernel: for each full non-1-4
+    /// solute-atom `j`-run (99%+ of `qp_list`), skips reading `QPPair` entries
+    /// and loops directly over the pre-classified active hardcore/softcore Q
+    /// atoms per state (zero dummy evaluations, zero softcore divides on
+    /// hardcore atoms, 2-lane NEON `fdiv.2d` / `fsqrt.2d`, `x[j]` and `d[j]`
+    /// held in registers). Partial or 1-4 runs fall back to [`Self::qp_energy`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn qp_energy_fast(
+        &self,
+        sp: &SolutePairs,
+        list: &[QPPair],
+        lambdas: &[f64],
+        x: &[f64],
+        d: &mut [f64],
+        eq: &mut [QEnergies],
+    ) {
+        if self.nonlinear.is_some() || sp.geometric || eq.len() < self.nstates {
+            return self.qp_energy(sp, list, None, lambdas, x, d, eq);
+        }
+        let nqat = self.iqseq.len();
+        if nqat == 0 || list.is_empty() {
+            return;
+        }
+        let x_chunks = x.as_chunks::<3>().0;
+        let d_chunks = d.as_chunks_mut::<3>().0;
+        let ns = self.nstates;
+        let lj = &self.fast_qp_lj;
+        let mut el = vec![0.0; ns];
+        let mut vdw = vec![0.0; ns];
+        for s in 0..ns {
+            el[s] = eq[s].qp_el;
+            vdw[s] = eq[s].qp_vdw;
+        }
+
+        let mut idx = 0;
+        while idx < list.len() {
+            let j = list[idx].j;
+            // Fast path: full standard run `iq = 0..nqat` for solute atom `j` with no 1-4.
+            if idx + nqat <= list.len()
+                && list[idx].iq == 0
+                && list[idx + nqat - 1].j == j
+                && list[idx + nqat - 1].iq == nqat - 1
+                && !self.has_q14[j]
+            {
+                let xj = x_chunks[j];
+                let pj = sp.atoms[j];
+                let tj = pj.typ as usize;
+                let cj = pj.crg;
+                let mut dj = [0.0; 3];
+
+                for s in 0..ns {
+                    let lam = lambdas[s];
+                    let mut els = el[s];
+                    let mut vdws = vdw[s];
+
+                    // Hardcore active Q atoms (sc == 0, branchless 2-lane).
+                    let (chunks, rem) = self.fast_qp_hc[s].as_chunks::<2>();
+                    for pair in chunks {
+                        let xi = [x_chunks[pair[0].i], x_chunks[pair[1].i]];
+                        let mut dx = [[0.0; 3]; 2];
+                        let mut rr = [0.0; 2];
+                        for k in 0..2 {
+                            dx[k] = [xj[0] - xi[k][0], xj[1] - xi[k][1], xj[2] - xi[k][2]];
+                            rr[k] =
+                                dx[k][0] * dx[k][0] + dx[k][1] * dx[k][1] + dx[k][2] * dx[k][2];
+                        }
+                        let mut r2 = [0.0; 2];
+                        let mut r = [0.0; 2];
+                        for k in 0..2 {
+                            r2[k] = 1.0 / rr[k];
+                            r[k] = r2[k].sqrt();
+                        }
+                        for k in 0..2 {
+                            let q = &pair[k];
+                            let [a, b, _] = lj[q.lj_base + tj];
+                            let hc = r2[k] * r2[k] * r2[k];
+                            let vel = f64::from(q.crg * cj) * r[k];
+                            let va = a * hc * hc;
+                            let vb = b * hc;
+                            let dv = r2[k] * (-vel - (12.0 * va - 6.0 * vb)) * lam;
+                            els += vel;
+                            vdws += va - vb;
+                            let fx = dv * dx[k][0];
+                            let fy = dv * dx[k][1];
+                            let fz = dv * dx[k][2];
+                            d_chunks[q.i][0] -= fx;
+                            d_chunks[q.i][1] -= fy;
+                            d_chunks[q.i][2] -= fz;
+                            dj[0] += fx;
+                            dj[1] += fy;
+                            dj[2] += fz;
+                        }
+                    }
+                    if let [q] = rem {
+                        let xi = x_chunks[q.i];
+                        let dx = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
+                        let rr = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
+                        let r2 = 1.0 / rr;
+                        let r = r2.sqrt();
+                        let hc = r2 * r2 * r2;
+                        let [a, b, _] = lj[q.lj_base + tj];
+                        let vel = f64::from(q.crg * cj) * r;
+                        let va = a * hc * hc;
+                        let vb = b * hc;
+                        let dv = r2 * (-vel - (12.0 * va - 6.0 * vb)) * lam;
+                        els += vel;
+                        vdws += va - vb;
+                        let fx = dv * dx[0];
+                        let fy = dv * dx[1];
+                        let fz = dv * dx[2];
+                        d_chunks[q.i][0] -= fx;
+                        d_chunks[q.i][1] -= fy;
+                        d_chunks[q.i][2] -= fz;
+                        dj[0] += fx;
+                        dj[1] += fy;
+                        dj[2] += fz;
+                    }
+
+                    // Softcore active Q atoms (sc > 0, branchless 2-lane).
+                    let (chunks, rem) = self.fast_qp_sc[s].as_chunks::<2>();
+                    for pair in chunks {
+                        let xi = [x_chunks[pair[0].i], x_chunks[pair[1].i]];
+                        let mut dx = [[0.0; 3]; 2];
+                        let mut rr = [0.0; 2];
+                        for k in 0..2 {
+                            dx[k] = [xj[0] - xi[k][0], xj[1] - xi[k][1], xj[2] - xi[k][2]];
+                            rr[k] =
+                                dx[k][0] * dx[k][0] + dx[k][1] * dx[k][1] + dx[k][2] * dx[k][2];
+                        }
+                        let mut r2 = [0.0; 2];
+                        let mut r = [0.0; 2];
+                        let mut rr3 = [0.0; 2];
+                        let mut r6 = [0.0; 2];
+                        let p0 = lj[pair[0].lj_base + tj];
+                        let p1 = lj[pair[1].lj_base + tj];
+                        let ps = [p0, p1];
+                        for k in 0..2 {
+                            r2[k] = 1.0 / rr[k];
+                            r[k] = r2[k].sqrt();
+                            rr3[k] = rr[k] * rr[k] * rr[k];
+                            r6[k] = 1.0 / (rr3[k] + ps[k][2]);
+                        }
+                        for k in 0..2 {
+                            let q = &pair[k];
+                            let [a, b, _] = ps[k];
+                            let vel = f64::from(q.crg * cj) * r[k];
+                            let va = a * r6[k] * r6[k];
+                            let vb = b * r6[k];
+                            let dv =
+                                r2[k] * (-vel - (12.0 * va - 6.0 * vb) * (r6[k] * rr3[k])) * lam;
+                            els += vel;
+                            vdws += va - vb;
+                            let fx = dv * dx[k][0];
+                            let fy = dv * dx[k][1];
+                            let fz = dv * dx[k][2];
+                            d_chunks[q.i][0] -= fx;
+                            d_chunks[q.i][1] -= fy;
+                            d_chunks[q.i][2] -= fz;
+                            dj[0] += fx;
+                            dj[1] += fy;
+                            dj[2] += fz;
+                        }
+                    }
+                    if let [q] = rem {
+                        let xi = x_chunks[q.i];
+                        let dx = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
+                        let rr = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
+                        let r2 = 1.0 / rr;
+                        let r = r2.sqrt();
+                        let rr3 = rr * rr * rr;
+                        let [a, b, sc] = lj[q.lj_base + tj];
+                        let r6 = 1.0 / (rr3 + sc);
+                        let vel = f64::from(q.crg * cj) * r;
+                        let va = a * r6 * r6;
+                        let vb = b * r6;
+                        let dv = r2 * (-vel - (12.0 * va - 6.0 * vb) * (r6 * rr3)) * lam;
+                        els += vel;
+                        vdws += va - vb;
+                        let fx = dv * dx[0];
+                        let fy = dv * dx[1];
+                        let fz = dv * dx[2];
+                        d_chunks[q.i][0] -= fx;
+                        d_chunks[q.i][1] -= fy;
+                        d_chunks[q.i][2] -= fz;
+                        dj[0] += fx;
+                        dj[1] += fy;
+                        dj[2] += fz;
+                    }
+
+                    el[s] = els;
+                    vdw[s] = vdws;
+                }
+                d_chunks[j][0] += dj[0];
+                d_chunks[j][1] += dj[1];
+                d_chunks[j][2] += dj[2];
+                idx += nqat;
+            } else {
+                // Fallback for partial block-boundary runs or solute atoms with 1-4 Q pairs.
+                let mut end = idx + 1;
+                while end < list.len() && list[end].j == j {
+                    end += 1;
+                }
+                for s in 0..ns {
+                    eq[s].qp_el = el[s];
+                    eq[s].qp_vdw = vdw[s];
+                }
+                self.qp_energy(
+                    sp,
+                    &list[idx..end],
+                    None,
+                    lambdas,
+                    x,
+                    d_chunks.as_flattened_mut(),
+                    eq,
+                );
+                for s in 0..ns {
+                    el[s] = eq[s].qp_el;
+                    vdw[s] = eq[s].qp_vdw;
+                }
+                idx = end;
+            }
+        }
+        for s in 0..ns {
+            eq[s].qp_el = el[s];
+            eq[s].qp_vdw = vdw[s];
+        }
     }
 
     /// Q–ordinary kernel for the topology's rule (`nonbond_qp`,

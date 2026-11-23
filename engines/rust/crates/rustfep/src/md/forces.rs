@@ -699,7 +699,23 @@ impl System {
                         } else {
                             None
                         };
-                        kernels.run(kernel, &work, x, dd, &mut o.e);
+                        if kernel == PairKernel::Qp {
+                            kernels
+                                .qp
+                                .unwrap()
+                                .qp_energy_fast(sp, work.qp, lambdas, x, dd, &mut o.e.q);
+                        } else if kernel == PairKernel::Qw {
+                            o.e.qw = sv.qw_energy_fast(
+                                sp,
+                                kernels.qp.unwrap(),
+                                work.qw,
+                                lambdas,
+                                x,
+                                dd,
+                            );
+                        } else {
+                            kernels.run(kernel, &work, x, dd, &mut o.e);
+                        }
                         profile::lap(profile::WW_KERNEL, t);
                     }
                 }
