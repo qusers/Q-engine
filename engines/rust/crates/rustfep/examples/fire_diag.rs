@@ -163,6 +163,7 @@ fn main() -> Result<(), String> {
                 max_steps: inp.max_min_steps.unwrap_or(1000).max(0) as usize,
                 tolerance: inp.min_tol.unwrap_or(f64::from(0.1f32)),
                 step: inp.min_step.unwrap_or(f64::from(0.001f32)),
+                q_dev: false,
             };
             sys.minimize(&mut x, &m, |_, _, _| {}, &mut lines);
             for l in &lines {

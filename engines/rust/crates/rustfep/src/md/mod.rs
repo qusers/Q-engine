@@ -296,6 +296,11 @@ pub struct System {
     /// residuals of the gradient projection (|J W g|/|J W g_raw|) and of the
     /// velocity projection (|J v|/|v|max) over its steps (validation only).
     pub fire_residuals: Vec<(f64, f64)>,
+    /// Per FIRE phase of the last `fire_minimize`: the largest constraint
+    /// violation after any `apply_constraints` of the phase, per solver:
+    /// LINCS and SETTLE relative length error, SHAKE |d² − d0²|/d0²
+    /// (validation only; docs/minimise-constraints.md M4).
+    pub fire_violations: Vec<[f64; 3]>,
     /// Q's `heavy` (FIRE's bonds to hydrogen).
     heavy: Vec<bool>,
     /// Threaded kernels (`par`): accumulation orders and buffers.
@@ -603,6 +608,7 @@ impl System {
             min_bonded_only: false,
             fire_fix_shell: false,
             fire_residuals: Vec::new(),
+            fire_violations: Vec::new(),
             heavy: top.heavy.clone(),
             par: ParState {
                 on: crate::par::threads() > 1,

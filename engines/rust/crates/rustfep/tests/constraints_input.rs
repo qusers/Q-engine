@@ -102,10 +102,21 @@ fn dev_rejections() {
         "constrain_solute          on\nexcluded_thermostat       frozen\n",
         "excluded_thermostat",
     );
-    rejected(
-        "constrain_solute          on\nminimize                  on\nmax_min_steps             10\n",
-        "minimization",
-    );
+}
+
+/// Minimisation under dev rules (docs/minimise-constraints.md, decision 1):
+/// accepted; FIRE is the default there, as in Q dev, and Q main's steepest
+/// descent stays the default under main rules.
+#[test]
+fn dev_minimisation_defaults_to_fire() {
+    use rustfep::input::MinMethod;
+    let q = parse("constrain_solute          on\nminimize                  on\n").unwrap();
+    assert_eq!(q.min_method, Some(MinMethod::Fire));
+    let q = parse("constrain_solute          on\nminimize                  on\nminimize_method           sd\n")
+        .unwrap();
+    assert_eq!(q.min_method, Some(MinMethod::SteepestDescent));
+    let q = parse("shake_solvent             on\nminimize                  on\n").unwrap();
+    assert_eq!(q.min_method, None);
 }
 
 #[test]
