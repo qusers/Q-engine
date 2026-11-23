@@ -171,6 +171,209 @@ impl PwShells {
     }
 }
 
+/// Water–water cut-off and LRF-shell classification computed once per rebuild
+/// and shared between [`Solvent::ww_list`] and [`crate::lrf::Lrf`].
+pub(crate) struct WwShells {
+    nwat: usize,
+    words: usize,
+    /// Per water `w`: active partners `jw > w` with `r2 <= rcww^2` (sorted).
+    near_upper: Vec<Vec<u32>>,
+    /// Symmetric `nwat × words` bitmask: bit `jw` of row `w` is set iff
+    /// `w != jw`, neither is excluded, and `rcww^2 < r2 <= rclrf^2`.
+    field: Vec<u64>,
+}
+
+impl WwShells {
+    pub(crate) fn new(sp: &SolutePairs, sv: &Solvent, x: &[f64], rc: f64, lrf: f64) -> Self {
+        use rayon::prelude::*;
+        let nwat = sv.nwat;
+        let words = nwat.div_ceil(64);
+        if nwat == 0 {
+            return Self {
+                nwat,
+                words,
+                near_upper: Vec::new(),
+                field: Vec::new(),
+            };
+        }
+        let rc2 = rc * rc;
+        let lrf2 = lrf * lrf;
+        let coords = x.as_chunks::<3>().0;
+        let mut act_w = Vec::with_capacity(nwat);
+        let mut ax = Vec::with_capacity(nwat);
+        let mut ay = Vec::with_capacity(nwat);
+        let mut az = Vec::with_capacity(nwat);
+        for w in 0..nwat {
+            let o = sv.nat_solute + 3 * w;
+            if !sp.excl[o] {
+                let c = coords[o];
+                act_w.push(w);
+                ax.push(c[0]);
+                ay.push(c[1]);
+                az.push(c[2]);
+            }
+        }
+        let mut active_pos = vec![usize::MAX; nwat];
+        for (pos, &w) in act_w.iter().enumerate() {
+            active_pos[w] = pos;
+        }
+
+        // Upper triangle in parallel: each water `w` scans active `jw > w`.
+        let mut field_upper = vec![0u64; nwat * words];
+        let mut near_upper = vec![Vec::new(); nwat];
+        let par = crate::par::threads() > 1 && nwat >= 64;
+        let fill_row = |(w, (row, near)): (usize, (&mut [u64], &mut Vec<u32>))| {
+            let pos = active_pos[w];
+            if pos == usize::MAX {
+                return;
+            }
+            let (xi, yi, zi) = (ax[pos], ay[pos], az[pos]);
+            let rest_w = &act_w[pos + 1..];
+            let rest_x = &ax[pos + 1..];
+            let rest_y = &ay[pos + 1..];
+            let rest_z = &az[pos + 1..];
+            for k in 0..rest_w.len() {
+                let dx = rest_x[k] - xi;
+                let dy = rest_y[k] - yi;
+                let dz = rest_z[k] - zi;
+                let r2 = dx * dx + dy * dy + dz * dz;
+                let jw = rest_w[k];
+                if r2 <= rc2 {
+                    near.push(jw as u32);
+                } else if !(r2 > lrf2 || r2.is_nan()) {
+                    row[jw >> 6] |= 1u64 << (jw & 63);
+                }
+            }
+        };
+        if par {
+            field_upper
+                .par_chunks_mut(words)
+                .zip(near_upper.par_iter_mut())
+                .enumerate()
+                .for_each(fill_row);
+        } else {
+            field_upper
+                .chunks_mut(words)
+                .zip(near_upper.iter_mut())
+                .enumerate()
+                .for_each(fill_row);
+        }
+
+        // Symmetrise `field` so each target water has a contiguous bitmask row.
+        let mut field = field_upper.clone();
+        let sym_row = |(w, row): (usize, &mut [u64])| {
+            let w_word = w >> 6;
+            let w_bit = 1u64 << (w & 63);
+            for iw in 0..w {
+                if field_upper[iw * words + w_word] & w_bit != 0 {
+                    row[iw >> 6] |= 1u64 << (iw & 63);
+                }
+            }
+        };
+        if par {
+            field.par_chunks_mut(words).enumerate().for_each(sym_row);
+        } else {
+            field.chunks_mut(words).enumerate().for_each(sym_row);
+        }
+
+        Self {
+            nwat,
+            words,
+            near_upper,
+            field,
+        }
+    }
+
+    /// Build `nbwwlist` in Q's exact order from the cached near pairs.
+    pub(crate) fn ww_list(&self, sv: &Solvent) -> Vec<Option<usize>> {
+        let mut near_lower = vec![Vec::<u32>::new(); self.nwat];
+        for (w, upper) in self.near_upper.iter().enumerate() {
+            for &jw in upper {
+                let jw = jw as usize;
+                if (w + jw) % 2 == 1 {
+                    near_lower[jw].push(w as u32);
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(self.nwat * 32);
+        for w in 0..self.nwat {
+            for &jw in &near_lower[w] {
+                out.push(Some(sv.nat_solute + 3 * jw as usize));
+            }
+            for &jw in &self.near_upper[w] {
+                let jw = jw as usize;
+                if (w + jw).is_multiple_of(2) {
+                    out.push(Some(sv.nat_solute + 3 * jw));
+                }
+            }
+            out.push(None);
+        }
+        out
+    }
+
+    /// Raw bitmask row of all LRF water partners of water `w`.
+    #[inline]
+    pub(crate) fn field_row(&self, w: usize) -> &[u64] {
+        &self.field[w * self.words..(w + 1) * self.words]
+    }
+
+    /// Exact-mode LRF water partners of water `w` in Q's exact `nbwwlist_lrf`
+    /// visit order:
+    /// 1. `iw < w` with `owns(iw, w)` (same parity as `w`)
+    /// 2. `jw < w` with `owns(w, jw)` (opposite parity)
+    /// 3. `jw > w` with `owns(w, jw)` (same parity)
+    /// 4. `iw > w` with `owns(iw, w)` (opposite parity)
+    pub(crate) fn for_each_field_exact(&self, w: usize, mut f: impl FnMut(usize)) {
+        const EVEN: u64 = 0x5555_5555_5555_5555;
+        const ODD: u64 = 0xAAAA_AAAA_AAAA_AAAA;
+        let same_mask = if w.is_multiple_of(2) { EVEN } else { ODD };
+        let opp_mask = !same_mask;
+        let row = self.field_row(w);
+        let w_word = w >> 6;
+        let below_mask = (1u64 << (w & 63)) - 1;
+        let above_mask = !((1u64 << (w & 63)) | below_mask);
+
+        let emit_below = |parity: u64, f: &mut dyn FnMut(usize)| {
+            for (word, &bits0) in row[..w_word].iter().enumerate() {
+                let mut bits = bits0 & parity;
+                while bits != 0 {
+                    let b = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    f(word * 64 + b);
+                }
+            }
+            let mut bits = row[w_word] & below_mask & parity;
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                f(w_word * 64 + b);
+            }
+        };
+        let emit_above = |parity: u64, f: &mut dyn FnMut(usize)| {
+            let mut bits = row[w_word] & above_mask & parity;
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                f(w_word * 64 + b);
+            }
+            for (k, &bits0) in row[w_word + 1..].iter().enumerate() {
+                let word = w_word + 1 + k;
+                let mut bits = bits0 & parity;
+                while bits != 0 {
+                    let b = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    f(word * 64 + b);
+                }
+            }
+        };
+
+        emit_below(same_mask, &mut f);
+        emit_below(opp_mask, &mut f);
+        emit_above(same_mask, &mut f);
+        emit_above(opp_mask, &mut f);
+    }
+}
+
 /// Compact `i`-grouped solute–water list for one fast-mode block of SPC/TIP3P
 /// water: stores one `u32` water oxygen index per 3 solute–water atom pairs.
 #[derive(Debug, Default)]

@@ -193,35 +193,46 @@ impl System {
         // tiled field build is the faster one).
         let t = profile::start();
         let shells = rc_lrf.map(|rc| {
-            let (pp, pw) = if on {
+            let (pp, (pw, ww)) = if on {
                 rayon::join(
                     || crate::nonbonded::PpShells::new(sp, x, rcpp, rc),
-                    || crate::solvent::PwShells::new(sp, sv, x, rcpw, rc),
+                    || {
+                        rayon::join(
+                            || crate::solvent::PwShells::new(sp, sv, x, rcpw, rc),
+                            || crate::solvent::WwShells::new(sp, sv, x, rcww, rc),
+                        )
+                    },
                 )
             } else {
                 (
                     crate::nonbonded::PpShells::new(sp, x, rcpp, rc),
-                    crate::solvent::PwShells::new(sp, sv, x, rcpw, rc),
+                    (
+                        crate::solvent::PwShells::new(sp, sv, x, rcpw, rc),
+                        crate::solvent::WwShells::new(sp, sv, x, rcww, rc),
+                    ),
                 )
             };
-            (rc, pp, pw)
+            (pp, pw, ww)
         });
         profile::lap(profile::CLASSIFY, t);
         let lists = || {
             let t = profile::start();
             let pairs = match &shells {
-                Some((_, pp, _)) => pp.pairs(sp),
+                Some((pp, _, _)) => pp.pairs(sp),
                 None => sp.list(x, rcpp),
             };
             let t = profile::lap(profile::PP_LIST, t);
             let pp_rows = rows.then(|| sp.rows(&pairs));
             let t = profile::lap(profile::ROWS, t);
             let pw = match &shells {
-                Some((_, _, pw)) => pw.pairs(sp, sv),
+                Some((_, pw, _)) => pw.pairs(sp, sv),
                 None => sv.pw_list(sp, x, rcpw),
             };
             let t = profile::lap(profile::PW_LIST, t);
-            let ww = sv.ww_list(sp, x, rcww);
+            let ww = match &shells {
+                Some((_, _, ww)) => ww.ww_list(sv),
+                None => sv.ww_list(sp, x, rcww),
+            };
             let t = profile::lap(profile::WW_LIST, t);
             // Solute–water: one kernel for both rules. Water–water: the
             // arithmetic `nonbon2_ww` only (the geometric kernels go per
@@ -241,7 +252,7 @@ impl System {
         let fields = || {
             let t_lrf = std::time::Instant::now();
             let lrf = (shells.as_ref())
-                .map(|(rc, pp, pw)| Lrf::build_with_shells(sp, sv, x, rcww, *rc, pp, pw, fast));
+                .map(|(pp, pw, ww)| Lrf::build_with_shells(sp, sv, x, pp, pw, ww, fast));
             crate::par::profile::add(1, t_lrf);
             lrf
         };

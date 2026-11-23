@@ -19,7 +19,7 @@
 
 use crate::nonbonded::{PpShells, SolutePairs};
 use crate::pbc::PbcBox;
-use crate::solvent::{PwShells, Solvent};
+use crate::solvent::{PwShells, Solvent, WwShells};
 
 /// One group's expansion: `[phi0, phi1(3), phi2(9), phi3(27)]`.
 pub type Phi = [f64; 40];
@@ -123,178 +123,326 @@ fn accumulate(phi: &mut Phi, tile: &[Radial]) {
     plane::<2>(phi, tile);
 }
 
-/// Fast-mode LRF accumulation: exploits the symmetry of `phi2` (6 distinct
-/// entries) and `phi3` (10 distinct entries), processes two sources per
-/// iteration so LLVM emits packed 2-lane `f64` NEON (`fdiv.2d` / `fsqrt.2d`),
-/// and mirrors the symmetric entries into `phi`.
-fn accumulate_symmetric(phi: &mut Phi, cent: [f64; 3], sources: &[Source]) {
-    let mut p0 = [0.0; 2];
-    let (mut p1x, mut p1y, mut p1z) = ([0.0; 2], [0.0; 2], [0.0; 2]);
-    let (mut p2xx, mut p2xy, mut p2xz, mut p2yy, mut p2yz, mut p2zz) =
-        ([0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2]);
-    let (mut p000, mut p111, mut p222) = ([0.0; 2], [0.0; 2], [0.0; 2]);
-    let (mut p001, mut p002, mut p110, mut p112, mut p220, mut p221, mut p012) = (
-        [0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2],
-    );
-    let (cx, cy, cz) = (cent[0], cent[1], cent[2]);
-    let (chunks, rem) = sources.as_chunks::<2>();
-    for pair in chunks {
-        let mut dx = [0.0; 2];
-        let mut dy = [0.0; 2];
-        let mut dz = [0.0; 2];
-        let mut q = [0.0; 2];
-        for k in 0..2 {
-            dx[k] = pair[k].x[0] - cx;
-            dy[k] = pair[k].x[1] - cy;
-            dz[k] = pair[k].x[2] - cz;
-            q[k] = pair[k].q;
+const SYM_BUF: usize = 128;
+
+/// Fast-mode streaming LRF accumulator: exploits the symmetry of `phi2` (6
+/// distinct entries) and `phi3` (10 distinct entries), stages incoming sources
+/// in a 32-element L1-resident SoA stack buffer, and flushes packed 2-lane
+/// pairs without materialising a per-target `Vec<Source>`.
+struct SymAcc {
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    p0: [f64; 2],
+    p1x: [f64; 2],
+    p1y: [f64; 2],
+    p1z: [f64; 2],
+    p2xx: [f64; 2],
+    p2xy: [f64; 2],
+    p2xz: [f64; 2],
+    p2yy: [f64; 2],
+    p2yz: [f64; 2],
+    p2zz: [f64; 2],
+    p000: [f64; 2],
+    p111: [f64; 2],
+    p222: [f64; 2],
+    p001: [f64; 2],
+    p002: [f64; 2],
+    p110: [f64; 2],
+    p112: [f64; 2],
+    p220: [f64; 2],
+    p221: [f64; 2],
+    p012: [f64; 2],
+    bx: [f64; SYM_BUF],
+    by: [f64; SYM_BUF],
+    bz: [f64; SYM_BUF],
+    bq: [f64; SYM_BUF],
+    len: usize,
+}
+
+impl SymAcc {
+    #[inline]
+    fn new(cent: [f64; 3]) -> Self {
+        Self {
+            cx: cent[0],
+            cy: cent[1],
+            cz: cent[2],
+            p0: [0.0; 2],
+            p1x: [0.0; 2],
+            p1y: [0.0; 2],
+            p1z: [0.0; 2],
+            p2xx: [0.0; 2],
+            p2xy: [0.0; 2],
+            p2xz: [0.0; 2],
+            p2yy: [0.0; 2],
+            p2yz: [0.0; 2],
+            p2zz: [0.0; 2],
+            p000: [0.0; 2],
+            p111: [0.0; 2],
+            p222: [0.0; 2],
+            p001: [0.0; 2],
+            p002: [0.0; 2],
+            p110: [0.0; 2],
+            p112: [0.0; 2],
+            p220: [0.0; 2],
+            p221: [0.0; 2],
+            p012: [0.0; 2],
+            bx: [0.0; SYM_BUF],
+            by: [0.0; SYM_BUF],
+            bz: [0.0; SYM_BUF],
+            bq: [0.0; SYM_BUF],
+            len: 0,
         }
-        for k in 0..2 {
-            let x2 = dx[k] * dx[k];
-            let y2 = dy[k] * dy[k];
-            let z2 = dz[k] * dz[k];
+    }
+
+    #[inline(always)]
+    fn flush_pairs(&mut self, pairs: usize) {
+        let (cx, cy, cz) = (self.cx, self.cy, self.cz);
+        let mut p0 = self.p0;
+        let (mut p1x, mut p1y, mut p1z) = (self.p1x, self.p1y, self.p1z);
+        let (mut p2xx, mut p2xy, mut p2xz, mut p2yy, mut p2yz, mut p2zz) = (
+            self.p2xx, self.p2xy, self.p2xz, self.p2yy, self.p2yz, self.p2zz,
+        );
+        let (mut p000, mut p111, mut p222) = (self.p000, self.p111, self.p222);
+        let (mut p001, mut p002, mut p110, mut p112, mut p220, mut p221, mut p012) = (
+            self.p001, self.p002, self.p110, self.p112, self.p220, self.p221, self.p012,
+        );
+        for p in 0..pairs {
+            let idx = 2 * p;
+            let mut dx = [0.0; 2];
+            let mut dy = [0.0; 2];
+            let mut dz = [0.0; 2];
+            let mut q = [0.0; 2];
+            for k in 0..2 {
+                dx[k] = self.bx[idx + k] - cx;
+                dy[k] = self.by[idx + k] - cy;
+                dz[k] = self.bz[idx + k] - cz;
+                q[k] = self.bq[idx + k];
+            }
+            for k in 0..2 {
+                let x2 = dx[k] * dx[k];
+                let y2 = dy[k] * dy[k];
+                let z2 = dz[k] * dz[k];
+                let r2 = x2 + y2 + z2;
+                let inv_r2 = 1.0 / r2;
+                let inv_r = inv_r2.sqrt();
+                let f0_r2 = q[k] * inv_r;
+                let f0 = f0_r2 * inv_r2;
+                let f1 = 3.0 * f0 * inv_r2;
+                let f2 = -f1 * inv_r2;
+
+                p0[k] += f0_r2;
+                p1x[k] -= f0 * dx[k];
+                p1y[k] -= f0 * dy[k];
+                p1z[k] -= f0 * dz[k];
+
+                let f1x = f1 * dx[k];
+                let f1y = f1 * dy[k];
+                p2xx[k] += f1x * dx[k] - f0;
+                p2xy[k] += f1x * dy[k];
+                p2xz[k] += f1x * dz[k];
+                p2yy[k] += f1y * dy[k] - f0;
+                p2yz[k] += f1y * dz[k];
+                p2zz[k] += f1 * z2 - f0;
+
+                let sx = f2 * dx[k];
+                let sy = f2 * dy[k];
+                let sz = f2 * dz[k];
+                let f5x2 = 5.0 * x2;
+                let f5y2 = 5.0 * y2;
+                let f5z2 = 5.0 * z2;
+                let r2_3 = 3.0 * r2;
+                p000[k] += sx * (f5x2 - r2_3);
+                p111[k] += sy * (f5y2 - r2_3);
+                p222[k] += sz * (f5z2 - r2_3);
+                p001[k] += sy * (f5x2 - r2);
+                p002[k] += sz * (f5x2 - r2);
+                p110[k] += sx * (f5y2 - r2);
+                p112[k] += sz * (f5y2 - r2);
+                p220[k] += sx * (f5z2 - r2);
+                p221[k] += sy * (f5z2 - r2);
+                p012[k] += sx * (5.0 * dy[k] * dz[k]);
+            }
+        }
+        self.p0 = p0;
+        (self.p1x, self.p1y, self.p1z) = (p1x, p1y, p1z);
+        (
+            self.p2xx, self.p2xy, self.p2xz, self.p2yy, self.p2yz, self.p2zz,
+        ) = (p2xx, p2xy, p2xz, p2yy, p2yz, p2zz);
+        (self.p000, self.p111, self.p222) = (p000, p111, p222);
+        (
+            self.p001, self.p002, self.p110, self.p112, self.p220, self.p221, self.p012,
+        ) = (p001, p002, p110, p112, p220, p221, p012);
+    }
+
+    #[inline(always)]
+    fn flush_even(&mut self) {
+        let pairs = self.len / 2;
+        if pairs > 0 {
+            self.flush_pairs(pairs);
+        }
+        if self.len & 1 == 1 {
+            let last = self.len - 1;
+            self.bx[0] = self.bx[last];
+            self.by[0] = self.by[last];
+            self.bz[0] = self.bz[last];
+            self.bq[0] = self.bq[last];
+            self.len = 1;
+        } else {
+            self.len = 0;
+        }
+    }
+
+    #[inline(always)]
+    fn push_slice(&mut self, xs: &[f64], ys: &[f64], zs: &[f64], qs: &[f64]) {
+        let mut i = 0;
+        let n = xs.len();
+        while i < n {
+            let take = (SYM_BUF - self.len).min(n - i);
+            self.bx[self.len..self.len + take].copy_from_slice(&xs[i..i + take]);
+            self.by[self.len..self.len + take].copy_from_slice(&ys[i..i + take]);
+            self.bz[self.len..self.len + take].copy_from_slice(&zs[i..i + take]);
+            self.bq[self.len..self.len + take].copy_from_slice(&qs[i..i + take]);
+            self.len += take;
+            i += take;
+            if self.len == SYM_BUF {
+                self.flush_pairs(SYM_BUF / 2);
+                self.len = 0;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn push_water(&mut self, base: usize, wx: &[f64], wy: &[f64], wz: &[f64], wq: &[f64]) {
+        if self.len + 3 > SYM_BUF {
+            self.flush_even();
+        }
+        let l = self.len;
+        self.bx[l] = wx[base];
+        self.bx[l + 1] = wx[base + 1];
+        self.bx[l + 2] = wx[base + 2];
+        self.by[l] = wy[base];
+        self.by[l + 1] = wy[base + 1];
+        self.by[l + 2] = wy[base + 2];
+        self.bz[l] = wz[base];
+        self.bz[l + 1] = wz[base + 1];
+        self.bz[l + 2] = wz[base + 2];
+        self.bq[l] = wq[base];
+        self.bq[l + 1] = wq[base + 1];
+        self.bq[l + 2] = wq[base + 2];
+        self.len = l + 3;
+    }
+
+    fn finish(mut self, phi: &mut Phi) {
+        self.flush_even();
+        if self.len == 1 {
+            let dx = self.bx[0] - self.cx;
+            let dy = self.by[0] - self.cy;
+            let dz = self.bz[0] - self.cz;
+            let x2 = dx * dx;
+            let y2 = dy * dy;
+            let z2 = dz * dz;
             let r2 = x2 + y2 + z2;
             let inv_r2 = 1.0 / r2;
             let inv_r = inv_r2.sqrt();
-            let f0_r2 = q[k] * inv_r;
+            let f0_r2 = self.bq[0] * inv_r;
             let f0 = f0_r2 * inv_r2;
             let f1 = 3.0 * f0 * inv_r2;
             let f2 = -f1 * inv_r2;
 
-            p0[k] += f0_r2;
-            p1x[k] -= f0 * dx[k];
-            p1y[k] -= f0 * dy[k];
-            p1z[k] -= f0 * dz[k];
+            self.p0[0] += f0_r2;
+            self.p1x[0] -= f0 * dx;
+            self.p1y[0] -= f0 * dy;
+            self.p1z[0] -= f0 * dz;
 
-            let f1x = f1 * dx[k];
-            let f1y = f1 * dy[k];
-            p2xx[k] += f1x * dx[k] - f0;
-            p2xy[k] += f1x * dy[k];
-            p2xz[k] += f1x * dz[k];
-            p2yy[k] += f1y * dy[k] - f0;
-            p2yz[k] += f1y * dz[k];
-            p2zz[k] += f1 * z2 - f0;
+            let f1x = f1 * dx;
+            let f1y = f1 * dy;
+            self.p2xx[0] += f1x * dx - f0;
+            self.p2xy[0] += f1x * dy;
+            self.p2xz[0] += f1x * dz;
+            self.p2yy[0] += f1y * dy - f0;
+            self.p2yz[0] += f1y * dz;
+            self.p2zz[0] += f1 * z2 - f0;
 
-            let sx = f2 * dx[k];
-            let sy = f2 * dy[k];
-            let sz = f2 * dz[k];
+            let sx = f2 * dx;
+            let sy = f2 * dy;
+            let sz = f2 * dz;
             let f5x2 = 5.0 * x2;
             let f5y2 = 5.0 * y2;
             let f5z2 = 5.0 * z2;
             let r2_3 = 3.0 * r2;
-            p000[k] += sx * (f5x2 - r2_3);
-            p111[k] += sy * (f5y2 - r2_3);
-            p222[k] += sz * (f5z2 - r2_3);
-            p001[k] += sy * (f5x2 - r2);
-            p002[k] += sz * (f5x2 - r2);
-            p110[k] += sx * (f5y2 - r2);
-            p112[k] += sz * (f5y2 - r2);
-            p220[k] += sx * (f5z2 - r2);
-            p221[k] += sy * (f5z2 - r2);
-            p012[k] += sx * (5.0 * dy[k] * dz[k]);
+            self.p000[0] += sx * (f5x2 - r2_3);
+            self.p111[0] += sy * (f5y2 - r2_3);
+            self.p222[0] += sz * (f5z2 - r2_3);
+            self.p001[0] += sy * (f5x2 - r2);
+            self.p002[0] += sz * (f5x2 - r2);
+            self.p110[0] += sx * (f5y2 - r2);
+            self.p112[0] += sz * (f5y2 - r2);
+            self.p220[0] += sx * (f5z2 - r2);
+            self.p221[0] += sy * (f5z2 - r2);
+            self.p012[0] += sx * (5.0 * dy * dz);
         }
+        let s = |v: [f64; 2]| v[0] + v[1];
+        let (p0, p1x, p1y, p1z) = (s(self.p0), s(self.p1x), s(self.p1y), s(self.p1z));
+        let (p2xx, p2xy, p2xz, p2yy, p2yz, p2zz) = (
+            s(self.p2xx),
+            s(self.p2xy),
+            s(self.p2xz),
+            s(self.p2yy),
+            s(self.p2yz),
+            s(self.p2zz),
+        );
+        let (p000, p111, p222) = (s(self.p000), s(self.p111), s(self.p222));
+        let (p001, p002, p110, p112, p220, p221, p012) = (
+            s(self.p001),
+            s(self.p002),
+            s(self.p110),
+            s(self.p112),
+            s(self.p220),
+            s(self.p221),
+            s(self.p012),
+        );
+        phi[0] = p0;
+        phi[1] = p1x;
+        phi[2] = p1y;
+        phi[3] = p1z;
+        phi[4] = p2xx;
+        phi[5] = p2xy;
+        phi[6] = p2xz;
+        phi[7] = p2xy;
+        phi[8] = p2yy;
+        phi[9] = p2yz;
+        phi[10] = p2xz;
+        phi[11] = p2yz;
+        phi[12] = p2zz;
+        phi[13] = p000;
+        phi[14] = p001;
+        phi[15] = p002;
+        phi[16] = p001;
+        phi[17] = p110;
+        phi[18] = p012;
+        phi[19] = p002;
+        phi[20] = p012;
+        phi[21] = p220;
+        phi[22] = p001;
+        phi[23] = p110;
+        phi[24] = p012;
+        phi[25] = p110;
+        phi[26] = p111;
+        phi[27] = p112;
+        phi[28] = p012;
+        phi[29] = p112;
+        phi[30] = p221;
+        phi[31] = p002;
+        phi[32] = p012;
+        phi[33] = p220;
+        phi[34] = p012;
+        phi[35] = p112;
+        phi[36] = p221;
+        phi[37] = p220;
+        phi[38] = p221;
+        phi[39] = p222;
     }
-    if let [src] = rem {
-        let dx = src.x[0] - cx;
-        let dy = src.x[1] - cy;
-        let dz = src.x[2] - cz;
-        let x2 = dx * dx;
-        let y2 = dy * dy;
-        let z2 = dz * dz;
-        let r2 = x2 + y2 + z2;
-        let inv_r2 = 1.0 / r2;
-        let inv_r = inv_r2.sqrt();
-        let f0_r2 = src.q * inv_r;
-        let f0 = f0_r2 * inv_r2;
-        let f1 = 3.0 * f0 * inv_r2;
-        let f2 = -f1 * inv_r2;
-
-        p0[0] += f0_r2;
-        p1x[0] -= f0 * dx;
-        p1y[0] -= f0 * dy;
-        p1z[0] -= f0 * dz;
-
-        let f1x = f1 * dx;
-        let f1y = f1 * dy;
-        p2xx[0] += f1x * dx - f0;
-        p2xy[0] += f1x * dy;
-        p2xz[0] += f1x * dz;
-        p2yy[0] += f1y * dy - f0;
-        p2yz[0] += f1y * dz;
-        p2zz[0] += f1 * z2 - f0;
-
-        let sx = f2 * dx;
-        let sy = f2 * dy;
-        let sz = f2 * dz;
-        let f5x2 = 5.0 * x2;
-        let f5y2 = 5.0 * y2;
-        let f5z2 = 5.0 * z2;
-        let r2_3 = 3.0 * r2;
-        p000[0] += sx * (f5x2 - r2_3);
-        p111[0] += sy * (f5y2 - r2_3);
-        p222[0] += sz * (f5z2 - r2_3);
-        p001[0] += sy * (f5x2 - r2);
-        p002[0] += sz * (f5x2 - r2);
-        p110[0] += sx * (f5y2 - r2);
-        p112[0] += sz * (f5y2 - r2);
-        p220[0] += sx * (f5z2 - r2);
-        p221[0] += sy * (f5z2 - r2);
-        p012[0] += sx * (5.0 * dy * dz);
-    }
-    let s = |v: [f64; 2]| v[0] + v[1];
-    let (p0, p1x, p1y, p1z) = (s(p0), s(p1x), s(p1y), s(p1z));
-    let (p2xx, p2xy, p2xz, p2yy, p2yz, p2zz) =
-        (s(p2xx), s(p2xy), s(p2xz), s(p2yy), s(p2yz), s(p2zz));
-    let (p000, p111, p222) = (s(p000), s(p111), s(p222));
-    let (p001, p002, p110, p112, p220, p221, p012) = (
-        s(p001),
-        s(p002),
-        s(p110),
-        s(p112),
-        s(p220),
-        s(p221),
-        s(p012),
-    );
-    phi[0] = p0;
-    phi[1] = p1x;
-    phi[2] = p1y;
-    phi[3] = p1z;
-    phi[4] = p2xx;
-    phi[5] = p2xy;
-    phi[6] = p2xz;
-    phi[7] = p2xy;
-    phi[8] = p2yy;
-    phi[9] = p2yz;
-    phi[10] = p2xz;
-    phi[11] = p2yz;
-    phi[12] = p2zz;
-    phi[13] = p000;
-    phi[14] = p001;
-    phi[15] = p002;
-    phi[16] = p001;
-    phi[17] = p110;
-    phi[18] = p012;
-    phi[19] = p002;
-    phi[20] = p012;
-    phi[21] = p220;
-    phi[22] = p001;
-    phi[23] = p110;
-    phi[24] = p012;
-    phi[25] = p110;
-    phi[26] = p111;
-    phi[27] = p112;
-    phi[28] = p012;
-    phi[29] = p112;
-    phi[30] = p221;
-    phi[31] = p002;
-    phi[32] = p012;
-    phi[33] = p220;
-    phi[34] = p012;
-    phi[35] = p112;
-    phi[36] = p221;
-    phi[37] = p220;
-    phi[38] = p221;
-    phi[39] = p222;
 }
 
 impl Lrf {
@@ -330,7 +478,8 @@ impl Lrf {
     ) -> Lrf {
         let pp = PpShells::new(sp, x, rcpp, rclrf);
         let pw = PwShells::new(sp, sv, x, rcpw, rclrf);
-        Self::build_with_shells(sp, sv, x, rcww, rclrf, &pp, &pw, false)
+        let ww = WwShells::new(sp, sv, x, rcww, rclrf);
+        Self::build_with_shells(sp, sv, x, &pp, &pw, &ww, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -338,10 +487,9 @@ impl Lrf {
         sp: &SolutePairs,
         sv: &Solvent,
         x: &[f64],
-        rcww: f64,
-        rclrf: f64,
         pp: &PpShells,
         pw: &PwShells,
+        ww: &WwShells,
         fast: bool,
     ) -> Lrf {
         use rayon::prelude::*;
@@ -360,23 +508,6 @@ impl Lrf {
             let n = f64::from(members.len() as f32);
             centre[g] = [c[0] / n, c[1] / n, c[2] / n];
         }
-        let d2 = |a: usize, b: usize| {
-            let (dx, dy, dz) = (
-                x[3 * a] - x[3 * b],
-                x[3 * a + 1] - x[3 * b + 1],
-                x[3 * a + 2] - x[3 * b + 2],
-            );
-            dx * dx + dy * dy + dz * dz
-        };
-        let lrf2 = rclrf * rclrf;
-        // Q's parity rule: which of (a, b) and (b, a) its double loops visit
-        // (0-based indices; `a == b` passes, as in the solute loop).
-        let owns = |a: usize, b: usize| {
-            let (g1, g2) = (a + 1, b + 1);
-            !((g1 > g2 && (g1 + g2) % 2 == 0) || (g1 < g2 && (g1 + g2) % 2 == 1))
-        };
-        let far = |r2: f64, rc2: f64| !(r2 <= rc2 || r2 > lrf2 || r2.is_nan());
-        let ww2 = rcww * rcww;
         // Each water is its own charge group.
         let oxygen = |w: usize| sv.nat_solute + 3 * w;
         let mut water_of = vec![usize::MAX; ng];
@@ -388,11 +519,117 @@ impl Lrf {
             );
             water_of[g] = w;
         }
-        // Every target group enumerates its own sources in the order Q's
-        // three list loops reach them (solute pairs, solute–water, water
-        // pairs; within a double loop by the outer index, where the target is
-        // either the inner partner or, at its own turn, meets all its inner
-        // partners), so each expansion gets Q's sequence of additions.
+        let mut phi = vec![[0.0; 40]; ng];
+        if fast {
+            // Pack solute non-Q atoms and water atoms once into flat SoA
+            // buffers, and transpose `pw` field bits per water so each target
+            // streams sources directly into an L1-resident `SymAcc` without
+            // allocating or copying a per-target `Vec<Source>`.
+            let coords = x.as_chunks::<3>().0;
+            let mut sol_x = Vec::with_capacity(sv.nat_solute);
+            let mut sol_y = Vec::with_capacity(sv.nat_solute);
+            let mut sol_z = Vec::with_capacity(sv.nat_solute);
+            let mut sol_q = Vec::with_capacity(sv.nat_solute);
+            let mut sol_ranges = Vec::with_capacity(sp.ncgp_solute);
+            for (_, members) in &sp.groups[..sp.ncgp_solute] {
+                let start = sol_x.len();
+                for &a in members {
+                    if !sp.is_q[a] {
+                        let c = coords[a];
+                        sol_x.push(c[0]);
+                        sol_y.push(c[1]);
+                        sol_z.push(c[2]);
+                        sol_q.push(f64::from(sp.crg[a]));
+                    }
+                }
+                sol_ranges.push((start, sol_x.len()));
+            }
+            let nwat_atoms = 3 * sv.nwat;
+            let mut wat_x = Vec::with_capacity(nwat_atoms);
+            let mut wat_y = Vec::with_capacity(nwat_atoms);
+            let mut wat_z = Vec::with_capacity(nwat_atoms);
+            let mut wat_q = Vec::with_capacity(nwat_atoms);
+            for a in sv.nat_solute..sv.nat_solute + nwat_atoms {
+                let c = coords[a];
+                wat_x.push(c[0]);
+                wat_y.push(c[1]);
+                wat_z.push(c[2]);
+                wat_q.push(f64::from(sp.crg[a]));
+            }
+            // Transpose `pw` solute-water field mask so each water target
+            // scans its solute LRF partners via `trailing_zeros()` over a
+            // contiguous bitmask row instead of striding across `pw.rows`.
+            let sol_words = sp.ncgp_solute.div_ceil(64);
+            let mut wat_sol_field = vec![0u64; sv.nwat * sol_words];
+            for ig in 0..sp.ncgp_solute {
+                let word = ig >> 6;
+                let bit = 1u64 << (ig & 63);
+                for w in pw.field_waters(ig) {
+                    wat_sol_field[w * sol_words + word] |= bit;
+                }
+            }
+
+            phi.par_iter_mut().enumerate().for_each(|(g, ph)| {
+                let mut acc = SymAcc::new(centre[g]);
+                if g < sp.ncgp_solute {
+                    if excl(sp.groups[g].0) {
+                        return;
+                    }
+                    for ig in 0..g {
+                        if pp.has_field(ig, g) {
+                            let (s, e) = sol_ranges[ig];
+                            acc.push_slice(&sol_x[s..e], &sol_y[s..e], &sol_z[s..e], &sol_q[s..e]);
+                        }
+                    }
+                    for jg in pp.field_partners(g) {
+                        let (s, e) = sol_ranges[jg];
+                        acc.push_slice(&sol_x[s..e], &sol_y[s..e], &sol_z[s..e], &sol_q[s..e]);
+                    }
+                    for ig in g + 1..sp.ncgp_solute {
+                        if pp.has_field(ig, g) {
+                            let (s, e) = sol_ranges[ig];
+                            acc.push_slice(&sol_x[s..e], &sol_y[s..e], &sol_z[s..e], &sol_q[s..e]);
+                        }
+                    }
+                    for w in pw.field_waters(g) {
+                        acc.push_water(3 * w, &wat_x, &wat_y, &wat_z, &wat_q);
+                    }
+                } else {
+                    let w = water_of[g];
+                    if w == usize::MAX || excl(oxygen(w)) {
+                        return;
+                    }
+                    let srow = &wat_sol_field[w * sol_words..(w + 1) * sol_words];
+                    for (word, &bits0) in srow.iter().enumerate() {
+                        let mut bits = bits0;
+                        while bits != 0 {
+                            let b = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            let (s, e) = sol_ranges[word * 64 + b];
+                            acc.push_slice(&sol_x[s..e], &sol_y[s..e], &sol_z[s..e], &sol_q[s..e]);
+                        }
+                    }
+                    for (word, &bits0) in ww.field_row(w).iter().enumerate() {
+                        let mut bits = bits0;
+                        while bits != 0 {
+                            let b = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            acc.push_water(3 * (word * 64 + b), &wat_x, &wat_y, &wat_z, &wat_q);
+                        }
+                    }
+                }
+                acc.finish(ph);
+            });
+            return Lrf {
+                centre,
+                phi,
+                group_of,
+            };
+        }
+
+        // Exact mode: every target group enumerates its own sources in the
+        // order Q's three list loops reach them so each expansion gets Q's
+        // exact sequence of additions.
         let atoms: Vec<_> = x
             .as_chunks::<3>()
             .0
@@ -440,51 +677,31 @@ impl Lrf {
             if w == usize::MAX || excl(oxygen(w)) {
                 return;
             }
-            let o = oxygen(w);
             for ig in 0..sp.ncgp_solute {
                 if pw.has_field(ig, w) {
                     group(ig);
                 }
             }
-            let mut water = |src: usize| {
-                out.extend_from_slice(&atoms[src..src + 3]);
-            };
-            for iw in 0..sv.nwat {
-                let is = oxygen(iw);
-                if iw == w {
-                    for jw in 0..sv.nwat {
-                        let ja = oxygen(jw);
-                        if jw != w && owns(w, jw) && !excl(ja) && far(d2(o, ja), ww2) {
-                            water(ja);
-                        }
-                    }
-                } else if owns(iw, w) && !excl(is) && far(d2(is, o), ww2) {
-                    water(is);
-                }
-            }
+            ww.for_each_field_exact(w, |jw| {
+                let o = oxygen(jw);
+                out.extend_from_slice(&atoms[o..o + 3]);
+            });
         };
-        let mut phi = vec![[0.0; 40]; ng];
         phi.par_iter_mut()
             .enumerate()
             .for_each_init(Vec::new, |list, (g, ph)| {
                 list.clear();
                 sources(g, list);
-                if fast {
-                    accumulate_symmetric(ph, centre[g], list);
-                } else {
-                    // A tile of 32 radial records fits in 2 KiB; the three planes
-                    // replay it before moving on to the next sources in Q’s order.
-                    const TILE: usize = 32;
-                    let mut tile = [Radial::default(); TILE];
-                    for chunk in list.chunks(TILE) {
-                        for (entry, src) in tile.iter_mut().zip(chunk) {
-                            *entry = Radial::new(
-                                std::array::from_fn(|a| src.x[a] - centre[g][a]),
-                                src.q,
-                            );
-                        }
-                        accumulate(ph, &tile[..chunk.len()]);
+                // A tile of 32 radial records fits in 2 KiB; the three planes
+                // replay it before moving on to the next sources in Q’s order.
+                const TILE: usize = 32;
+                let mut tile = [Radial::default(); TILE];
+                for chunk in list.chunks(TILE) {
+                    for (entry, src) in tile.iter_mut().zip(chunk) {
+                        *entry =
+                            Radial::new(std::array::from_fn(|a| src.x[a] - centre[g][a]), src.q);
                     }
+                    accumulate(ph, &tile[..chunk.len()]);
                 }
             });
         Lrf {
