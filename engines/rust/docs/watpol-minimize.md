@@ -80,3 +80,36 @@ and the patched Q's byte for byte; with the reset, rustFEP's `eq1.re` and
   on and off.
 - Whether QligFEP should set the key by default is a protocol decision
   for Q, not made here.
+
+## The reset becomes the default (user, 2026-11-23; written before the change)
+
+Decision: a defect found in Q is repaired in rustFEP's default, not kept
+behind an opt-in key (AGENTS.md, "Implementation and validation"). Reason
+here: every campaign so far ran both engines with the polluted average,
+and the one Q dev failure of T13 (docs/fe-new-features.md) is tied to it
+(docs/t13-kernel-check.md, F).
+
+Change: `minimize_reset_polarisation` defaults to **on**. `off` stays only
+so the oracles against unpatched Q can still be compared bit for bit; the
+tests set it, no documentation recommends it, and the log says so when it
+is used. FIRE is unaffected (it restores the shell state itself).
+
+Criteria:
+
+- **R1** An input with `minimize on` and no key resets (parsed value, log
+  line "Water polarisation averages reset after the minimization.", and
+  `watpol_minimize`'s energy at the first update below the unreset one by
+  the factor it already tests).
+- **R2** With `minimize_reset_polarisation off` every existing oracle with
+  a steepest-descent minimisation stays bit-identical to its Q fixture
+  (Q main and Q dev); only tests name the key. No fixture file changes
+  (`verify_fixtures.py` hashes unchanged).
+- **R3** With the default, rustFEP exact mode equals the *patched* Q on
+  the T11 1a→1c inputs as before (`watpol_minimize_check.py`, rows
+  "reset"); not rerun if the code path is unchanged apart from the default
+  (stated in the results).
+- **R4** `scripts/check.sh fmt clippy debug release python` passes.
+
+Not covered: Q itself is unchanged, so QligFEP runs with Fortran Q keep
+the defect until the patch (`reference/q6/minimize-reset-polarisation.patch`)
+is in Q; rustFEP and unpatched Q then differ in eq1 by design.
