@@ -737,6 +737,163 @@ impl SolutePairs {
         }
         (el, vdw)
     }
+
+    /// Fast-mode pair kernel over compact `i`-runs ([`FastPairs`]): keeps
+    /// `x[i]`, `atoms[i]`, atom `i`'s LJ row and `d[i]` in registers across
+    /// all partners of `i`, and processes two partners per iteration so LLVM
+    /// emits packed 2-lane `f64` NEON (`fdiv.2d` / `fsqrt.2d`).
+    pub(crate) fn energy_fast<const HAS_14: bool>(
+        &self,
+        fp: &FastPairs,
+        x: &[f64],
+        d: &mut [f64],
+    ) -> (f64, f64) {
+        let x3 = x.as_chunks::<3>().0;
+        let d3 = d.as_chunks_mut::<3>().0;
+        let atoms = &self.atoms;
+        let mixed = &self.mixed;
+        let natyps = self.avdw.len();
+        let el14 = self.el14_scale;
+        let entries = &fp.entries;
+        let (mut el, mut vdw) = (0.0, 0.0);
+        let mut start = 0usize;
+        for &(i_u32, end_u32) in &fp.rows {
+            let i = i_u32 as usize;
+            let end = end_u32 as usize;
+            let xi = x3[i];
+            let pi = atoms[i];
+            let ci = pi.crg;
+            let ti_base = (pi.typ as usize) * natyps * 3;
+            let mut di = [0.0; 3];
+
+            let (chunks, rem) = entries[start..end].as_chunks::<2>();
+            for &[e0, e1] in chunks {
+                let j0 = (e0 >> 2) as usize;
+                let j1 = (e1 >> 2) as usize;
+                let c0 = (e0 & 3) as usize;
+                let c1 = (e1 & 3) as usize;
+                let xj = [x3[j0], x3[j1]];
+                let mut dx = [[0.0; 3]; 2];
+                let mut rr = [0.0; 2];
+                for k in 0..2 {
+                    dx[k] = [xj[k][0] - xi[0], xj[k][1] - xi[1], xj[k][2] - xi[2]];
+                    rr[k] = dx[k][0] * dx[k][0] + dx[k][1] * dx[k][1] + dx[k][2] * dx[k][2];
+                }
+                let mut r2 = [0.0; 2];
+                let mut r = [0.0; 2];
+                for k in 0..2 {
+                    r2[k] = 1.0 / rr[k];
+                    r[k] = r2[k].sqrt();
+                }
+                let js = [j0, j1];
+                let cs = [c0, c1];
+                for k in 0..2 {
+                    let j = js[k];
+                    let pj = atoms[j];
+                    let r6 = r2[k] * r2[k] * r2[k];
+                    let mut vel = f64::from(ci * pj.crg) * r[k];
+                    if HAS_14 && cs[k] == 2 {
+                        vel *= el14;
+                    }
+                    let [a, b] = mixed[ti_base + (pj.typ as usize) * 3 + cs[k]];
+                    let va = a * r6 * r6;
+                    let vb = b * r6;
+                    let dv = r2[k] * (-vel - 12.0 * va + 6.0 * vb);
+                    el += vel;
+                    vdw += va - vb;
+                    let fx = dv * dx[k][0];
+                    let fy = dv * dx[k][1];
+                    let fz = dv * dx[k][2];
+                    di[0] -= fx;
+                    di[1] -= fy;
+                    di[2] -= fz;
+                    d3[j][0] += fx;
+                    d3[j][1] += fy;
+                    d3[j][2] += fz;
+                }
+            }
+            if let &[e0] = rem {
+                let j = (e0 >> 2) as usize;
+                let c = (e0 & 3) as usize;
+                let xj = x3[j];
+                let dx = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
+                let r2 = 1.0 / (dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2]);
+                let r = r2.sqrt();
+                let r6 = r2 * r2 * r2;
+                let pj = atoms[j];
+                let mut vel = f64::from(ci * pj.crg) * r;
+                if HAS_14 && c == 2 {
+                    vel *= el14;
+                }
+                let [a, b] = mixed[ti_base + (pj.typ as usize) * 3 + c];
+                let va = a * r6 * r6;
+                let vb = b * r6;
+                let dv = r2 * (-vel - 12.0 * va + 6.0 * vb);
+                el += vel;
+                vdw += va - vb;
+                let fx = dv * dx[0];
+                let fy = dv * dx[1];
+                let fz = dv * dx[2];
+                di[0] -= fx;
+                di[1] -= fy;
+                di[2] -= fz;
+                d3[j][0] += fx;
+                d3[j][1] += fy;
+                d3[j][2] += fz;
+            }
+            d3[i][0] += di[0];
+            d3[i][1] += di[1];
+            d3[i][2] += di[2];
+            start = end;
+        }
+        (el, vdw)
+    }
+}
+
+/// Compact `i`-grouped pair list for one fast-mode block: 4 bytes per pair
+/// (`(j << 2) | (ljcod - 1)`) instead of 16 bytes, sorted into contiguous
+/// runs per atom `i` so `x[i]` and `d[i]` stay in registers.
+#[derive(Debug, Default)]
+pub(crate) struct FastPairs {
+    rows: Vec<(u32, u32)>,
+    entries: Vec<u32>,
+}
+
+impl FastPairs {
+    pub(crate) fn from_slice(pairs: &[Pair]) -> Self {
+        if pairs.is_empty() {
+            return Self::default();
+        }
+        let (mut min_i, mut max_i) = (u32::MAX, 0u32);
+        for p in pairs {
+            let i = p.i() as u32;
+            min_i = min_i.min(i);
+            max_i = max_i.max(i);
+        }
+        let span = (max_i - min_i + 1) as usize;
+        let mut counts = vec![0u32; span];
+        for p in pairs {
+            counts[(p.i() as u32 - min_i) as usize] += 1;
+        }
+        let mut rows = Vec::new();
+        let mut offsets = vec![0u32; span];
+        let mut total = 0u32;
+        for (idx, &cnt) in counts.iter().enumerate() {
+            if cnt > 0 {
+                offsets[idx] = total;
+                total += cnt;
+                rows.push((min_i + idx as u32, total));
+            }
+        }
+        let mut entries = vec![0u32; pairs.len()];
+        for p in pairs {
+            let slot = (p.i() as u32 - min_i) as usize;
+            let pos = offsets[slot] as usize;
+            offsets[slot] += 1;
+            entries[pos] = ((p.j() as u32) << 2) | u32::from(p.ljcod - 1);
+        }
+        Self { rows, entries }
+    }
 }
 
 /// Ordered solute–solute charge-group neighbours for a sphere rebuild.
@@ -888,4 +1045,3 @@ impl PpShells {
         range(0..sp.ncgp_solute).0
     }
 }
-

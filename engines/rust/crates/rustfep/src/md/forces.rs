@@ -131,6 +131,10 @@ pub(super) struct ParState {
     pub(super) fast: bool,
     pub(super) fast_bufs: Vec<Vec<f64>>,
     pub(super) ww_blocks: Vec<(usize, usize, usize)>,
+    /// Fast-mode CPU compact `i`-grouped pair lists (one per block).
+    pub(super) fast_pp: Vec<crate::nonbonded::FastPairs>,
+    pub(super) fast_pw: Vec<crate::solvent::FastPw>,
+    pub(super) fast_pw_pairs: Vec<crate::nonbonded::FastPairs>,
     /// Metal path: the neighbour table of the current lists.
     pub(super) gpu_table: crate::neighbours::NeighbourTable,
     pub(super) pp: Option<crate::par::Rows>,
@@ -251,6 +255,35 @@ impl System {
             let t = profile::start();
             self.par.ww_blocks = self.sv.ww_blocks(&self.ww);
             profile::lap(profile::WW_BLOCKS, t);
+            if self.gpu.is_none() {
+                use rayon::prelude::*;
+                let nb = crate::par::blocks();
+                let block = crate::par::block_range;
+                let pairs = &self.pairs;
+                let pw = &self.pw;
+                let use_spc_pw = self.sv.pw_spc_zero_h_lj(&self.sp) && pw.len().is_multiple_of(3);
+                self.par.fast_pp = (0..nb)
+                    .into_par_iter()
+                    .map(|k| crate::nonbonded::FastPairs::from_slice(&pairs[block(pairs.len(), k)]))
+                    .collect();
+                if use_spc_pw {
+                    let n_triples = pw.len() / 3;
+                    self.par.fast_pw = (0..nb)
+                        .into_par_iter()
+                        .map(|k| {
+                            let r = block(n_triples, k);
+                            crate::solvent::FastPw::from_pw_triples(&pw[3 * r.start..3 * r.end])
+                        })
+                        .collect();
+                    self.par.fast_pw_pairs.clear();
+                } else {
+                    self.par.fast_pw.clear();
+                    self.par.fast_pw_pairs = (0..nb)
+                        .into_par_iter()
+                        .map(|k| crate::nonbonded::FastPairs::from_slice(&pw[block(pw.len(), k)]))
+                        .collect();
+                }
+            }
         }
         if let Some(gpu) = &mut self.gpu {
             // After the lists (building it inside the list task, beside the
@@ -616,6 +649,11 @@ impl System {
             lambdas,
         };
         let (pairs, pw, ww, wwb) = (&self.pairs, &self.pw, &self.ww, &self.par.ww_blocks);
+        let (fast_pp, fast_pw, fast_pw_pairs) = (
+            &self.par.fast_pp,
+            &self.par.fast_pw,
+            &self.par.fast_pw_pairs,
+        );
         let (qp_list, qw_list, lrf) = (&self.qp_list, &self.qw_list, &self.lrf);
         let order = PairKernel::fast_order(sp.geometric);
         let ns = lambdas.len();
@@ -699,22 +737,38 @@ impl System {
                         } else {
                             None
                         };
-                        if kernel == PairKernel::Qp {
-                            kernels
-                                .qp
-                                .unwrap()
-                                .qp_energy_fast(sp, work.qp, lambdas, x, dd, &mut o.e.q);
-                        } else if kernel == PairKernel::Qw {
-                            o.e.qw = sv.qw_energy_fast(
-                                sp,
-                                kernels.qp.unwrap(),
-                                work.qw,
-                                lambdas,
-                                x,
-                                dd,
-                            );
-                        } else {
-                            kernels.run(kernel, &work, x, dd, &mut o.e);
+                        match kernel {
+                            PairKernel::Pp => {
+                                (o.e.pp_el, o.e.pp_vdw) =
+                                    sp.energy_fast::<true>(&fast_pp[k], x, dd);
+                            }
+                            PairKernel::Pw => {
+                                (o.e.pw_el, o.e.pw_vdw) = if !fast_pw.is_empty() {
+                                    sv.pw_energy_fast(sp, &fast_pw[k], x, dd)
+                                } else {
+                                    sp.energy_fast::<false>(&fast_pw_pairs[k], x, dd)
+                                };
+                            }
+                            PairKernel::Ww => {
+                                (o.e.ww_el, o.e.ww_vdw) =
+                                    sv.ww_energy_fast(sp, work.ww, work.ww_block, x, dd);
+                            }
+                            PairKernel::Qp => {
+                                kernels
+                                    .qp
+                                    .unwrap()
+                                    .qp_energy_fast(sp, work.qp, lambdas, x, dd, &mut o.e.q);
+                            }
+                            PairKernel::Qw => {
+                                o.e.qw = sv.qw_energy_fast(
+                                    sp,
+                                    kernels.qp.unwrap(),
+                                    work.qw,
+                                    lambdas,
+                                    x,
+                                    dd,
+                                );
+                            }
                         }
                         profile::lap(profile::WW_KERNEL, t);
                     }

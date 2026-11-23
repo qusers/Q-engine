@@ -593,8 +593,7 @@ impl QPairs {
                         let mut rr = [0.0; 2];
                         for k in 0..2 {
                             dx[k] = [xj[0] - xi[k][0], xj[1] - xi[k][1], xj[2] - xi[k][2]];
-                            rr[k] =
-                                dx[k][0] * dx[k][0] + dx[k][1] * dx[k][1] + dx[k][2] * dx[k][2];
+                            rr[k] = dx[k][0] * dx[k][0] + dx[k][1] * dx[k][1] + dx[k][2] * dx[k][2];
                         }
                         let mut r2 = [0.0; 2];
                         let mut r = [0.0; 2];
@@ -656,8 +655,7 @@ impl QPairs {
                         let mut rr = [0.0; 2];
                         for k in 0..2 {
                             dx[k] = [xj[0] - xi[k][0], xj[1] - xi[k][1], xj[2] - xi[k][2]];
-                            rr[k] =
-                                dx[k][0] * dx[k][0] + dx[k][1] * dx[k][1] + dx[k][2] * dx[k][2];
+                            rr[k] = dx[k][0] * dx[k][0] + dx[k][1] * dx[k][1] + dx[k][2] * dx[k][2];
                         }
                         let mut r2 = [0.0; 2];
                         let mut r = [0.0; 2];

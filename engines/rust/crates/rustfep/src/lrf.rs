@@ -130,9 +130,8 @@ fn accumulate(phi: &mut Phi, tile: &[Radial]) {
 fn accumulate_symmetric(phi: &mut Phi, cent: [f64; 3], sources: &[Source]) {
     let mut p0 = [0.0; 2];
     let (mut p1x, mut p1y, mut p1z) = ([0.0; 2], [0.0; 2], [0.0; 2]);
-    let (mut p2xx, mut p2xy, mut p2xz, mut p2yy, mut p2yz, mut p2zz) = (
-        [0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2],
-    );
+    let (mut p2xx, mut p2xy, mut p2xz, mut p2yy, mut p2yz, mut p2zz) =
+        ([0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2]);
     let (mut p000, mut p111, mut p222) = ([0.0; 2], [0.0; 2], [0.0; 2]);
     let (mut p001, mut p002, mut p110, mut p112, mut p220, mut p221, mut p012) = (
         [0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2],
@@ -244,14 +243,8 @@ fn accumulate_symmetric(phi: &mut Phi, cent: [f64; 3], sources: &[Source]) {
     }
     let s = |v: [f64; 2]| v[0] + v[1];
     let (p0, p1x, p1y, p1z) = (s(p0), s(p1x), s(p1y), s(p1z));
-    let (p2xx, p2xy, p2xz, p2yy, p2yz, p2zz) = (
-        s(p2xx),
-        s(p2xy),
-        s(p2xz),
-        s(p2yy),
-        s(p2yz),
-        s(p2zz),
-    );
+    let (p2xx, p2xy, p2xz, p2yy, p2yz, p2zz) =
+        (s(p2xx), s(p2xy), s(p2xz), s(p2yy), s(p2yz), s(p2zz));
     let (p000, p111, p222) = (s(p000), s(p111), s(p222));
     let (p001, p002, p110, p112, p220, p221, p012) = (
         s(p001),
