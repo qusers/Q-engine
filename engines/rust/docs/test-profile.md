@@ -46,7 +46,7 @@ fixtures, otherwise idle machine.
 
 Decision: `[profile.test] opt-level = 3`, with `debug-assertions` and
 `overflow-checks` set explicitly. All four criteria pass. Logs were kept
-outside git (`../rustFEP-testprof-bench/bench-out/`, scripts `bench.sh`
+outside git (`build/testprof-bench/bench-out/`, scripts `bench.sh`
 and `c3.sh` there).
 
 - **C1.** Full `cargo test --workspace` at opt-levels 0, 1 and 3: the
