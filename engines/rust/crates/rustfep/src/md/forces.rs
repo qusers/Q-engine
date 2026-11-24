@@ -131,6 +131,10 @@ pub(super) struct ParState {
     pub(super) fast: bool,
     pub(super) fast_bufs: Vec<Vec<f64>>,
     pub(super) ww_blocks: Vec<(usize, usize, usize)>,
+    /// Fast-mode CPU compact `i`-grouped pair lists (one per block).
+    pub(super) fast_pp: Vec<crate::nonbonded::FastPairs>,
+    pub(super) fast_pw: Vec<crate::solvent::FastPw>,
+    pub(super) fast_pw_pairs: Vec<crate::nonbonded::FastPairs>,
     /// Metal path: the neighbour table of the current lists.
     pub(super) gpu_table: crate::neighbours::NeighbourTable,
     pub(super) pp: Option<crate::par::Rows>,
@@ -184,20 +188,36 @@ impl System {
         let (rcpp, rcpw, rcww, rc_lrf) = (self.rcpp, self.rcpw, self.rcww, self.rc_lrf);
         // The fast mode needs no accumulation rows.
         let rows = on && !self.par.fast;
-        // With LRF, one solute–water distance pass serves the force list and
-        // the field sources (also on one thread: the tiled field build is
-        // the faster one).
+        // With LRF, one solute–solute and one solute–water distance pass serve
+        // both the force lists and the field sources (also on one thread: the
+        // tiled field build is the faster one).
         let t = profile::start();
-        let pw_shells = rc_lrf.map(|rc| (rc, crate::solvent::PwShells::new(sp, sv, x, rcpw, rc)));
+        let shells = rc_lrf.map(|rc| {
+            let (pp, pw) = if on {
+                rayon::join(
+                    || crate::nonbonded::PpShells::new(sp, x, rcpp, rc),
+                    || crate::solvent::PwShells::new(sp, sv, x, rcpw, rc),
+                )
+            } else {
+                (
+                    crate::nonbonded::PpShells::new(sp, x, rcpp, rc),
+                    crate::solvent::PwShells::new(sp, sv, x, rcpw, rc),
+                )
+            };
+            (rc, pp, pw)
+        });
         profile::lap(profile::CLASSIFY, t);
         let lists = || {
             let t = profile::start();
-            let pairs = sp.list(x, rcpp);
+            let pairs = match &shells {
+                Some((_, pp, _)) => pp.pairs(sp),
+                None => sp.list(x, rcpp),
+            };
             let t = profile::lap(profile::PP_LIST, t);
             let pp_rows = rows.then(|| sp.rows(&pairs));
             let t = profile::lap(profile::ROWS, t);
-            let pw = match &pw_shells {
-                Some((_, shells)) => shells.pairs(sp, sv),
+            let pw = match &shells {
+                Some((_, _, pw)) => pw.pairs(sp, sv),
                 None => sv.pw_list(sp, x, rcpw),
             };
             let t = profile::lap(profile::PW_LIST, t);
@@ -217,10 +237,11 @@ impl System {
             profile::lap(profile::ROWS, t);
             (pairs, pp_rows, pw, ww, (pw_rows, ww_rows))
         };
+        let fast = self.par.fast;
         let fields = || {
             let t_lrf = std::time::Instant::now();
-            let lrf = (pw_shells.as_ref())
-                .map(|(rc, shells)| Lrf::build_with_pw(sp, sv, x, rcpp, rcww, *rc, shells));
+            let lrf = (shells.as_ref())
+                .map(|(rc, pp, pw)| Lrf::build_with_shells(sp, sv, x, rcww, *rc, pp, pw, fast));
             crate::par::profile::add(1, t_lrf);
             lrf
         };
@@ -234,6 +255,35 @@ impl System {
             let t = profile::start();
             self.par.ww_blocks = self.sv.ww_blocks(&self.ww);
             profile::lap(profile::WW_BLOCKS, t);
+            if self.gpu.is_none() {
+                use rayon::prelude::*;
+                let nb = crate::par::blocks();
+                let block = crate::par::block_range;
+                let pairs = &self.pairs;
+                let pw = &self.pw;
+                let use_spc_pw = self.sv.pw_spc_zero_h_lj(&self.sp) && pw.len().is_multiple_of(3);
+                self.par.fast_pp = (0..nb)
+                    .into_par_iter()
+                    .map(|k| crate::nonbonded::FastPairs::from_slice(&pairs[block(pairs.len(), k)]))
+                    .collect();
+                if use_spc_pw {
+                    let n_triples = pw.len() / 3;
+                    self.par.fast_pw = (0..nb)
+                        .into_par_iter()
+                        .map(|k| {
+                            let r = block(n_triples, k);
+                            crate::solvent::FastPw::from_pw_triples(&pw[3 * r.start..3 * r.end])
+                        })
+                        .collect();
+                    self.par.fast_pw_pairs.clear();
+                } else {
+                    self.par.fast_pw.clear();
+                    self.par.fast_pw_pairs = (0..nb)
+                        .into_par_iter()
+                        .map(|k| crate::nonbonded::FastPairs::from_slice(&pw[block(pw.len(), k)]))
+                        .collect();
+                }
+            }
         }
         if let Some(gpu) = &mut self.gpu {
             // After the lists (building it inside the list task, beside the
@@ -599,6 +649,11 @@ impl System {
             lambdas,
         };
         let (pairs, pw, ww, wwb) = (&self.pairs, &self.pw, &self.ww, &self.par.ww_blocks);
+        let (fast_pp, fast_pw, fast_pw_pairs) = (
+            &self.par.fast_pp,
+            &self.par.fast_pw,
+            &self.par.fast_pw_pairs,
+        );
         let (qp_list, qw_list, lrf) = (&self.qp_list, &self.qw_list, &self.lrf);
         let order = PairKernel::fast_order(sp.geometric);
         let ns = lambdas.len();
@@ -682,7 +737,39 @@ impl System {
                         } else {
                             None
                         };
-                        kernels.run(kernel, &work, x, dd, &mut o.e);
+                        match kernel {
+                            PairKernel::Pp => {
+                                (o.e.pp_el, o.e.pp_vdw) =
+                                    sp.energy_fast::<true>(&fast_pp[k], x, dd);
+                            }
+                            PairKernel::Pw => {
+                                (o.e.pw_el, o.e.pw_vdw) = if !fast_pw.is_empty() {
+                                    sv.pw_energy_fast(sp, &fast_pw[k], x, dd)
+                                } else {
+                                    sp.energy_fast::<false>(&fast_pw_pairs[k], x, dd)
+                                };
+                            }
+                            PairKernel::Ww => {
+                                (o.e.ww_el, o.e.ww_vdw) =
+                                    sv.ww_energy_fast(sp, work.ww, work.ww_block, x, dd);
+                            }
+                            PairKernel::Qp => {
+                                kernels
+                                    .qp
+                                    .unwrap()
+                                    .qp_energy_fast(sp, work.qp, lambdas, x, dd, &mut o.e.q);
+                            }
+                            PairKernel::Qw => {
+                                o.e.qw = sv.qw_energy_fast(
+                                    sp,
+                                    kernels.qp.unwrap(),
+                                    work.qw,
+                                    lambdas,
+                                    x,
+                                    dd,
+                                );
+                            }
+                        }
                         profile::lap(profile::WW_KERNEL, t);
                     }
                 }
@@ -914,6 +1001,26 @@ impl System {
             .into())
     }
 
+    /// Which fast-mode pair kernels the current lists enter on the CPU
+    /// (coverage diagnostic for tests; `None` outside the CPU fast mode).
+    pub fn fast_kernels(&self) -> Option<FastKernels> {
+        if !self.fast() || self.gpu.is_some() {
+            return None;
+        }
+        let count = |v: &[crate::nonbonded::FastPairs]| v.iter().map(|f| f.len()).sum();
+        let q = self.q.as_ref();
+        Some(FastKernels {
+            pp_pairs: count(&self.par.fast_pp),
+            pw_spc_waters: self.par.fast_pw.iter().map(|f| f.waters.len()).sum(),
+            pw_pairs: count(&self.par.fast_pw_pairs),
+            ww_fast: self.sv.ww_fast_applies(&self.sp) && !self.ww.is_empty(),
+            qp_runs: q.and_then(|(qp, _)| qp.fast_qp_runs(&self.sp, &self.qp_list)),
+            qw_fast: q.is_some_and(|(qp, _)| {
+                qp.nonlinear.is_none() && !self.sp.geometric && qp.fast_qw_spc
+            }) && !self.qw_list.is_empty(),
+        })
+    }
+
     /// Sizes of the current lists as Q's dump counts them: `nbpp`,
     /// `nbpw`, `nbww` (with terminators), `nbww_true`, `nbqp`, `nbqw`.
     pub fn list_sizes(&self) -> [usize; 6] {
@@ -927,4 +1034,23 @@ impl System {
             self.qw_list.len(),
         ]
     }
+}
+
+/// See [`System::fast_kernels`]: what the fast-mode CPU pair kernels of
+/// the current lists evaluate themselves rather than hand to a fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FastKernels {
+    /// Solute–solute pairs in [`crate::nonbonded::FastPairs`].
+    pub pp_pairs: usize,
+    /// Solute–water triples in the SPC kernel ([`crate::solvent::FastPw`]).
+    pub pw_spc_waters: usize,
+    /// Solute–water pairs in the generic `FastPairs` kernel.
+    pub pw_pairs: usize,
+    /// The 2-lane SPC water–water kernel runs (not the fallback).
+    pub ww_fast: bool,
+    /// Q–ordinary: `None` if the whole call falls back, else the runs
+    /// evaluated by the fast kernel and those handed to the serial one.
+    pub qp_runs: Option<(usize, usize)>,
+    /// The SPC Q–water kernel runs (not the fallback).
+    pub qw_fast: bool,
 }
