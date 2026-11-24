@@ -97,3 +97,58 @@ Notes:
 - `scripts/reference/softcore_minimise_check.py` (builds Q) now compares
   Q's `.en`/`.fhe` with rustFEP's table (`energy_table_vs_q.py`); not rerun
   for this change (it needs a Q build; the kernels are unchanged).
+
+## Increment 2: streaming, run labels and parts, method columns
+
+User decisions (2026-11-24): the label is the run name used with qfep
+(`eq_…`, `md_…`); a run must not silently land twice in one table, but
+rerunning a window for more sampling must stay possible; the soft-core
+method and its parameters go into the table and the analysis refuses to
+mix them; the table is written while the run goes.
+
+Design (agent):
+
+- Columns `run, part, step, …`: `part` numbers the runs that share one
+  label (1 for the first). After the per-state columns, foreign runs add
+  `softcore_method, softcore_param_1, softcore_param_2, softcore_param_3`
+  (Gapsys: α_LJ, α_Q, σ_Q; Beutler: α_LJ, α_C and an empty third), then
+  `foreign_lambda_k, W_k`.
+- Default label (`rustfep qdyn`): the stem of the input's energy file (the
+  name qfep reads, `md_0500_0500` for `md_0500_0500.en`), else the input
+  file's stem; `--run LABEL` overrides it.
+- A label already in the table: refused before the run starts (the
+  message names both options), unless `--continue-run` (append as the
+  next part: more sampling of the same window) or `--replace-run` (drop
+  the label's rows first, e.g. after a crash). Python:
+  `RunResult.append_csv(path, run, if_exists="error"|"continue"|"replace")`.
+- The CLI opens the table (header and label checks) before the run and
+  writes and flushes each row at its energy step. A failed run keeps the
+  rows written so far, as its `.en` file does.
+- `rustfep bar`: a label's parts are concatenated in order (burn-in
+  `skip` applies to the start of the label, not of each part); rows must
+  increase in (part, step); all runs must share one method and parameter
+  set (else refused, as `analyze_fhe` refuses mixed metadata); the JSON
+  gains `softcore_method` and `softcore_parameters`.
+
+Criteria (written before evaluation):
+
+G1. F2–F3 still hold, and the method and parameter columns, formatted as Q
+    formats them, reproduce the `# method` and `# softcore_parameters`
+    lines of Q's `.fhe` fixtures (drivers and constraint cases, threads 1
+    and 4).
+G2. Streaming: the rows of a run that fails after its first energy frames
+    are in the table (test: a log writer that fails mid-run), and every
+    row is in the file when written (flushed). Rows of a finished run are
+    byte-identical to those `energy_table::rows` makes from the collected
+    frames.
+G3. Labels: a second run with the same label is refused before it starts
+    and leaves the file byte-identical; `continue` adds part 2;
+    `replace` leaves the table without the label's old rows, with the
+    others unchanged and in order; the CLI default label is the energy
+    file's stem.
+G4. `rustfep bar` concatenates parts (equal to the analysis of the
+    concatenated works under one part) and refuses mixed methods or
+    parameters; on the constraint windows it still agrees with
+    `analyze_fhe` as in F5 (method and parameters equal to Q's).
+G5. Energy-table criteria T1–T5 and the Python suite hold with the new
+    `part` column; `scripts/check.sh` passes as in F7.
