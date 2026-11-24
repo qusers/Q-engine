@@ -3,8 +3,10 @@
 //! One row per energy frame (the `.en` steps), identified by a run label,
 //! the step and the λ vector, with the system terms of QGPU's run log, Q's
 //! temperatures and every per-state Q-atom term unweighted as in the `.en`
-//! file. Many runs append to one file; reals use Rust's shortest
-//! round-trip form, so each value reads back exactly.
+//! file. Runs of the nonlinear soft-core methods with `[foreign_lambdas]`
+//! add the foreign targets and works (docs/foreign-work-table.md). Many
+//! runs append to one file; reals use Rust's shortest round-trip form, so
+//! each value reads back exactly.
 
 use crate::energy_file::QStateEnergies;
 use crate::md::{Energies, Temperatures};
@@ -59,6 +61,14 @@ pub const ENERGY_AND_TEMPERATURE: [&str; 7] = [
     "Tfree_solvent",
 ];
 
+/// The foreign-Hamiltonian works of a frame: the target state-2 weights
+/// (`[foreign_lambdas]`) and `W_k = H(target_k) - H(source)` (kcal/mol).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForeignWork {
+    pub targets: Vec<f64>,
+    pub work: Vec<f64>,
+}
+
 /// One energy frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Frame {
@@ -71,6 +81,8 @@ pub struct Frame {
     pub system: [f64; 27],
     /// Per state, in the order of [`Q_TERMS`].
     pub q: Vec<[f64; 14]>,
+    /// Foreign works (runs with `[foreign_lambdas]` only).
+    pub foreign: Option<ForeignWork>,
 }
 
 impl Frame {
@@ -151,12 +163,19 @@ impl Frame {
             ],
             system,
             q,
+            foreign: None,
         }
+    }
+
+    /// The number of foreign targets (0 without foreign works).
+    pub fn ntargets(&self) -> usize {
+        self.foreign.as_ref().map_or(0, |f| f.targets.len())
     }
 }
 
-/// The header line for `nstates` states (with its newline).
-pub fn header(nstates: usize) -> String {
+/// The header line for `nstates` states and `ntargets` foreign targets
+/// (with its newline).
+pub fn header(nstates: usize, ntargets: usize) -> String {
     let mut cols: Vec<String> = ["run", "step", "time_ps"].map(String::from).to_vec();
     cols.extend((1..=nstates).map(|k| format!("lambda_{k}")));
     cols.extend(ENERGY_AND_TEMPERATURE.map(String::from));
@@ -164,6 +183,8 @@ pub fn header(nstates: usize) -> String {
     for k in 1..=nstates {
         cols.extend(Q_TERMS.iter().map(|n| format!("{n}_{k}")));
     }
+    cols.extend((1..=ntargets).map(|k| format!("foreign_lambda_{k}")));
+    cols.extend((1..=ntargets).map(|k| format!("W_{k}")));
     cols.join(",") + "\n"
 }
 
@@ -188,6 +209,10 @@ pub fn rows(run: &str, frames: &[Frame]) -> String {
         for s in &f.q {
             vals.extend(s);
         }
+        if let Some(fw) = &f.foreign {
+            vals.extend(&fw.targets);
+            vals.extend(&fw.work);
+        }
         out.push_str(&run);
         out.push(',');
         out.push_str(&f.step.to_string());
@@ -209,13 +234,19 @@ pub fn append(path: &Path, run: &str, frames: &[Frame]) -> Result<(), String> {
         return Ok(());
     };
     let nstates = first.lambdas.len();
+    let ntargets = first.ntargets();
     if frames
         .iter()
         .any(|f| f.lambdas.len() != nstates || f.q.len() != nstates)
     {
         return Err("energy table: frames with different numbers of states".into());
     }
-    let head = header(nstates);
+    if frames.iter().any(|f| {
+        f.ntargets() != ntargets || f.foreign.as_ref().is_some_and(|w| w.work.len() != ntargets)
+    }) {
+        return Err("energy table: frames with different foreign targets".into());
+    }
+    let head = header(nstates, ntargets);
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .append(true)
@@ -231,7 +262,8 @@ pub fn append(path: &Path, run: &str, frames: &[Frame]) -> Result<(), String> {
         text.push_str(&head);
     } else if existing != head.as_bytes() {
         return Err(format!(
-            "energy table {}: its header differs (other columns or number of states)",
+            "energy table {}: its header differs (other columns, number of states or \
+             foreign targets)",
             path.display()
         ));
     }
@@ -251,10 +283,20 @@ mod tests {
 
     #[test]
     fn header_counts_columns() {
-        let h = header(2);
+        let h = header(2, 0);
         assert_eq!(h.trim_end().split(',').count(), 3 + 2 + 7 + 27 + 2 * 14);
         assert!(h.starts_with("run,step,time_ps,lambda_1,lambda_2,Utot,"));
         assert!(h.trim_end().ends_with("qw_Uvdw_2"));
+        let h = header(2, 3);
+        assert_eq!(
+            h.trim_end().split(',').count(),
+            3 + 2 + 7 + 27 + 2 * 14 + 2 * 3
+        );
+        assert!(
+            h.trim_end().ends_with(
+                "qw_Uvdw_2,foreign_lambda_1,foreign_lambda_2,foreign_lambda_3,W_1,W_2,W_3"
+            )
+        );
     }
 
     #[test]

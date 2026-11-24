@@ -194,7 +194,7 @@ fn append_round_trip_and_mismatch() {
     energy_table::append(&path, "second,run", &frames[..3]).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines[0], energy_table::header(2).trim_end());
+    assert_eq!(lines[0], energy_table::header(2, 0).trim_end());
     assert_eq!(lines.len(), 1 + frames.len() + 3);
     assert_eq!(lines.iter().filter(|l| l.starts_with("run,")).count(), 1);
     assert!(lines[1 + frames.len()].starts_with("\"second,run\","));

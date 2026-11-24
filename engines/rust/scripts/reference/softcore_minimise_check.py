@@ -16,8 +16,9 @@ foreign lambdas), with `minimize on` added, 200 minimiser steps at most and
   minimiser FIRE, SD
   polarisation  as the fixture (non-adaptive, zero offsets), and adaptive
 
-Every output file of Q (energy file, its .fhe sidecar, restart, trajectory)
-is compared byte for byte with rustFEP's.
+Q's restart and trajectory are compared byte for byte with rustFEP's; Q's
+energy file and its .fhe sidecar with rustFEP's energy table, which replaces
+both (energy_table_vs_q.py, docs/foreign-work-table.md).
 """
 import io
 import os
@@ -31,6 +32,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/reference"))
 import qdyn_reference as qr  # noqa: E402
 import softcore_cases as sc  # noqa: E402
+import energy_table_vs_q  # noqa: E402
 
 OUT = ROOT / "build/softcore-minimise"
 FIX = ROOT / "reference/system/softcore-constraints"
@@ -104,8 +106,15 @@ def main():
                         (d / "run.inp").write_text(text)
                         ends[eng] = run(cmd, d)
                     qd, rd = OUT / name / "q", OUT / name / "rust"
-                    files = sorted(p.name for p in qd.iterdir() if p.name.startswith(("run.en", "final", "run.dcd")))
+                    files = sorted(p.name for p in qd.iterdir() if p.name.startswith(("final", "run.dcd")))
                     differ = [f for f in files if not (rd / f).exists() or (qd / f).read_bytes() != (rd / f).read_bytes()]
+                    if (qd / "run.en.fhe").exists():
+                        files.append("run.en+.fhe vs energy_table.csv")
+                        if (rd / "energy_table.csv").exists():
+                            differ += energy_table_vs_q.compare(rd / "energy_table.csv", qd / "run.en",
+                                                                qd / "run.en.fhe")
+                        else:
+                            differ.append("no energy_table.csv")
                     same = bool(files) and not differ
                     both_refuse = ends["q"] != "completed" and ends["rust"] != "completed"
                     met &= (same and ends["q"] == ends["rust"] == "completed") or both_refuse

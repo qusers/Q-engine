@@ -70,6 +70,30 @@ F6. Python: `RunResult.foreign_lambdas` (M,) and `foreign_work`
 F7. `scripts/check.sh` (fmt, clippy, fixtures, debug and release passes at
     `RUSTFEP_THREADS=1` and `=4`, Python suite) passes.
 
-## Results
+## Results (2026-11-24)
 
-Not evaluated yet.
+| Criterion | Status | Evidence |
+| --- | --- | --- |
+| F1 no `.fhe` | met | `write_fhe_row` and the sidecar are gone from `qdyn.rs`. The oracles assert that no `.en`/`.fhe` file exists after nonlinear runs (`foreign_table::assert_no_energy_files`), as do `softcore_threads.py` and `test_foreign.py` (CLI and `Engine.run`) |
+| F2 works = Q's `.fhe` | met | `tests/support/foreign_table.rs::check`, `c6_c7_drivers_energy_table_holds_q_energy_and_fhe_files` (six drivers) and `sc4_all_cases_match_q`, SC6 and SC9 (all 49 constraint cases with foreign targets), `--include-ignored`, `RUSTFEP_THREADS=1` and `=4` |
+| F3 per-state = Q's `.en`; dcd/re | met | same tests: the table's columns packed as `put_ene` records equal Q's `run.en` byte for byte, and `run.dcd` and `final.re` equal Q's |
+| F4 outputs | met | `sc10_library_outputs_of_a_nonlinear_run` (no `.en` with `Outputs::energy` set; the log names the table); CLI default `energy_table.csv` (`test_foreign.py`); linear oracles unchanged (F7) |
+| F5 BAR | met | `softcore_constraint_threads.py`: `rustfep bar` on rustFEP's exact-mode tables against `analyze_fhe` on Q's `.fhe` for 8 method × set series. The largest ΔG difference is 1.4e-14 kcal/mol and every diagnostic is within tolerance for skip 0 and for skip 3 stride 2. With the default skip both refuse. Fast-mode tables are identical on 1 and 4 threads, and their ΔG lies within 1.3e-12 of exact. Refusals: `foreign_bar` unit tests |
+| F6 Python | met | `crates/rustfep-py/tests/test_foreign.py` (4 tests) |
+| F7 suite | met | `scripts/check.sh debug release python` passed: debug at `RUSTFEP_THREADS=1` and `=4` with `--include-ignored`, release, and the Python suite (26 tests); fmt and clippy pass. The `fixtures` step reports two unexpected files, `qfep-dev/missing_file.*`, in the shared fixture directory; `main` reports the same) |
+
+Notes:
+
+- Run labels identify the window runs, so rerunning a window into the same
+  table repeats its label, and `rustfep bar` refuses it (steps not
+  increasing). Use a fresh table or a new label.
+- The table carries no soft-core method metadata (the `.fhe` header's
+  `# method`/`# softcore_parameters`); `analyze_fhe`'s refusal to mix
+  methods has no counterpart. The run log still records the method.
+- QligFEP's generated run scripts call `qligfep_fhe_analyze .`. With
+  rustFEP that line becomes `rustfep bar energy_table.csv -T "$temperature"
+  -o foreign_bar` (same output files). The T15 campaign runs the older
+  binary (`ad5e5a8`) and is not affected.
+- `scripts/reference/softcore_minimise_check.py` (builds Q) now compares
+  Q's `.en`/`.fhe` with rustFEP's table (`energy_table_vs_q.py`); not rerun
+  for this change (it needs a Q build; the kernels are unchanged).

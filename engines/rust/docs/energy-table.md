@@ -13,6 +13,11 @@ same writer. This complements, and does not replace, the binary `.en` file
 
 ## Design (coordinator decision)
 
+- (2026-11-24, docs/foreign-work-table.md) Runs with `[foreign_lambdas]`
+  (nonlinear soft-core) add `foreign_lambda_1..M, W_1..M` after the
+  per-state columns, write no `.en` or `.fhe` file, and are appended by
+  default to `energy_table.csv`.
+
 - `crates/rustfep/src/energy_table.rs`: a frame record and an appending CSV
   writer. One row per energy frame, at the `.en` steps (QGPU's
   `EnergyRecorder`: step > 0 and step % energy == 0).

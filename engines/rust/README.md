@@ -53,6 +53,9 @@ cargo run --release -p rustfep-cli -- qdyn run.inp           # qdyn drop-in (Q's
 cargo run --release -p rustfep-cli -- qfep < run.qfep.inp   # qfep drop-in (Q dev: also writes energies.csv)
 # add --no-energies-csv for Q main's qfep output exactly
 cargo run --release -p rustfep-cli -- qdyn md.inp --energy-table all.csv [--run LABEL]  # append every energy frame to one CSV
+# nonlinear soft-core runs ([foreign_lambdas]) write no .en/.fhe: energies and foreign works go to the
+# energy table (default energy_table.csv); BAR on the foreign works (QligFEP's analyze_fhe, docs/foreign-work-table.md):
+cargo run --release -p rustfep-cli -- bar energy_table.csv -T 298 [--skip 100] [--stride 1] [-o foreign_bar]
 ```
 
 Threads and modes (environment variables of `rustfep qdyn`):

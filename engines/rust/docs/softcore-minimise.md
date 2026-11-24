@@ -1,5 +1,11 @@
 # Nonlinear soft-core with minimisation
 
+> **2026-11-24:** rustFEP no longer writes `.en` or `.fhe` files for nonlinear
+> soft-core runs; the energy table holds both (docs/foreign-work-table.md).
+> The byte comparisons with Q's `run.en`/`run.en.fhe` below are now made on
+> the table (`tests/support/foreign_table.rs`), and the foreign-work BAR is
+> `rustfep bar`. Results below are as recorded at the time.
+
 Open item of docs/softcore-constraints.md ("neither tested nor refused").
 The QligFEP protocol minimises in its first stage, so a Gapsys or Beutler
 campaign needs it (user, 2026-11-23: test it).

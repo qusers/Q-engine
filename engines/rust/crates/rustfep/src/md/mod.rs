@@ -138,7 +138,8 @@ pub struct Energies {
     /// Q branch `perstate_born_correction`: `born_self_state` per state
     /// (empty when off), in `EQ%total` and λ-weighted in `E%potential`.
     pub born: Vec<f64>,
-    /// Q branch foreign-Hamiltonian work of an energy step (`.fhe` row).
+    /// Q branch foreign-Hamiltonian work of an energy step (energy-table
+    /// columns `W_k`, docs/foreign-work-table.md).
     pub foreign: Option<ForeignRow>,
 }
 

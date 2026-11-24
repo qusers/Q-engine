@@ -3,14 +3,15 @@
 //! `rustfep qdyn input.inp` runs one MD run from a Q input file (see
 //! `rustfep::qdyn`); `rustfep qfep < input > output` runs Q's qfep analysis
 //! (see `rustfep::qfep`): the same interactive input, energy files and
-//! report.
+//! report. `rustfep bar` runs the foreign-work BAR of nonlinear soft-core
+//! runs on energy tables (see `rustfep::foreign_bar`).
 
 use std::io::{Read, Write};
 use std::process::ExitCode;
 
 fn usage() {
     println!(
-        "rustfep {} (Q reference {})\n\nusage:\n  rustfep qdyn inputfile.inp [--energy-table FILE [--run LABEL]]\n  rustfep qfep [--no-energies-csv] < inputfile.inp > outputfile.out\n\nqfep writes energies.csv (Q dev) unless --no-energies-csv (Q main output).",
+        "rustfep {} (Q reference {})\n\nusage:\n  rustfep qdyn inputfile.inp [--energy-table FILE] [--run LABEL]\n  rustfep qfep [--no-energies-csv] < inputfile.inp > outputfile.out\n  rustfep bar TABLE... [-T KELVIN] [--skip N] [--stride N] [-o PREFIX]\n\nqdyn appends nonlinear soft-core runs (with [foreign_lambdas]) to the energy table,\nby default energy_table.csv; they write no .en file. qfep writes energies.csv (Q dev)\nunless --no-energies-csv (Q main output). bar: BAR on the foreign works of energy\ntables (default -T 298 --skip 100 --stride 1 -o foreign_bar; writes PREFIX.json, PREFIX.csv).",
         env!("CARGO_PKG_VERSION"),
         rustfep::Q_REVISION
     );
@@ -63,6 +64,9 @@ fn qfep(args: &[String]) -> ExitCode {
     }
 }
 
+/// The energy table of nonlinear soft-core runs without `--energy-table`.
+const DEFAULT_TABLE: &str = "energy_table.csv";
+
 /// `rustfep qdyn input.inp [--energy-table FILE] [--run LABEL]`.
 fn qdyn(args: &[String]) -> ExitCode {
     let Some((path, rest)) = args.split_first() else {
@@ -80,10 +84,6 @@ fn qdyn(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
-    }
-    if label.is_some() && table.is_none() {
-        eprintln!("qdyn: --run needs --energy-table");
-        return ExitCode::FAILURE;
     }
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
@@ -111,6 +111,18 @@ fn qdyn(args: &[String]) -> ExitCode {
     let _ = log.flush();
     match result {
         Ok(summary) => {
+            // Nonlinear soft-core runs: the table is their energy output.
+            let table = table.or_else(|| {
+                summary
+                    .energy_table
+                    .iter()
+                    .any(|f| f.foreign.is_some())
+                    .then(|| DEFAULT_TABLE.to_string())
+            });
+            if label.is_some() && table.is_none() {
+                eprintln!("qdyn: --run needs --energy-table (or a nonlinear soft-core run)");
+                return ExitCode::FAILURE;
+            }
             if let Some(table) = table {
                 let label = label.unwrap_or_else(|| {
                     std::path::Path::new(path)
@@ -132,11 +144,83 @@ fn qdyn(args: &[String]) -> ExitCode {
     }
 }
 
+/// `rustfep bar TABLE... [-T K] [--skip N] [--stride N] [-o PREFIX]`: QligFEP's
+/// `analyze_fhe` on energy tables (docs/foreign-work-table.md).
+fn bar(args: &[String]) -> ExitCode {
+    let (mut paths, mut temperature, mut skip, mut stride) = (
+        Vec::new(),
+        298.0,
+        rustfep::foreign_bar::DEFAULT_SKIP,
+        1usize,
+    );
+    let mut prefix = "foreign_bar".to_string();
+    let mut it = args.iter();
+    let bad = |what: &str| {
+        eprintln!("bar: {what}");
+        ExitCode::FAILURE
+    };
+    while let Some(a) = it.next() {
+        let mut value = || it.next().cloned();
+        match a.as_str() {
+            "-T" | "--temperature" => match value().and_then(|v| v.parse().ok()) {
+                Some(t) => temperature = t,
+                None => return bad("-T needs a temperature"),
+            },
+            "--skip" => match value().and_then(|v| v.parse().ok()) {
+                Some(n) => skip = n,
+                None => return bad("--skip needs a non-negative integer"),
+            },
+            "--stride" => match value().and_then(|v| v.parse().ok()) {
+                Some(n) => stride = n,
+                None => return bad("--stride needs a positive integer"),
+            },
+            "-o" | "--output-prefix" => match value() {
+                Some(p) => prefix = p,
+                None => return bad("-o needs a prefix"),
+            },
+            _ => paths.push(a.clone()),
+        }
+    }
+    if paths.is_empty() {
+        usage();
+        return ExitCode::FAILURE;
+    }
+    let mut runs = Vec::new();
+    for p in &paths {
+        let text = match std::fs::read_to_string(p) {
+            Ok(t) => t,
+            Err(e) => return bad(&format!("cannot read {p}: {e}")),
+        };
+        match rustfep::foreign_bar::read_table(&text, p) {
+            Ok(r) => runs.extend(r),
+            Err(e) => return bad(&e),
+        }
+    }
+    let result = match rustfep::foreign_bar::analyze(&runs, temperature, skip, stride) {
+        Ok(r) => r,
+        Err(e) => return bad(&e),
+    };
+    for (ext, text) in [("json", result.to_json()), ("csv", result.to_csv())] {
+        let name = format!("{prefix}.{ext}");
+        if let Err(e) = std::fs::write(&name, text) {
+            return bad(&format!("cannot write {name}: {e}"));
+        }
+    }
+    println!("Delta G = {:.6} kcal/mol", result.total_delta_g_kcal);
+    println!(
+        "Poor-overlap windows: {} / {}",
+        result.poor_windows(),
+        result.adjacent.len()
+    );
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("qfep") => qfep(&args[1..]),
         Some("qdyn") => qdyn(&args[1..]),
+        Some("bar") => bar(&args[1..]),
         _ => {
             usage();
             ExitCode::SUCCESS

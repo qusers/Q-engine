@@ -1,5 +1,11 @@
 # Nonlinear soft-core (Gapsys, Beutler), per-state Born term, foreign work
 
+> **2026-11-24:** rustFEP no longer writes `.en` or `.fhe` files for nonlinear
+> soft-core runs; the energy table holds both (docs/foreign-work-table.md).
+> The byte comparisons with Q's `run.en`/`run.en.fhe` below are now made on
+> the table (`tests/support/foreign_table.rs`), and the foreign-work BAR is
+> `rustfep bar`. Results below are as recorded at the time.
+
 Port of Q branch `feature/softcore-charge-changing` at `998f7498a4`
 (`SOFTCORE_REVISION` in `scripts/reference/q_revision.py`; the branch has
 not moved past the pin as of 2026-11-21). The user lifted the earlier
@@ -64,7 +70,9 @@ Not taken (other ports, or outside `src/q6` physics):
   fixtures use no constraints, no minimisation and no frozen atoms, so
   these do not enter the comparison.
 - Foreign-work BAR analysis (`analyze_fhe.py`, `qligfep_fhe_analyze`,
-  qresfep integration): **decision — stays in Python tooling.** It is a
+  qresfep integration): **decision (2026-11-21) — stays in Python tooling;
+  superseded 2026-11-24: ported to `rustfep bar` on the energy table,
+  docs/foreign-work-table.md.** It is a
   QligFEP analysis of the `.fhe` sidecar, not part of qfep; rustFEP writes
   the sidecar byte-identical to Q (criterion C6), so QligFEP's analysis
   reads rustFEP output unchanged, which is the interchangeability goal.

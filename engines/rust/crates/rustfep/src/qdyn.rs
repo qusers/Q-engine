@@ -48,7 +48,7 @@
 //! the [`State`] a run leaves, and runs [`run_loaded`] again from it.
 
 use crate::energy_file::{QStateEnergies, put_ene, q_state_energies};
-use crate::fep::{self, SoftcoreMethod};
+use crate::fep;
 use crate::fortran;
 use crate::input::{self, QdynInput};
 use crate::md::System;
@@ -71,7 +71,9 @@ pub struct Summary {
     /// `MC_volume` attempts, in order.
     pub volume_moves: Vec<crate::md::VolumeMove>,
     /// Energy-table frames at the `.en` steps (docs/energy-table.md), when
-    /// [`Options::energy_table`] is set.
+    /// [`Options::energy_table`] is set or the run has foreign targets
+    /// (nonlinear soft-core: the table is its only energy output,
+    /// docs/foreign-work-table.md).
     pub energy_table: Vec<crate::energy_table::Frame>,
     /// Per FIRE phase: the largest constraint violation after any step,
     /// per solver (LINCS, SETTLE, SHAKE; see `System::fire_violations`).
@@ -169,65 +171,6 @@ fn work_line(log: &mut impl Write, istep: usize, sys: &System) -> std::io::Resul
     )
 }
 
-/// One row of `write_foreign_hamiltonians` (`Q_FOREIGN_WORKS_V2`), with
-/// the header before the first.
-fn write_fhe_row(
-    out: &mut impl Write,
-    header: &mut bool,
-    sys: &System,
-    frame: usize,
-    row: &crate::md::ForeignRow,
-) -> std::io::Result<()> {
-    let es = |v: f64| format!(" {}", fortran::es_edit(24, 16, v));
-    if !*header {
-        writeln!(out, "# Q_FOREIGN_WORKS_V2")?;
-        writeln!(out, "# units kcal/mol")?;
-        let method = sys
-            .q
-            .as_ref()
-            .and_then(|(qp, _)| qp.nonlinear.as_ref())
-            .map(|nl| nl.method);
-        match method {
-            Some(SoftcoreMethod::Beutler { alpha_lj, alpha_c }) => {
-                writeln!(out, "# method beutler")?;
-                writeln!(out, "# softcore_parameters{}{}", es(alpha_lj), es(alpha_c))?;
-            }
-            Some(SoftcoreMethod::Gapsys {
-                alpha_lj,
-                alpha_q,
-                sigma_q,
-            }) => {
-                writeln!(out, "# method gapsys")?;
-                writeln!(
-                    out,
-                    "# softcore_parameters{}{}{}",
-                    es(alpha_lj),
-                    es(alpha_q),
-                    es(sigma_q)
-                )?;
-            }
-            _ => {}
-        }
-        let targets = sys.foreign.as_ref().map_or(&[][..], |f| &f.targets[..]);
-        let t: String = targets.iter().map(|&v| es(v)).collect();
-        writeln!(out, "# target_state2_weights{t}")?;
-        writeln!(
-            out,
-            "# columns frame source_lambda1 source_lambda2 W(source_to_target_1) ..."
-        )?;
-        *header = true;
-    }
-    let w: String = row.work.iter().map(|&v| es(v)).collect();
-    writeln!(
-        out,
-        "{}{}{}{w}",
-        fortran::i_edit(10, frame as i64),
-        es(row.source[0]),
-        es(row.source[1])
-    )?;
-    out.flush()
-}
-
 pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Summary, String> {
     run_input_with(inp, dir, log, Options::default())
 }
@@ -256,8 +199,9 @@ pub fn run_input_with(
         restart: Some(path(&inp.xfin_file)),
     };
     let mut table = Vec::new();
+    let collect = opts.energy_table || writes_table_only(inp);
     let on_frame = |f: Frame<'_>| {
-        if opts.energy_table {
+        if collect {
             table.push(table_frame(inp, &f));
         }
     };
@@ -266,17 +210,32 @@ pub fn run_input_with(
     Ok(summary)
 }
 
-/// The energy-table record of an energy frame (docs/energy-table.md).
+/// Whether the run's energies go only to the energy table: nonlinear
+/// soft-core runs with energy output (these need `[foreign_lambdas]`)
+/// write no `.en` file (docs/foreign-work-table.md, decision 2).
+pub fn writes_table_only(inp: &QdynInput) -> bool {
+    inp.iene_cycle > 0 && !inp.foreign_lambdas.is_empty()
+}
+
+/// The energy-table record of an energy frame (docs/energy-table.md),
+/// with the foreign works of nonlinear soft-core runs.
 pub fn table_frame(inp: &QdynInput, f: &Frame<'_>) -> crate::energy_table::Frame {
     let time_ps = f.istep as f64 * (inp.dt / input::time_unit()) / 1000.0;
-    crate::energy_table::Frame::new(
+    let mut frame = crate::energy_table::Frame::new(
         f.istep,
         time_ps,
         &f.system.lambdas,
         f.energies,
         f.q,
         f.temperatures,
-    )
+    );
+    if let (Some(fw), Some(row)) = (&f.system.foreign, &f.energies.foreign) {
+        frame.foreign = Some(crate::energy_table::ForeignWork {
+            targets: fw.targets.clone(),
+            work: row.work.clone(),
+        });
+    }
+    frame
 }
 
 /// The files a run reads once: the topology (with `implicit_rstr_from_file`
@@ -473,20 +432,23 @@ pub fn run_loaded(
     } else {
         None
     };
-    let mut ene = match (inp.iene_cycle > 0, &outputs.energy) {
+    // Nonlinear soft-core runs: the energy table (built by `on_frame`) is
+    // the only energy output; no `.en` and no Q branch `.fhe` sidecar
+    // (docs/foreign-work-table.md).
+    let table_only = writes_table_only(inp);
+    let mut ene = match (inp.iene_cycle > 0 && !table_only, &outputs.energy) {
         (true, Some(file)) => Some(create(file)?),
         _ => None,
     };
-    // Q branch: the foreign-work sidecar `<energy file>.fhe`.
-    let mut fhe = match (&ene, &outputs.energy, &sys.foreign) {
-        (Some(_), Some(file), Some(_)) => {
-            let mut name = file.clone().into_os_string();
-            name.push(".fhe");
-            Some((create(Path::new(&name))?, false))
-        }
-        _ => None,
-    };
-    let mut foreign_frame = 0usize;
+    if table_only && outputs.energy.is_some() {
+        writeln!(
+            log,
+            "Nonlinear soft-core: energies and foreign works go to the energy table; \
+             no energy file {} is written",
+            inp.ene_file.as_deref().unwrap_or_default()
+        )
+        .map_err(logerr)?;
+    }
     let xfin = outputs.restart.as_deref();
     let mut summary = Summary {
         trajectory_atoms: trj.as_ref().map_or(0, |t| t.included()),
@@ -602,17 +564,15 @@ pub fn run_loaded(
                 system: &sys,
             });
         }
-        if let (Some((out, header)), Some(row)) = (&mut fhe, &e.foreign) {
-            if let Some(m) = row.max_difference {
-                writeln!(
-                    log,
-                    "Foreign correction/direct max abs work difference: {}",
-                    fortran::es_edit(12, 4, m)
-                )
-                .map_err(logerr)?;
-            }
-            foreign_frame += 1;
-            write_fhe_row(out, header, &sys, foreign_frame, row).map_err(|e| err("fhe file", e))?;
+        if let Some(m) = e.foreign.as_ref().and_then(|row| row.max_difference)
+            && inp.iene_cycle > 0
+        {
+            writeln!(
+                log,
+                "Foreign correction/direct max abs work difference: {}",
+                fortran::es_edit(12, 4, m)
+            )
+            .map_err(logerr)?;
         }
         if let Some(xfin) = xfin
             && istep.is_multiple_of(1000)
@@ -631,9 +591,6 @@ pub fn run_loaded(
     }
     if let Some(mut out) = ene {
         out.flush().map_err(|e| err("energy file", e))?;
-    }
-    if let Some((mut out, _)) = fhe {
-        out.flush().map_err(|e| err("fhe file", e))?;
     }
     if crate::par::profile::enabled() {
         eprint!("{}", crate::par::profile::report(nsteps));

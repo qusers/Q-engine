@@ -8,6 +8,7 @@ pub mod constraints;
 pub mod energy_file;
 pub mod energy_table;
 pub mod fep;
+pub mod foreign_bar;
 pub mod fortran;
 pub mod input;
 pub mod lincs;

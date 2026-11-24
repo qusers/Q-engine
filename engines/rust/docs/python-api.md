@@ -116,6 +116,8 @@ API summary:
 | `RunResult` | QGPU's fields (`lambdas, steps, q_energy, upot, ukin, utot, final_q, final_upot, final_ukin, final_utot`) plus `time_ps, temperature, tfree, tfree_solute, tfree_solvent, q_terms, system_terms, final_*`, `energy_file_bytes()`, `append_csv`, `to_records`, `to_dataframe` |
 | `qfep(inp, energies, workdir=None, energies_csv=True)` | `rustfep qfep`'s output from `RunResult`s, bytes or files (Q dev, writing `energies.csv` into `workdir`; `energies_csv=False`: Q main, as `--no-energies-csv`); `QfepError` on failure |
 | `read_energy_file(path_or_bytes, n_states, n_offdiag=0)` | the `.en` records as arrays |
+| `RunResult.foreign_lambdas`, `foreign_work` | nonlinear soft-core runs: target state-2 weights (M,) and works H(target) − H(source) (n_frames, M), the table's `foreign_lambda_k`, `W_k`; `None` otherwise. Such runs write no `.en`/`.fhe` file (docs/foreign-work-table.md) |
+| `foreign_bar(tables, temperature=298.0, skip=100, stride=1)` | `rustfep bar`: QligFEP's foreign-work BAR on energy tables → dict (the keys of `PREFIX.json`) |
 | `set_threads`, `threads`, `set_fast`, `fast` | process-wide settings (environment variables take precedence) |
 
 Units: Q's. Energies kcal/mol, coordinates Å, velocities Å per Q time unit

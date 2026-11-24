@@ -1,15 +1,19 @@
 """Criteria SC7 (fast mode) and SC8 (foreign-work BAR) of
-docs/softcore-constraints.md.
+docs/softcore-constraints.md, and F5 of docs/foreign-work-table.md.
 
 For every window case of reference/system/softcore-constraints/, the release
-CLI runs the case's input
-  - in fast mode (CLI default) on 1 and 4 threads: run.en and run.en.fhe
-    must be identical (SC7);
+CLI runs the case's input (run label = case name, energy table
+energy_table.csv in the run directory; no .en or .fhe file is written)
+  - in fast mode (CLI default) on 1 and 4 threads: the energy tables must be
+    identical (SC7);
   - in exact mode (RUSTFEP_FAST=0, 4 threads).
-Then QligFEP's analyze_fhe (src/QligFEP/analyze_fhe.py at SOFTCORE_REVISION,
-skip=0) is applied per method x constraint set to the five window sidecars
-from Q, from rustFEP exact mode and from rustFEP fast mode. The exact-mode
-result must equal Q's (SC8); the fast-mode total is reported.
+Per method x constraint set, `rustfep bar` on the five exact-mode tables
+must agree with QligFEP's analyze_fhe (src/QligFEP/analyze_fhe.py at
+SOFTCORE_REVISION) on Q's five .fhe fixtures (SC8, F5): ΔG per window and
+total within 1e-9 kcal/mol, other diagnostics within 1e-9 relative, frame
+counts and overlap flags exact, for skip=0 and for skip=3 stride=2; with the
+default skip (100 > 9 frames) both must refuse. The fast-mode total is
+reported.
 
 Needs numpy and scipy, e.g. (after cargo build --release -p rustfep-cli):
   python3 scripts/bench/locked.py uv run --no-project --with numpy --with scipy \
@@ -35,9 +39,16 @@ SETS = ("shake", "lincs", "settle", "lincs_settle")
 WINDOWS = ("l000", "l025", "l050", "l075", "l100")
 
 
+TABLE = "energy_table.csv"
+SELECTIONS = ((0, 1), (3, 2))
+
+
 def run(case, tag, env_extra):
     d = WORK / f"{case}_{tag}"
     d.mkdir(parents=True, exist_ok=True)
+    for old in (TABLE, "run.en", "run.en.fhe"):
+        if (d / old).exists():
+            (d / old).write_bytes(b"")  # never removed; emptied so the run starts a new table
     meta = json.loads((FIX / "cases.json").read_text())["cases"][case]
     shutil.copyfile(FIX / meta["topology"], d / "system.top")
     for f in ("system.fep", "run.inp"):
@@ -45,10 +56,44 @@ def run(case, tag, env_extra):
     env = dict(os.environ, **env_extra)
     if "RUSTFEP_FAST" not in env_extra:
         env.pop("RUSTFEP_FAST", None)
-    out = subprocess.run([str(CLI), "qdyn", "run.inp"], cwd=d, env=env, capture_output=True, text=True)
+    out = subprocess.run([str(CLI), "qdyn", "run.inp", "--run", case], cwd=d, env=env,
+                         capture_output=True, text=True)
     if out.returncode:
         raise RuntimeError(f"{case} {tag}: {out.stderr}")
+    for f in ("run.en", "run.en.fhe"):
+        if (d / f).exists() and (d / f).stat().st_size:
+            raise RuntimeError(f"{case} {tag}: {f} written")
     return d
+
+
+def bar(tables, skip, stride, prefix):
+    """rustfep bar; returns the JSON dict or the error text."""
+    r = subprocess.run([str(CLI), "bar", *map(str, tables), "--skip", str(skip), "--stride", str(stride),
+                        "-o", str(prefix)], capture_output=True, text=True)
+    if r.returncode:
+        return r.stderr.strip()
+    return json.loads(Path(f"{prefix}.json").read_text())
+
+
+def agree(want, got):
+    """F5 tolerances; returns a list of differences."""
+    bad = []
+    if want["windows"] != got["windows"]:
+        bad.append(f"windows {want['windows']} vs {got['windows']}")
+    if abs(want["total_delta_g_kcal"] - got["total_delta_g_kcal"]) > 1e-9:
+        bad.append(f"total {want['total_delta_g_kcal']!r} vs {got['total_delta_g_kcal']!r}")
+    for a, b in zip(want["adjacent"], got["adjacent"], strict=True):
+        for k, v in a.items():
+            w = b[k]
+            if isinstance(v, (bool, int)) and not isinstance(v, float):
+                ok = v == w
+            elif k in ("delta_g_kcal", "cumulative_delta_g_kcal", "lambda2_i", "lambda2_j"):
+                ok = abs(v - w) <= 1e-9
+            else:
+                ok = abs(v - w) <= 1e-9 * max(abs(v), 1e-3)
+            if not ok:
+                bad.append(f"{a['lambda2_i']}->{a['lambda2_j']} {k}: {v!r} vs {w!r}")
+    return bad
 
 
 def main():
@@ -63,28 +108,45 @@ def main():
     ok = True
     for m in METHODS:
         for s in SETS:
-            q_paths, exact_paths, fast_paths = [], [], []
+            q_paths, exact_tables, fast_tables = [], [], []
             for w in WINDOWS:
                 case = f"{m}_{s}_{w}"
                 one = run(case, "fast_t1", {"RUSTFEP_THREADS": "1"})
                 four = run(case, "fast_t4", {"RUSTFEP_THREADS": "4"})
                 exact = run(case, "exact_t4", {"RUSTFEP_THREADS": "4", "RUSTFEP_FAST": "0"})
-                same = all((one / f).read_bytes() == (four / f).read_bytes() for f in ("run.en", "run.en.fhe"))
+                same = (one / TABLE).read_bytes() == (four / TABLE).read_bytes()
                 ok &= same
                 if not same:
                     print(f"SC7 {case}: fast mode differs between 1 and 4 threads")
                 q_paths.append(FIX / case / "run.en.fhe")
-                exact_paths.append(exact / "run.en.fhe")
-                fast_paths.append(four / "run.en.fhe")
-            want = analyze_fhe(q_paths, skip=0)
-            got = analyze_fhe(exact_paths, skip=0)
-            fast = analyze_fhe(fast_paths, skip=0)
-            equal = got == want
-            ok &= equal
-            print(f"{m}_{s}: Q dG {want['total_delta_g_kcal']!r}, rustFEP exact {got['total_delta_g_kcal']!r} "
-                  f"(result dict equal: {equal}), fast {fast['total_delta_g_kcal']!r} "
-                  f"(diff {fast['total_delta_g_kcal'] - want['total_delta_g_kcal']:.2e})")
-    print("SC7 fast-mode threads and SC8 BAR:", "met" if ok else "NOT met")
+                exact_tables.append(exact / TABLE)
+                fast_tables.append(four / TABLE)
+            for skip, stride in SELECTIONS:
+                want = analyze_fhe(q_paths, skip=skip, stride=stride)
+                got = bar(exact_tables, skip, stride, WORK / f"{m}_{s}_exact")
+                fast = bar(fast_tables, skip, stride, WORK / f"{m}_{s}_fast")
+                if isinstance(got, str) or isinstance(fast, str):
+                    ok = False
+                    print(f"{m}_{s} skip {skip} stride {stride}: rustfep bar failed: {got if isinstance(got, str) else fast}")
+                    continue
+                bad = agree(want, got)
+                ok &= not bad
+                print(f"{m}_{s} skip {skip} stride {stride}: Q+analyze_fhe dG {want['total_delta_g_kcal']!r}, "
+                      f"rustfep bar exact {got['total_delta_g_kcal']!r} "
+                      f"(diff {got['total_delta_g_kcal'] - want['total_delta_g_kcal']:.1e}; agree: {not bad}), "
+                      f"fast {fast['total_delta_g_kcal']!r}")
+                for line in bad:
+                    print("   ", line)
+            # The default skip leaves no frames: both refuse.
+            try:
+                analyze_fhe(q_paths)
+                q_refused = False
+            except ValueError:
+                q_refused = True
+            r_refused = isinstance(bar(exact_tables, 100, 1, WORK / f"{m}_{s}_default"), str)
+            ok &= q_refused and r_refused
+            print(f"{m}_{s} default skip: analyze_fhe refuses {q_refused}, rustfep bar refuses {r_refused}")
+    print("SC7 fast-mode threads, SC8/F5 BAR:", "met" if ok else "NOT met")
     return 0 if ok else 1
 
 
