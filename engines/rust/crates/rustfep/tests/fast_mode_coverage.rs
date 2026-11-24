@@ -35,6 +35,10 @@ struct Case {
     restart: Option<String>,
     /// Topology read with `iuse_switch_atom = 0` (in memory).
     no_switch: bool,
+    /// The second water's hydrogens get +0.01 e and −0.01 e (in memory):
+    /// a solvent that is not uniform, which the SPC fast kernels must not
+    /// take (docs/pr23-review.md, V4, coordinator's review).
+    odd_water: bool,
     /// What the fast kernels must evaluate themselves (`None`: the box).
     expect: Option<fn(&FastKernels) -> bool>,
     /// Text form of `expect`, for the failure message.
@@ -114,6 +118,7 @@ fn softcons(
         input: with_steps(&read(&format!("{dir}/run.inp"))),
         restart: None,
         no_switch: false,
+        odd_water: false,
         expect: Some(expect),
         what,
     }
@@ -128,6 +133,7 @@ fn softcore_json(case: &'static str, expect: fn(&FastKernels) -> bool, what: &'s
         input: with_steps(meta["input"].as_str().unwrap()),
         restart: None,
         no_switch: false,
+        odd_water: false,
         expect: Some(expect),
         what,
     }
@@ -147,6 +153,7 @@ fn minconstr(
         input: with_steps(&read(&format!("minconstr/{case}/run.inp"))),
         restart: None,
         no_switch: false,
+        odd_water: false,
         expect: Some(expect),
         what,
     }
@@ -169,6 +176,7 @@ fn json_case(
         input: with_steps(meta["input"].as_str().unwrap()),
         restart: None,
         no_switch: false,
+        odd_water: false,
         expect: Some(expect),
         what,
     }
@@ -304,6 +312,23 @@ fn linear_softcore_na_no_switch() -> Case {
     c
 }
 
+/// A solvent whose waters are not all alike (in memory, from the case
+/// above): exact mode uses every atom's own charge, so the SPC fast
+/// kernels, which take the first water's, must hand over to the per-atom
+/// kernels.
+fn nonuniform_water() -> Case {
+    let mut c = linear_softcore_na_no_switch();
+    c.name = "nonuniform_water";
+    c.odd_water = true;
+    // Without the `Solvent::uniform` guard this case entered FastPw and the
+    // SPC water–water kernel and its gradient was off by 4.4e-2 kcal/mol/Å
+    // (bound 2.7e-12). Q–water keeps the first water's charges in both
+    // modes, as Q's `nonbon2_qw` does.
+    c.expect = Some(|k| k.pw_spc_waters == 0 && k.pw_pairs > 0 && !k.ww_fast && k.qw_fast);
+    c.what = "generic pw and ww fallback (per-atom charges), qw fast";
+    c
+}
+
 fn cases_small() -> Vec<Case> {
     vec![
         // Geometric rule, real solute–solute pairs, no water, no FEP.
@@ -370,6 +395,7 @@ fn cases_solvated() -> Vec<Case> {
         arithmetic_plain(),
         geometric_no_switch(),
         linear_softcore_na_no_switch(),
+        nonuniform_water(),
         linear_softcore_benzene(),
         linear_softcore_na(),
         three_states(),
@@ -473,6 +499,11 @@ fn build(case: &Case, fast: bool) -> (System, Vec<f64>, Vec<f64>, input::QdynInp
     let mut top = topology::read(&fixture(&case.top)).unwrap();
     if case.no_switch {
         top.iuse_switch_atom = 0;
+    }
+    if case.odd_water {
+        let ns = top.nat_solute;
+        top.crg[ns + 4] += 0.01;
+        top.crg[ns + 5] -= 0.01;
     }
     let fep = case
         .fep

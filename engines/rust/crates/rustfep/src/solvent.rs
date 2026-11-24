@@ -73,6 +73,11 @@ pub struct Solvent {
     /// Topology `solvent_type 1`: three-atom solvent (geometric rule:
     /// `nonbond_3atomsolvent`, `nonbond_qw_3atom`); otherwise SPC-type.
     pub three_atom: bool,
+    /// Every water has the first water's atom types and charges, with both
+    /// hydrogens at minus half the oxygen charge. The SPC fast kernels take
+    /// the first water's parameters for all waters, so they run only then
+    /// (the exact arithmetic kernels use every atom's own).
+    pub uniform: bool,
 }
 
 /// Ordered solute–water neighbours for a sphere rebuild. Each group has one
@@ -228,12 +233,20 @@ impl Solvent {
         } else {
             (0.0, 0.0)
         };
+        let uniform = (0..nwat).all(|w| {
+            let o = ns + 3 * w;
+            (0..3).all(|k| top.iac[o + k] == top.iac[ns + k])
+                && top.crg[o] == ow
+                && top.crg[o + 1] == hw
+                && top.crg[o + 2] == hw
+        });
         Solvent {
             nat_solute: ns,
             nwat,
             crg_ow: (f64::from(ow) * scale) as f32,
             crg_hw: (f64::from(hw) * scale) as f32,
             three_atom: top.solvent_type == 1,
+            uniform,
         }
     }
 
@@ -617,7 +630,7 @@ impl Solvent {
 
     /// Whether every solute–water hydrogen pair has zero LJ (SPC/TIP3P).
     pub(crate) fn pw_spc_zero_h_lj(&self, sp: &SolutePairs) -> bool {
-        if self.nwat == 0 || self.three_atom || sp.switch_atoms {
+        if self.nwat == 0 || self.three_atom || sp.switch_atoms || !self.uniform {
             return false;
         }
         let th1 = sp.iac[self.nat_solute + 1];
@@ -763,7 +776,7 @@ impl Solvent {
     /// rule, SPC-type solvent, zero O–H and H–H LJ) rather than falling
     /// back to [`Self::ww_energy_range`].
     pub(crate) fn ww_fast_applies(&self, sp: &SolutePairs) -> bool {
-        if sp.geometric || self.three_atom || self.nwat == 0 {
+        if sp.geometric || self.three_atom || self.nwat == 0 || !self.uniform {
             return false;
         }
         let ns = self.nat_solute;
