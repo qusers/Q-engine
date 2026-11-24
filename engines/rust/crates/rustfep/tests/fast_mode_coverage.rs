@@ -813,6 +813,9 @@ fn thrombin_lists_enter_the_fast_kernels() {
 #[test]
 #[ignore = "external input: FAST_COVERAGE_DIR, run with --release --ignored"]
 fn external_window_fast_against_exact() {
+    // Part of the fixture suite: without reference/system it fails like
+    // the others (scripts/ci/fixture_free.py), not as a vacuous pass.
+    fixture("manifest.json");
     let Ok(dir) = std::env::var("FAST_COVERAGE_DIR") else {
         println!("FAST_COVERAGE_DIR not set: skipped");
         return;
