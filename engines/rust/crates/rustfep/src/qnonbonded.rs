@@ -569,7 +569,8 @@ impl QPairs {
     /// evaluates itself and of runs it hands to [`Self::qp_energy`] (1-4
     /// partners, partial runs). Block boundaries can split more runs.
     pub(crate) fn fast_qp_runs(&self, sp: &SolutePairs, list: &[QPPair]) -> Option<(usize, usize)> {
-        if self.nonlinear.is_some() || sp.geometric {
+        let nonlinear_fast = self.nonlinear.as_ref().is_some_and(|nl| !nl.general);
+        if !nonlinear_fast && (self.nonlinear.is_some() || sp.geometric) {
             return None;
         }
         let nqat = self.iqseq.len();
@@ -582,6 +583,7 @@ impl QPairs {
                 && list[idx + nqat - 1].j == j
                 && list[idx + nqat - 1].iq == nqat - 1
                 && !self.has_q14[j]
+                && (!nonlinear_fast || self.nonlinear.as_ref().unwrap().fast_qp_type_ok(sp.iac[j]))
             {
                 fast += 1;
                 idx += nqat;
@@ -611,6 +613,12 @@ impl QPairs {
         d: &mut [f64],
         eq: &mut [QEnergies],
     ) {
+        if let Some(nl) = &self.nonlinear
+            && !nl.general
+            && eq.len() >= self.nstates
+        {
+            return nl.qp_energy_fast(self, sp, list, &self.has_q14, lambdas, x, d, eq);
+        }
         if self.nonlinear.is_some() || sp.geometric || eq.len() < self.nstates {
             return self.qp_energy(sp, list, None, lambdas, x, d, eq);
         }

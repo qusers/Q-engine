@@ -24,6 +24,8 @@
 //! - **Water.** The Q–water kernel takes the LJ code from the Q atom's
 //!   topology type, the Q atom's LJ set 1 and the water's set of that code.
 
+mod fast;
+
 use crate::fep::{Fep, SoftcoreMethod};
 use crate::nonbonded::SolutePairs;
 use crate::qnonbonded::QPairs;
@@ -395,6 +397,8 @@ pub struct Nonlinear {
     /// `foreign_hamiltonian_evaluation`: the general radius path for every
     /// pair (direct foreign-Hamiltonian evaluation).
     pub general: bool,
+    /// Fast-mode Q–ordinary tables (`fast.rs`).
+    fast_qp: fast::FastQp,
 }
 
 impl Nonlinear {
@@ -454,7 +458,7 @@ impl Nonlinear {
                 }
             }
         }
-        Nonlinear {
+        let mut nl = Nonlinear {
             method,
             enabled,
             lj_rsc,
@@ -465,7 +469,10 @@ impl Nonlinear {
             geometric,
             qp_pairs,
             general: false,
-        }
+            fast_qp: fast::FastQp::default(),
+        };
+        nl.fast_qp = fast::FastQp::new(&nl, qp, sp);
+        nl
     }
 
     fn rsc_table(&self, iq: usize, col: usize, s: usize) -> f64 {
