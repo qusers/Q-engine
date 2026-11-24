@@ -10,6 +10,12 @@ qgpu_log_oracle::split_masks_numbers_only
 rustfep::energy_file::tests::round_trip
 rustfep::energy_table::tests::header_counts_columns
 rustfep::energy_table::tests::labels_are_quoted_when_needed
+rustfep::foreign_bar::tests::bar_of_constant_works
+rustfep::foreign_bar::tests::bar_of_symmetric_gaussian_works_is_zero
+rustfep::foreign_bar::tests::missing_target_window
+rustfep::foreign_bar::tests::parts_concatenate_and_methods_do_not_mix
+rustfep::foreign_bar::tests::reads_and_analyses_a_table
+rustfep::foreign_bar::tests::refusals_of_analyze_fhe
 rustfep::fortran::tests::crlf_and_fixed_fields
 rustfep::fortran::tests::exponent_edits_match_gfortran
 rustfep::fortran::tests::fortran_integers
