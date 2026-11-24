@@ -475,8 +475,12 @@ pub mod profile {
     pub const ROWS: usize = 19;
     pub const WW_BLOCKS: usize = 20;
     pub const WW_KERNEL: usize = 21;
+    pub const QP_KERNEL: usize = 22;
+    pub const QW_KERNEL: usize = 23;
+    pub const QQ_KERNEL: usize = 24;
+    pub const FOREIGN: usize = 25;
 
-    pub const NAMES: [&str; 22] = [
+    pub const NAMES: [&str; 26] = [
         "pair lists and LRF fields",
         "  of which LRF fields",
         "nonbonded forces",
@@ -499,6 +503,10 @@ pub mod profile {
         "  of lists: exact rows",
         "  of lists: fast water blocks",
         "  of kernels: ww, task sum",
+        "  of kernels: qp, task sum",
+        "  of kernels: qw, task sum",
+        "  of rest task: qq",
+        "foreign work (energy steps)",
     ];
     static NS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
 

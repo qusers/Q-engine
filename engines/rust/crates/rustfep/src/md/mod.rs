@@ -829,7 +829,9 @@ impl System {
             && istep.is_multiple_of(fw.iene_cycle)
             && istep > 0
         {
+            let tf = std::time::Instant::now();
             e.foreign = Some(self.foreign_row(istep, x, &e)?);
+            profile::add(profile::FOREIGN, tf);
         }
         // Q main NEQ work integral over steps 2 to nsteps − 2.
         if let Some(neq) = self.neq

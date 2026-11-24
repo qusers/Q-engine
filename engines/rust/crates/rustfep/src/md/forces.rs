@@ -768,7 +768,9 @@ impl System {
                 }
             }
             if let Some((qp, qb)) = qall {
+                let tq = profile::start();
                 qp.qq_energy(sp, lambdas, x, dd, &mut e.q);
+                profile::lap(profile::QQ_KERNEL, tq);
                 for (s, &l) in lambdas.iter().enumerate() {
                     e.q_bonded.push(qb.state(s, l, x, dd, morse));
                 }
@@ -822,11 +824,7 @@ impl System {
                     |k: PairKernel| !on_gpu || matches!(k, PairKernel::Qp | PairKernel::Qw);
                 for kernel in order {
                     if kernels.runs(kernel) && on_cpu(kernel) {
-                        let t = if kernel == PairKernel::Ww {
-                            profile::start()
-                        } else {
-                            None
-                        };
+                        let t = profile::start();
                         match kernel {
                             PairKernel::Pp => {
                                 (o.e.pp_el, o.e.pp_vdw) =
@@ -863,7 +861,13 @@ impl System {
                                 );
                             }
                         }
-                        profile::lap(profile::WW_KERNEL, t);
+                        let slot = match kernel {
+                            PairKernel::Ww => profile::WW_KERNEL,
+                            PairKernel::Qp => profile::QP_KERNEL,
+                            PairKernel::Qw => profile::QW_KERNEL,
+                            _ => continue,
+                        };
+                        profile::lap(slot, t);
                     }
                 }
                 o
