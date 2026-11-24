@@ -119,14 +119,29 @@ pub fn read_table(text: &str, name: &str) -> Result<Vec<RunSamples>, String> {
             .map(|&c| real(r, c, line))
             .collect::<Result<Vec<_>, _>>()?;
         let src = [real(r, l1, line)?, real(r, l2, line)?];
-        let targets = lam
-            .iter()
-            .map(|&c| real(r, c, line))
-            .collect::<Result<Vec<_>, _>>()?;
-        let w = work
-            .iter()
-            .map(|&c| real(r, c, line))
-            .collect::<Result<Vec<_>, _>>()?;
+        // A run with fewer targets than the table leaves the surplus
+        // columns empty (docs/foreign-work-table.md, amendment 1).
+        let (mut targets, mut w) = (Vec::new(), Vec::new());
+        for (&cl, &cw) in lam.iter().zip(&work) {
+            match (r[cl].is_empty(), r[cw].is_empty()) {
+                (true, true) => {}
+                (false, false) => {
+                    targets.push(real(r, cl, line)?);
+                    w.push(real(r, cw, line)?);
+                }
+                _ => {
+                    return Err(format!(
+                        "{name}: line {line}: {} and {} must both be empty or both be set",
+                        head[cl], head[cw]
+                    ));
+                }
+            }
+        }
+        if targets.is_empty() {
+            return Err(format!(
+                "{name}: line {line}: no foreign target in this row"
+            ));
+        }
         let k = *index.entry(r[run].clone()).or_insert_with(|| {
             runs.push(RunSamples {
                 run: r[run].clone(),
