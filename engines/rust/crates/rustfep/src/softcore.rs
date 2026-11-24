@@ -399,6 +399,9 @@ pub struct Nonlinear {
     pub general: bool,
     /// Fast-mode Q–ordinary tables (`fast.rs`).
     fast_qp: fast::FastQp,
+    /// Fast-mode Q–water tables, built at the first fast call (they need
+    /// the solvent) for that call's λ.
+    fast_qw: std::sync::OnceLock<fast::QwTables>,
 }
 
 impl Nonlinear {
@@ -470,6 +473,7 @@ impl Nonlinear {
             qp_pairs,
             general: false,
             fast_qp: fast::FastQp::default(),
+            fast_qw: std::sync::OnceLock::new(),
         };
         nl.fast_qp = fast::FastQp::new(&nl, qp, sp);
         nl

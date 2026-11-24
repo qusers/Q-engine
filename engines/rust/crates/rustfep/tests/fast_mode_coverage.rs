@@ -408,9 +408,9 @@ fn cases_solvated() -> Vec<Case> {
                     && k.pw_pairs > 0
                     && k.ww_fast
                     && matches!(k.qp_runs, Some((f, _)) if f > 0)
-                    && !k.qw_fast
+                    && k.qw_fast
             },
-            "pp, pw, ww, nonlinear qp fast; qw fallback (nonlinear)",
+            "pp, pw, ww, nonlinear qp and qw fast",
         ),
         softcons(
             "beutler_lincs_settle_l050",
@@ -419,9 +419,9 @@ fn cases_solvated() -> Vec<Case> {
                 k.pp_pairs > 0
                     && k.ww_fast
                     && matches!(k.qp_runs, Some((f, _)) if f > 0)
-                    && !k.qw_fast
+                    && k.qw_fast
             },
-            "pp, ww, nonlinear qp fast; qw fallback (nonlinear)",
+            "pp, ww, nonlinear qp and qw fast",
         ),
         softcons(
             "gapsys_geometric_lincs_settle_l050",
@@ -431,8 +431,9 @@ fn cases_solvated() -> Vec<Case> {
                     && k.pw_pairs > 0
                     && !k.ww_fast
                     && matches!(k.qp_runs, Some((f, _)) if f > 0)
+                    && k.qw_fast
             },
-            "pp, pw, nonlinear qp fast; ww/qw fallback",
+            "pp, pw, nonlinear qp and qw fast; ww fallback (geometric)",
         ),
         softcons(
             "beutler_geometric_lincs_settle_l050",
@@ -442,8 +443,9 @@ fn cases_solvated() -> Vec<Case> {
                     && k.pw_pairs > 0
                     && !k.ww_fast
                     && matches!(k.qp_runs, Some((f, _)) if f > 0)
+                    && k.qw_fast
             },
-            "pp, pw, nonlinear qp fast; ww/qw fallback",
+            "pp, pw, nonlinear qp and qw fast; ww fallback (geometric)",
         ),
         // Strict SHAKE under Q dev rules.
         softcons(
@@ -455,13 +457,13 @@ fn cases_solvated() -> Vec<Case> {
         // Three-atom solvent (solvent_type 1, geometric) with soft-core.
         softcore_json(
             "beutler_3atom_l050",
-            |k| k.pp_pairs > 0 && k.pw_pairs > 0 && k.pw_spc_waters == 0 && !k.ww_fast,
-            "pp, generic pw; ww fallback (three-atom)",
+            |k| k.pp_pairs > 0 && k.pw_pairs > 0 && k.pw_spc_waters == 0 && !k.ww_fast && k.qw_fast,
+            "pp, generic pw, nonlinear qw fast; ww fallback (three-atom)",
         ),
         softcore_json(
             "gapsys_3atom_l050",
-            |k| k.pp_pairs > 0 && k.pw_pairs > 0 && k.pw_spc_waters == 0 && !k.ww_fast,
-            "pp, generic pw; ww fallback (three-atom)",
+            |k| k.pp_pairs > 0 && k.pw_pairs > 0 && k.pw_spc_waters == 0 && !k.ww_fast && k.qw_fast,
+            "pp, generic pw, nonlinear qw fast; ww fallback (three-atom)",
         ),
         // Three-atom solvent, linear FEP on Na⁺ (no solute–solute pairs).
         json_case(
@@ -833,8 +835,8 @@ fn external_window_fast_against_exact() {
         restart: Some(file("restart")),
         no_switch: false,
         odd_water: false,
-        expect: Some(|k| matches!(k.qp_runs, Some((f, _)) if f > 0)),
-        what: "fast qp runs",
+        expect: Some(|k| matches!(k.qp_runs, Some((f, _)) if f > 0) && k.qw_fast),
+        what: "fast qp runs and fast qw",
     };
     static_check(&case);
     trajectory_check(&case, false);

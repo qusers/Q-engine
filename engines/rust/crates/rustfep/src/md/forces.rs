@@ -1182,8 +1182,9 @@ impl System {
                 None => self.sv.ww_fast_applies(&self.sp) && !self.ww.is_empty(),
             },
             qp_runs: q.and_then(|(qp, _)| qp.fast_qp_runs(&self.sp, &self.qp_list)),
-            qw_fast: q.is_some_and(|(qp, _)| {
-                qp.nonlinear.is_none() && !self.sp.geometric && qp.fast_qw_spc
+            qw_fast: q.is_some_and(|(qp, _)| match &qp.nonlinear {
+                Some(nl) => !nl.general,
+                None => !self.sp.geometric && qp.fast_qw_spc,
             }) && !self.qw_list.is_empty(),
         })
     }
