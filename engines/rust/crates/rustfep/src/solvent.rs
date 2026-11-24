@@ -759,6 +759,25 @@ impl Solvent {
         (el, vdw)
     }
 
+    /// Whether [`Self::ww_energy_fast`] runs its own kernel (arithmetic
+    /// rule, SPC-type solvent, zero O–H and H–H LJ) rather than falling
+    /// back to [`Self::ww_energy_range`].
+    pub(crate) fn ww_fast_applies(&self, sp: &SolutePairs) -> bool {
+        if sp.geometric || self.three_atom || self.nwat == 0 {
+            return false;
+        }
+        let ns = self.nat_solute;
+        let to = sp.iac[ns];
+        let th1 = sp.iac[ns + 1];
+        let th2 = sp.iac[ns + 2];
+        let [a_oh1, b_oh1] = sp.mixed(to as u32, th1 as u32, sp.ljcod[to][th1]);
+        let [a_oh2, b_oh2] = sp.mixed(to as u32, th2 as u32, sp.ljcod[to][th2]);
+        let [a_hh, b_hh] = sp.mixed(th1 as u32, th2 as u32, sp.ljcod[th1][th2]);
+        [a_oh1, b_oh1, a_oh2, b_oh2, a_hh, b_hh]
+            .iter()
+            .all(|&v| v == 0.0)
+    }
+
     /// Fast-mode sphere water–water kernel: for arithmetic SPC/TIP3P water
     /// (zero H LJ), hoists charges and O–O LJ once, keeps `x[iw]` and `d[iw]`
     /// in registers, and evaluates O–O with LJ + 8 remaining site pairs
@@ -772,25 +791,11 @@ impl Solvent {
         x: &[f64],
         d: &mut [f64],
     ) -> (f64, f64) {
-        if sp.geometric || self.three_atom || self.nwat == 0 {
+        if !self.ww_fast_applies(sp) {
             return self.ww_energy_range(sp, list, None, block, x, d);
         }
         let ns = self.nat_solute;
         let to = sp.iac[ns];
-        let th1 = sp.iac[ns + 1];
-        let th2 = sp.iac[ns + 2];
-        let [a_oh1, b_oh1] = sp.mixed(to as u32, th1 as u32, sp.ljcod[to][th1]);
-        let [a_oh2, b_oh2] = sp.mixed(to as u32, th2 as u32, sp.ljcod[to][th2]);
-        let [a_hh, b_hh] = sp.mixed(th1 as u32, th2 as u32, sp.ljcod[th1][th2]);
-        if a_oh1 != 0.0
-            || b_oh1 != 0.0
-            || a_oh2 != 0.0
-            || b_oh2 != 0.0
-            || a_hh != 0.0
-            || b_hh != 0.0
-        {
-            return self.ww_energy_range(sp, list, None, block, x, d);
-        }
         let [a_oo, b_oo] = sp.mixed(to as u32, to as u32, sp.ljcod[to][to]);
         let q = [sp.crg[ns], sp.crg[ns + 1], sp.crg[ns + 2]];
         let qoo = f64::from(q[0] * q[0]);

@@ -860,6 +860,10 @@ pub(crate) struct FastPairs {
 }
 
 impl FastPairs {
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     pub(crate) fn from_slice(pairs: &[Pair]) -> Self {
         if pairs.is_empty() {
             return Self::default();

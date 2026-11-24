@@ -56,6 +56,7 @@ mod nonlinear;
 mod periodic;
 
 pub use fire::{ConstraintProjector, FS_TO_INTERNAL, Fire};
+pub use forces::FastKernels;
 use forces::ParState;
 pub use minimize::Minimize;
 pub use nonlinear::{Foreign, ForeignRow};
