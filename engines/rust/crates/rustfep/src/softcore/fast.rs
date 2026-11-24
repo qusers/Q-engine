@@ -44,6 +44,18 @@ pub(super) struct QpAtom {
 pub(super) struct QpState {
     atoms: Vec<QpAtom>,
     lj: Vec<[f64; 4]>,
+    /// The same, two Q atoms per entry, lanes contiguous (pairs of
+    /// `atoms`, without an odd last one), indexed `jt * (n / 2) + c`.
+    lj2: Vec<Lj2>,
+}
+
+/// `[c12, c6, r_lj, aux]` of two Q atoms, one array per field.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Lj2 {
+    c12: [f64; 2],
+    c6: [f64; 2],
+    rlj: [f64; 2],
+    aux: [f64; 2],
 }
 
 /// Fast-mode Q–ordinary tables, built once with the start-up radii.
@@ -96,7 +108,20 @@ impl FastQp {
                     lj.push([c12, c6, rlj, aux]);
                 }
             }
-            states.push(QpState { atoms, lj });
+            let n = active.len();
+            let mut lj2 = Vec::with_capacity(natyps * (n / 2));
+            for jt in 0..natyps {
+                for c in 0..n / 2 {
+                    let (a, b) = (lj[jt * n + 2 * c], lj[jt * n + 2 * c + 1]);
+                    lj2.push(Lj2 {
+                        c12: [a[0], b[0]],
+                        c6: [a[1], b[1]],
+                        rlj: [a[2], b[2]],
+                        aux: [a[3], b[3]],
+                    });
+                }
+            }
+            states.push(QpState { atoms, lj, lj2 });
         }
         let type_ok = (0..natyps)
             .map(|jt| (0..nqat).all(|iq| sp.ljcod[jt][sp.iac[qp.iqseq[iq]]] == 1))
@@ -181,17 +206,40 @@ impl Nonlinear {
         };
         let fq = &self.fast_qp;
         let xc = x.as_chunks::<3>().0;
-        // Positions and gradient accumulators of the active Q atoms.
-        let pos: Vec<Vec<[f64; 3]>> = fq
+        /// Two Q atoms, lanes contiguous.
+        struct Q2 {
+            x: [[f64; 2]; 3],
+            crg: [f32; 2],
+            qi_abs: [f64; 2],
+            qf: [f64; 2],
+        }
+        let packed: Vec<Vec<Q2>> = fq
             .states
             .iter()
-            .map(|st| st.atoms.iter().map(|a| xc[a.i]).collect())
+            .map(|st| {
+                st.atoms
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|[a, b]| {
+                        let (xa, xb) = (xc[a.i], xc[b.i]);
+                        Q2 {
+                            x: [[xa[0], xb[0]], [xa[1], xb[1]], [xa[2], xb[2]]],
+                            crg: [a.crg, b.crg],
+                            qi_abs: [a.qi_abs, b.qi_abs],
+                            qf: [a.qf, b.qf],
+                        }
+                    })
+                    .collect()
+            })
             .collect();
-        let mut dq: Vec<Vec<[f64; 3]>> = fq
-            .states
+        // Gradients of the Q atoms: per state, per pair, component, lane;
+        // and of an odd last atom.
+        let mut dq: Vec<Vec<[[f64; 2]; 3]>> = packed
             .iter()
-            .map(|st| vec![[0.0; 3]; st.atoms.len()])
+            .map(|p| vec![[[0.0; 2]; 3]; p.len()])
             .collect();
+        let mut dq_tail = vec![[0.0f64; 3]; ns];
         let mut el2 = vec![[0.0f64; 2]; ns];
         let mut vdw2 = vec![[0.0f64; 2]; ns];
         let mut idx = 0;
@@ -220,87 +268,56 @@ impl Nonlinear {
             for s in 0..ns {
                 let lam = lambdas[s];
                 let st = &fq.states[s];
-                let n = st.atoms.len();
-                let row = &st.lj[jt * n..(jt + 1) * n];
-                let (ps, pt) = pos[s].as_chunks::<2>();
-                let (atoms, at) = st.atoms.as_chunks::<2>();
-                let (rows, rt) = row.as_chunks::<2>();
-                let (dqs, dqt) = dq[s].as_chunks_mut::<2>();
+                let nc = packed[s].len();
+                let rows = &st.lj2[jt * nc..(jt + 1) * nc];
                 let mut els = el2[s];
                 let mut vdws = vdw2[s];
-                for (((p, a), l), g) in ps.iter().zip(atoms).zip(rows).zip(dqs.iter_mut()) {
+                for ((q, l), g) in packed[s].iter().zip(rows).zip(dq[s].iter_mut()) {
                     let mut dx = [[0.0; 2]; 3];
                     let mut rr = [0.0; 2];
                     let mut qq = [0.0; 2];
                     let mut rq = [0.0; 2];
+                    let mut vel = [0.0; 2];
+                    let mut vlj = [0.0; 2];
+                    let mut dv = [0.0; 2];
+                    let mut ok = true;
                     for m in 0..2 {
                         for k in 0..3 {
-                            dx[k][m] = xj[k] - p[m][k];
+                            dx[k][m] = xj[k] - q.x[k][m];
                         }
                         rr[m] = dx[0][m] * dx[0][m] + dx[1][m] * dx[1][m] + dx[2][m] * dx[2][m];
-                        qq[m] = f64::from(a[m].crg * cj);
+                        qq[m] = f64::from(q.crg[m] * cj);
                         rq[m] = if BEUTLER {
-                            a[m].qf
+                            q.qf[m]
                         } else {
-                            a[m].qf * (1.0 + sigma_q * (a[m].qi_abs * qj_abs))
+                            q.qf[m] * (1.0 + sigma_q * (q.qi_abs[m] * qj_abs))
                         };
+                        let site = [l.c12[m], l.c6[m], l.rlj[m], l.aux[m], qq[m], rq[m]];
+                        ok &= is_plain::<BEUTLER>(&site, rr[m]);
+                        (vel[m], vlj[m], dv[m]) = plain::<BEUTLER>(&site, rr[m], lam);
                     }
-                    let plain = (0..2).all(|m| {
-                        if BEUTLER {
-                            rr[m] * rr[m] * rr[m] + l[m][3] > 0.0 && rr[m] + rq[m] * rq[m] > 0.0
-                        } else {
-                            rr[m] > 0.0 && rr[m] >= l[m][3] && rr[m] >= rq[m] * rq[m]
-                        }
-                    });
-                    let mut dv = [0.0; 2];
-                    if plain {
+                    if !ok {
                         for m in 0..2 {
-                            let (c12, c6) = (l[m][0], l[m][1]);
-                            let (vel, vlj, dvm) = if BEUTLER {
-                                let rr2 = rr[m] * rr[m];
-                                let den = rr2 * rr[m] + l[m][3];
-                                let inv = 1.0 / den;
-                                let va = c12 * inv * inv;
-                                let vb = c6 * inv;
-                                let denq = rr[m] + rq[m] * rq[m];
-                                let invq = 1.0 / denq;
-                                let vel = qq[m] * invq.sqrt();
-                                let dvm = ((-12.0 * va + 6.0 * vb) * rr2 * inv - vel * invq) * lam;
-                                (vel, va - vb, dvm)
-                            } else {
-                                let r2 = 1.0 / rr[m];
-                                let r = r2.sqrt();
-                                let r6 = r2 * r2 * r2;
-                                let vel = qq[m] * r;
-                                let va = c12 * r6 * r6;
-                                let vb = c6 * r6;
-                                (vel, va - vb, r2 * (-vel - (12.0 * va - 6.0 * vb)) * lam)
-                            };
-                            els[m] += vel;
-                            vdws[m] += vlj;
-                            dv[m] = dvm;
-                        }
-                    } else {
-                        for m in 0..2 {
-                            let (vel, vlj, dvm) = pair_general(
-                                self, l[m][0], l[m][1], l[m][2], qq[m], rq[m], rr[m], lam,
+                            (vel[m], vlj[m], dv[m]) = pair_general(
+                                self, l.c12[m], l.c6[m], l.rlj[m], qq[m], rq[m], rr[m], lam,
                             );
-                            els[m] += vel;
-                            vdws[m] += vlj;
-                            dv[m] = dvm;
                         }
                     }
                     for m in 0..2 {
+                        els[m] += vel[m];
+                        vdws[m] += vlj[m];
                         for k in 0..3 {
                             let f = dv[m] * dx[k][m];
-                            g[m][k] -= f;
+                            g[k][m] -= f;
                             dj[k][m] += f;
                         }
                     }
                 }
-                if let (Some(p), Some(a), Some(l), Some(g)) =
-                    (pt.first(), at.first(), rt.first(), dqt.first_mut())
-                {
+                if st.atoms.len() % 2 == 1 {
+                    let n = st.atoms.len();
+                    let a = &st.atoms[n - 1];
+                    let l = &st.lj[jt * n + n - 1];
+                    let p = xc[a.i];
                     let dx = [xj[0] - p[0], xj[1] - p[1], xj[2] - p[2]];
                     let rr = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
                     let qq = f64::from(a.crg * cj);
@@ -314,7 +331,7 @@ impl Nonlinear {
                     vdws[0] += vlj;
                     for k in 0..3 {
                         let f = dv * dx[k];
-                        g[k] -= f;
+                        dq_tail[s][k] -= f;
                         dj[k][0] += f;
                     }
                 }
@@ -329,9 +346,17 @@ impl Nonlinear {
         }
         let dc = d.as_chunks_mut::<3>().0;
         for (s, st) in fq.states.iter().enumerate() {
-            for (a, g) in st.atoms.iter().zip(&dq[s]) {
+            for (pair, g) in st.atoms.as_chunks::<2>().0.iter().zip(&dq[s]) {
+                for m in 0..2 {
+                    for k in 0..3 {
+                        dc[pair[m].i][k] += g[k][m];
+                    }
+                }
+            }
+            if st.atoms.len() % 2 == 1 {
+                let i = st.atoms[st.atoms.len() - 1].i;
                 for k in 0..3 {
-                    dc[a.i][k] += g[k];
+                    dc[i][k] += dq_tail[s][k];
                 }
             }
             eq[s].qp_el += el2[s][0] + el2[s][1];
@@ -356,14 +381,24 @@ fn site(w: &super::WaterSite, beutler: bool) -> Site {
 /// denominators; `dv` λ-weighted.
 #[inline(always)]
 fn plain<const BEUTLER: bool>(p: &Site, rr: f64, lam: f64) -> (f64, f64, f64) {
+    plain_lj::<BEUTLER, true>(p, rr, lam)
+}
+
+/// As [`plain`]; `LJ == false` skips the LJ term (a site whose LJ
+/// parameters are zero, as SPC hydrogens).
+#[inline(always)]
+fn plain_lj<const BEUTLER: bool, const LJ: bool>(p: &Site, rr: f64, lam: f64) -> (f64, f64, f64) {
     let (c12, c6, aux, qq, rq) = (p[0], p[1], p[3], p[4], p[5]);
     if BEUTLER {
+        let invq = 1.0 / (rr + rq * rq);
+        let vel = qq * invq.sqrt();
+        if !LJ {
+            return (vel, 0.0, -vel * invq * lam);
+        }
         let rr2 = rr * rr;
         let inv = 1.0 / (rr2 * rr + aux);
         let va = c12 * inv * inv;
         let vb = c6 * inv;
-        let invq = 1.0 / (rr + rq * rq);
-        let vel = qq * invq.sqrt();
         (
             vel,
             va - vb,
@@ -372,20 +407,50 @@ fn plain<const BEUTLER: bool>(p: &Site, rr: f64, lam: f64) -> (f64, f64, f64) {
     } else {
         let r2 = 1.0 / rr;
         let r = r2.sqrt();
-        let r6 = r2 * r2 * r2;
         let vel = qq * r;
+        if !LJ {
+            return (vel, 0.0, -vel * r2 * lam);
+        }
+        let r6 = r2 * r2 * r2;
         let va = c12 * r6 * r6;
         let vb = c6 * r6;
         (vel, va - vb, r2 * (-vel - (12.0 * va - 6.0 * vb)) * lam)
     }
 }
 
+/// Two lanes of one water site: plain path for both, then the general
+/// functions for both if either lane is not plain.
+#[inline(always)]
+#[allow(clippy::type_complexity)]
+fn water_lanes<const BEUTLER: bool, const LJ: bool>(
+    nl: &Nonlinear,
+    w: [&Site; 2],
+    rr: [f64; 2],
+    lam: f64,
+    oxygen: bool,
+) -> ([f64; 2], [f64; 2], [f64; 2]) {
+    let mut vel = [0.0; 2];
+    let mut vlj = [0.0; 2];
+    let mut dv = [0.0; 2];
+    let mut ok = true;
+    for m in 0..2 {
+        ok &= is_plain::<BEUTLER>(w[m], rr[m]);
+        (vel[m], vlj[m], dv[m]) = plain_lj::<BEUTLER, LJ>(w[m], rr[m], lam);
+    }
+    if !ok {
+        for m in 0..2 {
+            (vel[m], vlj[m], dv[m]) = water_general(nl, w[m], rr[m], lam, oxygen);
+        }
+    }
+    (vel, vlj, dv)
+}
+
 #[inline(always)]
 fn is_plain<const BEUTLER: bool>(p: &Site, rr: f64) -> bool {
     if BEUTLER {
-        rr * rr * rr + p[3] > 0.0 && rr + p[5] * p[5] > 0.0
+        (rr * rr * rr + p[3] > 0.0) & (rr + p[5] * p[5] > 0.0)
     } else {
-        rr > 0.0 && rr >= p[3] && rr >= p[5] * p[5]
+        (rr > 0.0) & (rr >= p[3]) & (rr >= p[5] * p[5])
     }
 }
 
@@ -413,6 +478,9 @@ pub(super) struct QwTables {
     /// The λ the radii were computed with (`water_params`).
     lambdas: Vec<f64>,
     states: Vec<(Vec<usize>, Vec<[Site; 2]>)>,
+    /// Some hydrogen site has LJ parameters (three-atom solvent models);
+    /// else the hydrogen sites are Coulomb only.
+    h_lj: bool,
 }
 
 impl QwTables {
@@ -435,9 +503,11 @@ impl QwTables {
                 (atoms, sites)
             })
             .collect();
+        let h_lj = params.iter().any(|w| w[1].c12 != 0.0 || w[1].c6 != 0.0);
         QwTables {
             lambdas: lambdas.to_vec(),
             states,
+            h_lj,
         }
     }
 }
@@ -467,14 +537,15 @@ impl Nonlinear {
                 &built
             }
         };
-        if self.method.beutler() {
-            self.qw_fast_impl::<true>(tables, list, lambdas, x, d)
-        } else {
-            self.qw_fast_impl::<false>(tables, list, lambdas, x, d)
+        match (self.method.beutler(), tables.h_lj) {
+            (true, true) => self.qw_fast_impl::<true, true>(tables, list, lambdas, x, d),
+            (true, false) => self.qw_fast_impl::<true, false>(tables, list, lambdas, x, d),
+            (false, true) => self.qw_fast_impl::<false, true>(tables, list, lambdas, x, d),
+            (false, false) => self.qw_fast_impl::<false, false>(tables, list, lambdas, x, d),
         }
     }
 
-    fn qw_fast_impl<const BEUTLER: bool>(
+    fn qw_fast_impl<const BEUTLER: bool, const H_LJ: bool>(
         &self,
         tables: &QwTables,
         list: &[usize],
@@ -524,24 +595,15 @@ impl Nonlinear {
                             }
                             rr[m] = dx[0][m] * dx[0][m] + dx[1][m] * dx[1][m] + dx[2][m] * dx[2][m];
                         }
-                        let mut dv = [0.0; 2];
-                        if is_plain::<BEUTLER>(&w[0][h], rr[0])
-                            && is_plain::<BEUTLER>(&w[1][h], rr[1])
-                        {
-                            for m in 0..2 {
-                                let (vel, vlj, dvm) = plain::<BEUTLER>(&w[m][h], rr[m], lam);
-                                els[m] += vel;
-                                vdws[m] += vlj;
-                                dv[m] = dvm;
-                            }
+                        let ws = [&w[0][h], &w[1][h]];
+                        let (vel, vlj, dv) = if site == 0 || H_LJ {
+                            water_lanes::<BEUTLER, true>(self, ws, rr, lam, site == 0)
                         } else {
-                            for m in 0..2 {
-                                let (vel, vlj, dvm) =
-                                    water_general(self, &w[m][h], rr[m], lam, site == 0);
-                                els[m] += vel;
-                                vdws[m] += vlj;
-                                dv[m] = dvm;
-                            }
+                            water_lanes::<BEUTLER, false>(self, ws, rr, lam, false)
+                        };
+                        for m in 0..2 {
+                            els[m] += vel[m];
+                            vdws[m] += vlj[m];
                         }
                         for m in 0..2 {
                             for k in 0..3 {
