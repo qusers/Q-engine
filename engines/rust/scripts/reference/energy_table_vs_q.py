@@ -7,7 +7,8 @@ The table's per-state columns are packed into Q's energy-file records
 empty off-diagonal record) and must equal Q's bytes. The .fhe data rows
 (I10 and ES24.16: 17 significant digits, which identify a float64 uniquely)
 must parse to the table's frame index, source lambdas and works exactly,
-and the target line to its foreign_lambda columns.
+the target line to its foreign_lambda columns, and the method lines to its
+softcore_method and softcore_param columns.
 """
 import csv
 from pathlib import Path
@@ -44,6 +45,12 @@ def compare(table, q_en, q_fhe, run=None):
     lines = Path(q_fhe).read_text().splitlines()
     targets = [float(v) for v in next(l for l in lines if l.startswith("# target_state2_weights")).split()[2:]]
     nt = sum(1 for k in rows[0] if k.startswith("foreign_lambda_"))
+    meta = {l.split()[1]: l.split()[2:] for l in lines if l.startswith(("# method", "# softcore_parameters"))}
+    if [rows[0]["softcore_method"]] != meta.get("method"):
+        bad.append("softcore method differs")
+    params = [float(rows[0][f"softcore_param_{k}"]) for k in (1, 2, 3) if rows[0][f"softcore_param_{k}"]]
+    if params != [float(v) for v in meta.get("softcore_parameters", [])]:
+        bad.append("softcore parameters differ")
     if [float(rows[0][f"foreign_lambda_{k}"]) for k in range(1, nt + 1)] != targets:
         bad.append("target weights differ")
     data = [l.split() for l in lines if l.strip() and not l.startswith("#")]

@@ -22,6 +22,14 @@ use std::path::{Path, PathBuf};
 #[path = "support/foreign_table.rs"]
 mod foreign_table;
 
+/// Collect the energy-table frames in the summary.
+fn collect() -> qdyn::Options {
+    qdyn::Options {
+        energy_table: true,
+        ..Default::default()
+    }
+}
+
 const DIR: &str = "softcore-constraints";
 const METHODS: [&str; 2] = ["gapsys", "beutler"];
 const SETS: [&str; 4] = ["shake", "lincs", "settle", "lincs_settle"];
@@ -108,8 +116,13 @@ fn compare(case: &str, dir: &Path, frames: &[rustfep::energy_table::Frame], name
 /// restart, and its energy table holds Q's energy and foreign-work files.
 fn run(case: &str) {
     let dir = scratch("run", case);
-    let summary = qdyn::run(&text(case, "run.inp"), &dir, &mut std::io::sink())
-        .unwrap_or_else(|e| panic!("{case}: {e}"));
+    let summary = qdyn::run_with(
+        &text(case, "run.inp"),
+        &dir,
+        &mut std::io::sink(),
+        collect(),
+    )
+    .unwrap_or_else(|e| panic!("{case}: {e}"));
     compare(case, &dir, &summary.energy_table, FILES);
     println!(
         "{case}: run.dcd, final.re identical; table = run.en, run.en.fhe (threads {})",
@@ -549,7 +562,8 @@ fn sc9_rule_selection_matches_the_branch() {
         assert!(e.contains("constraint_rules dev"), "{case}: {e}");
         // With `constraint_rules dev`: the branch's files.
         let dir = scratch("rules_dev", case);
-        let summary = qdyn::run(&input_text(case), &dir, &mut std::io::sink()).unwrap();
+        let summary =
+            qdyn::run_with(&input_text(case), &dir, &mut std::io::sink(), collect()).unwrap();
         compare(case, &dir, &summary.energy_table, FILES);
         println!("{case}: refused as written; with constraint_rules dev identical to Q");
     }

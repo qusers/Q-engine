@@ -71,9 +71,7 @@ pub struct Summary {
     /// `MC_volume` attempts, in order.
     pub volume_moves: Vec<crate::md::VolumeMove>,
     /// Energy-table frames at the `.en` steps (docs/energy-table.md), when
-    /// [`Options::energy_table`] is set or the run has foreign targets
-    /// (nonlinear soft-core: the table is its only energy output,
-    /// docs/foreign-work-table.md).
+    /// [`Options::energy_table`] is set.
     pub energy_table: Vec<crate::energy_table::Frame>,
     /// Per FIRE phase: the largest constraint violation after any step,
     /// per solver (LINCS, SETTLE, SHAKE; see `System::fire_violations`).
@@ -81,10 +79,44 @@ pub struct Summary {
 }
 
 /// Optional outputs beyond Q's.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Options {
     /// Collect [`Summary::energy_table`].
     pub energy_table: bool,
+    /// Write the energy table while the run goes.
+    pub table: Option<TableOutput>,
+}
+
+/// Where a run streams its energy-table rows (docs/foreign-work-table.md).
+#[derive(Debug, Clone)]
+pub struct TableOutput {
+    pub path: PathBuf,
+    /// The run label ([`default_run_label`] for the CLI's default).
+    pub run: String,
+    pub if_exists: crate::energy_table::IfExists,
+}
+
+/// The default run label: the stem of the input's energy file (the name
+/// qfep reads, `md_0500_0500` for `md_0500_0500.en`), else the stem of the
+/// input file `input`.
+pub fn default_run_label(inp: &QdynInput, input: &Path) -> String {
+    let stem = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().into_owned());
+    inp.ene_file
+        .as_deref()
+        .filter(|n| !n.is_empty())
+        .and_then(|n| stem(Path::new(n)))
+        .or_else(|| stem(input))
+        .unwrap_or_else(|| input.display().to_string())
+}
+
+/// The table's foreign-target count for `inp` (0 unless the run writes
+/// foreign works).
+pub fn table_targets(inp: &QdynInput) -> usize {
+    if writes_table_only(inp) {
+        inp.foreign_lambdas.len()
+    } else {
+        0
+    }
 }
 
 fn err(context: &str, e: impl std::fmt::Display) -> String {
@@ -199,13 +231,41 @@ pub fn run_input_with(
         restart: Some(path(&inp.xfin_file)),
     };
     let mut table = Vec::new();
-    let collect = opts.energy_table || writes_table_only(inp);
+    let (nstates, ntargets) = (inp.lambdas.len(), table_targets(inp));
+    if let Some(t) = &opts.table {
+        // Refuse an existing label or another header before the run.
+        crate::energy_table::Writer::check(&t.path, &t.run, nstates, ntargets, t.if_exists)?;
+    }
+    // Opened at the first frame; each row is written and flushed at its
+    // energy step, so a failed run keeps the rows written so far.
+    let mut writer: Option<crate::energy_table::Writer> = None;
+    let mut table_error: Option<String> = None;
     let on_frame = |f: Frame<'_>| {
-        if collect {
-            table.push(table_frame(inp, &f));
+        let frame = table_frame(inp, &f);
+        if let (Some(t), None) = (&opts.table, &table_error) {
+            let w = match writer.take() {
+                Some(w) => Ok(w),
+                None => crate::energy_table::Writer::open(
+                    &t.path,
+                    &t.run,
+                    nstates,
+                    ntargets,
+                    t.if_exists,
+                ),
+            };
+            match w.and_then(|mut w| w.write(std::slice::from_ref(&frame)).map(|()| w)) {
+                Ok(w) => writer = Some(w),
+                Err(e) => table_error = Some(e),
+            }
+        }
+        if opts.energy_table {
+            table.push(frame);
         }
     };
     let mut summary = run_loaded(inp, &loaded, start, &outputs, on_frame, log)?.summary;
+    if let Some(e) = table_error {
+        return Err(e);
+    }
     summary.energy_table = table;
     Ok(summary)
 }
@@ -230,7 +290,26 @@ pub fn table_frame(inp: &QdynInput, f: &Frame<'_>) -> crate::energy_table::Frame
         f.temperatures,
     );
     if let (Some(fw), Some(row)) = (&f.system.foreign, &f.energies.foreign) {
+        let method = f
+            .system
+            .q
+            .as_ref()
+            .and_then(|(qp, _)| qp.nonlinear.as_ref())
+            .map(|nl| nl.method);
+        let (method, parameters) = match method {
+            Some(fep::SoftcoreMethod::Gapsys {
+                alpha_lj,
+                alpha_q,
+                sigma_q,
+            }) => ("gapsys", vec![alpha_lj, alpha_q, sigma_q]),
+            Some(fep::SoftcoreMethod::Beutler { alpha_lj, alpha_c }) => {
+                ("beutler", vec![alpha_lj, alpha_c])
+            }
+            _ => ("", Vec::new()),
+        };
         frame.foreign = Some(crate::energy_table::ForeignWork {
+            method: method.into(),
+            parameters,
             targets: fw.targets.clone(),
             work: row.work.clone(),
         });

@@ -152,3 +152,27 @@ G4. `rustfep bar` concatenates parts (equal to the analysis of the
     `analyze_fhe` as in F5 (method and parameters equal to Q's).
 G5. Energy-table criteria T1–T5 and the Python suite hold with the new
     `part` column; `scripts/check.sh` passes as in F7.
+
+Results (2026-11-24, increment 2):
+
+| Criterion | Status | Evidence |
+| --- | --- | --- |
+| G1 method columns | met | `foreign_table::check` also requires Q's `# method` and `# softcore_parameters` lines from the table's columns; all soft-core oracles `--include-ignored` pass at threads 1 and 4 |
+| G2 streaming | met | `energy_table::rows_are_written_as_the_run_goes`: the streamed file equals header + `rows()` of the collected frames; a run whose log fails half-way leaves its first rows (identical to the finished run's) |
+| G3 labels | met | `run_labels_are_guarded` (refused before the run, files unchanged; continue gives part 2; replace keeps the other rows in order), `default_label_is_the_energy_file_stem`; Python `test_energy_table` and `test_default_label_and_guard` (CLI) |
+| G4 BAR | met | `parts_concatenate_and_methods_do_not_mix` (unit); `softcore_constraint_threads.py` as in F5, with method and parameters equal to Q's |
+| G5 suite | met | `energy_table` T1–T5 with the `part` column; `scripts/check.sh debug release python` passed (debug at `RUSTFEP_THREADS=1` and `=4`, `--include-ignored`; Python 27 tests); fmt and clippy clean |
+
+How labels and parts work (for users and agents):
+
+- One table usually serves one replicate directory or one campaign. Each
+  row belongs to a run label (default: the energy file's stem, the name
+  qfep uses, e.g. `md_0500_0500`, `eq_1`) and a part.
+- A second run under a label already in the table is refused before it
+  starts. `--continue-run` (Python `if_exists="continue"`) adds it as the
+  next part, for more sampling of the same window; `rustfep bar` joins the
+  parts in order and applies its burn-in `skip` once, at the start of the
+  label. `--replace-run` (`"replace"`) drops the label's rows first, e.g.
+  after a crashed run (whose rows written so far stay in the table).
+- `rustfep bar` refuses a table whose runs differ in soft-core method or
+  parameters.

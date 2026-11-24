@@ -21,10 +21,15 @@ pub const DEFAULT_SKIP: usize = 100;
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunSamples {
     pub run: String,
+    /// The soft-core method and parameters (`# method`,
+    /// `# softcore_parameters` of the Q branch's sidecar).
+    pub method: String,
+    pub parameters: Vec<f64>,
     pub source_lambda1: f64,
     pub source_lambda2: f64,
     pub targets: Vec<f64>,
-    pub steps: Vec<u64>,
+    /// `(part, step)` of each frame, in table order.
+    pub steps: Vec<(u64, u64)>,
     /// Frame-major: `works[f][k]` = H(target k) − H(source) (kcal/mol).
     pub works: Vec<Vec<f64>>,
 }
@@ -46,61 +51,21 @@ impl RunSamples {
     }
 }
 
-/// Splits CSV text into records (RFC 4180 quoting, as the table writer
-/// produces it).
-fn csv_records(text: &str) -> Result<Vec<Vec<String>>, String> {
-    let mut records = Vec::new();
-    let mut record = Vec::new();
-    let mut field = String::new();
-    let mut quoted = false;
-    let mut chars = text.chars().peekable();
-    let mut any = false;
-    while let Some(c) = chars.next() {
-        any = true;
-        if quoted {
-            match c {
-                '"' if chars.peek() == Some(&'"') => {
-                    chars.next();
-                    field.push('"');
-                }
-                '"' => quoted = false,
-                _ => field.push(c),
-            }
-            continue;
-        }
-        match c {
-            '"' => quoted = true,
-            ',' => record.push(std::mem::take(&mut field)),
-            '\r' => {}
-            '\n' => {
-                record.push(std::mem::take(&mut field));
-                records.push(std::mem::take(&mut record));
-                any = false;
-            }
-            _ => field.push(c),
-        }
-    }
-    if quoted {
-        return Err("unterminated quoted field".into());
-    }
-    if any {
-        record.push(field);
-        records.push(record);
-    }
-    Ok(records)
-}
-
 /// The runs with foreign works in an energy table (`name` for messages),
 /// in the order of their first row, checked as `read_fhe` checks a sidecar.
 pub fn read_table(text: &str, name: &str) -> Result<Vec<RunSamples>, String> {
-    let records = csv_records(text).map_err(|e| format!("{name}: {e}"))?;
+    let records = crate::energy_table::records(text).map_err(|e| format!("{name}: {e}"))?;
     let Some((head, rows)) = records.split_first() else {
         return Err(format!("{name}: empty energy table"));
     };
     let col = |c: &str| head.iter().position(|h| h == c);
-    let (Some(run), Some(step), Some(l1), Some(l2)) =
-        (col("run"), col("step"), col("lambda_1"), col("lambda_2"))
-    else {
+    let (Some(run), Some(part), Some(step), Some(l1), Some(l2)) = (
+        col("run"),
+        col("part"),
+        col("step"),
+        col("lambda_1"),
+        col("lambda_2"),
+    ) else {
         return Err(format!("{name}: not an energy table of a two-state run"));
     };
     if col("lambda_3").is_some() {
@@ -115,6 +80,14 @@ pub fn read_table(text: &str, name: &str) -> Result<Vec<RunSamples>, String> {
             "{name}: no foreign work columns (a run without [foreign_lambdas])"
         ));
     }
+    let (Some(method), Some(params)) = (
+        col("softcore_method"),
+        (1..=crate::energy_table::SOFTCORE_PARAMETERS)
+            .map(|k| col(&format!("softcore_param_{k}")))
+            .collect::<Option<Vec<usize>>>(),
+    ) else {
+        return Err(format!("{name}: no soft-core method columns"));
+    };
     if lam.len() != work.len() {
         return Err(format!(
             "{name}: foreign_lambda and W columns differ in number"
@@ -136,9 +109,15 @@ pub fn read_table(text: &str, name: &str) -> Result<Vec<RunSamples>, String> {
                 head.len()
             ));
         }
-        let st: u64 = r[step]
-            .parse()
-            .map_err(|_| format!("{name}: line {line}: bad step"))?;
+        let st: (u64, u64) = match (r[part].parse(), r[step].parse()) {
+            (Ok(p), Ok(s)) => (p, s),
+            _ => return Err(format!("{name}: line {line}: bad part or step")),
+        };
+        let parameters = params
+            .iter()
+            .filter(|&&c| !r[c].is_empty())
+            .map(|&c| real(r, c, line))
+            .collect::<Result<Vec<_>, _>>()?;
         let src = [real(r, l1, line)?, real(r, l2, line)?];
         let targets = lam
             .iter()
@@ -151,6 +130,8 @@ pub fn read_table(text: &str, name: &str) -> Result<Vec<RunSamples>, String> {
         let k = *index.entry(r[run].clone()).or_insert_with(|| {
             runs.push(RunSamples {
                 run: r[run].clone(),
+                method: r[method].clone(),
+                parameters: parameters.clone(),
                 source_lambda1: src[0],
                 source_lambda2: src[1],
                 targets: targets.clone(),
@@ -168,12 +149,18 @@ pub fn read_table(text: &str, name: &str) -> Result<Vec<RunSamples>, String> {
                 s.run
             ));
         }
+        if r[method] != s.method || parameters != s.parameters {
+            return Err(format!(
+                "{name}: run {}: soft-core method or parameters changed",
+                s.run
+            ));
+        }
         if targets != s.targets {
             return Err(format!("{name}: run {}: target lambdas changed", s.run));
         }
         if s.steps.last().is_some_and(|&last| st <= last) {
             return Err(format!(
-                "{name}: run {}: steps must increase strictly (run appended twice?)",
+                "{name}: run {}: (part, step) must increase strictly (rows written twice?)",
                 s.run
             ));
         }
@@ -188,6 +175,12 @@ pub fn read_table(text: &str, name: &str) -> Result<Vec<RunSamples>, String> {
 
 /// `read_fhe`'s checks of one run.
 fn check(s: &RunSamples) -> Result<(), String> {
+    if !matches!(s.method.as_str(), "gapsys" | "beutler")
+        || s.parameters.is_empty()
+        || s.parameters.iter().any(|p| !p.is_finite())
+    {
+        return Err("invalid soft-core method metadata".into());
+    }
     let t = &s.targets;
     if t.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v)) {
         return Err("target lambdas must be finite and in [0, 1]".into());
@@ -371,6 +364,8 @@ pub struct Adjacent {
 /// `analyze_fhe`'s result.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Analysis {
+    pub softcore_method: String,
+    pub softcore_parameters: Vec<f64>,
     pub temperature: f64,
     pub beta: f64,
     pub skip: usize,
@@ -397,6 +392,16 @@ pub fn analyze(
         return Err("stride must be positive".into());
     }
     let beta = 1.0 / (KB_KCAL * temperature);
+    if runs
+        .iter()
+        .any(|r| r.method != runs[0].method || r.parameters != runs[0].parameters)
+    {
+        return Err(
+            "cannot combine different softcore methods/parameters (rows of more than one \
+             soft-core setup)"
+                .into(),
+        );
+    }
     let mut seen = std::collections::BTreeSet::new();
     // Grouped by exact source λ2, as the Python dict is.
     let mut grouped: Vec<(f64, Vec<RunSamples>)> = Vec::new();
@@ -476,6 +481,8 @@ pub fn analyze(
         });
     }
     Ok(Analysis {
+        softcore_method: runs[0].method.clone(),
+        softcore_parameters: runs[0].parameters.clone(),
         temperature,
         beta,
         skip,
@@ -593,10 +600,13 @@ impl Analysis {
             .collect::<Vec<_>>()
             .join(",\n");
         format!(
-            "{{\n  \"format\": \"rustfep energy table\",\n  \"temperature_K\": {},\n  \
+            "{{\n  \"format\": \"rustfep energy table\",\n  \"softcore_method\": {},\n  \
+             \"softcore_parameters\": [{}],\n  \"temperature_K\": {},\n  \
              \"beta_per_kcal\": {},\n  \"frame_selection\": {{\"skip\": {}, \"stride\": {}}},\n  \
              \"windows\": [{}],\n  \"runs\": [{}],\n  \"total_delta_g_kcal\": {},\n  \
              \"poor_windows\": {},\n  \"adjacent\": [\n{}\n  ]\n}}\n",
+            string(&self.softcore_method),
+            list(&self.softcore_parameters),
             num(self.temperature),
             num(self.beta),
             self.skip,
@@ -625,12 +635,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn csv_quotes() {
-        let r = csv_records("a,b\n\"x,\"\"y\"\"\",2\n").unwrap();
-        assert_eq!(r, vec![vec!["a", "b"], vec!["x,\"y\"", "2"]]);
-    }
-
-    #[test]
     fn bar_of_symmetric_gaussian_works_is_zero() {
         // Forward and reverse works mirror each other: ΔG = 0 exactly.
         let wf: Vec<f64> = (0..50).map(|i| 0.5 + 0.01 * f64::from(i)).collect();
@@ -639,13 +643,16 @@ mod tests {
         assert!(dg.abs() < 1e-11, "{dg}");
     }
 
-    /// A minimal table: `rows` of (run, step, λ2, works) with targets 0, 1.
+    const HEAD: &str = "run,part,step,lambda_1,lambda_2,softcore_method,softcore_param_1,\
+                        softcore_param_2,softcore_param_3,foreign_lambda_1,foreign_lambda_2,W_1,W_2\n";
+
+    /// A minimal table: `rows` of (run, step, λ2, works) with targets 0, 1,
+    /// part 1, Gapsys (0.5, 1.0, 1.0).
     fn table(rows: &[(&str, u64, f64, [f64; 2])]) -> String {
-        let mut t =
-            String::from("run,step,lambda_1,lambda_2,foreign_lambda_1,foreign_lambda_2,W_1,W_2\n");
+        let mut t = String::from(HEAD);
         for (run, step, l2, w) in rows {
             t.push_str(&format!(
-                "{run},{step},{:?},{l2:?},0.0,1.0,{:?},{:?}\n",
+                "{run},1,{step},{:?},{l2:?},gapsys,0.5,1.0,1.0,0.0,1.0,{:?},{:?}\n",
                 1.0 - l2,
                 w[0],
                 w[1]
@@ -696,6 +703,9 @@ mod tests {
         let mut r = two_windows();
         r.push(("a", 10, 0.0, [0.0, 1.0]));
         assert!(err(&r, 0).contains("increase strictly"));
+        // no method metadata
+        let t = table(&two_windows()).replace(",gapsys,", ",,");
+        assert!(read_table(&t, "t").unwrap_err().contains("method metadata"));
         // no frames left after skip
         assert!(err(&two_windows(), 2).contains("no frames remain"));
         // a target without a source window
@@ -710,19 +720,55 @@ mod tests {
         assert!(read_table(&t, "t").is_err());
         // a table of a linear run
         assert!(
-            read_table("run,step,lambda_1,lambda_2\nx,1,1.0,0.0\n", "t")
+            read_table("run,part,step,lambda_1,lambda_2\nx,1,1,1.0,0.0\n", "t")
                 .unwrap_err()
                 .contains("no foreign work columns")
         );
     }
 
     #[test]
+    fn parts_concatenate_and_methods_do_not_mix() {
+        // Run "a" in two parts (steps restart at 10) equals one part.
+        let one = table(&[
+            ("a", 10, 0.0, [0.0, 1.0]),
+            ("a", 20, 0.0, [0.0, 1.2]),
+            ("a", 30, 0.0, [0.0, 0.7]),
+            ("b", 10, 1.0, [-0.9, 0.0]),
+            ("b", 20, 1.0, [-1.1, 0.0]),
+        ]);
+        let two = one.replacen("a,1,30,", "a,2,10,", 1);
+        assert_ne!(one, two);
+        let run = |t: &str, skip| analyze(&read_table(t, "t").unwrap(), 298.0, skip, 1).unwrap();
+        for skip in [0, 1] {
+            let (x, y) = (run(&one, skip), run(&two, skip));
+            assert_eq!(x.adjacent, y.adjacent);
+            assert_eq!(x.total_delta_g_kcal, y.total_delta_g_kcal);
+        }
+        assert_eq!(run(&one, 0).softcore_method, "gapsys");
+        // Part 2 before part 1: refused.
+        let bad = one.replacen("a,1,10,", "a,2,10,", 1);
+        assert!(read_table(&bad, "t").unwrap_err().contains("must increase"));
+        // Another parameter set in another run: refused by the analysis.
+        let mixed = one.replace("b,1,20,0.0,1.0,gapsys,0.5,", "b,1,20,0.0,1.0,gapsys,0.6,");
+        assert!(read_table(&mixed, "t").unwrap_err().contains("changed"));
+        let mixed = one.replace(
+            ",gapsys,0.5,1.0,1.0,0.0,1.0,-",
+            ",beutler,0.5,0.3,,0.0,1.0,-",
+        );
+        let runs = read_table(&mixed, "t").unwrap();
+        assert_eq!(runs[1].parameters, vec![0.5, 0.3]);
+        let e = analyze(&runs, 298.0, 0, 1).unwrap_err();
+        assert!(e.contains("cannot combine"), "{e}");
+    }
+
+    #[test]
     fn missing_target_window() {
         let mut t = String::from(
-            "run,step,lambda_1,lambda_2,foreign_lambda_1,foreign_lambda_2,foreign_lambda_3,W_1,W_2,W_3\n",
+            "run,part,step,lambda_1,lambda_2,softcore_method,softcore_param_1,softcore_param_2,\
+             softcore_param_3,foreign_lambda_1,foreign_lambda_2,foreign_lambda_3,W_1,W_2,W_3\n",
         );
-        t.push_str("a,1,1.0,0.0,0.0,0.5,1.0,0.0,0.4,1.0\n");
-        t.push_str("b,1,0.0,1.0,0.0,0.5,1.0,-1.0,-0.5,0.0\n");
+        t.push_str("a,1,1,1.0,0.0,gapsys,0.5,1.0,1.0,0.0,0.5,1.0,0.0,0.4,1.0\n");
+        t.push_str("b,1,1,0.0,1.0,gapsys,0.5,1.0,1.0,0.0,0.5,1.0,-1.0,-0.5,0.0\n");
         let runs = read_table(&t, "t").unwrap();
         let e = analyze(&runs, 298.0, 0, 1).unwrap_err();
         assert!(

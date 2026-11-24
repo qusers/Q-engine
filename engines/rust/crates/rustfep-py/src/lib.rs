@@ -93,6 +93,9 @@ impl Frames {
             d.set_item(*name, PyBytes::new(py, &le_bytes(col)))?;
         }
         d.set_item("n_states", self.nstates)?;
+        let fw = self.frames.first().and_then(|f| f.foreign.as_ref());
+        d.set_item("softcore_method", fw.map(|f| f.method.clone()))?;
+        d.set_item("softcore_parameters", fw.map(|f| f.parameters.clone()))?;
         d.set_item(
             "n_targets",
             self.frames.first().map_or(0, energy_table::Frame::ntargets),
@@ -103,13 +106,16 @@ impl Frames {
     /// Appends the frames labelled `run` to the table at `path`
     /// (`rustfep::energy_table::append`: header once, refusal of another
     /// header, `{:?}` reals).
-    fn append(&self, path: &str, run: &str) -> PyResult<()> {
-        energy_table::append(Path::new(path), run, &self.frames).map_err(invalid)
+    #[pyo3(signature = (path, run, if_exists = "error"))]
+    fn append(&self, path: &str, run: &str, if_exists: &str) -> PyResult<()> {
+        let mode = energy_table::IfExists::parse(if_exists).map_err(invalid)?;
+        energy_table::append(Path::new(path), run, &self.frames, mode).map_err(invalid)
     }
 
     /// The table rows (with newlines), as `append` writes them.
-    fn rows(&self, run: &str) -> String {
-        energy_table::rows(run, &self.frames)
+    #[pyo3(signature = (run, part = 1))]
+    fn rows(&self, run: &str, part: usize) -> String {
+        energy_table::rows(run, part, &self.frames)
     }
 }
 

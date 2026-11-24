@@ -90,7 +90,7 @@ r.q_energy                                 # (n_frames, n_states), exactly the .
 engine.update_config(lambdas=(0.6, 0.4), steps=5000, energy=10,
                      energy_file="", final_file="")   # "": in memory only
 r2 = engine.run()                          # continues from where r ended
-r2.append_csv("energy_table.csv", run="md_0600_0400")  # one table per campaign
+r2.append_csv("energy_table.csv", run="md_0600_0400")  # one table per campaign (label exists: error/continue/replace)
 report = rustfep.qfep("qfep.inp", {"md_0500_0500.en": r, "md_0600_0400.en": r2})
 # like `rustfep qfep`: Q dev's report and energies.csv; energies_csv=False: Q main's
 
@@ -116,6 +116,8 @@ API summary:
 | `RunResult` | QGPU's fields (`lambdas, steps, q_energy, upot, ukin, utot, final_q, final_upot, final_ukin, final_utot`) plus `time_ps, temperature, tfree, tfree_solute, tfree_solvent, q_terms, system_terms, final_*`, `energy_file_bytes()`, `append_csv`, `to_records`, `to_dataframe` |
 | `qfep(inp, energies, workdir=None, energies_csv=True)` | `rustfep qfep`'s output from `RunResult`s, bytes or files (Q dev, writing `energies.csv` into `workdir`; `energies_csv=False`: Q main, as `--no-energies-csv`); `QfepError` on failure |
 | `read_energy_file(path_or_bytes, n_states, n_offdiag=0)` | the `.en` records as arrays |
+| `RunResult.append_csv(path, run, if_exists="error")` | append to the energy table; a label already there is refused, or added as the next part (`"continue"`), or replaced (`"replace"`) |
+| `RunResult.softcore_method`, `softcore_parameters` | nonlinear soft-core runs: `"gapsys"`/`"beutler"` and its parameters (table columns `softcore_method`, `softcore_param_k`) |
 | `RunResult.foreign_lambdas`, `foreign_work` | nonlinear soft-core runs: target state-2 weights (M,) and works H(target) − H(source) (n_frames, M), the table's `foreign_lambda_k`, `W_k`; `None` otherwise. Such runs write no `.en`/`.fhe` file (docs/foreign-work-table.md) |
 | `foreign_bar(tables, temperature=298.0, skip=100, stride=1)` | `rustfep bar`: QligFEP's foreign-work BAR on energy tables → dict (the keys of `PREFIX.json`) |
 | `set_threads`, `threads`, `set_fast`, `fast` | process-wide settings (environment variables take precedence) |

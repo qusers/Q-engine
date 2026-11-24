@@ -3,9 +3,9 @@
 //! a log block every step).
 
 use rustfep::energy_file::read_frames;
-use rustfep::energy_table::{self, Frame, Q_TERMS, SYSTEM_TERMS};
+use rustfep::energy_table::{self, Frame, IfExists, Q_TERMS, SYSTEM_TERMS};
 use rustfep::md::BOLTZ;
-use rustfep::qdyn::{self, Options};
+use rustfep::qdyn::{self, Options, TableOutput};
 use rustfep::qgpu_log::c_fixed;
 use rustfep::reference::fixture;
 use std::collections::HashMap;
@@ -44,7 +44,10 @@ fn run_case(name: &str, dir: &Path, opts: Options) -> (qdyn::Summary, String) {
 }
 
 fn on() -> Options {
-    Options { energy_table: true }
+    Options {
+        energy_table: true,
+        ..Options::default()
+    }
 }
 
 /// T1: one row per `.en` frame; step, lambdas and per-state terms equal.
@@ -190,8 +193,8 @@ fn append_round_trip_and_mismatch() {
     let frames = &summary.energy_table;
     let path = dir.join("energy.csv");
     std::fs::write(&path, "").unwrap();
-    energy_table::append(&path, "first", frames).unwrap();
-    energy_table::append(&path, "second,run", &frames[..3]).unwrap();
+    energy_table::append(&path, "first", frames, IfExists::Error).unwrap();
+    energy_table::append(&path, "second,run", &frames[..3], IfExists::Error).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines[0], energy_table::header(2, 0).trim_end());
@@ -201,7 +204,8 @@ fn append_round_trip_and_mismatch() {
     for (line, frame) in lines[1..].iter().zip(frames) {
         let vals: Vec<&str> = line.split(',').collect();
         assert_eq!(vals[0], "first");
-        assert_eq!(vals[1], frame.step.to_string());
+        assert_eq!(vals[1], "1");
+        assert_eq!(vals[2], frame.step.to_string());
         let mut want = vec![frame.time_ps];
         want.extend(&frame.lambdas);
         want.extend(frame.energy_and_temperature);
@@ -209,8 +213,8 @@ fn append_round_trip_and_mismatch() {
         for s in &frame.q {
             want.extend(s);
         }
-        assert_eq!(vals.len(), 2 + want.len());
-        for (v, w) in vals[2..].iter().zip(want) {
+        assert_eq!(vals.len(), 3 + want.len());
+        for (v, w) in vals[3..].iter().zip(want) {
             assert_eq!(v.parse::<f64>().unwrap().to_bits(), w.to_bits(), "{v}");
         }
     }
@@ -219,7 +223,7 @@ fn append_round_trip_and_mismatch() {
     three[0].lambdas.push(0.0);
     three[0].q.push([0.0; 14]);
     let before = std::fs::read(&path).unwrap();
-    assert!(energy_table::append(&path, "x", &three).is_err());
+    assert!(energy_table::append(&path, "x", &three, IfExists::Error).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
@@ -254,4 +258,122 @@ fn outputs_unchanged_with_the_table() {
             "{f} vs Q"
         );
     }
+}
+
+/// G2: rows are streamed. A finished run's rows equal `rows` of the
+/// collected frames; a run that fails after its first energy frames keeps
+/// them (the log writer fails mid-run).
+#[test]
+fn rows_are_written_as_the_run_goes() {
+    let dir = scratch("energy_table_g2");
+    let path = dir.join("energy.csv");
+    let table = |if_exists| TableOutput {
+        path: path.clone(),
+        run: "md_a".into(),
+        if_exists,
+    };
+    let opts = Options {
+        energy_table: true,
+        table: Some(table(IfExists::Error)),
+    };
+    let (summary, _) = run(&dir, opts);
+    let want = energy_table::header(2, 0) + &energy_table::rows("md_a", 1, &summary.energy_table);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), want);
+
+    /// A log that accepts `budget` bytes, then fails.
+    struct Failing(usize);
+    impl std::io::Write for Failing {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            if self.0 < b.len() {
+                return Err(std::io::Error::other("log full"));
+            }
+            self.0 -= b.len();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let text = std::fs::read_to_string(fixture("qdyn/vacuum_seed/run.inp")).unwrap();
+    let full = {
+        let mut log = Vec::new();
+        qdyn::run_with(&text, &dir, &mut log, Options::default()).unwrap();
+        log.len()
+    };
+    let opts = Options {
+        energy_table: false,
+        table: Some(table(IfExists::Replace)),
+    };
+    let e = qdyn::run_with(&text, &dir, &mut Failing(full / 2), opts).unwrap_err();
+    assert!(e.contains("log"), "{e}");
+    let rows = std::fs::read_to_string(&path).unwrap();
+    let n = rows.lines().count() - 1;
+    assert!(
+        n > 0 && n < summary.energy_table.len(),
+        "{n} rows of a run failing half-way"
+    );
+    // The rows written are the finished run's first rows (same trajectory).
+    assert!(want.starts_with(&rows), "streamed rows differ");
+}
+
+/// G3: a label already in the table is refused before the run (file
+/// unchanged); `continue` adds part 2; `replace` drops the label's rows
+/// and keeps the others in order.
+#[test]
+fn run_labels_are_guarded() {
+    let dir = scratch("energy_table_g3");
+    let path = dir.join("energy.csv");
+    let (summary, _) = run(&dir, on());
+    let frames = &summary.energy_table[..4];
+    energy_table::append(&path, "md_a", frames, IfExists::Error).unwrap();
+    energy_table::append(&path, "md_b", &frames[..2], IfExists::Error).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let e = energy_table::append(&path, "md_a", frames, IfExists::Error).unwrap_err();
+    assert!(
+        e.contains("--continue-run") && e.contains("--replace-run"),
+        "{e}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    // Refused before the run starts: no run output appears.
+    let text = std::fs::read_to_string(fixture("qdyn/vacuum_seed/run.inp")).unwrap();
+    let _ = std::fs::write(dir.join("final.re"), "");
+    let opts = Options {
+        energy_table: false,
+        table: Some(TableOutput {
+            path: path.clone(),
+            run: "md_a".into(),
+            if_exists: IfExists::Error,
+        }),
+    };
+    assert!(qdyn::run_with(&text, &dir, &mut std::io::sink(), opts).is_err());
+    assert_eq!(std::fs::read(dir.join("final.re")).unwrap(), b"");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    energy_table::append(&path, "md_a", &frames[..1], IfExists::Continue).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let last = text.lines().last().unwrap();
+    assert!(last.starts_with("md_a,2,"), "{last}");
+
+    energy_table::append(&path, "md_a", &frames[..3], IfExists::Replace).unwrap();
+    let want = energy_table::header(2, 0)
+        + &energy_table::rows("md_b", 1, &frames[..2])
+        + &energy_table::rows("md_a", 1, &frames[..3]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), want);
+}
+
+/// G3: the default label is the energy file's stem.
+#[test]
+fn default_label_is_the_energy_file_stem() {
+    let text = std::fs::read_to_string(fixture("qdyn/vacuum_seed/run.inp")).unwrap();
+    let mut inp = rustfep::input::parse(&text).unwrap();
+    inp.ene_file = Some("md_0500_0500.en".into());
+    assert_eq!(
+        qdyn::default_run_label(&inp, Path::new("x/run.inp")),
+        "md_0500_0500"
+    );
+    inp.ene_file = None;
+    assert_eq!(
+        qdyn::default_run_label(&inp, Path::new("x/eq_1.inp")),
+        "eq_1"
+    );
 }

@@ -72,6 +72,21 @@ pub fn check(tag: &str, frames: &[Frame], want_en: &[u8], want_fhe: &str) {
         "{tag}: table per-state columns differ from Q's energy file"
     );
     let (head, rows) = fhe_lines(frames);
+    // G1: the method columns give Q's `# method` and `# softcore_parameters`.
+    let fw = frames[0].foreign.as_ref().unwrap();
+    let meta = [
+        format!("# method {}", fw.method),
+        format!(
+            "# softcore_parameters{}",
+            fw.parameters.iter().map(|&v| es(v)).collect::<String>()
+        ),
+    ];
+    for line in &meta {
+        assert!(
+            want_fhe.lines().any(|l| l == line),
+            "{tag}: {line:?} not in Q's .fhe"
+        );
+    }
     let want_head = want_fhe
         .lines()
         .find(|l| l.starts_with("# target_state2_weights"))

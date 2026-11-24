@@ -13,6 +13,14 @@ use std::path::Path;
 #[path = "support/foreign_table.rs"]
 mod foreign_table;
 
+/// Collect the energy-table frames in the summary.
+fn collect() -> qdyn::Options {
+    qdyn::Options {
+        energy_table: true,
+        ..Default::default()
+    }
+}
+
 fn same(a: f64, b: f64) -> bool {
     a.to_bits() == b.to_bits() || (a == 0.0 && b == 0.0)
 }
@@ -348,7 +356,7 @@ fn run_driver(name: &str, tag: &str) -> Vec<rustfep::energy_table::Frame> {
         dir.join("system.fep"),
     )
     .unwrap();
-    let summary = qdyn::run(&inp, &dir, &mut std::io::sink()).unwrap();
+    let summary = qdyn::run_with(&inp, &dir, &mut std::io::sink(), collect()).unwrap();
     foreign_table::assert_no_energy_files(name, &dir);
     summary.energy_table
 }

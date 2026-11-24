@@ -24,7 +24,7 @@ QFIELD = [1, 2, 3, 4, 5, 6, 7, 14, 8, 9, 10, 11, 12, 13]
 
 
 def expected_columns(n):
-    cols = ["run", "step", "time_ps"] + [f"lambda_{k}" for k in range(1, n + 1)]
+    cols = ["run", "part", "step", "time_ps"] + [f"lambda_{k}" for k in range(1, n + 1)]
     cols += ["Utot", "Upot", "Ukin", "Temp", "Tfree", "Tfree_solute", "Tfree_solvent"] + SYSTEM
     for k in range(1, n + 1):
         cols += [f"{q}_{k}" for q in QTERMS]
@@ -193,7 +193,8 @@ def test_energy_table(vacuum_run, tmp_path):
         for t, s in enumerate(SYSTEM):
             assert float(row[s]) == r.system_terms[f, t]
     assert r.to_records("w0") == [
-        {c: (v if c == "run" else int(v) if c == "step" else float(v)) for c, v in row.items()}
+        {c: (v if c == "run" else int(v) if c in ("part", "step") else float(v))
+         for c, v in row.items()}
         for row in first]
 
     other = tmp_path / "other.csv"
@@ -201,6 +202,17 @@ def test_energy_table(vacuum_run, tmp_path):
     with pytest.raises(ValueError):
         r.append_csv(other, run="x")
     assert other.read_text() == "run,step,foo\n"
+
+    # G3: a label already in the table: refused, next part, or replaced.
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="already in the table"):
+        r.append_csv(path, run="w0")
+    assert path.read_bytes() == before
+    r.append_csv(path, run="w0", if_exists="continue")
+    assert path.read_text().splitlines()[-1].startswith("w0,2,")
+    r.append_csv(path, run="w0", if_exists="replace")
+    labels = [(row["run"], row["part"]) for row in csv.DictReader(path.open())]
+    assert labels == [("w1", "1")] * r.n_frames + [("w0", "1")] * r.n_frames
 
 
 def test_energy_table_equals_cli(tmp_path):
@@ -214,12 +226,12 @@ def test_energy_table_equals_cli(tmp_path):
     cli = tmp_path / "cli"
     setup_case(cli, "vacuum_seed", text)
     (cli / "run2.inp").write_text(follow)
-    run_cli(cli, "run.inp", args=["--energy-table", "table.csv"])          # label: run.inp
+    run_cli(cli, "run.inp", args=["--energy-table", "table.csv"])          # label: run (run.en)
     run_cli(cli, "run2.inp", args=["--energy-table", "table.csv", "--run", "window 2"])
 
     py = tmp_path / "py"
     engine = rustfep.Engine(setup_case(py, "vacuum_seed", text))
-    engine.run().append_csv(py / "table.csv", run="run.inp")
+    engine.run().append_csv(py / "table.csv", run="run")
     engine.update_config(steps=100, lambdas=(0.6, 0.4), energy_file="run2.en",
                          final_file="final2.re", trajectory_file="run2.dcd")
     engine.run().append_csv(py / "table.csv", run="window 2")

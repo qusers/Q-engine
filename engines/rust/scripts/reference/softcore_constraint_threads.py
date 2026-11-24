@@ -10,7 +10,7 @@ energy_table.csv in the run directory; no .en or .fhe file is written)
 Per method x constraint set, `rustfep bar` on the five exact-mode tables
 must agree with QligFEP's analyze_fhe (src/QligFEP/analyze_fhe.py at
 SOFTCORE_REVISION) on Q's five .fhe fixtures (SC8, F5): ΔG per window and
-total within 1e-9 kcal/mol, other diagnostics within 1e-9 relative, frame
+total within 1e-9 kcal/mol, method and parameters equal, other diagnostics within 1e-9 relative, frame
 counts and overlap flags exact, for skip=0 and for skip=3 stride=2; with the
 default skip (100 > 9 frames) both must refuse. The fast-mode total is
 reported.
@@ -125,6 +125,12 @@ def main():
                 want = analyze_fhe(q_paths, skip=skip, stride=stride)
                 got = bar(exact_tables, skip, stride, WORK / f"{m}_{s}_exact")
                 fast = bar(fast_tables, skip, stride, WORK / f"{m}_{s}_fast")
+                if not isinstance(got, str):
+                    meta = (got["softcore_method"], tuple(got["softcore_parameters"]))
+                    want_meta = (want["softcore_method"], want["softcore_parameters"])
+                    if meta != want_meta:
+                        ok = False
+                        print(f"{m}_{s}: method {meta} vs Q {want_meta}")
                 if isinstance(got, str) or isinstance(fast, str):
                     ok = False
                     print(f"{m}_{s} skip {skip} stride {stride}: rustfep bar failed: {got if isinstance(got, str) else fast}")
