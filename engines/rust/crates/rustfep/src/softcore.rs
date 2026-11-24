@@ -943,6 +943,36 @@ impl Nonlinear {
             }
         }
         // foreign_shape_qp
+        // Gapsys: per Q atom, a radius no state's core of any partner can
+        // exceed (largest sigma over types and both LJ sets, largest
+        // partner charge), so that pairs beyond it, which every state
+        // skips, are not looked at (the result is unchanged).
+        let qp_bound2: Vec<f64> = if gapsys {
+            let qmax = sp.atoms[..sp.nat_solute]
+                .iter()
+                .map(|a| f64::from(a.crg).abs())
+                .fold(0.0, f64::max)
+                / self.sqrt_cc;
+            (0..qp.iqseq.len())
+                .map(|iq| {
+                    let mut b = 0.0f64;
+                    for s in 0..ns {
+                        let qfactor = self
+                            .method
+                            .charge_factor((f64::from(qp.qcrg[iq][s]) / self.sqrt_cc).abs(), qmax);
+                        for jt in 0..self.natyps {
+                            for code in [1, 3] {
+                                let sigma = self.qp_pair(iq, jt, s, code).2;
+                                b = b.max((max_lj[s] * sigma).max(max_q[s] * qfactor));
+                            }
+                        }
+                    }
+                    b * b
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         for p in qp_list {
             if !(0..ns).any(|s| self.enabled[p.iq][s]) {
                 continue;
@@ -954,6 +984,9 @@ impl Nonlinear {
             );
             let jt = sp.iac[p.j];
             let r2 = dist2(qp.iqseq[p.iq], p.j);
+            if gapsys && r2 >= qp_bound2[p.iq] {
+                continue;
+            }
             let crg_j = sp.atoms[p.j].crg;
             let qj_e = f64::from(crg_j) / self.sqrt_cc;
             for s in 0..ns {
@@ -1000,12 +1033,31 @@ impl Nonlinear {
                     })
                 })
                 .collect();
+            // Gapsys: per Q atom, an oxygen distance beyond which every
+            // state skips the oxygen and both hydrogens (2 Å for the O–H
+            // distance, a relative margin for the rounding of the roots).
+            let qw_bound2: Vec<f64> = (0..qp.iqseq.len())
+                .map(|iq| {
+                    let (mut o, mut h) = (0.0f64, 0.0f64);
+                    for s in 0..ns {
+                        let c2 = core2[iq * ns + s];
+                        o = o.max(c2[0].sqrt());
+                        h = h.max(c2[1].sqrt());
+                    }
+                    let b = o.max(h + 2.0) * (1.0 + 1e-9);
+                    b * b
+                })
+                .collect();
             for &j in qw_list {
                 for (iq, &i) in qp.iqseq.iter().enumerate() {
                     if !(0..ns).any(|s| self.enabled[iq][s]) {
                         continue;
                     }
-                    let r2 = [dist2(i, j), dist2(i, j + 1), dist2(i, j + 2)];
+                    let r2o = dist2(i, j);
+                    if gapsys && r2o >= qw_bound2[iq] {
+                        continue;
+                    }
+                    let r2 = [r2o, dist2(i, j + 1), dist2(i, j + 2)];
                     for s in 0..ns {
                         let w = &params[iq * ns + s];
                         let c2 = &core2[iq * ns + s];
