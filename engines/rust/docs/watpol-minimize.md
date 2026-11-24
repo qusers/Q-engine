@@ -188,4 +188,21 @@ expression is accurate to about 1e-6).
   1e-10; after it, 1.0001 at every angle down to 0.
 - **S2 met:** `scripts/check.sh fmt clippy debug release python`, all ok;
   no oracle changed (none has a shell water within 1e-4 rad of radial).
-- **S3:** see below when done.
+- **S3 met:** both repairs are in the local Q checkout
+  `/Users/davidararipe/projects/Q-firefix` (commit `4568cb49` on
+  `fix/fire-constraint-projection`, not pushed; exported as
+  `reference/q6/watpol-repairs.patch`, which applies on top of the FIRE
+  patch). In Fortran the reset after steepest descent is unconditional (no
+  key). `python3 scripts/reference/watpol_q_fix.py <Q-firefix> 4568cb49
+  ../rustFEP-t13diag/build/t13diag` (serial, `1ba96fe8` reverted, rustFEP
+  exact mode, 1 thread): for a shell water turned to 1e-12, 1e-9, 3e-9,
+  1e-8, 3e-8, 1e-7, 1e-5, 9e-5, 2e-4 and 1e-3 rad from radial (5 steps),
+  and for eq1 of edge 6e→1b with its steepest descent and 300 MD steps,
+  rustFEP's restart, energy file and trajectory are byte-identical to the
+  repaired Q's. Unrepaired Q dev stops with "SETTLE failed for HOH oxygen
+  atom 108" at 3e-9 and 1e-8 rad; both repaired programs complete.
+  The repaired and unrepaired Q differ in every case, also at 2e-4 and
+  1e-3 rad where the turned water is outside the switch; presumably other
+  shell waters of that start state (the end of an eq1 with the polluted
+  history) are inside it, which was not checked.
+  The repaired Q was not built or run under MPI.

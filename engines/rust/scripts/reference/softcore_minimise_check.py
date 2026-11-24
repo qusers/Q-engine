@@ -4,14 +4,15 @@ local FIRE and water-polarisation patches.
 
   python3 scripts/reference/softcore_minimise_check.py <Q checkout with the commit> <commit>
 
-Builds serial qdyn from `git archive <commit>` (reference flags, no dump
-patch) into build/softcore-minimise/q. Cases: the soft-core/constraint
+Builds serial qdyn from `git archive <commit>` (reference flags; of the
+reference patch only the signal-handler declarations in qdyn.f90) into build/softcore-minimise/q. Cases: the soft-core/constraint
 fixtures' Na+/benzene/water system (charge-changing FEP, lambda 0.5,
 foreign lambdas), with `minimize on` added, 200 minimiser steps at most and
 120 MD steps (past the first water-polarisation update at step 100):
 
   method   gapsys, beutler
-  set      lincs_settle (LINCS on bonds to hydrogen, SETTLE), shake (strict SHAKE)
+  set      lincs_settle (LINCS on bonds to hydrogen, SETTLE), shake (strict SHAKE),
+           settle (solvent only: the set steepest descent is allowed with)
   minimiser FIRE, SD
   polarisation  as the fixture (non-adaptive, zero offsets), and adaptive
 
@@ -44,6 +45,11 @@ def build(q, commit):
     with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
         bundle.extractall(dest, filter="data")
     src = dest / "src/q6"
+    # The reference patch's qdyn.f90 part only (signal-handler declarations
+    # that gfortran on macOS needs); its md.f90 part, the dump, is not used.
+    patch = (ROOT / "reference/q6/qdyn-softcore.patch").read_text()
+    part = patch[patch.index("--- a/src/q6/qdyn.f90"):]
+    subprocess.run(["patch", "-p1"], input=part, text=True, cwd=dest, check=True, capture_output=True)
     compiler = shutil.which(os.environ.get("FC", "gfortran"))
     link = sc.flags_and_link()
     for name in sc.SOURCES:
@@ -72,7 +78,7 @@ def main():
     engines = {"q": [str(qdyn), "run.inp"], "rust": [str(ROOT / "target/release/rustfep"), "qdyn", "run.inp"]}
     met = True
     for method in ("gapsys", "beutler"):
-        for cset in ("lincs_settle", "shake"):
+        for cset in ("lincs_settle", "shake", "settle"):
             for minimiser in ("FIRE", "SD"):
                 for pol in ("fixture", "adaptive"):
                     src = FIX / f"{method}_{cset}_l050"

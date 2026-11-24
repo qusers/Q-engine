@@ -241,7 +241,7 @@ impl System {
                     }
                 };
                 let t = profile::lap(profile::PW_LIST, t);
-                let (ww, fast_ww) = if sv.ww_spc_zero_h_lj(sp) {
+                let (ww, fast_ww) = if sv.ww_fast_applies(sp) {
                     (Vec::new(), Some(ww_s.fast_ww(nb)))
                 } else {
                     (ww_s.ww_list(sv), None)
@@ -343,7 +343,7 @@ impl System {
                         .map(|k| crate::nonbonded::FastPairs::from_slice(&pw[block(pw.len(), k)]))
                         .collect();
                 }
-                self.par.fast_ww = self.sv.ww_spc_zero_h_lj(&self.sp).then(|| {
+                self.par.fast_ww = self.sv.ww_fast_applies(&self.sp).then(|| {
                     crate::solvent::FastWw::from_ww_list(
                         &self.ww,
                         self.nat_solute,
@@ -1174,6 +1174,30 @@ impl System {
             .into())
     }
 
+    /// Which fast-mode pair kernels the current lists enter on the CPU
+    /// (coverage diagnostic for tests; `None` outside the CPU fast mode).
+    pub fn fast_kernels(&self) -> Option<FastKernels> {
+        if !self.fast() || self.gpu.is_some() {
+            return None;
+        }
+        let count = |v: &[crate::nonbonded::FastPairs]| v.iter().map(|f| f.len()).sum();
+        let q = self.q.as_ref();
+        Some(FastKernels {
+            pp_pairs: count(&self.par.fast_pp),
+            pw_spc_waters: self.par.fast_pw.iter().map(|f| f.waters.len()).sum(),
+            pw_pairs: count(&self.par.fast_pw_pairs),
+            // With the compact list the legacy `ww` list is not built.
+            ww_fast: match &self.par.fast_ww {
+                Some(fw) => !fw.partners.is_empty(),
+                None => self.sv.ww_fast_applies(&self.sp) && !self.ww.is_empty(),
+            },
+            qp_runs: q.and_then(|(qp, _)| qp.fast_qp_runs(&self.sp, &self.qp_list)),
+            qw_fast: q.is_some_and(|(qp, _)| {
+                qp.nonlinear.is_none() && !self.sp.geometric && qp.fast_qw_spc
+            }) && !self.qw_list.is_empty(),
+        })
+    }
+
     /// Sizes of the current lists as Q's dump counts them: `nbpp`,
     /// `nbpw`, `nbww` (with terminators), `nbww_true`, `nbqp`, `nbqw`.
     pub fn list_sizes(&self) -> [usize; 6] {
@@ -1219,4 +1243,23 @@ impl System {
             self.qw_list.len(),
         ]
     }
+}
+
+/// See [`System::fast_kernels`]: what the fast-mode CPU pair kernels of
+/// the current lists evaluate themselves rather than hand to a fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FastKernels {
+    /// Solute–solute pairs in [`crate::nonbonded::FastPairs`].
+    pub pp_pairs: usize,
+    /// Solute–water triples in the SPC kernel ([`crate::solvent::FastPw`]).
+    pub pw_spc_waters: usize,
+    /// Solute–water pairs in the generic `FastPairs` kernel.
+    pub pw_pairs: usize,
+    /// The 2-lane SPC water–water kernel runs (not the fallback).
+    pub ww_fast: bool,
+    /// Q–ordinary: `None` if the whole call falls back, else the runs
+    /// evaluated by the fast kernel and those handed to the serial one.
+    pub qp_runs: Option<(usize, usize)>,
+    /// The SPC Q–water kernel runs (not the fallback).
+    pub qw_fast: bool,
 }

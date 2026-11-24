@@ -563,6 +563,38 @@ impl QPairs {
         (out, refs)
     }
 
+    /// Coverage diagnostic of [`Self::qp_energy_fast`] over a whole list:
+    /// `None` if the fast kernel delegates the call entirely (nonlinear
+    /// soft-core, geometric rule), else the numbers of full non-1-4 runs it
+    /// evaluates itself and of runs it hands to [`Self::qp_energy`] (1-4
+    /// partners, partial runs). Block boundaries can split more runs.
+    pub(crate) fn fast_qp_runs(&self, sp: &SolutePairs, list: &[QPPair]) -> Option<(usize, usize)> {
+        if self.nonlinear.is_some() || sp.geometric {
+            return None;
+        }
+        let nqat = self.iqseq.len();
+        let (mut fast, mut fallback) = (0, 0);
+        let mut idx = 0;
+        while idx < list.len() {
+            let j = list[idx].j;
+            if idx + nqat <= list.len()
+                && list[idx].iq == 0
+                && list[idx + nqat - 1].j == j
+                && list[idx + nqat - 1].iq == nqat - 1
+                && !self.has_q14[j]
+            {
+                fast += 1;
+                idx += nqat;
+            } else {
+                fallback += 1;
+                while idx < list.len() && list[idx].j == j {
+                    idx += 1;
+                }
+            }
+        }
+        Some((fast, fallback))
+    }
+
     /// Fast-mode arithmetic sphere Q–ordinary kernel: for each full non-1-4
     /// solute-atom `j`-run (99%+ of `qp_list`), skips reading `QPPair` entries
     /// and loops directly over the pre-classified active hardcore/softcore Q

@@ -73,6 +73,11 @@ pub struct Solvent {
     /// Topology `solvent_type 1`: three-atom solvent (geometric rule:
     /// `nonbond_3atomsolvent`, `nonbond_qw_3atom`); otherwise SPC-type.
     pub three_atom: bool,
+    /// Every water has the first water's atom types and charges, with both
+    /// hydrogens at minus half the oxygen charge. The SPC fast kernels take
+    /// the first water's parameters for all waters, so they run only then
+    /// (the exact arithmetic kernels use every atom's own).
+    pub uniform: bool,
 }
 
 /// Ordered solute–water neighbours for a sphere rebuild. Each group has one
@@ -647,12 +652,20 @@ impl Solvent {
         } else {
             (0.0, 0.0)
         };
+        let uniform = (0..nwat).all(|w| {
+            let o = ns + 3 * w;
+            (0..3).all(|k| top.iac[o + k] == top.iac[ns + k])
+                && top.crg[o] == ow
+                && top.crg[o + 1] == hw
+                && top.crg[o + 2] == hw
+        });
         Solvent {
             nat_solute: ns,
             nwat,
             crg_ow: (f64::from(ow) * scale) as f32,
             crg_hw: (f64::from(hw) * scale) as f32,
             three_atom: top.solvent_type == 1,
+            uniform,
         }
     }
 
@@ -1036,7 +1049,7 @@ impl Solvent {
 
     /// Whether every solute–water hydrogen pair has zero LJ (SPC/TIP3P).
     pub(crate) fn pw_spc_zero_h_lj(&self, sp: &SolutePairs) -> bool {
-        if self.nwat == 0 || self.three_atom || sp.switch_atoms {
+        if self.nwat == 0 || self.three_atom || sp.switch_atoms || !self.uniform {
             return false;
         }
         let th1 = sp.iac[self.nat_solute + 1];
@@ -1218,22 +1231,6 @@ impl Solvent {
         (el2[0] + el2[1] + el_rem, vdw2[0] + vdw2[1] + vdw_rem)
     }
 
-    /// Whether arithmetic SPC/TIP3P water–water pairs have zero H LJ and can
-    /// use the compact [`FastWw`] path.
-    pub(crate) fn ww_spc_zero_h_lj(&self, sp: &SolutePairs) -> bool {
-        if sp.geometric || self.three_atom || self.nwat == 0 {
-            return false;
-        }
-        let ns = self.nat_solute;
-        let to = sp.iac[ns];
-        let th1 = sp.iac[ns + 1];
-        let th2 = sp.iac[ns + 2];
-        let [a_oh1, b_oh1] = sp.mixed(to as u32, th1 as u32, sp.ljcod[to][th1]);
-        let [a_oh2, b_oh2] = sp.mixed(to as u32, th2 as u32, sp.ljcod[to][th2]);
-        let [a_hh, b_hh] = sp.mixed(th1 as u32, th2 as u32, sp.ljcod[th1][th2]);
-        a_oh1 == 0.0 && b_oh1 == 0.0 && a_oh2 == 0.0 && b_oh2 == 0.0 && a_hh == 0.0 && b_hh == 0.0
-    }
-
     /// Fast-mode sphere water–water kernel over compact [`FastWw`] partner
     /// water indices (4 bytes/pair, no `Option<usize>` scanning or `/ 3`).
     #[inline(never)]
@@ -1367,6 +1364,28 @@ impl Solvent {
         (el, vdw)
     }
 
+    /// Whether the SPC water–water fast kernels apply: [`Self::ww_energy_fast`]
+    /// and the compact [`Self::ww_energy_fast_compact`] over [`FastWw`]
+    /// (arithmetic rule, SPC-type and uniform solvent, zero O–H and H–H LJ).
+    /// Otherwise the lists and kernel of [`Self::ww_energy_range`] are used.
+    /// The one predicate for both, so that the list that is built and the
+    /// kernel that reads it cannot disagree (docs/post-pr23-review.md, W0).
+    pub(crate) fn ww_fast_applies(&self, sp: &SolutePairs) -> bool {
+        if sp.geometric || self.three_atom || self.nwat == 0 || !self.uniform {
+            return false;
+        }
+        let ns = self.nat_solute;
+        let to = sp.iac[ns];
+        let th1 = sp.iac[ns + 1];
+        let th2 = sp.iac[ns + 2];
+        let [a_oh1, b_oh1] = sp.mixed(to as u32, th1 as u32, sp.ljcod[to][th1]);
+        let [a_oh2, b_oh2] = sp.mixed(to as u32, th2 as u32, sp.ljcod[to][th2]);
+        let [a_hh, b_hh] = sp.mixed(th1 as u32, th2 as u32, sp.ljcod[th1][th2]);
+        [a_oh1, b_oh1, a_oh2, b_oh2, a_hh, b_hh]
+            .iter()
+            .all(|&v| v == 0.0)
+    }
+
     /// Fast-mode sphere water–water kernel: for arithmetic SPC/TIP3P water
     /// (zero H LJ), hoists charges and O–O LJ once, keeps `x[iw]` and `d[iw]`
     /// in registers, and evaluates O–O with LJ + 8 remaining site pairs
@@ -1380,25 +1399,11 @@ impl Solvent {
         x: &[f64],
         d: &mut [f64],
     ) -> (f64, f64) {
-        if sp.geometric || self.three_atom || self.nwat == 0 {
+        if !self.ww_fast_applies(sp) {
             return self.ww_energy_range(sp, list, None, block, x, d);
         }
         let ns = self.nat_solute;
         let to = sp.iac[ns];
-        let th1 = sp.iac[ns + 1];
-        let th2 = sp.iac[ns + 2];
-        let [a_oh1, b_oh1] = sp.mixed(to as u32, th1 as u32, sp.ljcod[to][th1]);
-        let [a_oh2, b_oh2] = sp.mixed(to as u32, th2 as u32, sp.ljcod[to][th2]);
-        let [a_hh, b_hh] = sp.mixed(th1 as u32, th2 as u32, sp.ljcod[th1][th2]);
-        if a_oh1 != 0.0
-            || b_oh1 != 0.0
-            || a_oh2 != 0.0
-            || b_oh2 != 0.0
-            || a_hh != 0.0
-            || b_hh != 0.0
-        {
-            return self.ww_energy_range(sp, list, None, block, x, d);
-        }
         let [a_oo, b_oo] = sp.mixed(to as u32, to as u32, sp.ljcod[to][to]);
         let q = [sp.crg[ns], sp.crg[ns + 1], sp.crg[ns + 2]];
         let qoo = f64::from(q[0] * q[0]);

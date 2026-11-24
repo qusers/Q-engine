@@ -35,6 +35,28 @@ one thread.
 
 Not covered here: fast mode, threads, the geometric rule, restarts.
 
-## Results
+**Amendment (2026-11-23, after the first run, before the added cases
+ran).** First run: all 8 FIRE cases byte-identical. All 8 steepest-descent
+cases were refused by rustFEP by design ("steepest descent does not hold
+constraints on moving solute atoms", docs/minimise-constraints.md decision
+3), because both sets constrain solute atoms that steepest descent moves;
+Q ran the LINCS + SETTLE ones with those constraints unheld and stopped
+with "shake failure" in the strict-SHAKE ones. So those cases say nothing
+about soft-core. Added: the `settle` set (solvent constraints only), which
+steepest descent is allowed with, for both methods, minimisers and
+polarisation settings (8 more cases). N1 is judged on the 8 FIRE cases of
+the first two sets and the 8 `settle` cases; the 8 refused cases are
+reported as the documented deviation.
 
-None yet.
+## Results (2026-11-23)
+
+- **N1 met.** FIRE: 12 of 12 cases (Gapsys and Beutler × LINCS + SETTLE,
+  strict SHAKE, SETTLE only × both polarisation settings) complete in both
+  programs with energy file, `.fhe` sidecar, restart and trajectory
+  byte-identical. Steepest descent with the `settle` set: 4 of 4
+  byte-identical. The 8 steepest-descent cases with solute constraints are
+  refused by rustFEP as designed (Q runs four of them with the constraints
+  unheld and stops with "shake failure" in the other four).
+- **N2 not done:** this is a script run against a local Q build, not yet a
+  test in the default suite with committed fixtures.
+- Not covered, as stated: fast mode, threads, the geometric rule, restarts.
