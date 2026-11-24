@@ -1795,6 +1795,11 @@ impl Solvent {
         x: &[f64],
         d: &mut [f64],
     ) -> Vec<(f64, f64)> {
+        if let Some(nl) = &qp.nonlinear
+            && !nl.general
+        {
+            return nl.qw_energy_fast(qp, sp, self, list, lambdas, x, d);
+        }
         if qp.nonlinear.is_some() || sp.geometric || !qp.fast_qw_spc {
             return self.qw_energy(sp, qp, list, None, lambdas, x, d);
         }

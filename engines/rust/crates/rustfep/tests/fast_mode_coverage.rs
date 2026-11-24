@@ -403,26 +403,49 @@ fn cases_solvated() -> Vec<Case> {
         softcons(
             "gapsys_lincs_settle_l050",
             "arithmetic",
-            |k| k.pp_pairs > 0 && k.pw_pairs > 0 && k.ww_fast && k.qp_runs.is_none() && !k.qw_fast,
-            "pp, pw, ww fast; qp/qw fallback (nonlinear)",
+            |k| {
+                k.pp_pairs > 0
+                    && k.pw_pairs > 0
+                    && k.ww_fast
+                    && matches!(k.qp_runs, Some((f, _)) if f > 0)
+                    && k.qw_fast
+            },
+            "pp, pw, ww, nonlinear qp and qw fast",
         ),
         softcons(
             "beutler_lincs_settle_l050",
             "arithmetic",
-            |k| k.pp_pairs > 0 && k.ww_fast && k.qp_runs.is_none() && !k.qw_fast,
-            "pp, ww fast; qp/qw fallback (nonlinear)",
+            |k| {
+                k.pp_pairs > 0
+                    && k.ww_fast
+                    && matches!(k.qp_runs, Some((f, _)) if f > 0)
+                    && k.qw_fast
+            },
+            "pp, ww, nonlinear qp and qw fast",
         ),
         softcons(
             "gapsys_geometric_lincs_settle_l050",
             "geometric",
-            |k| k.pp_pairs > 0 && k.pw_pairs > 0 && !k.ww_fast && k.qp_runs.is_none(),
-            "pp, pw fast; ww/qp/qw fallback",
+            |k| {
+                k.pp_pairs > 0
+                    && k.pw_pairs > 0
+                    && !k.ww_fast
+                    && matches!(k.qp_runs, Some((f, _)) if f > 0)
+                    && k.qw_fast
+            },
+            "pp, pw, nonlinear qp and qw fast; ww fallback (geometric)",
         ),
         softcons(
             "beutler_geometric_lincs_settle_l050",
             "geometric",
-            |k| k.pp_pairs > 0 && k.pw_pairs > 0 && !k.ww_fast && k.qp_runs.is_none(),
-            "pp, pw fast; ww/qp/qw fallback",
+            |k| {
+                k.pp_pairs > 0
+                    && k.pw_pairs > 0
+                    && !k.ww_fast
+                    && matches!(k.qp_runs, Some((f, _)) if f > 0)
+                    && k.qw_fast
+            },
+            "pp, pw, nonlinear qp and qw fast; ww fallback (geometric)",
         ),
         // Strict SHAKE under Q dev rules.
         softcons(
@@ -434,13 +457,13 @@ fn cases_solvated() -> Vec<Case> {
         // Three-atom solvent (solvent_type 1, geometric) with soft-core.
         softcore_json(
             "beutler_3atom_l050",
-            |k| k.pp_pairs > 0 && k.pw_pairs > 0 && k.pw_spc_waters == 0 && !k.ww_fast,
-            "pp, generic pw; ww fallback (three-atom)",
+            |k| k.pp_pairs > 0 && k.pw_pairs > 0 && k.pw_spc_waters == 0 && !k.ww_fast && k.qw_fast,
+            "pp, generic pw, nonlinear qw fast; ww fallback (three-atom)",
         ),
         softcore_json(
             "gapsys_3atom_l050",
-            |k| k.pp_pairs > 0 && k.pw_pairs > 0 && k.pw_spc_waters == 0 && !k.ww_fast,
-            "pp, generic pw; ww fallback (three-atom)",
+            |k| k.pp_pairs > 0 && k.pw_pairs > 0 && k.pw_spc_waters == 0 && !k.ww_fast && k.qw_fast,
+            "pp, generic pw, nonlinear qw fast; ww fallback (three-atom)",
         ),
         // Three-atom solvent, linear FEP on Na⁺ (no solute–solute pairs).
         json_case(
@@ -780,4 +803,44 @@ fn thrombin_lists_enter_the_fast_kernels() {
     println!("thrombin: {k:?}");
     assert!(k.pp_pairs > 0 && k.pw_spc_waters > 0 && k.pw_pairs == 0 && k.ww_fast && k.qw_fast);
     assert!(matches!(k.qp_runs, Some((f, 0)) if f > 0), "{k:?}");
+}
+
+/// A production window outside the fixtures (docs/perf-softcore.md, G2):
+/// `FAST_COVERAGE_DIR` holds `md.inp`, the topology and FEP file it names
+/// and its restart file. Policy A at the first force call and the
+/// 100-step trajectory bound; the fast Q–ordinary kernel must take runs.
+/// Skipped when the variable is unset.
+#[test]
+#[ignore = "external input: FAST_COVERAGE_DIR, run with --release --ignored"]
+fn external_window_fast_against_exact() {
+    // Part of the fixture suite: without reference/system it fails like
+    // the others (scripts/ci/fixture_free.py), not as a vacuous pass.
+    fixture("manifest.json");
+    let Ok(dir) = std::env::var("FAST_COVERAGE_DIR") else {
+        println!("FAST_COVERAGE_DIR not set: skipped");
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let text = std::fs::read_to_string(dir.join("md.inp")).unwrap();
+    let file = |key: &str| {
+        let line = text
+            .lines()
+            .find(|l| l.split_whitespace().next() == Some(key))
+            .unwrap_or_else(|| panic!("md.inp has no {key} line"));
+        let name = line.split_whitespace().nth(1).unwrap();
+        dir.join(name).to_string_lossy().into_owned()
+    };
+    let case = Case {
+        name: "external_window",
+        top: file("topology"),
+        fep: Some(std::fs::read_to_string(file("fep")).unwrap()),
+        input: with_steps(&text),
+        restart: Some(file("restart")),
+        no_switch: false,
+        odd_water: false,
+        expect: Some(|k| matches!(k.qp_runs, Some((f, _)) if f > 0) && k.qw_fast),
+        what: "fast qp runs and fast qw",
+    };
+    static_check(&case);
+    trajectory_check(&case, false);
 }

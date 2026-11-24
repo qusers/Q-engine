@@ -768,7 +768,9 @@ impl System {
                 }
             }
             if let Some((qp, qb)) = qall {
+                let tq = profile::start();
                 qp.qq_energy(sp, lambdas, x, dd, &mut e.q);
+                profile::lap(profile::QQ_KERNEL, tq);
                 for (s, &l) in lambdas.iter().enumerate() {
                     e.q_bonded.push(qb.state(s, l, x, dd, morse));
                 }
@@ -822,11 +824,7 @@ impl System {
                     |k: PairKernel| !on_gpu || matches!(k, PairKernel::Qp | PairKernel::Qw);
                 for kernel in order {
                     if kernels.runs(kernel) && on_cpu(kernel) {
-                        let t = if kernel == PairKernel::Ww {
-                            profile::start()
-                        } else {
-                            None
-                        };
+                        let t = profile::start();
                         match kernel {
                             PairKernel::Pp => {
                                 (o.e.pp_el, o.e.pp_vdw) =
@@ -863,7 +861,13 @@ impl System {
                                 );
                             }
                         }
-                        profile::lap(profile::WW_KERNEL, t);
+                        let slot = match kernel {
+                            PairKernel::Ww => profile::WW_KERNEL,
+                            PairKernel::Qp => profile::QP_KERNEL,
+                            PairKernel::Qw => profile::QW_KERNEL,
+                            _ => continue,
+                        };
+                        profile::lap(slot, t);
                     }
                 }
                 o
@@ -1178,8 +1182,9 @@ impl System {
                 None => self.sv.ww_fast_applies(&self.sp) && !self.ww.is_empty(),
             },
             qp_runs: q.and_then(|(qp, _)| qp.fast_qp_runs(&self.sp, &self.qp_list)),
-            qw_fast: q.is_some_and(|(qp, _)| {
-                qp.nonlinear.is_none() && !self.sp.geometric && qp.fast_qw_spc
+            qw_fast: q.is_some_and(|(qp, _)| match &qp.nonlinear {
+                Some(nl) => !nl.general,
+                None => !self.sp.geometric && qp.fast_qw_spc,
             }) && !self.qw_list.is_empty(),
         })
     }
