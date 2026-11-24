@@ -56,10 +56,12 @@ impl Frames {
         self.frames.len()
     }
 
-    /// `{steps, time_ps, lambdas, energy_and_temperature, system, q}` as
-    /// float64 bytes, frame-major (`q`: frame, state, term).
+    /// `{steps, time_ps, lambdas, energy_and_temperature, system, q,
+    /// foreign_lambdas, foreign_work}` as float64 bytes, frame-major (`q`:
+    /// frame, state, term; the foreign arrays are empty without foreign
+    /// targets), and `n_states`, `n_targets`.
     fn arrays<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let mut cols: [Vec<f64>; 6] = Default::default();
+        let mut cols: [Vec<f64>; 8] = Default::default();
         for f in &self.frames {
             cols[0].push(f.step as f64);
             cols[1].push(f.time_ps);
@@ -68,6 +70,10 @@ impl Frames {
             cols[4].extend(f.system);
             for s in &f.q {
                 cols[5].extend(s);
+            }
+            if let Some(fw) = &f.foreign {
+                cols[6].extend(&fw.targets);
+                cols[7].extend(&fw.work);
             }
         }
         let d = PyDict::new(py);
@@ -78,6 +84,8 @@ impl Frames {
             "energy_and_temperature",
             "system",
             "q",
+            "foreign_lambdas",
+            "foreign_work",
         ]
         .iter()
         .zip(&cols)
@@ -85,19 +93,29 @@ impl Frames {
             d.set_item(*name, PyBytes::new(py, &le_bytes(col)))?;
         }
         d.set_item("n_states", self.nstates)?;
+        let fw = self.frames.first().and_then(|f| f.foreign.as_ref());
+        d.set_item("softcore_method", fw.map(|f| f.method.clone()))?;
+        d.set_item("softcore_parameters", fw.map(|f| f.parameters.clone()))?;
+        d.set_item(
+            "n_targets",
+            self.frames.first().map_or(0, energy_table::Frame::ntargets),
+        )?;
         Ok(d)
     }
 
     /// Appends the frames labelled `run` to the table at `path`
     /// (`rustfep::energy_table::append`: header once, refusal of another
     /// header, `{:?}` reals).
-    fn append(&self, path: &str, run: &str) -> PyResult<()> {
-        energy_table::append(Path::new(path), run, &self.frames).map_err(invalid)
+    #[pyo3(signature = (path, run, if_exists = "error"))]
+    fn append(&self, path: &str, run: &str, if_exists: &str) -> PyResult<()> {
+        let mode = energy_table::IfExists::parse(if_exists).map_err(invalid)?;
+        energy_table::append(Path::new(path), run, &self.frames, mode).map_err(invalid)
     }
 
     /// The table rows (with newlines), as `append` writes them.
-    fn rows(&self, run: &str) -> String {
-        energy_table::rows(run, &self.frames)
+    #[pyo3(signature = (run, part = 1))]
+    fn rows(&self, run: &str, part: usize) -> String {
+        energy_table::rows(run, part, &self.frames)
     }
 }
 
@@ -449,10 +467,32 @@ fn read_energy_file<'py>(
     ))
 }
 
-/// The energy table's header line for `n_states` states (with newline).
+/// The energy table's header line for `n_states` states and `n_targets`
+/// foreign targets (with newline).
 #[pyfunction]
-fn table_header(n_states: usize) -> String {
-    energy_table::header(n_states)
+#[pyo3(signature = (n_states, n_targets = 0))]
+fn table_header(n_states: usize, n_targets: usize) -> String {
+    energy_table::header(n_states, n_targets)
+}
+
+/// `rustfep::foreign_bar` on energy tables `(name, text)`: the result as
+/// JSON text (`rustfep bar`'s PREFIX.json).
+#[pyfunction]
+fn foreign_bar(
+    py: Python<'_>,
+    tables: Vec<(String, String)>,
+    temperature: f64,
+    skip: usize,
+    stride: usize,
+) -> PyResult<String> {
+    py.detach(|| {
+        let mut runs = Vec::new();
+        for (name, text) in &tables {
+            runs.extend(rustfep::foreign_bar::read_table(text, name)?);
+        }
+        rustfep::foreign_bar::analyze(&runs, temperature, skip, stride).map(|a| a.to_json())
+    })
+    .map_err(invalid)
 }
 
 /// Sets the thread count before the first run (process-wide).
@@ -536,6 +576,11 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("METAL_AVAILABLE", rustfep::METAL_AVAILABLE)?;
     m.add_class::<Frames>()?;
     m.add_function(wrap_pyfunction!(table_header, m)?)?;
+    m.add_function(wrap_pyfunction!(foreign_bar, m)?)?;
+    m.add(
+        "FOREIGN_BAR_DEFAULT_SKIP",
+        rustfep::foreign_bar::DEFAULT_SKIP,
+    )?;
     m.add("SYSTEM_TERMS", energy_table::SYSTEM_TERMS.to_vec())?;
     m.add("Q_TERMS", energy_table::Q_TERMS.to_vec())?;
     m.add(

@@ -19,6 +19,17 @@ use rustfep::{fep, topology};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+#[path = "support/foreign_table.rs"]
+mod foreign_table;
+
+/// Collect the energy-table frames in the summary.
+fn collect() -> qdyn::Options {
+    qdyn::Options {
+        energy_table: true,
+        ..Default::default()
+    }
+}
+
 const DIR: &str = "softcore-constraints";
 const METHODS: [&str; 2] = ["gapsys", "beutler"];
 const SETS: [&str; 4] = ["shake", "lincs", "settle", "lincs_settle"];
@@ -75,9 +86,12 @@ fn scratch(prefix: &str, case: &str) -> PathBuf {
     dir
 }
 
-const FILES: [&str; 4] = ["run.en", "run.en.fhe", "run.dcd", "final.re"];
+/// Q's files that rustFEP still writes (the energies go to the table).
+const FILES: [&str; 2] = ["run.dcd", "final.re"];
 
-fn compare(case: &str, dir: &Path, names: [&str; 4]) {
+/// The run's trajectory and restart (`names`) are Q's bytes; its energy
+/// table holds Q's `run.en` and `run.en.fhe` (docs/foreign-work-table.md).
+fn compare(case: &str, dir: &Path, frames: &[rustfep::energy_table::Frame], names: [&str; 2]) {
     for (ours, f) in names.iter().zip(FILES) {
         let got = std::fs::read(dir.join(ours)).unwrap_or_else(|e| panic!("{case}/{ours}: {e}"));
         let want = std::fs::read(fixture(&format!("{DIR}/{case}/{f}"))).unwrap();
@@ -89,16 +103,29 @@ fn compare(case: &str, dir: &Path, names: [&str; 4]) {
             got.iter().zip(&want).position(|(a, b)| a != b)
         );
     }
+    foreign_table::check(
+        case,
+        frames,
+        &std::fs::read(fixture(&format!("{DIR}/{case}/run.en"))).unwrap(),
+        &text(case, "run.en.fhe"),
+    );
+    foreign_table::assert_no_energy_files(case, dir);
 }
 
-/// SC4: rustFEP's run of the case's own input writes Q's four files.
+/// SC4: rustFEP's run of the case's own input writes Q's trajectory and
+/// restart, and its energy table holds Q's energy and foreign-work files.
 fn run(case: &str) {
     let dir = scratch("run", case);
-    qdyn::run(&text(case, "run.inp"), &dir, &mut std::io::sink())
-        .unwrap_or_else(|e| panic!("{case}: {e}"));
-    compare(case, &dir, FILES);
+    let summary = qdyn::run_with(
+        &text(case, "run.inp"),
+        &dir,
+        &mut std::io::sink(),
+        collect(),
+    )
+    .unwrap_or_else(|e| panic!("{case}: {e}"));
+    compare(case, &dir, &summary.energy_table, FILES);
     println!(
-        "{case}: run.en, run.en.fhe, run.dcd, final.re identical (threads {})",
+        "{case}: run.dcd, final.re identical; table = run.en, run.en.fhe (threads {})",
         rustfep::par::threads()
     );
 }
@@ -471,25 +498,29 @@ fn sc6_restarts_from_state_match_q() {
             trajectory: Some(dir.join("run.dcd")),
             restart: Some(dir.join("final.re")),
         };
+        let mut frames = Vec::new();
         qdyn::run_loaded(
             &inp,
             &loaded,
             Start::State(state),
             &outputs,
-            |_| {},
+            |f| frames.push(qdyn::table_frame(&inp, &f)),
             &mut std::io::sink(),
         )
         .unwrap();
-        compare(case, &dir, FILES);
+        compare(case, &dir, &frames, FILES);
         println!("{case} from a State with offsets {offsets:?}: identical to Q");
     }
 }
 
 // ---------------------------------------------------------------- SC10
 
-/// (1) The sidecar is named from `Outputs::energy`, not the input's file.
+/// (1) Library outputs: with `Outputs::energy` set, a nonlinear run still
+/// writes neither the energy file nor a sidecar (docs/foreign-work-table.md,
+/// decision 2); the `on_frame` table records hold Q's energies and works,
+/// and the other files are named from `Outputs`.
 #[test]
-fn sc10_fhe_named_from_energy_output() {
+fn sc10_library_outputs_of_a_nonlinear_run() {
     let case = "gapsys_lincs_settle_l050";
     let dir = scratch("outputs", case);
     let inp = input::parse(&text(case, "run.inp")).unwrap();
@@ -500,23 +531,22 @@ fn sc10_fhe_named_from_energy_output() {
         trajectory: Some(dir.join("other.dcd")),
         restart: Some(dir.join("other.re")),
     };
+    let mut frames = Vec::new();
+    let mut log = Vec::new();
     qdyn::run_loaded(
         &inp,
         &loaded,
         Start::Topology,
         &outputs,
-        |_| {},
-        &mut std::io::sink(),
+        |f| frames.push(qdyn::table_frame(&inp, &f)),
+        &mut log,
     )
     .unwrap();
+    compare(case, &dir, &frames, ["other.dcd", "other.re"]);
+    let log = String::from_utf8(log).unwrap();
     assert!(
-        !dir.join("run.en.fhe").exists(),
-        "sidecar named from the input"
-    );
-    compare(
-        case,
-        &dir,
-        ["other.en", "other.en.fhe", "other.dcd", "other.re"],
+        log.contains("no energy file run.en is written"),
+        "the log says where the energies went"
     );
 }
 
@@ -532,8 +562,9 @@ fn sc9_rule_selection_matches_the_branch() {
         assert!(e.contains("constraint_rules dev"), "{case}: {e}");
         // With `constraint_rules dev`: the branch's files.
         let dir = scratch("rules_dev", case);
-        qdyn::run(&input_text(case), &dir, &mut std::io::sink()).unwrap();
-        compare(case, &dir, FILES);
+        let summary =
+            qdyn::run_with(&input_text(case), &dir, &mut std::io::sink(), collect()).unwrap();
+        compare(case, &dir, &summary.energy_table, FILES);
         println!("{case}: refused as written; with constraint_rules dev identical to Q");
     }
 }

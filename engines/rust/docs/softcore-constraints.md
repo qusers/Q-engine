@@ -1,5 +1,11 @@
 # Nonlinear soft-core with Q dev constraint rules
 
+> **2026-11-24:** rustFEP no longer writes `.en` or `.fhe` files for nonlinear
+> soft-core runs; the energy table holds both (docs/foreign-work-table.md).
+> The byte comparisons with Q's `run.en`/`run.en.fhe` below are now made on
+> the table (`tests/support/foreign_table.rs`), and the foreign-work BAR is
+> `rustfep bar`. Results below are as recorded at the time.
+
 Branch `test/softcore-constraints`. PR #8 ported Gapsys/Beutler soft-core
 and foreign work from Q `feature/softcore-charge-changing`
 (`SOFTCORE_REVISION`, docs/softcore-nonlinear.md). PR #5 ported LINCS, SETTLE
@@ -120,7 +126,9 @@ rustFEP runs in its library default (exact mode).
 - **SC10 Merge points (task C).** Each hand-resolved merge point has a test
   that fails when the resolution is undone, shown by a mutation check
   (break, see the failure, restore):
-  1. `.fhe` named from `Outputs::energy` (not the input's energy file name);
+  1. `.fhe` named from `Outputs::energy` (not the input's energy file name;
+     since 2026-11-24 no `.fhe` is written and the test is
+     `sc10_library_outputs_of_a_nonlinear_run`);
   2. `polarization_zero_offsets` in `Start::RestartFile`;
   3. `polarization_zero_offsets` in `Start::State`;
   4. bonds and angles removed by LINCS/SETTLE (`constraints.removed_bonds`,

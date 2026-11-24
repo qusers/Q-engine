@@ -28,8 +28,13 @@ def _f64(b, shape):
 def _arrays(frames):
     """numpy arrays of a native Frames object (rustfep::energy_table::Frame records)."""
     d = frames.arrays()
-    n, s = len(frames), d["n_states"]
+    n, s, m = len(frames), d["n_states"], d["n_targets"]
     return {
+        "n_targets": m,
+        "softcore_method": d["softcore_method"],
+        "softcore_parameters": d["softcore_parameters"],
+        "foreign_lambdas": _f64(d["foreign_lambdas"], (n, m)) if m else None,
+        "foreign_work": _f64(d["foreign_work"], (n, m)) if m else None,
         "steps": _f64(d["steps"], (n,)).astype(np.int64),
         "time_ps": _f64(d["time_ps"], (n,)),
         "lambdas": _f64(d["lambdas"], (n, s)),
@@ -75,6 +80,11 @@ class RunResult:
     final_tfree_solvent: float
     final_q_terms: np.ndarray    # (n_states, n_q_terms)
     final_system_terms: np.ndarray  # (n_sys_terms,)
+    # nonlinear soft-core runs with [foreign_lambdas] (else None):
+    foreign_lambdas: object      # (n_targets,) target state-2 weights
+    foreign_work: object         # (n_frames, n_targets) H(target) - H(source), kcal/mol
+    softcore_method: object      # "gapsys" or "beutler"
+    softcore_parameters: object  # Gapsys (alpha_lj, alpha_q, sigma_q); Beutler (alpha_lj, alpha_c)
     n_steps: int
     stepsize: float              # fs
     log: str = field(repr=False)
@@ -117,6 +127,11 @@ class RunResult:
             final_temperature=float(fet[3]), final_tfree=float(fet[4]),
             final_tfree_solute=float(fet[5]), final_tfree_solvent=float(fet[6]),
             final_q_terms=f["q"][0], final_system_terms=f["system"][0],
+            foreign_lambdas=(a["foreign_lambdas"][0] if a["n_targets"] and len(a["steps"]) else None),
+            foreign_work=a["foreign_work"],
+            softcore_method=a["softcore_method"],
+            softcore_parameters=(tuple(a["softcore_parameters"])
+                                 if a["softcore_parameters"] is not None else None),
             n_steps=int(d["n_steps"]),
             stepsize=float(stepsize),
             log=d["log"],
@@ -126,35 +141,67 @@ class RunResult:
 
     # ---- the energy table (rustfep::energy_table, the writer of `--energy-table`)
 
+    @property
+    def n_targets(self):
+        return 0 if self.foreign_work is None else self.foreign_work.shape[1]
+
     def table_columns(self):
         """The energy table's column names (rustfep::energy_table::header)."""
-        return table_columns(self.n_states)
+        return table_columns(self.n_states, self.n_targets)
 
-    def append_csv(self, path, run):
+    def append_csv(self, path, run, if_exists="error"):
         """Appends this run's frames to the energy table at `path`, with the library's
         writer (as `rustfep qdyn --energy-table path --run run`): header once, refusal
         (ValueError, file untouched) of a file with another header, reals in Rust's {:?}
-        form. Writes nothing for a run without energy frames."""
-        self._frames.append(os.fspath(path), str(run))
+        form. A label already in the table is refused (if_exists="error"), added as the
+        next part ("continue": more sampling) or replaced ("replace"). Writes nothing for
+        a run without energy frames."""
+        self._frames.append(os.fspath(path), str(run), str(if_exists))
 
-    def to_records(self, run):
+    def to_records(self, run, part=1):
         """The table rows as dicts (pandas: DataFrame.from_records)."""
         cols = self.table_columns()
-        out = []
-        for row in csv.reader(io.StringIO(self._frames.rows(str(run)))):
-            out.append({c: (v if c == "run" else int(v) if c == "step" else float(v))
-                        for c, v in zip(cols, row)})
-        return out
+        text = {"run", "softcore_method"}
+        ints = {"part", "step"}
 
-    def to_dataframe(self, run):
+        def value(c, v):
+            if c in text:
+                return v
+            if c in ints:
+                return int(v)
+            return float(v) if v != "" else float("nan")
+
+        return [{c: value(c, v) for c, v in zip(cols, row)}
+                for row in csv.reader(io.StringIO(self._frames.rows(str(run), int(part))))]
+
+    def to_dataframe(self, run, part=1):
         """The table as a pandas DataFrame (needs pandas)."""
         import pandas as pd
-        return pd.DataFrame.from_records(self.to_records(run), columns=self.table_columns())
+        return pd.DataFrame.from_records(self.to_records(run, part), columns=self.table_columns())
 
 
-def table_columns(n_states):
-    """The energy table's columns for n_states states."""
-    return _native.table_header(n_states).rstrip("\n").split(",")
+def table_columns(n_states, n_targets=0):
+    """The energy table's columns for n_states states and n_targets foreign targets."""
+    return _native.table_header(n_states, n_targets).rstrip("\n").split(",")
+
+
+def foreign_bar(tables, temperature=298.0, skip=None, stride=1):
+    """BAR on the foreign works of energy tables (rustfep::foreign_bar, `rustfep bar`):
+    QligFEP's analyze_fhe estimator and diagnostics, one run label per window run.
+
+    `tables`: a path or a list of paths. `skip` (default 100) discards the first
+    records of every run, then every `stride`-th is kept. Returns the result dict
+    (the keys of `rustfep bar`'s PREFIX.json)."""
+    import json
+    if isinstance(tables, (str, os.PathLike)):
+        tables = [tables]
+    texts = []
+    for t in tables:
+        with open(t) as fh:
+            texts.append((os.fspath(t), fh.read()))
+    if skip is None:
+        skip = _native.FOREIGN_BAR_DEFAULT_SKIP
+    return json.loads(_native.foreign_bar(texts, float(temperature), int(skip), int(stride)))
 
 
 @dataclass(frozen=True, eq=False)

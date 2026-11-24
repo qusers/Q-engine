@@ -8,7 +8,18 @@ use rustfep::reference::fixture;
 use rustfep::softcore::{self, lj_pair};
 use rustfep::{fep, input, qdyn, topology};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+#[path = "support/foreign_table.rs"]
+mod foreign_table;
+
+/// Collect the energy-table frames in the summary.
+fn collect() -> qdyn::Options {
+    qdyn::Options {
+        energy_table: true,
+        ..Default::default()
+    }
+}
 
 fn same(a: f64, b: f64) -> bool {
     a.to_bits() == b.to_bits() || (a == 0.0 && b == 0.0)
@@ -326,7 +337,7 @@ fn c4_trajectories_match_q() {
 
 // ---------------------------------------------------------------- C6, C7, C11
 
-fn run_driver(name: &str, tag: &str) -> (Vec<u8>, Vec<u8>, PathBuf) {
+fn run_driver(name: &str, tag: &str) -> Vec<rustfep::energy_table::Frame> {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("softcore_{name}_{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -345,34 +356,24 @@ fn run_driver(name: &str, tag: &str) -> (Vec<u8>, Vec<u8>, PathBuf) {
         dir.join("system.fep"),
     )
     .unwrap();
-    qdyn::run(&inp, &dir, &mut std::io::sink()).unwrap();
-    (
-        std::fs::read(dir.join("run.en")).unwrap(),
-        std::fs::read(dir.join("run.en.fhe")).unwrap(),
-        dir,
-    )
+    let summary = qdyn::run_with(&inp, &dir, &mut std::io::sink(), collect()).unwrap();
+    foreign_table::assert_no_energy_files(name, &dir);
+    summary.energy_table
 }
 
 #[test]
-fn c6_c7_drivers_write_q_energy_and_fhe_files() {
+fn c6_c7_drivers_energy_table_holds_q_energy_and_fhe_files() {
     for name in DRIVERS {
-        let (en, fhe, _) = run_driver(name, "exact");
-        let want_en = std::fs::read(fixture(&format!("softcore/{name}.en"))).unwrap();
-        let want_fhe = std::fs::read(fixture(&format!("softcore/{name}.en.fhe"))).unwrap();
-        assert!(en == want_en, "{name}: energy file differs");
-        if fhe != want_fhe {
-            let (a, b) = (
-                String::from_utf8_lossy(&fhe),
-                String::from_utf8_lossy(&want_fhe),
-            );
-            for (la, lb) in a.lines().zip(b.lines()) {
-                assert_eq!(la, lb, "{name}: .fhe differs");
-            }
-            panic!("{name}: .fhe differs in length");
-        }
+        let frames = run_driver(name, "exact");
+        foreign_table::check(
+            name,
+            &frames,
+            &std::fs::read(fixture(&format!("softcore/{name}.en"))).unwrap(),
+            &std::fs::read_to_string(fixture(&format!("softcore/{name}.en.fhe"))).unwrap(),
+        );
     }
     println!(
-        "C6/C7: {} driver runs, run.en and run.en.fhe identical",
+        "C6/C7: {} driver runs, energy table = Q's run.en and run.en.fhe, no .en/.fhe written",
         DRIVERS.len()
     );
 }

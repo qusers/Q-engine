@@ -51,7 +51,9 @@ for k, lam in enumerate(lambdas):
     r = engine.run()
     name = f"md_{round(lam[0] * 1000):04d}_{round(lam[1] * 1000):04d}.en"
     results[name] = r
-    r.append_csv(table, run=name)          # one table for the whole campaign
+    # one table for the whole campaign, labelled as qfep names the run; rerunning the
+    # example replaces the window's earlier rows ("continue" would add more sampling)
+    r.append_csv(table, run=name.removesuffix(".en"), if_exists="replace")
     gap = r.q_energy[:, 0] - r.q_energy[:, 1]
     print(f"window {lam}: mean gap {gap.mean():8.3f} kcal/mol over {r.n_frames} frames")
 

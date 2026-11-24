@@ -48,7 +48,7 @@
 //! the [`State`] a run leaves, and runs [`run_loaded`] again from it.
 
 use crate::energy_file::{QStateEnergies, put_ene, q_state_energies};
-use crate::fep::{self, SoftcoreMethod};
+use crate::fep;
 use crate::fortran;
 use crate::input::{self, QdynInput};
 use crate::md::System;
@@ -79,10 +79,44 @@ pub struct Summary {
 }
 
 /// Optional outputs beyond Q's.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Options {
     /// Collect [`Summary::energy_table`].
     pub energy_table: bool,
+    /// Write the energy table while the run goes.
+    pub table: Option<TableOutput>,
+}
+
+/// Where a run streams its energy-table rows (docs/foreign-work-table.md).
+#[derive(Debug, Clone)]
+pub struct TableOutput {
+    pub path: PathBuf,
+    /// The run label ([`default_run_label`] for the CLI's default).
+    pub run: String,
+    pub if_exists: crate::energy_table::IfExists,
+}
+
+/// The default run label: the stem of the input's energy file (the name
+/// qfep reads, `md_0500_0500` for `md_0500_0500.en`), else the stem of the
+/// input file `input`.
+pub fn default_run_label(inp: &QdynInput, input: &Path) -> String {
+    let stem = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().into_owned());
+    inp.ene_file
+        .as_deref()
+        .filter(|n| !n.is_empty())
+        .and_then(|n| stem(Path::new(n)))
+        .or_else(|| stem(input))
+        .unwrap_or_else(|| input.display().to_string())
+}
+
+/// The table's foreign-target count for `inp` (0 unless the run writes
+/// foreign works).
+pub fn table_targets(inp: &QdynInput) -> usize {
+    if writes_table_only(inp) {
+        inp.foreign_lambdas.len()
+    } else {
+        0
+    }
 }
 
 fn err(context: &str, e: impl std::fmt::Display) -> String {
@@ -169,65 +203,6 @@ fn work_line(log: &mut impl Write, istep: usize, sys: &System) -> std::io::Resul
     )
 }
 
-/// One row of `write_foreign_hamiltonians` (`Q_FOREIGN_WORKS_V2`), with
-/// the header before the first.
-fn write_fhe_row(
-    out: &mut impl Write,
-    header: &mut bool,
-    sys: &System,
-    frame: usize,
-    row: &crate::md::ForeignRow,
-) -> std::io::Result<()> {
-    let es = |v: f64| format!(" {}", fortran::es_edit(24, 16, v));
-    if !*header {
-        writeln!(out, "# Q_FOREIGN_WORKS_V2")?;
-        writeln!(out, "# units kcal/mol")?;
-        let method = sys
-            .q
-            .as_ref()
-            .and_then(|(qp, _)| qp.nonlinear.as_ref())
-            .map(|nl| nl.method);
-        match method {
-            Some(SoftcoreMethod::Beutler { alpha_lj, alpha_c }) => {
-                writeln!(out, "# method beutler")?;
-                writeln!(out, "# softcore_parameters{}{}", es(alpha_lj), es(alpha_c))?;
-            }
-            Some(SoftcoreMethod::Gapsys {
-                alpha_lj,
-                alpha_q,
-                sigma_q,
-            }) => {
-                writeln!(out, "# method gapsys")?;
-                writeln!(
-                    out,
-                    "# softcore_parameters{}{}{}",
-                    es(alpha_lj),
-                    es(alpha_q),
-                    es(sigma_q)
-                )?;
-            }
-            _ => {}
-        }
-        let targets = sys.foreign.as_ref().map_or(&[][..], |f| &f.targets[..]);
-        let t: String = targets.iter().map(|&v| es(v)).collect();
-        writeln!(out, "# target_state2_weights{t}")?;
-        writeln!(
-            out,
-            "# columns frame source_lambda1 source_lambda2 W(source_to_target_1) ..."
-        )?;
-        *header = true;
-    }
-    let w: String = row.work.iter().map(|&v| es(v)).collect();
-    writeln!(
-        out,
-        "{}{}{}{w}",
-        fortran::i_edit(10, frame as i64),
-        es(row.source[0]),
-        es(row.source[1])
-    )?;
-    out.flush()
-}
-
 pub fn run_input(inp: &QdynInput, dir: &Path, log: &mut impl Write) -> Result<Summary, String> {
     run_input_with(inp, dir, log, Options::default())
 }
@@ -256,27 +231,90 @@ pub fn run_input_with(
         restart: Some(path(&inp.xfin_file)),
     };
     let mut table = Vec::new();
+    let (nstates, ntargets) = (inp.lambdas.len(), table_targets(inp));
+    if let Some(t) = &opts.table {
+        // Refuse an existing label or another header before the run.
+        crate::energy_table::Writer::check(&t.path, &t.run, nstates, ntargets, t.if_exists)?;
+    }
+    // Opened at the first frame; each row is written and flushed at its
+    // energy step, so a failed run keeps the rows written so far.
+    let mut writer: Option<crate::energy_table::Writer> = None;
+    let mut table_error: Option<String> = None;
     let on_frame = |f: Frame<'_>| {
+        let frame = table_frame(inp, &f);
+        if let (Some(t), None) = (&opts.table, &table_error) {
+            let w = match writer.take() {
+                Some(w) => Ok(w),
+                None => crate::energy_table::Writer::open(
+                    &t.path,
+                    &t.run,
+                    nstates,
+                    ntargets,
+                    t.if_exists,
+                ),
+            };
+            match w.and_then(|mut w| w.write(std::slice::from_ref(&frame)).map(|()| w)) {
+                Ok(w) => writer = Some(w),
+                Err(e) => table_error = Some(e),
+            }
+        }
         if opts.energy_table {
-            table.push(table_frame(inp, &f));
+            table.push(frame);
         }
     };
     let mut summary = run_loaded(inp, &loaded, start, &outputs, on_frame, log)?.summary;
+    if let Some(e) = table_error {
+        return Err(e);
+    }
     summary.energy_table = table;
     Ok(summary)
 }
 
-/// The energy-table record of an energy frame (docs/energy-table.md).
+/// Whether the run's energies go only to the energy table: nonlinear
+/// soft-core runs with energy output (these need `[foreign_lambdas]`)
+/// write no `.en` file (docs/foreign-work-table.md, decision 2).
+pub fn writes_table_only(inp: &QdynInput) -> bool {
+    inp.iene_cycle > 0 && !inp.foreign_lambdas.is_empty()
+}
+
+/// The energy-table record of an energy frame (docs/energy-table.md),
+/// with the foreign works of nonlinear soft-core runs.
 pub fn table_frame(inp: &QdynInput, f: &Frame<'_>) -> crate::energy_table::Frame {
     let time_ps = f.istep as f64 * (inp.dt / input::time_unit()) / 1000.0;
-    crate::energy_table::Frame::new(
+    let mut frame = crate::energy_table::Frame::new(
         f.istep,
         time_ps,
         &f.system.lambdas,
         f.energies,
         f.q,
         f.temperatures,
-    )
+    );
+    if let (Some(fw), Some(row)) = (&f.system.foreign, &f.energies.foreign) {
+        let method = f
+            .system
+            .q
+            .as_ref()
+            .and_then(|(qp, _)| qp.nonlinear.as_ref())
+            .map(|nl| nl.method);
+        let (method, parameters) = match method {
+            Some(fep::SoftcoreMethod::Gapsys {
+                alpha_lj,
+                alpha_q,
+                sigma_q,
+            }) => ("gapsys", vec![alpha_lj, alpha_q, sigma_q]),
+            Some(fep::SoftcoreMethod::Beutler { alpha_lj, alpha_c }) => {
+                ("beutler", vec![alpha_lj, alpha_c])
+            }
+            _ => ("", Vec::new()),
+        };
+        frame.foreign = Some(crate::energy_table::ForeignWork {
+            method: method.into(),
+            parameters,
+            targets: fw.targets.clone(),
+            work: row.work.clone(),
+        });
+    }
+    frame
 }
 
 /// The files a run reads once: the topology (with `implicit_rstr_from_file`
@@ -473,20 +511,23 @@ pub fn run_loaded(
     } else {
         None
     };
-    let mut ene = match (inp.iene_cycle > 0, &outputs.energy) {
+    // Nonlinear soft-core runs: the energy table (built by `on_frame`) is
+    // the only energy output; no `.en` and no Q branch `.fhe` sidecar
+    // (docs/foreign-work-table.md).
+    let table_only = writes_table_only(inp);
+    let mut ene = match (inp.iene_cycle > 0 && !table_only, &outputs.energy) {
         (true, Some(file)) => Some(create(file)?),
         _ => None,
     };
-    // Q branch: the foreign-work sidecar `<energy file>.fhe`.
-    let mut fhe = match (&ene, &outputs.energy, &sys.foreign) {
-        (Some(_), Some(file), Some(_)) => {
-            let mut name = file.clone().into_os_string();
-            name.push(".fhe");
-            Some((create(Path::new(&name))?, false))
-        }
-        _ => None,
-    };
-    let mut foreign_frame = 0usize;
+    if table_only && outputs.energy.is_some() {
+        writeln!(
+            log,
+            "Nonlinear soft-core: energies and foreign works go to the energy table; \
+             no energy file {} is written",
+            inp.ene_file.as_deref().unwrap_or_default()
+        )
+        .map_err(logerr)?;
+    }
     let xfin = outputs.restart.as_deref();
     let mut summary = Summary {
         trajectory_atoms: trj.as_ref().map_or(0, |t| t.included()),
@@ -602,17 +643,15 @@ pub fn run_loaded(
                 system: &sys,
             });
         }
-        if let (Some((out, header)), Some(row)) = (&mut fhe, &e.foreign) {
-            if let Some(m) = row.max_difference {
-                writeln!(
-                    log,
-                    "Foreign correction/direct max abs work difference: {}",
-                    fortran::es_edit(12, 4, m)
-                )
-                .map_err(logerr)?;
-            }
-            foreign_frame += 1;
-            write_fhe_row(out, header, &sys, foreign_frame, row).map_err(|e| err("fhe file", e))?;
+        if let Some(m) = e.foreign.as_ref().and_then(|row| row.max_difference)
+            && inp.iene_cycle > 0
+        {
+            writeln!(
+                log,
+                "Foreign correction/direct max abs work difference: {}",
+                fortran::es_edit(12, 4, m)
+            )
+            .map_err(logerr)?;
         }
         if let Some(xfin) = xfin
             && istep.is_multiple_of(1000)
@@ -631,9 +670,6 @@ pub fn run_loaded(
     }
     if let Some(mut out) = ene {
         out.flush().map_err(|e| err("energy file", e))?;
-    }
-    if let Some((mut out, _)) = fhe {
-        out.flush().map_err(|e| err("fhe file", e))?;
     }
     if crate::par::profile::enabled() {
         eprint!("{}", crate::par::profile::report(nsteps));

@@ -19,7 +19,8 @@ pub struct Foreign {
     pub iene_cycle: usize,
 }
 
-/// One `.fhe` row: the source weights and the source→target works, with
+/// The foreign works of an energy step (Q branch: one `.fhe` row; rustFEP:
+/// energy-table columns): the source weights and the source→target works, with
 /// the validate mode's largest correction/direct difference.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ForeignRow {
