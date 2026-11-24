@@ -257,6 +257,13 @@ pub fn records(text: &str) -> Result<Vec<Vec<String>>, String> {
 /// The rows of `frames` (each with its newline), labelled `run`, part
 /// `part`.
 pub fn rows(run: &str, part: usize, frames: &[Frame]) -> String {
+    let width = frames.first().map_or(0, Frame::ntargets);
+    rows_in(run, part, frames, width)
+}
+
+/// [`rows`] for a table with `width` foreign target columns: a frame with
+/// fewer targets leaves the surplus `foreign_lambda_k` and `W_k` empty.
+fn rows_in(run: &str, part: usize, frames: &[Frame], width: usize) -> String {
     let run = field(run);
     let mut out = String::new();
     let num = |out: &mut String, v: f64| {
@@ -284,9 +291,15 @@ pub fn rows(run: &str, part: usize, frames: &[Frame]) -> String {
                     None => out.push(','),
                 }
             }
-            for &v in fw.targets.iter().chain(&fw.work) {
+            let pad = width.saturating_sub(fw.targets.len());
+            for &v in &fw.targets {
                 num(&mut out, v);
             }
+            out.push_str(&",".repeat(pad));
+            for &v in &fw.work {
+                num(&mut out, v);
+            }
+            out.push_str(&",".repeat(pad));
         }
         out.push('\n');
     }
@@ -329,6 +342,8 @@ pub struct Writer {
     part: usize,
     nstates: usize,
     ntargets: usize,
+    /// The table's foreign target columns (at least `ntargets`).
+    width: usize,
 }
 
 fn io_err(path: &Path, e: impl std::fmt::Display) -> String {
@@ -377,23 +392,36 @@ impl Writer {
                 "energy table: run label {run:?} contains a line break"
             ));
         }
-        let head = header(nstates, ntargets);
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(io_err(path, e)),
         };
+        // The table's foreign target columns: those of its header, widened
+        // to this run's if it has more (docs/foreign-work-table.md,
+        // amendment 1).
+        let first = text.split_inclusive('\n').next().unwrap_or("");
+        let have = first
+            .trim_end_matches(['\n', '\r'])
+            .split(',')
+            .filter(|c| c.starts_with("W_"))
+            .count();
+        let head = header(nstates, have);
         let mut part = 1;
         let mut rewrite = None;
+        let width;
         if text.is_empty() {
-            rewrite = Some(head.clone());
+            width = ntargets;
+            rewrite = Some(header(nstates, ntargets));
         } else {
-            if !text.starts_with(&head) {
+            if first != head || (have == 0) != (ntargets == 0) {
                 return Err(io_err(
                     path,
-                    "its header differs (other columns, number of states or foreign targets)",
+                    "its header differs (other columns, number of states, or foreign \
+                     work in one run and not the other)",
                 ));
             }
+            width = have.max(ntargets);
             if !text.ends_with('\n') {
                 return Err(io_err(
                     path,
@@ -438,6 +466,10 @@ impl Writer {
         if check_only {
             return Ok(None);
         }
+        if width > have && !text.is_empty() {
+            let base = rewrite.take().unwrap_or(text);
+            rewrite = Some(widen(&base, nstates, have, width).map_err(|e| io_err(path, e))?);
+        }
         if let Some(content) = rewrite {
             // Write beside the table, then rename over it: the table is
             // never left half-written.
@@ -459,6 +491,7 @@ impl Writer {
             part,
             nstates,
             ntargets,
+            width,
         }))
     }
 
@@ -484,10 +517,36 @@ impl Writer {
             return Err(io_err(&self.path, "a frame with other foreign targets"));
         }
         self.file
-            .write_all(rows(&self.run, self.part, frames).as_bytes())
+            .write_all(rows_in(&self.run, self.part, frames, self.width).as_bytes())
             .and_then(|()| self.file.flush())
             .map_err(|e| io_err(&self.path, e))
     }
+}
+
+/// `text` (a table with `have` foreign target columns) with `width`
+/// columns: the wider header, and each row with empty cells after its
+/// `foreign_lambda_k` and after its `W_k` cells.
+fn widen(text: &str, nstates: usize, have: usize, width: usize) -> Result<String, String> {
+    let mut out = header(nstates, width);
+    let ncols = header(nstates, have).split(',').count();
+    let pad = width - have;
+    for (i, rec) in records(text)?.into_iter().enumerate().skip(1) {
+        if rec.len() != ncols {
+            return Err(format!(
+                "line {}: {} fields, header has {ncols}",
+                i + 1,
+                rec.len()
+            ));
+        }
+        let (front, works) = rec.split_at(ncols - have);
+        let mut fields: Vec<String> = front.iter().map(|f| field(f)).collect();
+        fields.extend(std::iter::repeat_n(String::new(), pad));
+        fields.extend(works.iter().map(|f| field(f)));
+        fields.extend(std::iter::repeat_n(String::new(), pad));
+        out.push_str(&fields.join(","));
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 /// Appends `frames` labelled `run` to the table at `path` ([`Writer`]:
@@ -520,6 +579,131 @@ mod tests {
             "qw_Uvdw_2,softcore_method,softcore_param_1,softcore_param_2,softcore_param_3,\
                  foreign_lambda_1,foreign_lambda_2,foreign_lambda_3,W_1,W_2,W_3"
         ));
+    }
+
+    fn frame(step: usize, targets: &[f64]) -> Frame {
+        // The source is the second target (QligFEP: the window itself),
+        // or the first for an end point with two.
+        let src = if targets.len() == 3 {
+            targets[1]
+        } else {
+            targets.first().copied().unwrap_or(0.5)
+        };
+        Frame {
+            step,
+            time_ps: step as f64 * 0.002,
+            lambdas: vec![1.0 - src, src],
+            energy_and_temperature: [step as f64; 7],
+            system: [0.25; 27],
+            q: vec![[1.5; 14]; 2],
+            foreign: (!targets.is_empty()).then(|| ForeignWork {
+                method: "gapsys".into(),
+                parameters: vec![0.85, 0.3, 1.0],
+                targets: targets.to_vec(),
+                work: targets
+                    .iter()
+                    .map(|t| (t - src) * (10.0 + step as f64))
+                    .collect(),
+            }),
+        }
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "rustfep_table_{name}_{}_{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d.join("t.csv")
+    }
+
+    /// Amendment 1 (E2): more targets widen the table, fewer are padded;
+    /// the BAR reader sees each run's own targets (E3).
+    #[test]
+    fn tables_hold_runs_with_different_target_counts() {
+        let path = scratch("widths");
+        let two = [frame(10, &[0.0, 0.001]), frame(20, &[0.0, 0.001])];
+        let three = [
+            frame(10, &[0.0, 0.001, 0.002]),
+            frame(20, &[0.0, 0.001, 0.002]),
+        ];
+        append(&path, "end", &two, IfExists::Error).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(before.starts_with(&header(2, 2)));
+        append(&path, "inner", &three, IfExists::Error).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with(&header(2, 3)));
+        // The first run's rows: same values, an empty cell after its
+        // targets and after its works.
+        let old_rows: Vec<&str> = before.lines().skip(1).collect();
+        let new_rows: Vec<&str> = text.lines().skip(1).take(2).collect();
+        for (o, n) in old_rows.iter().zip(&new_rows) {
+            let (of, nf) = (records(o).unwrap().remove(0), records(n).unwrap().remove(0));
+            assert_eq!(nf.len(), of.len() + 2);
+            let k = of.len() - 4; // first foreign_lambda cell
+            assert_eq!(&nf[..k + 2], &of[..k + 2]);
+            assert_eq!(nf[k + 2], "");
+            assert_eq!(&nf[k + 3..k + 5], &of[k + 2..k + 4]);
+            assert_eq!(nf[k + 5], "");
+        }
+        assert_eq!(
+            text.lines().skip(3).collect::<Vec<_>>().join("\n") + "\n",
+            rows("inner", 1, &three)
+        );
+        // Fewer targets after more: padded, header unchanged.
+        append(&path, "end2", &two, IfExists::Error).unwrap();
+        let text2 = std::fs::read_to_string(&path).unwrap();
+        assert!(text2.starts_with(&text));
+        assert_eq!(&text2[text.len()..], rows_in("end2", 1, &two, 3));
+        // --continue-run and --replace-run on the widened table.
+        append(&path, "end", &two, IfExists::Continue).unwrap();
+        let text3 = std::fs::read_to_string(&path).unwrap();
+        assert!(text3.ends_with(&rows_in("end", 2, &two, 3)));
+        append(&path, "end", &two, IfExists::Replace).unwrap();
+        let text4 = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text4.matches("\nend,").count(),
+            2,
+            "replaced: one part left"
+        );
+        // A linear run is refused on a foreign-work table.
+        let linear = [frame(10, &[])];
+        let err = append(&path, "lin", &linear, IfExists::Error).unwrap_err();
+        assert!(err.contains("header differs"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text4);
+        // The reader: each run keeps its own targets.
+        let runs = crate::foreign_bar::read_table(&text4, "t").unwrap();
+        let names: Vec<&str> = runs.iter().map(|r| r.run.as_str()).collect();
+        assert_eq!(names, ["inner", "end2", "end"]);
+        assert_eq!(runs[0].targets, [0.0, 0.001, 0.002]);
+        assert_eq!(runs[1].targets, [0.0, 0.001]);
+        let w = |step: f64, t: f64| (t - 0.0) * (10.0 + step);
+        assert_eq!(
+            runs[2].works,
+            vec![
+                vec![w(10.0, 0.0), w(10.0, 0.001)],
+                vec![w(20.0, 0.0), w(20.0, 0.001)]
+            ]
+        );
+        // A half-empty pair is refused.
+        // The same runs, each in a table of its own, read the same (so
+        // BAR on them is the same).
+        let mut alone = Vec::new();
+        for (name, frames) in [("inner", &three[..]), ("end2", &two[..]), ("end", &two[..])] {
+            let p = scratch(name);
+            append(&p, name, frames, IfExists::Error).unwrap();
+            let t = std::fs::read_to_string(&p).unwrap();
+            alone.extend(crate::foreign_bar::read_table(&t, "t").unwrap());
+        }
+        assert_eq!(runs, alone);
+        let last = text4.lines().last().unwrap();
+        let mut f = records(last).unwrap().remove(0);
+        let n = f.len();
+        f[n - 3] = String::new(); // W_1 of a row whose foreign_lambda_1 is set
+        let bad = text4.replace(last, &f.join(","));
+        let err = crate::foreign_bar::read_table(&bad, "t").unwrap_err();
+        assert!(err.contains("both be empty"), "{err}");
     }
 
     #[test]
