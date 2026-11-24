@@ -150,9 +150,12 @@ target directory.
   toolchain 6 s, clippy 12 s, fixture-free tests 35 s. That is 2 billed
   macOS minutes, or 20 Linux-equivalent included minutes per run. The
   billing API showed 0 ms billable for that run (possibly delayed; the
-  account's plan was not visible to the token). Runs are limited to PRs and
-  pushes to `main`, superseded runs are cancelled, and the cargo build is
-  cached.
+  account's plan was not visible to the token). Runs are limited to PRs
+  (plus manual dispatch), superseded runs are cancelled, and the cargo
+  build is cached. Since 2026-11-24, pushes to `main` no longer trigger CI
+  and PRs that change only `docs/**` or Markdown are skipped: 55 runs in
+  the first 3 days (~110 billed macOS minutes) would have used a 2,000
+  minute monthly quota in about a week.
 - Not covered in CI: every Q oracle (they need fixtures), the release
   pass, the Python suite, `verify_fixtures.py`, the Metal feature, and
   thread-count runs.
