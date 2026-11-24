@@ -795,6 +795,9 @@ impl Nonlinear {
 
     /// `evaluate_foreign_correction_work`: the source→target work for every
     /// target state-2 weight in `targets`, from the source `EQ%total` values.
+    /// `blocks` (fast mode): the Q–protein and Q–water parts run in the
+    /// fixed blocks of `par::blocks`, summed in block order (another
+    /// rounding of the sums; independent of the thread count).
     #[allow(clippy::too_many_arguments)]
     pub fn correction_work(
         &self,
@@ -807,6 +810,7 @@ impl Nonlinear {
         totals: &[f64],
         targets: &[f64],
         x: &[f64],
+        blocks: bool,
     ) -> Vec<f64> {
         let ns = self.nstates;
         let nt = targets.len();
@@ -973,52 +977,45 @@ impl Nonlinear {
         } else {
             Vec::new()
         };
-        for p in qp_list {
-            if !(0..ns).any(|s| self.enabled[p.iq][s]) {
-                continue;
-            }
-            let code = p.ljcod;
-            assert!(
-                code != 2,
-                "nonlinear softcore does not support exponential Q-protein pairs"
-            );
-            let jt = sp.iac[p.j];
-            let r2 = dist2(qp.iqseq[p.iq], p.j);
-            if gapsys && r2 >= qp_bound2[p.iq] {
-                continue;
-            }
-            let crg_j = sp.atoms[p.j].crg;
-            let qj_e = f64::from(crg_j) / self.sqrt_cc;
-            for s in 0..ns {
-                if !self.enabled[p.iq][s] {
+        let qp_part = |corr: &mut [f64], list: &[crate::qnonbonded::QPPair]| {
+            for p in list {
+                if !(0..ns).any(|s| self.enabled[p.iq][s]) {
                     continue;
                 }
-                let (c12, c6, sigma) = self.qp_pair(p.iq, jt, s, code);
-                let qcrg = qp.qcrg[p.iq][s];
-                let mut qq = f64::from(qcrg * crg_j);
-                if code == 3 {
-                    qq *= sp.el14_scale;
-                }
-                let qfactor = self
-                    .method
-                    .charge_factor(f64::from(qcrg) / self.sqrt_cc, qj_e);
-                let core = (max_lj[s] * sigma).max(max_q[s] * qfactor);
-                if gapsys && r2 >= core * core {
-                    continue;
-                }
-                accumulate(
-                    &mut corr,
-                    s,
-                    c12,
-                    c6,
-                    qq,
-                    sigma,
-                    qfactor,
-                    &[r2],
-                    "Q-protein",
+                let code = p.ljcod;
+                assert!(
+                    code != 2,
+                    "nonlinear softcore does not support exponential Q-protein pairs"
                 );
+                let jt = sp.iac[p.j];
+                let r2 = dist2(qp.iqseq[p.iq], p.j);
+                if gapsys && r2 >= qp_bound2[p.iq] {
+                    continue;
+                }
+                let crg_j = sp.atoms[p.j].crg;
+                let qj_e = f64::from(crg_j) / self.sqrt_cc;
+                for s in 0..ns {
+                    if !self.enabled[p.iq][s] {
+                        continue;
+                    }
+                    let (c12, c6, sigma) = self.qp_pair(p.iq, jt, s, code);
+                    let qcrg = qp.qcrg[p.iq][s];
+                    let mut qq = f64::from(qcrg * crg_j);
+                    if code == 3 {
+                        qq *= sp.el14_scale;
+                    }
+                    let qfactor = self
+                        .method
+                        .charge_factor(f64::from(qcrg) / self.sqrt_cc, qj_e);
+                    let core = (max_lj[s] * sigma).max(max_q[s] * qfactor);
+                    if gapsys && r2 >= core * core {
+                        continue;
+                    }
+                    accumulate(corr, s, c12, c6, qq, sigma, qfactor, &[r2], "Q-protein");
+                }
             }
-        }
+        };
+        run_parts(&mut corr, qp_list, blocks, qp_part);
         // foreign_shape_qw
         if sv.nwat > 0 {
             let params = self.water_params(qp, sp, sv, source);
@@ -1048,50 +1045,53 @@ impl Nonlinear {
                     b * b
                 })
                 .collect();
-            for &j in qw_list {
-                for (iq, &i) in qp.iqseq.iter().enumerate() {
-                    if !(0..ns).any(|s| self.enabled[iq][s]) {
-                        continue;
-                    }
-                    let r2o = dist2(i, j);
-                    if gapsys && r2o >= qw_bound2[iq] {
-                        continue;
-                    }
-                    let r2 = [r2o, dist2(i, j + 1), dist2(i, j + 2)];
-                    for s in 0..ns {
-                        let w = &params[iq * ns + s];
-                        let c2 = &core2[iq * ns + s];
-                        if w[0].on && (!gapsys || r2[0] < c2[0]) {
-                            let o = &w[0];
-                            accumulate(
-                                &mut corr,
-                                s,
-                                o.c12,
-                                o.c6,
-                                o.qq,
-                                o.sigma,
-                                o.qfactor,
-                                &r2[..1],
-                                "Q-water oxygen",
-                            );
+            let qw_part = |corr: &mut [f64], list: &[usize]| {
+                for &j in list {
+                    for (iq, &i) in qp.iqseq.iter().enumerate() {
+                        if !(0..ns).any(|s| self.enabled[iq][s]) {
+                            continue;
                         }
-                        if w[1].on && (!gapsys || r2[1] < c2[1] || r2[2] < c2[1]) {
-                            let h = &w[1];
-                            accumulate(
-                                &mut corr,
-                                s,
-                                h.c12,
-                                h.c6,
-                                h.qq,
-                                h.sigma,
-                                h.qfactor,
-                                &r2[1..],
-                                "Q-water hydrogen",
-                            );
+                        let r2o = dist2(i, j);
+                        if gapsys && r2o >= qw_bound2[iq] {
+                            continue;
+                        }
+                        let r2 = [r2o, dist2(i, j + 1), dist2(i, j + 2)];
+                        for s in 0..ns {
+                            let w = &params[iq * ns + s];
+                            let c2 = &core2[iq * ns + s];
+                            if w[0].on && (!gapsys || r2[0] < c2[0]) {
+                                let o = &w[0];
+                                accumulate(
+                                    corr,
+                                    s,
+                                    o.c12,
+                                    o.c6,
+                                    o.qq,
+                                    o.sigma,
+                                    o.qfactor,
+                                    &r2[..1],
+                                    "Q-water oxygen",
+                                );
+                            }
+                            if w[1].on && (!gapsys || r2[1] < c2[1] || r2[2] < c2[1]) {
+                                let h = &w[1];
+                                accumulate(
+                                    corr,
+                                    s,
+                                    h.c12,
+                                    h.c6,
+                                    h.qq,
+                                    h.sigma,
+                                    h.qfactor,
+                                    &r2[1..],
+                                    "Q-water hydrogen",
+                                );
+                            }
                         }
                     }
                 }
-            }
+            };
+            run_parts(&mut corr, qw_list, blocks, qw_part);
         }
         (0..nt)
             .map(|k| {
@@ -1100,6 +1100,36 @@ impl Nonlinear {
                     + corr[k]
             })
             .collect()
+    }
+}
+
+/// `part` over all of `list` into `corr`, or (`blocks`) over the fixed
+/// blocks of `par::blocks` in parallel, each into its own sums, added to
+/// `corr` in block order.
+fn run_parts<T: Sync>(
+    corr: &mut [f64],
+    list: &[T],
+    blocks: bool,
+    part: impl Fn(&mut [f64], &[T]) + Sync,
+) {
+    use rayon::prelude::*;
+    if !blocks {
+        part(corr, list);
+        return;
+    }
+    let n = corr.len();
+    let parts: Vec<Vec<f64>> = (0..crate::par::blocks())
+        .into_par_iter()
+        .map(|b| {
+            let mut c = vec![0.0; n];
+            part(&mut c, &list[crate::par::block_range(list.len(), b)]);
+            c
+        })
+        .collect();
+    for c in parts {
+        for (a, v) in corr.iter_mut().zip(c) {
+            *a += v;
+        }
     }
 }
 

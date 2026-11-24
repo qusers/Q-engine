@@ -262,6 +262,7 @@ impl System {
                 &totals,
                 &fw.targets,
                 x,
+                self.fast(),
             )
         };
         let (work, max_difference) = match fw.mode {
