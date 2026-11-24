@@ -21,6 +21,8 @@
 //! - **Arithmetic rule.** `get_fep` takes `sqrt` of Q-type epsilons for LJ
 //!   sets 1 and 3 only.
 
+use std::cell::RefCell;
+
 use crate::fep::Fep;
 use crate::nonbonded::{AtomParams, SolutePairs, mixed_lj};
 use crate::par::{Buffers, Rows, Update};
@@ -58,13 +60,39 @@ pub struct QEnergies {
     pub qp_vdw: f64,
 }
 
-/// One active Q atom in a given FEP state for the fast-mode Q–ordinary kernel.
-#[derive(Debug, Clone, Copy)]
-struct ActiveQ {
-    i: usize,
-    crg: f32,
-    /// Offset into `QPairs::fast_qp_lj`; `lj_base + tj` holds `[a, b, sc]`.
-    lj_base: usize,
+/// Precomputed flat SoA tables for active Q atoms in one FEP state
+/// (either hardcore `sc == 0` or softcore `sc > 0`).
+#[derive(Debug, Clone, Default)]
+struct FastQpGroup {
+    /// Atom indices `i` (length `n`).
+    atoms: Vec<usize>,
+    /// Scaled FEP charges `f32` (length `n`).
+    crg: Vec<f32>,
+    /// Transposed flat SoA LJ tables, row `tj` is `[tj * n .. (tj + 1) * n]`.
+    lj_a: Vec<f64>,
+    lj_b: Vec<f64>,
+    /// Softcore lookup values (`natyps * n` for softcore, empty for hardcore).
+    lj_sc: Vec<f64>,
+}
+
+/// Thread-local scratch buffers reused across `QPairs::qp_energy_fast` calls
+/// to avoid per-block heap allocations.
+#[derive(Default)]
+struct QpScratch {
+    qx: Vec<f64>,
+    qy: Vec<f64>,
+    qz: Vec<f64>,
+    dqx: Vec<f64>,
+    dqy: Vec<f64>,
+    dqz: Vec<f64>,
+    /// `(hc_start, hc_len, sc_start, sc_len)` per state.
+    ranges: Vec<(usize, usize, usize, usize)>,
+    el: Vec<f64>,
+    vdw: Vec<f64>,
+}
+
+thread_local! {
+    static QP_SCRATCH: RefCell<QpScratch> = RefCell::new(QpScratch::default());
 }
 
 /// One active Q atom in a given FEP state for the fast-mode SPC/TIP3P Q–water
@@ -77,9 +105,6 @@ pub(crate) struct ActiveQw {
     pub(crate) b_o: f64,
     pub(crate) sc_o: f64,
 }
-
-type FastQpHcLj = ([f64; 2], [f64; 2]);
-type FastQpScLj = ([f64; 2], [f64; 2], [f64; 2]);
 
 #[derive(Debug, Clone)]
 pub struct QPairs {
@@ -111,13 +136,8 @@ pub struct QPairs {
     // Fast-mode pre-classified active Q-atom tables (skipping dummy states
     // where crg == 0 and a == b == 0, and splitting hardcore vs softcore).
     has_q14: Vec<bool>,
-    fast_qp_lj: Vec<[f64; 3]>,
-    fast_qp_hc: Vec<Vec<ActiveQ>>,
-    fast_qp_sc: Vec<Vec<ActiveQ>>,
-    /// Transposed 2-lane LJ tables indexed by `[s][tj * n_pairs + p]` so the
-    /// inner loop over Q atoms reads sequential L1 cache lines for fixed `tj`.
-    fast_qp_hc_lj: Vec<Vec<FastQpHcLj>>,
-    fast_qp_sc_lj: Vec<Vec<FastQpScLj>>,
+    fast_qp_hc: Vec<FastQpGroup>,
+    fast_qp_sc: Vec<FastQpGroup>,
     pub(crate) fast_qw_hc: Vec<Vec<ActiveQw>>,
     pub(crate) fast_qw_sc: Vec<Vec<ActiveQw>>,
     pub(crate) fast_qw_spc: bool,
@@ -276,11 +296,8 @@ impl QPairs {
             qq_lj: Vec::new(),
             water: Vec::new(),
             has_q14: vec![false; ns],
-            fast_qp_lj: Vec::new(),
-            fast_qp_hc: vec![Vec::new(); nstates],
-            fast_qp_sc: vec![Vec::new(); nstates],
-            fast_qp_hc_lj: vec![Vec::new(); nstates],
-            fast_qp_sc_lj: vec![Vec::new(); nstates],
+            fast_qp_hc: vec![FastQpGroup::default(); nstates],
+            fast_qp_sc: vec![FastQpGroup::default(); nstates],
             fast_qw_hc: vec![Vec::new(); nstates],
             fast_qw_sc: vec![Vec::new(); nstates],
             fast_qw_spc: true,
@@ -376,13 +393,16 @@ impl QPairs {
             qp.has_q14[j] = (0..nqat).any(|iq| qp.qconn(0, j, iq) == 4);
         }
         let natyps = qp.natyps;
+        let mut raw_lj: Vec<[f64; 3]> = Vec::new();
         for s in 0..nstates {
+            let mut hc_entries: Vec<(usize, f32, usize)> = Vec::new();
+            let mut sc_entries: Vec<(usize, f32, usize)> = Vec::new();
             for (iq, &i) in qp.iqseq.iter().enumerate() {
                 let state = qp.state(iq, s);
                 let ti = sp.atoms[i].typ as usize;
                 let mut any_lj = false;
                 let mut any_sc = false;
-                let base = qp.fast_qp_lj.len();
+                let base = raw_lj.len();
                 for tj in 0..natyps {
                     let code = sp.ljcod[tj][ti];
                     let ([a, b], sc) = if qp.qvdw_flag {
@@ -396,21 +416,14 @@ impl QPairs {
                             any_sc = true;
                         }
                     }
-                    qp.fast_qp_lj.push([a, b, sc]);
+                    raw_lj.push([a, b, sc]);
                 }
                 if state.crg == 0.0 && !any_lj {
-                    qp.fast_qp_lj.truncate(base);
+                    raw_lj.truncate(base);
+                } else if any_sc {
+                    sc_entries.push((i, state.crg, base));
                 } else {
-                    let entry = ActiveQ {
-                        i,
-                        crg: state.crg,
-                        lj_base: base,
-                    };
-                    if any_sc {
-                        qp.fast_qp_sc[s].push(entry);
-                    } else {
-                        qp.fast_qp_hc[s].push(entry);
-                    }
+                    hc_entries.push((i, state.crg, base));
                 }
                 if top.nat_pro >= ns + 3 {
                     let w = qp.water_params(iq, s);
@@ -435,30 +448,49 @@ impl QPairs {
                     }
                 }
             }
-        }
-        // Build transposed 2-lane LJ tables (`[tj * n_pairs + p]`) per state.
-        for s in 0..nstates {
-            let hc_chunks = qp.fast_qp_hc[s].as_chunks::<2>().0;
-            let mut hc_lj = Vec::with_capacity(natyps * hc_chunks.len());
-            for tj in 0..natyps {
-                for [a, b] in hc_chunks {
-                    let [a0, b0, _] = qp.fast_qp_lj[a.lj_base + tj];
-                    let [a1, b1, _] = qp.fast_qp_lj[b.lj_base + tj];
-                    hc_lj.push(([a0, a1], [b0, b1]));
-                }
-            }
-            qp.fast_qp_hc_lj[s] = hc_lj;
 
-            let sc_chunks = qp.fast_qp_sc[s].as_chunks::<2>().0;
-            let mut sc_lj = Vec::with_capacity(natyps * sc_chunks.len());
+            let n_hc = hc_entries.len();
+            let mut hc = FastQpGroup {
+                atoms: Vec::with_capacity(n_hc),
+                crg: Vec::with_capacity(n_hc),
+                lj_a: Vec::with_capacity(natyps * n_hc),
+                lj_b: Vec::with_capacity(natyps * n_hc),
+                lj_sc: Vec::new(),
+            };
+            for &(i, crg, _) in &hc_entries {
+                hc.atoms.push(i);
+                hc.crg.push(crg);
+            }
             for tj in 0..natyps {
-                for [a, b] in sc_chunks {
-                    let [a0, b0, s0] = qp.fast_qp_lj[a.lj_base + tj];
-                    let [a1, b1, s1] = qp.fast_qp_lj[b.lj_base + tj];
-                    sc_lj.push(([a0, a1], [b0, b1], [s0, s1]));
+                for &(_, _, base) in &hc_entries {
+                    let [a, b, _] = raw_lj[base + tj];
+                    hc.lj_a.push(a);
+                    hc.lj_b.push(b);
                 }
             }
-            qp.fast_qp_sc_lj[s] = sc_lj;
+            qp.fast_qp_hc[s] = hc;
+
+            let n_sc = sc_entries.len();
+            let mut sc = FastQpGroup {
+                atoms: Vec::with_capacity(n_sc),
+                crg: Vec::with_capacity(n_sc),
+                lj_a: Vec::with_capacity(natyps * n_sc),
+                lj_b: Vec::with_capacity(natyps * n_sc),
+                lj_sc: Vec::with_capacity(natyps * n_sc),
+            };
+            for &(i, crg, _) in &sc_entries {
+                sc.atoms.push(i);
+                sc.crg.push(crg);
+            }
+            for tj in 0..natyps {
+                for &(_, _, base) in &sc_entries {
+                    let [a, b, scv] = raw_lj[base + tj];
+                    sc.lj_a.push(a);
+                    sc.lj_b.push(b);
+                    sc.lj_sc.push(scv);
+                }
+            }
+            qp.fast_qp_sc[s] = sc;
         }
         qp
     }
@@ -600,9 +632,11 @@ impl QPairs {
     /// Fast-mode arithmetic sphere Q–ordinary kernel: for each full non-1-4
     /// solute-atom `j`-run (99%+ of `qp_list`), skips reading `QPPair` entries
     /// and loops directly over the pre-classified active hardcore/softcore Q
-    /// atoms per state (zero dummy evaluations, zero softcore divides on
-    /// hardcore atoms, 2-lane NEON `fdiv.2d` / `fsqrt.2d`, `x[j]` and `d[j]`
-    /// held in registers). Partial or 1-4 runs fall back to [`Self::qp_energy`].
+    /// atoms per state in unit-stride flat SoA layout (zero dummy evaluations,
+    /// shared reciprocal `1 / (rr * (rr^3 + sc))` on softcore atoms so each
+    /// pair needs only one division and one square root, reused thread-local
+    /// scratch buffers, `x[j]` and `d[j]` held in registers). Partial or 1-4
+    /// runs fall back to [`Self::qp_energy`].
     #[allow(clippy::too_many_arguments)]
     pub fn qp_energy_fast(
         &self,
@@ -629,281 +663,219 @@ impl QPairs {
         let x_chunks = x.as_chunks::<3>().0;
         let d_chunks = d.as_chunks_mut::<3>().0;
         let ns = self.nstates;
-        let lj = &self.fast_qp_lj;
-        let mut el = vec![0.0; ns];
-        let mut vdw = vec![0.0; ns];
-        for s in 0..ns {
-            el[s] = eq[s].qp_el;
-            vdw[s] = eq[s].qp_vdw;
-        }
 
-        struct Qp2 {
-            qx: [f64; 2],
-            qy: [f64; 2],
-            qz: [f64; 2],
-            crg: [f32; 2],
-        }
-        struct QpTail {
-            i: usize,
-            qx: f64,
-            qy: f64,
-            qz: f64,
-            crg: f32,
-            lj_base: usize,
-        }
-        struct QpPacked {
-            pairs: Vec<Qp2>,
-            atoms: Vec<[usize; 2]>,
-            dq: Vec<[[f64; 2]; 3]>,
-            tail: Option<QpTail>,
-        }
-        let pack = |src: &[ActiveQ]| -> QpPacked {
-            let (chunks, rem) = src.as_chunks::<2>();
-            let mut ps = Vec::with_capacity(chunks.len());
-            let mut ats = Vec::with_capacity(chunks.len());
-            for [a, b] in chunks {
-                let (xa, xb) = (x_chunks[a.i], x_chunks[b.i]);
-                ps.push(Qp2 {
-                    qx: [xa[0], xb[0]],
-                    qy: [xa[1], xb[1]],
-                    qz: [xa[2], xb[2]],
-                    crg: [a.crg, b.crg],
-                });
-                ats.push([a.i, b.i]);
-            }
-            let tail = rem.first().map(|q| {
-                let xq = x_chunks[q.i];
-                QpTail {
-                    i: q.i,
-                    qx: xq[0],
-                    qy: xq[1],
-                    qz: xq[2],
-                    crg: q.crg,
-                    lj_base: q.lj_base,
+        QP_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let s_buf = &mut *scratch;
+            s_buf.qx.clear();
+            s_buf.qy.clear();
+            s_buf.qz.clear();
+            s_buf.ranges.clear();
+            s_buf.el.resize(ns, 0.0);
+            s_buf.vdw.resize(ns, 0.0);
+            for s in 0..ns {
+                s_buf.el[s] = eq[s].qp_el;
+                s_buf.vdw[s] = eq[s].qp_vdw;
+                let hc_start = s_buf.qx.len();
+                for &i in &self.fast_qp_hc[s].atoms {
+                    let xi = x_chunks[i];
+                    s_buf.qx.push(xi[0]);
+                    s_buf.qy.push(xi[1]);
+                    s_buf.qz.push(xi[2]);
                 }
-            });
-            QpPacked {
-                pairs: ps,
-                atoms: ats,
-                dq: vec![[[0.0; 2]; 3]; chunks.len()],
-                tail,
+                let hc_len = s_buf.qx.len() - hc_start;
+                let sc_start = s_buf.qx.len();
+                for &i in &self.fast_qp_sc[s].atoms {
+                    let xi = x_chunks[i];
+                    s_buf.qx.push(xi[0]);
+                    s_buf.qy.push(xi[1]);
+                    s_buf.qz.push(xi[2]);
+                }
+                let sc_len = s_buf.qx.len() - sc_start;
+                s_buf.ranges.push((hc_start, hc_len, sc_start, sc_len));
             }
-        };
-        let mut hc_packed: Vec<_> = (0..ns).map(|s| pack(&self.fast_qp_hc[s])).collect();
-        let mut sc_packed: Vec<_> = (0..ns).map(|s| pack(&self.fast_qp_sc[s])).collect();
-        let mut hc_tail_dq = vec![[0.0; 3]; ns];
-        let mut sc_tail_dq = vec![[0.0; 3]; ns];
-        let mut el2 = vec![[0.0; 2]; ns];
-        let mut vdw2 = vec![[0.0; 2]; ns];
+            let total = s_buf.qx.len();
+            s_buf.dqx.resize(total, 0.0);
+            s_buf.dqy.resize(total, 0.0);
+            s_buf.dqz.resize(total, 0.0);
+            s_buf.dqx[..total].fill(0.0);
+            s_buf.dqy[..total].fill(0.0);
+            s_buf.dqz[..total].fill(0.0);
 
-        let mut idx = 0;
-        while idx < list.len() {
-            let j = list[idx].j;
-            // Fast path: full standard run `iq = 0..nqat` for solute atom `j` with no 1-4.
-            if idx + nqat <= list.len()
-                && list[idx].iq == 0
-                && list[idx + nqat - 1].j == j
-                && list[idx + nqat - 1].iq == nqat - 1
-                && !self.has_q14[j]
-            {
-                let xj = x_chunks[j];
-                let pj = sp.atoms[j];
-                let tj = pj.typ as usize;
-                let cj = pj.crg;
-                let mut djx2 = [0.0; 2];
-                let mut djy2 = [0.0; 2];
-                let mut djz2 = [0.0; 2];
+            let qx_all = &s_buf.qx[..total];
+            let qy_all = &s_buf.qy[..total];
+            let qz_all = &s_buf.qz[..total];
+            let dqx_all = &mut s_buf.dqx[..total];
+            let dqy_all = &mut s_buf.dqy[..total];
+            let dqz_all = &mut s_buf.dqz[..total];
+            let ranges = &s_buf.ranges[..ns];
+            let el_acc = &mut s_buf.el[..ns];
+            let vdw_acc = &mut s_buf.vdw[..ns];
 
-                for s in 0..ns {
-                    let lam = lambdas[s];
-                    let mut els2 = el2[s];
-                    let mut vdws2 = vdw2[s];
-                    let mut els = el[s];
-                    let mut vdws = vdw[s];
+            let mut idx = 0;
+            while idx < list.len() {
+                let j = list[idx].j;
+                // Fast path: full standard run `iq = 0..nqat` for solute atom `j` with no 1-4.
+                if idx + nqat <= list.len()
+                    && list[idx].iq == 0
+                    && list[idx + nqat - 1].j == j
+                    && list[idx + nqat - 1].iq == nqat - 1
+                    && !self.has_q14[j]
+                {
+                    let xj = x_chunks[j];
+                    let pj = sp.atoms[j];
+                    let tj = pj.typ as usize;
+                    let cj = pj.crg;
+                    let mut djx = 0.0;
+                    let mut djy = 0.0;
+                    let mut djz = 0.0;
 
-                    // Hardcore active Q atoms (sc == 0, 2-wide AoSoA + transposed LJ).
-                    let hc = &mut hc_packed[s];
-                    let n_hc = hc.pairs.len();
-                    let hc_lj_row = &self.fast_qp_hc_lj[s][tj * n_hc..(tj + 1) * n_hc];
-                    for ((q, dq), &(a, b)) in
-                        hc.pairs.iter().zip(hc.dq.iter_mut()).zip(hc_lj_row.iter())
-                    {
-                        let cq = [f64::from(q.crg[0] * cj), f64::from(q.crg[1] * cj)];
-                        for m in 0..2 {
-                            let dx = xj[0] - q.qx[m];
-                            let dy = xj[1] - q.qy[m];
-                            let dz = xj[2] - q.qz[m];
-                            let r2 = 1.0 / (dx * dx + dy * dy + dz * dz);
-                            let r = r2.sqrt();
-                            let r6 = r2 * r2 * r2;
-                            let vel = cq[m] * r;
-                            let va = a[m] * r6 * r6;
-                            let vb = b[m] * r6;
-                            let dv = r2 * (-vel - (12.0 * va - 6.0 * vb)) * lam;
-                            els2[m] += vel;
-                            vdws2[m] += va - vb;
-                            let fx = dv * dx;
-                            let fy = dv * dy;
-                            let fz = dv * dz;
-                            dq[0][m] -= fx;
-                            dq[1][m] -= fy;
-                            dq[2][m] -= fz;
-                            djx2[m] += fx;
-                            djy2[m] += fy;
-                            djz2[m] += fz;
+                    for s in 0..ns {
+                        let lam = lambdas[s];
+                        let (hc_start, hc_len, sc_start, sc_len) = ranges[s];
+                        let mut els = el_acc[s];
+                        let mut vdws = vdw_acc[s];
+
+                        // Hardcore active Q atoms (sc == 0, unit-stride flat SoA).
+                        if hc_len > 0 {
+                            let hc = &self.fast_qp_hc[s];
+                            let row = tj * hc_len..(tj + 1) * hc_len;
+                            let r = hc_start..hc_start + hc_len;
+                            let qx = &qx_all[r.clone()];
+                            let qy = &qy_all[r.clone()];
+                            let qz = &qz_all[r.clone()];
+                            let crg = &hc.crg[..hc_len];
+                            let a_row = &hc.lj_a[row.clone()];
+                            let b_row = &hc.lj_b[row];
+                            let dqx = &mut dqx_all[r.clone()];
+                            let dqy = &mut dqy_all[r.clone()];
+                            let dqz = &mut dqz_all[r];
+
+                            for p in 0..hc_len {
+                                let dx = xj[0] - qx[p];
+                                let dy = xj[1] - qy[p];
+                                let dz = xj[2] - qz[p];
+                                let r2 = 1.0 / (dx * dx + dy * dy + dz * dz);
+                                let r = r2.sqrt();
+                                let r6 = r2 * r2 * r2;
+                                let vel = f64::from(crg[p] * cj) * r;
+                                let va = a_row[p] * r6 * r6;
+                                let vb = b_row[p] * r6;
+                                let dv = r2 * (-vel - (12.0 * va - 6.0 * vb)) * lam;
+                                els += vel;
+                                vdws += va - vb;
+                                let fx = dv * dx;
+                                let fy = dv * dy;
+                                let fz = dv * dz;
+                                dqx[p] -= fx;
+                                dqy[p] -= fy;
+                                dqz[p] -= fz;
+                                djx += fx;
+                                djy += fy;
+                                djz += fz;
+                            }
                         }
-                    }
-                    if let Some(q) = &hc.tail {
-                        let dx = xj[0] - q.qx;
-                        let dy = xj[1] - q.qy;
-                        let dz = xj[2] - q.qz;
-                        let r2 = 1.0 / (dx * dx + dy * dy + dz * dz);
-                        let r = r2.sqrt();
-                        let r6 = r2 * r2 * r2;
-                        let [a, b, _] = lj[q.lj_base + tj];
-                        let vel = f64::from(q.crg * cj) * r;
-                        let va = a * r6 * r6;
-                        let vb = b * r6;
-                        let dv = r2 * (-vel - (12.0 * va - 6.0 * vb)) * lam;
-                        els += vel;
-                        vdws += va - vb;
-                        let fx = dv * dx;
-                        let fy = dv * dy;
-                        let fz = dv * dz;
-                        hc_tail_dq[s][0] -= fx;
-                        hc_tail_dq[s][1] -= fy;
-                        hc_tail_dq[s][2] -= fz;
-                        djx2[0] += fx;
-                        djy2[0] += fy;
-                        djz2[0] += fz;
-                    }
 
-                    // Softcore active Q atoms (sc > 0, 2-wide AoSoA + transposed LJ).
-                    let sc = &mut sc_packed[s];
-                    let n_sc = sc.pairs.len();
-                    let sc_lj_row = &self.fast_qp_sc_lj[s][tj * n_sc..(tj + 1) * n_sc];
-                    for ((q, dq), &(a, b, scv)) in
-                        sc.pairs.iter().zip(sc.dq.iter_mut()).zip(sc_lj_row.iter())
-                    {
-                        let cq = [f64::from(q.crg[0] * cj), f64::from(q.crg[1] * cj)];
-                        for m in 0..2 {
-                            let dx = xj[0] - q.qx[m];
-                            let dy = xj[1] - q.qy[m];
-                            let dz = xj[2] - q.qz[m];
-                            let rr = dx * dx + dy * dy + dz * dz;
-                            let r2 = 1.0 / rr;
-                            let r = r2.sqrt();
-                            let rr3 = rr * rr * rr;
-                            let r6 = 1.0 / (rr3 + scv[m]);
-                            let vel = cq[m] * r;
-                            let va = a[m] * r6 * r6;
-                            let vb = b[m] * r6;
-                            let dv = r2 * (-vel - (12.0 * va - 6.0 * vb) * (r6 * rr3)) * lam;
-                            els2[m] += vel;
-                            vdws2[m] += va - vb;
-                            let fx = dv * dx;
-                            let fy = dv * dy;
-                            let fz = dv * dz;
-                            dq[0][m] -= fx;
-                            dq[1][m] -= fy;
-                            dq[2][m] -= fz;
-                            djx2[m] += fx;
-                            djy2[m] += fy;
-                            djz2[m] += fz;
+                        // Softcore active Q atoms (sc > 0, unit-stride flat SoA,
+                        // shared reciprocal `1 / (rr * (rr^3 + sc))`).
+                        if sc_len > 0 {
+                            let sc = &self.fast_qp_sc[s];
+                            let row = tj * sc_len..(tj + 1) * sc_len;
+                            let r = sc_start..sc_start + sc_len;
+                            let qx = &qx_all[r.clone()];
+                            let qy = &qy_all[r.clone()];
+                            let qz = &qz_all[r.clone()];
+                            let crg = &sc.crg[..sc_len];
+                            let a_row = &sc.lj_a[row.clone()];
+                            let b_row = &sc.lj_b[row.clone()];
+                            let sc_row = &sc.lj_sc[row];
+                            let dqx = &mut dqx_all[r.clone()];
+                            let dqy = &mut dqy_all[r.clone()];
+                            let dqz = &mut dqz_all[r];
+
+                            for p in 0..sc_len {
+                                let dx = xj[0] - qx[p];
+                                let dy = xj[1] - qy[p];
+                                let dz = xj[2] - qz[p];
+                                let rr = dx * dx + dy * dy + dz * dz;
+                                let rr2 = rr * rr;
+                                let rr3 = rr2 * rr;
+                                let d_lj = rr3 + sc_row[p];
+                                let inv = 1.0 / (rr * d_lj);
+                                let r2 = d_lj * inv;
+                                let r6 = rr * inv;
+                                let r = r2.sqrt();
+                                let vel = f64::from(crg[p] * cj) * r;
+                                let va = a_row[p] * r6 * r6;
+                                let vb = b_row[p] * r6;
+                                let dv = (-vel * r2 - (12.0 * va - 6.0 * vb) * (r6 * rr2)) * lam;
+                                els += vel;
+                                vdws += va - vb;
+                                let fx = dv * dx;
+                                let fy = dv * dy;
+                                let fz = dv * dz;
+                                dqx[p] -= fx;
+                                dqy[p] -= fy;
+                                dqz[p] -= fz;
+                                djx += fx;
+                                djy += fy;
+                                djz += fz;
+                            }
                         }
-                    }
-                    if let Some(q) = &sc.tail {
-                        let dx = xj[0] - q.qx;
-                        let dy = xj[1] - q.qy;
-                        let dz = xj[2] - q.qz;
-                        let rr = dx * dx + dy * dy + dz * dz;
-                        let r2 = 1.0 / rr;
-                        let r = r2.sqrt();
-                        let rr3 = rr * rr * rr;
-                        let [a, b, scv] = lj[q.lj_base + tj];
-                        let r6 = 1.0 / (rr3 + scv);
-                        let vel = f64::from(q.crg * cj) * r;
-                        let va = a * r6 * r6;
-                        let vb = b * r6;
-                        let dv = r2 * (-vel - (12.0 * va - 6.0 * vb) * (r6 * rr3)) * lam;
-                        els += vel;
-                        vdws += va - vb;
-                        let fx = dv * dx;
-                        let fy = dv * dy;
-                        let fz = dv * dz;
-                        sc_tail_dq[s][0] -= fx;
-                        sc_tail_dq[s][1] -= fy;
-                        sc_tail_dq[s][2] -= fz;
-                        djx2[0] += fx;
-                        djy2[0] += fy;
-                        djz2[0] += fz;
-                    }
 
-                    el2[s] = els2;
-                    vdw2[s] = vdws2;
-                    el[s] = els;
-                    vdw[s] = vdws;
-                }
-                d_chunks[j][0] += djx2[0] + djx2[1];
-                d_chunks[j][1] += djy2[0] + djy2[1];
-                d_chunks[j][2] += djz2[0] + djz2[1];
-                idx += nqat;
-            } else {
-                // Fallback for partial block-boundary runs or solute atoms with 1-4 Q pairs.
-                let mut end = idx + 1;
-                while end < list.len() && list[end].j == j {
-                    end += 1;
-                }
-                for s in 0..ns {
-                    eq[s].qp_el = el[s];
-                    eq[s].qp_vdw = vdw[s];
-                }
-                self.qp_energy(
-                    sp,
-                    &list[idx..end],
-                    None,
-                    lambdas,
-                    x,
-                    d_chunks.as_flattened_mut(),
-                    eq,
-                );
-                for s in 0..ns {
-                    el[s] = eq[s].qp_el;
-                    vdw[s] = eq[s].qp_vdw;
-                }
-                idx = end;
-            }
-        }
-        for s in 0..ns {
-            let hc = &hc_packed[s];
-            for (ats, dq) in hc.atoms.iter().zip(hc.dq.iter()) {
-                for m in 0..2 {
-                    d_chunks[ats[m]][0] += dq[0][m];
-                    d_chunks[ats[m]][1] += dq[1][m];
-                    d_chunks[ats[m]][2] += dq[2][m];
+                        el_acc[s] = els;
+                        vdw_acc[s] = vdws;
+                    }
+                    d_chunks[j][0] += djx;
+                    d_chunks[j][1] += djy;
+                    d_chunks[j][2] += djz;
+                    idx += nqat;
+                } else {
+                    // Fallback for partial block-boundary runs or solute atoms with 1-4 Q pairs.
+                    let mut end = idx + 1;
+                    while end < list.len() && list[end].j == j {
+                        end += 1;
+                    }
+                    for s in 0..ns {
+                        eq[s].qp_el = el_acc[s];
+                        eq[s].qp_vdw = vdw_acc[s];
+                    }
+                    self.qp_energy(
+                        sp,
+                        &list[idx..end],
+                        None,
+                        lambdas,
+                        x,
+                        d_chunks.as_flattened_mut(),
+                        eq,
+                    );
+                    for s in 0..ns {
+                        el_acc[s] = eq[s].qp_el;
+                        vdw_acc[s] = eq[s].qp_vdw;
+                    }
+                    idx = end;
                 }
             }
-            if let Some(q) = &hc.tail {
-                d_chunks[q.i][0] += hc_tail_dq[s][0];
-                d_chunks[q.i][1] += hc_tail_dq[s][1];
-                d_chunks[q.i][2] += hc_tail_dq[s][2];
-            }
-            let sc = &sc_packed[s];
-            for (ats, dq) in sc.atoms.iter().zip(sc.dq.iter()) {
-                for m in 0..2 {
-                    d_chunks[ats[m]][0] += dq[0][m];
-                    d_chunks[ats[m]][1] += dq[1][m];
-                    d_chunks[ats[m]][2] += dq[2][m];
+            for s in 0..ns {
+                let (hc_start, hc_len, sc_start, sc_len) = ranges[s];
+                for (p, &i) in self.fast_qp_hc[s].atoms.iter().enumerate() {
+                    let k = hc_start + p;
+                    d_chunks[i][0] += dqx_all[k];
+                    d_chunks[i][1] += dqy_all[k];
+                    d_chunks[i][2] += dqz_all[k];
                 }
+                debug_assert_eq!(hc_len, self.fast_qp_hc[s].atoms.len());
+                for (p, &i) in self.fast_qp_sc[s].atoms.iter().enumerate() {
+                    let k = sc_start + p;
+                    d_chunks[i][0] += dqx_all[k];
+                    d_chunks[i][1] += dqy_all[k];
+                    d_chunks[i][2] += dqz_all[k];
+                }
+                debug_assert_eq!(sc_len, self.fast_qp_sc[s].atoms.len());
+                eq[s].qp_el = el_acc[s];
+                eq[s].qp_vdw = vdw_acc[s];
             }
-            if let Some(q) = &sc.tail {
-                d_chunks[q.i][0] += sc_tail_dq[s][0];
-                d_chunks[q.i][1] += sc_tail_dq[s][1];
-                d_chunks[q.i][2] += sc_tail_dq[s][2];
-            }
-            eq[s].qp_el = el[s] + el2[s][0] + el2[s][1];
-            eq[s].qp_vdw = vdw[s] + vdw2[s][0] + vdw2[s][1];
-        }
+        });
     }
 
     /// Q–ordinary kernel for the topology's rule (`nonbond_qp`,
