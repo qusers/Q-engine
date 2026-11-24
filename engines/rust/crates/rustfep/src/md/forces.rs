@@ -136,6 +136,13 @@ pub(super) struct ParState {
     pub(super) fast_pw: Vec<crate::solvent::FastPw>,
     pub(super) fast_pw_pairs: Vec<crate::nonbonded::FastPairs>,
     pub(super) fast_ww: Option<crate::solvent::FastWw>,
+    /// The coordinates of the last sphere list build: a mode switch
+    /// rebuilds the lists from them, and so does a reader of the legacy
+    /// lists when the direct fast build left them out.
+    pub(super) list_x: Vec<f64>,
+    /// The last build made only the compact lists (`pairs`, `pw` and, with
+    /// the compact water–water list, `ww` are empty).
+    pub(super) legacy_absent: bool,
     /// Metal path: the neighbour table of the current lists.
     pub(super) gpu_table: crate::neighbours::NeighbourTable,
     pub(super) pp: Option<crate::par::Rows>,
@@ -183,6 +190,8 @@ impl System {
             }
             return;
         }
+        self.par.list_x.clear();
+        self.par.list_x.extend_from_slice(x);
         // The pair lists (with their accumulation rows) and the LRF fields
         // depend only on `x`; with threads they are built concurrently.
         let (sp, sv, natom, on) = (&self.sp, &self.sv, self.natom, self.par.on);
@@ -300,6 +309,13 @@ impl System {
             (lists(), fields())
         };
         (self.pairs, self.par.pp, self.pw, self.ww) = (pairs, pp_rows, pw, ww);
+        self.par.legacy_absent = direct.is_some();
+        if !(self.par.fast && self.gpu.is_none()) {
+            // No compact list outlives the mode it was built for.
+            self.par.fast_pp.clear();
+            self.par.fast_pw.clear();
+            self.par.fast_pw_pairs.clear();
+        }
         if let Some((fast_pp, fast_pw, fast_pw_pairs, fast_ww)) = direct {
             self.par.fast_pp = fast_pp;
             self.par.fast_pw = fast_pw;
@@ -390,7 +406,8 @@ impl System {
     /// Gradient of the nonbonded part of `pot_energy` alone (Q's
     /// `pot_energy_nonbonds`, accumulated in Q's order), with the current
     /// lists.
-    pub fn nonbonded_gradient(&self, x: &[f64]) -> Vec<f64> {
+    pub fn nonbonded_gradient(&mut self, x: &[f64]) -> Vec<f64> {
+        self.ensure_legacy_lists();
         let ns = self.lambdas.len();
         let mut e = Energies {
             q: vec![QEnergies::default(); ns],
@@ -955,7 +972,8 @@ impl System {
     /// The current pair lists: solute–solute and solute–water pairs, and
     /// `nbwwlist` (per water its partners' first atoms, each list ended by
     /// `None`). Read-only, for diagnostics and validation.
-    pub fn pair_lists(&self) -> (&[Pair], &[Pair], &[Option<usize>]) {
+    pub fn pair_lists(&mut self) -> (&[Pair], &[Pair], &[Option<usize>]) {
+        self.ensure_legacy_lists();
         (&self.pairs, &self.pw, &self.ww)
     }
 
@@ -1035,85 +1053,47 @@ impl System {
         self.par.fast && self.pbc.is_none()
     }
 
-    /// Reconstruct `self.pairs`, `self.pw`, and `self.ww` from the compact
-    /// fast-mode lists when switching modes between pair-list rebuilds.
+    /// Builds `pairs`, `pw` and `ww` as the default mode builds them (same
+    /// pairs, Q's order) when the direct fast build left them out; the
+    /// compact lists stay in use for the fast force call.
     fn ensure_legacy_lists(&mut self) {
-        if self.pairs.is_empty() && !self.par.fast_pp.is_empty() {
-            let total: usize = self.par.fast_pp.iter().map(|f| f.len()).sum();
-            self.pairs.reserve(total);
-            for fp in &self.par.fast_pp {
-                let mut start = 0usize;
-                for &(i_u32, end_u32) in &fp.rows {
-                    let i = i_u32 as usize;
-                    let end = end_u32 as usize;
-                    for &e in &fp.entries[start..end] {
-                        self.pairs
-                            .push(Pair::new(i, (e >> 2) as usize, (e & 3) as u8 + 1, 0));
-                    }
-                    start = end;
-                }
-            }
+        if !self.par.legacy_absent {
+            return;
         }
-        if self.pw.is_empty() && !self.par.fast_pw.is_empty() {
-            let total: usize = self.par.fast_pw.iter().map(|f| f.pair_count()).sum();
-            self.pw.reserve(total);
-            for fp in &self.par.fast_pw {
-                let mut start = 0usize;
-                for &(i_u32, end_u32) in &fp.rows {
-                    let i = i_u32 as usize;
-                    let end = end_u32 as usize;
-                    let ti = self.sp.iac[i];
-                    for &o_u32 in &fp.waters[start..end] {
-                        let o = o_u32 as usize;
-                        for b in 0..3 {
-                            let j = o + b;
-                            let code = self.sp.ljcod[ti][self.sp.iac[j]];
-                            self.pw.push(Pair::new(i, j, code, 0));
-                        }
-                    }
-                    start = end;
-                }
-            }
-        } else if self.pw.is_empty() && !self.par.fast_pw_pairs.is_empty() {
-            let total: usize = self.par.fast_pw_pairs.iter().map(|f| f.len()).sum();
-            self.pw.reserve(total);
-            for fp in &self.par.fast_pw_pairs {
-                let mut start = 0usize;
-                for &(i_u32, end_u32) in &fp.rows {
-                    let i = i_u32 as usize;
-                    let end = end_u32 as usize;
-                    for &e in &fp.entries[start..end] {
-                        self.pw
-                            .push(Pair::new(i, (e >> 2) as usize, (e & 3) as u8 + 1, 0));
-                    }
-                    start = end;
-                }
-            }
+        let Some(rc) = self.rc_lrf else {
+            unreachable!("the direct fast build needs LRF shells");
+        };
+        let (sp, sv, x) = (&self.sp, &self.sv, &self.par.list_x);
+        self.pairs = crate::nonbonded::PpShells::new(sp, x, self.rcpp, rc).pairs(sp);
+        self.pw = crate::solvent::PwShells::new(sp, sv, x, self.rcpw, rc).pairs(sp, sv);
+        if self.par.fast_ww.is_some() {
+            self.ww = crate::solvent::WwShells::new(sp, sv, x, self.rcww, rc).ww_list(sv);
         }
-        if self.ww.is_empty()
-            && let Some(fw) = &self.par.fast_ww
-        {
-            self.ww.reserve(fw.partners.len() + fw.row_end.len());
-            let mut start = 0usize;
-            for &end_u32 in &fw.row_end {
-                let end = end_u32 as usize;
-                for &jw in &fw.partners[start..end] {
-                    self.ww.push(Some(self.nat_solute + 3 * jw as usize));
-                }
-                self.ww.push(None);
-                start = end;
-            }
+        self.par.legacy_absent = false;
+    }
+
+    /// The lists (and LRF fields) of the last build again, for the mode now
+    /// in effect, from that build's coordinates. The Q-atom lists are kept
+    /// (both modes read the same ones).
+    fn rebuild_lists(&mut self) {
+        if self.pbc.is_none() && !self.par.list_x.is_empty() {
+            let x = std::mem::take(&mut self.par.list_x);
+            self.make_pair_lists(&x);
         }
     }
 
-    /// Switches the fast threaded mode (default: `par::fast`);
-    /// takes effect at the next list build. Leaving the fast mode also
-    /// leaves the Metal path.
+    /// Switches the fast threaded mode (default: `par::fast`). Lists built
+    /// before the switch are rebuilt for the new mode from the coordinates
+    /// of that build, so the next force call is the new mode's. Leaving the
+    /// fast mode also leaves the Metal path.
     pub fn set_fast(&mut self, fast: bool) {
+        let changed = self.par.fast != fast || (!fast && self.gpu.is_some());
         self.par.fast = fast;
         if !fast {
             self.gpu = None;
-            self.ensure_legacy_lists();
+        }
+        if changed {
+            self.rebuild_lists();
         }
     }
 
@@ -1123,11 +1103,14 @@ impl System {
     }
 
     /// Switches the Metal path (default: `par::metal`), which implies the
-    /// fast mode; takes effect at the next list build. Fails in a build
+    /// fast mode; lists built before the switch are rebuilt from the
+    /// coordinates of that build. Fails in a build
     /// without Metal support or for a periodic box.
     pub fn set_metal(&mut self, on: bool) -> Result<(), String> {
         if !on {
-            self.gpu = None;
+            if self.gpu.take().is_some() {
+                self.rebuild_lists();
+            }
             return Ok(());
         }
         if self.pbc.is_some() {
@@ -1151,6 +1134,9 @@ impl System {
             table.build(self.natom, self.nat_solute, &self.pairs, &self.pw, &self.ww);
             gpu.set_lists(table, t);
             self.gpu = Some(gpu);
+            self.par.fast = true;
+            // The LRF fields in the fast mode's form as well.
+            self.rebuild_lists();
         }
         self.par.fast = true;
         Ok(())

@@ -449,6 +449,26 @@ fn metal_enabled_between_rebuilds_and_after_a_parameter_change() {
 /// GPU result is not finite, and the step uses Q's f64 kernels on the
 /// same lists instead, as the CPU fast mode would. Review of the metal
 /// branch, finding 4.
+/// Review W4 (docs/post-pr23-review.md): leaving the Metal path between
+/// two list builds gives the CPU fast mode its compact lists.
+#[test]
+fn metal_left_between_rebuilds() {
+    let (mut sys, x, _) = thrombin();
+    let (mut cpu, _, _) = thrombin();
+    cpu.set_metal(false).unwrap();
+    cpu.set_fast(true);
+    cpu.make_pair_lists(&x);
+    sys.set_metal(true).unwrap();
+    sys.make_pair_lists(&x);
+    sys.pot_energy(0, &x);
+    sys.set_metal(false).unwrap();
+    assert!(sys.fast() && !sys.metal());
+    let (ec, dc) = cpu.pot_energy(0, &x);
+    let (es, ds) = sys.pot_energy(0, &x);
+    assert!(dc.iter().zip(&ds).all(|(a, b)| a.to_bits() == b.to_bits()));
+    assert_eq!(gpu_energies(&ec), gpu_energies(&es));
+}
+
 #[test]
 fn metal_close_contact_falls_back_to_f64() {
     let (mut sys, mut x, _) = thrombin();
