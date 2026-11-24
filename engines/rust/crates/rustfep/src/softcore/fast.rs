@@ -36,15 +36,11 @@ pub(super) struct QpAtom {
     /// Coulomb radius factor: `q_factor` if soft-core is enabled for the
     /// atom in this state, else 0 (no soft core).
     qf: f64,
-    /// Gapsys: `qf * sigma_q * qi_abs` (so `rq = qf + qf_sigma_qi * qj_abs`).
-    /// Beutler: `qf * qf` (`rq²`).
-    aux_q: f64,
 }
 
 /// Per state: the Q atoms that are not dummies and, per topology type of
-/// the partner, `[c12, c6, r_lj, aux]` for each of them (`aux` =
-/// `max(r_lj², f64::MIN_POSITIVE)` for Gapsys, `r_lj⁶` for Beutler),
-/// indexed `jt * n + p`.
+/// the partner, `[c12, c6, r_lj, aux]` for each of them (`aux` = `r_lj²`
+/// for Gapsys, `r_lj⁶` for Beutler), indexed `jt * n + p`.
 #[derive(Debug, Clone, Default)]
 pub(super) struct QpState {
     atoms: Vec<QpAtom>,
@@ -77,10 +73,6 @@ impl FastQp {
         let nqat = qp.iqseq.len();
         let natyps = nl.natyps;
         let beutler = nl.method.beutler();
-        let sigma_q = match nl.method {
-            crate::fep::SoftcoreMethod::Gapsys { sigma_q, .. } => sigma_q,
-            _ => 0.0,
-        };
         let mut states = Vec::with_capacity(nl.nstates);
         for s in 0..nl.nstates {
             let dummy = |iq: usize| {
@@ -93,25 +85,15 @@ impl FastQp {
             let active: Vec<usize> = (0..nqat).filter(|&iq| !dummy(iq)).collect();
             let atoms = active
                 .iter()
-                .map(|&iq| {
-                    let qi_abs = (f64::from(qp.qcrg[iq][s]) / nl.sqrt_cc).abs();
-                    let qf = if nl.enabled[iq][s] {
+                .map(|&iq| QpAtom {
+                    i: qp.iqseq[iq],
+                    crg: qp.qcrg[iq][s],
+                    qi_abs: (f64::from(qp.qcrg[iq][s]) / nl.sqrt_cc).abs(),
+                    qf: if nl.enabled[iq][s] {
                         nl.q_factor(iq, s)
                     } else {
                         0.0
-                    };
-                    let aux_q = if beutler {
-                        qf * qf
-                    } else {
-                        qf * sigma_q * qi_abs
-                    };
-                    QpAtom {
-                        i: qp.iqseq[iq],
-                        crg: qp.qcrg[iq][s],
-                        qi_abs,
-                        qf,
-                        aux_q,
-                    }
+                    },
                 })
                 .collect();
             let mut lj = Vec::with_capacity(natyps * active.len());
@@ -123,11 +105,7 @@ impl FastQp {
                     } else {
                         0.0
                     };
-                    let aux = if beutler {
-                        pow6(rlj)
-                    } else {
-                        (rlj * rlj).max(f64::MIN_POSITIVE)
-                    };
+                    let aux = if beutler { pow6(rlj) } else { rlj * rlj };
                     lj.push([c12, c6, rlj, aux]);
                 }
             }
@@ -174,79 +152,6 @@ fn pair_general(
         overlap_die("Q-protein");
     }
     (vel, va, (dv_lj + dv_el) * lam)
-}
-
-/// Cold two-lane fallback for Q–protein, returning `(vel, vlj, dv)` for both
-/// lanes with exact `rq`.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-#[cold]
-#[inline(never)]
-fn qp_lanes_cold<const BEUTLER: bool>(
-    nl: &Nonlinear,
-    l: &Lj2,
-    qq: [f64; 2],
-    qf: [f64; 2],
-    qi_abs: [f64; 2],
-    qj_abs: f64,
-    sigma_q: f64,
-    rr: [f64; 2],
-    lam: f64,
-) -> ([f64; 2], [f64; 2], [f64; 2]) {
-    let mut vel = [0.0; 2];
-    let mut vlj = [0.0; 2];
-    let mut dv = [0.0; 2];
-    for m in 0..2 {
-        let rq = if BEUTLER {
-            qf[m]
-        } else {
-            qf[m] * (1.0 + sigma_q * (qi_abs[m] * qj_abs))
-        };
-        (vel[m], vlj[m], dv[m]) =
-            pair_general(nl, l.c12[m], l.c6[m], l.rlj[m], qq[m], rq, rr[m], lam);
-    }
-    (vel, vlj, dv)
-}
-
-/// Plain (outside soft-core radii for Gapsys, or positive-denominator Beutler)
-/// scalar evaluation: `(V_el, V_lj, dv)`, `dv` λ-weighted.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn plain_scalar<const BEUTLER: bool, const LJ: bool>(
-    c12: f64,
-    c6: f64,
-    aux: f64,
-    qq: f64,
-    rq2: f64,
-    rr: f64,
-    lam: f64,
-) -> (f64, f64, f64) {
-    if BEUTLER {
-        let invq = 1.0 / (rr + rq2);
-        let vel = qq * invq.sqrt();
-        if !LJ {
-            return (vel, 0.0, -vel * invq * lam);
-        }
-        let rr2 = rr * rr;
-        let inv = 1.0 / (rr2 * rr + aux);
-        let va = c12 * inv * inv;
-        let vb = c6 * inv;
-        (
-            vel,
-            va - vb,
-            ((-12.0 * va + 6.0 * vb) * rr2 * inv - vel * invq) * lam,
-        )
-    } else {
-        let r2 = 1.0 / rr;
-        let r = r2.sqrt();
-        let vel = qq * r;
-        if !LJ {
-            return (vel, 0.0, -vel * r2 * lam);
-        }
-        let r6 = r2 * r2 * r2;
-        let va = c12 * r6 * r6;
-        let vb = c6 * r6;
-        (vel, va - vb, r2 * (-vel - (12.0 * va - 6.0 * vb)) * lam)
-    }
 }
 
 impl Nonlinear {
@@ -302,41 +207,42 @@ impl Nonlinear {
         };
         let fq = &self.fast_qp;
         let xc = x.as_chunks::<3>().0;
-
         /// Two Q atoms, lanes contiguous.
         struct Q2 {
             x: [[f64; 2]; 3],
             crg: [f32; 2],
             qi_abs: [f64; 2],
             qf: [f64; 2],
-            aux_q: [f64; 2],
         }
-
-        // Single flat buffer across all states (avoids per-state heap allocs).
-        let total_pairs: usize = fq.states.iter().map(|st| st.atoms.len() / 2).sum();
-        let mut packed = Vec::with_capacity(total_pairs);
-        let mut offsets = [0usize; 3];
-        debug_assert!(ns <= 2);
-        for (s, st) in fq.states.iter().enumerate() {
-            offsets[s] = packed.len();
-            for [a, b] in st.atoms.as_chunks::<2>().0 {
-                let (xa, xb) = (xc[a.i], xc[b.i]);
-                packed.push(Q2 {
-                    x: [[xa[0], xb[0]], [xa[1], xb[1]], [xa[2], xb[2]]],
-                    crg: [a.crg, b.crg],
-                    qi_abs: [a.qi_abs, b.qi_abs],
-                    qf: [a.qf, b.qf],
-                    aux_q: [a.aux_q, b.aux_q],
-                });
-            }
-        }
-        offsets[ns] = packed.len();
-
-        let mut dq = vec![[[0.0f64; 2]; 3]; total_pairs];
-        let mut dq_tail = [[0.0f64; 3]; 2];
-        let mut el2 = [[0.0f64; 2]; 2];
-        let mut vdw2 = [[0.0f64; 2]; 2];
-
+        let packed: Vec<Vec<Q2>> = fq
+            .states
+            .iter()
+            .map(|st| {
+                st.atoms
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|[a, b]| {
+                        let (xa, xb) = (xc[a.i], xc[b.i]);
+                        Q2 {
+                            x: [[xa[0], xb[0]], [xa[1], xb[1]], [xa[2], xb[2]]],
+                            crg: [a.crg, b.crg],
+                            qi_abs: [a.qi_abs, b.qi_abs],
+                            qf: [a.qf, b.qf],
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        // Gradients of the Q atoms: per state, per pair, component, lane;
+        // and of an odd last atom.
+        let mut dq: Vec<Vec<[[f64; 2]; 3]>> = packed
+            .iter()
+            .map(|p| vec![[[0.0; 2]; 3]; p.len()])
+            .collect();
+        let mut dq_tail = vec![[0.0f64; 3]; ns];
+        let mut el2 = vec![[0.0f64; 2]; ns];
+        let mut vdw2 = vec![[0.0f64; 2]; ns];
         let mut idx = 0;
         while idx < list.len() {
             let j = list[idx].j;
@@ -359,70 +265,53 @@ impl Nonlinear {
             let xj = xc[j];
             let cj = sp.atoms[j].crg;
             let qj_abs = (f64::from(cj) / self.sqrt_cc).abs();
-            let mut djx = [0.0f64; 2];
-            let mut djy = [0.0f64; 2];
-            let mut djz = [0.0f64; 2];
-
+            let mut dj = [[0.0f64; 2]; 3];
             for s in 0..ns {
                 let lam = lambdas[s];
                 let st = &fq.states[s];
-                let range = offsets[s]..offsets[s + 1];
-                let nc = range.len();
+                let nc = packed[s].len();
                 let rows = &st.lj2[jt * nc..(jt + 1) * nc];
                 let mut els = el2[s];
                 let mut vdws = vdw2[s];
-                for ((q, l), g) in packed[range.clone()]
-                    .iter()
-                    .zip(rows)
-                    .zip(dq[range].iter_mut())
-                {
-                    let mut dx = [0.0; 2];
-                    let mut dy = [0.0; 2];
-                    let mut dz = [0.0; 2];
+                for ((q, l), g) in packed[s].iter().zip(rows).zip(dq[s].iter_mut()) {
+                    let mut dx = [[0.0; 2]; 3];
                     let mut rr = [0.0; 2];
                     let mut qq = [0.0; 2];
+                    let mut rq = [0.0; 2];
                     let mut vel = [0.0; 2];
                     let mut vlj = [0.0; 2];
                     let mut dv = [0.0; 2];
                     let mut ok = true;
                     for m in 0..2 {
-                        dx[m] = xj[0] - q.x[0][m];
-                        dy[m] = xj[1] - q.x[1][m];
-                        dz[m] = xj[2] - q.x[2][m];
-                        rr[m] = dx[m] * dx[m] + dy[m] * dy[m] + dz[m] * dz[m];
-                        qq[m] = f64::from(q.crg[m] * cj);
-                        if BEUTLER {
-                            let rq2 = q.aux_q[m];
-                            ok &= (rr[m] * rr[m] * rr[m] + l.aux[m] > 0.0) & (rr[m] + rq2 > 0.0);
-                            (vel[m], vlj[m], dv[m]) = plain_scalar::<true, true>(
-                                l.c12[m], l.c6[m], l.aux[m], qq[m], rq2, rr[m], lam,
-                            );
-                        } else {
-                            let rq = q.qf[m] + q.aux_q[m] * qj_abs;
-                            let core2 = l.aux[m].max(rq * rq);
-                            ok &= rr[m] >= core2;
-                            (vel[m], vlj[m], dv[m]) = plain_scalar::<false, true>(
-                                l.c12[m], l.c6[m], l.aux[m], qq[m], 0.0, rr[m], lam,
-                            );
+                        for k in 0..3 {
+                            dx[k][m] = xj[k] - q.x[k][m];
                         }
+                        rr[m] = dx[0][m] * dx[0][m] + dx[1][m] * dx[1][m] + dx[2][m] * dx[2][m];
+                        qq[m] = f64::from(q.crg[m] * cj);
+                        rq[m] = if BEUTLER {
+                            q.qf[m]
+                        } else {
+                            q.qf[m] * (1.0 + sigma_q * (q.qi_abs[m] * qj_abs))
+                        };
+                        let site = [l.c12[m], l.c6[m], l.rlj[m], l.aux[m], qq[m], rq[m]];
+                        ok &= is_plain::<BEUTLER>(&site, rr[m]);
+                        (vel[m], vlj[m], dv[m]) = plain::<BEUTLER>(&site, rr[m], lam);
                     }
                     if !ok {
-                        (vel, vlj, dv) = qp_lanes_cold::<BEUTLER>(
-                            self, l, qq, q.qf, q.qi_abs, qj_abs, sigma_q, rr, lam,
-                        );
+                        for m in 0..2 {
+                            (vel[m], vlj[m], dv[m]) = pair_general(
+                                self, l.c12[m], l.c6[m], l.rlj[m], qq[m], rq[m], rr[m], lam,
+                            );
+                        }
                     }
                     for m in 0..2 {
                         els[m] += vel[m];
                         vdws[m] += vlj[m];
-                        let fx = dv[m] * dx[m];
-                        let fy = dv[m] * dy[m];
-                        let fz = dv[m] * dz[m];
-                        g[0][m] -= fx;
-                        g[1][m] -= fy;
-                        g[2][m] -= fz;
-                        djx[m] += fx;
-                        djy[m] += fy;
-                        djz[m] += fz;
+                        for k in 0..3 {
+                            let f = dv[m] * dx[k][m];
+                            g[k][m] -= f;
+                            dj[k][m] += f;
+                        }
                     }
                 }
                 if st.atoms.len() % 2 == 1 {
@@ -430,52 +319,35 @@ impl Nonlinear {
                     let a = &st.atoms[n - 1];
                     let l = &st.lj[jt * n + n - 1];
                     let p = xc[a.i];
-                    let dx = xj[0] - p[0];
-                    let dy = xj[1] - p[1];
-                    let dz = xj[2] - p[2];
-                    let rr = dx * dx + dy * dy + dz * dz;
+                    let dx = [xj[0] - p[0], xj[1] - p[1], xj[2] - p[2]];
+                    let rr = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
                     let qq = f64::from(a.crg * cj);
-                    let (vel, vlj, dv) = if BEUTLER {
-                        let rq2 = a.aux_q;
-                        if rr * rr * rr + l[3] > 0.0 && rr + rq2 > 0.0 {
-                            plain_scalar::<true, true>(l[0], l[1], l[3], qq, rq2, rr, lam)
-                        } else {
-                            pair_general(self, l[0], l[1], l[2], qq, a.qf, rr, lam)
-                        }
+                    let rq = if BEUTLER {
+                        a.qf
                     } else {
-                        let rq = a.qf + a.aux_q * qj_abs;
-                        if rr >= l[3].max(rq * rq) {
-                            plain_scalar::<false, true>(l[0], l[1], l[3], qq, 0.0, rr, lam)
-                        } else {
-                            let rq_exact = a.qf * (1.0 + sigma_q * (a.qi_abs * qj_abs));
-                            pair_general(self, l[0], l[1], l[2], qq, rq_exact, rr, lam)
-                        }
+                        a.qf * (1.0 + sigma_q * (a.qi_abs * qj_abs))
                     };
+                    let (vel, vlj, dv) = pair_general(self, l[0], l[1], l[2], qq, rq, rr, lam);
                     els[0] += vel;
                     vdws[0] += vlj;
-                    let fx = dv * dx;
-                    let fy = dv * dy;
-                    let fz = dv * dz;
-                    dq_tail[s][0] -= fx;
-                    dq_tail[s][1] -= fy;
-                    dq_tail[s][2] -= fz;
-                    djx[0] += fx;
-                    djy[0] += fy;
-                    djz[0] += fz;
+                    for k in 0..3 {
+                        let f = dv * dx[k];
+                        dq_tail[s][k] -= f;
+                        dj[k][0] += f;
+                    }
                 }
                 el2[s] = els;
                 vdw2[s] = vdws;
             }
             let dc = d.as_chunks_mut::<3>().0;
-            dc[j][0] += djx[0] + djx[1];
-            dc[j][1] += djy[0] + djy[1];
-            dc[j][2] += djz[0] + djz[1];
+            for k in 0..3 {
+                dc[j][k] += dj[k][0] + dj[k][1];
+            }
             idx += nqat;
         }
         let dc = d.as_chunks_mut::<3>().0;
         for (s, st) in fq.states.iter().enumerate() {
-            let range = offsets[s]..offsets[s + 1];
-            for (pair, g) in st.atoms.as_chunks::<2>().0.iter().zip(&dq[range]) {
+            for (pair, g) in st.atoms.as_chunks::<2>().0.iter().zip(&dq[s]) {
                 for m in 0..2 {
                     for k in 0..3 {
                         dc[pair[m].i][k] += g[k][m];
@@ -491,6 +363,67 @@ impl Nonlinear {
             eq[s].qp_el += el2[s][0] + el2[s][1];
             eq[s].qp_vdw += vdw2[s][0] + vdw2[s][1];
         }
+    }
+}
+
+/// Plain (outside soft-core radii for Gapsys, or positive-denominator Beutler)
+/// scalar evaluation: `(V_el, V_lj, dv)`, `dv` λ-weighted.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn plain_scalar<const BEUTLER: bool, const LJ: bool>(
+    c12: f64,
+    c6: f64,
+    aux: f64,
+    qq: f64,
+    rq2: f64,
+    rr: f64,
+    lam: f64,
+) -> (f64, f64, f64) {
+    if BEUTLER {
+        let invq = 1.0 / (rr + rq2);
+        let vel = qq * invq.sqrt();
+        if !LJ {
+            return (vel, 0.0, -vel * invq * lam);
+        }
+        let rr2 = rr * rr;
+        let inv = 1.0 / (rr2 * rr + aux);
+        let va = c12 * inv * inv;
+        let vb = c6 * inv;
+        (
+            vel,
+            va - vb,
+            ((-12.0 * va + 6.0 * vb) * rr2 * inv - vel * invq) * lam,
+        )
+    } else {
+        let r2 = 1.0 / rr;
+        let r = r2.sqrt();
+        let vel = qq * r;
+        if !LJ {
+            return (vel, 0.0, -vel * r2 * lam);
+        }
+        let r6 = r2 * r2 * r2;
+        let va = c12 * r6 * r6;
+        let vb = c6 * r6;
+        (vel, va - vb, r2 * (-vel - (12.0 * va - 6.0 * vb)) * lam)
+    }
+}
+
+/// One pair's parameters for the Q–protein plain path:
+/// `c12, c6, r_lj, aux (r_lj² or r_lj⁶), qq, r_q`.
+type Site = [f64; 6];
+
+/// `(V_el, V_lj, dv)` of a Q–protein pair on the plain path.
+#[inline(always)]
+fn plain<const BEUTLER: bool>(p: &Site, rr: f64, lam: f64) -> (f64, f64, f64) {
+    plain_scalar::<BEUTLER, true>(p[0], p[1], p[3], p[4], p[5] * p[5], rr, lam)
+}
+
+#[inline(always)]
+fn is_plain<const BEUTLER: bool>(p: &Site, rr: f64) -> bool {
+    if BEUTLER {
+        (rr * rr * rr + p[3] > 0.0) & (rr + p[5] * p[5] > 0.0)
+    } else {
+        (rr > 0.0) & (rr >= p[3]) & (rr >= p[5] * p[5])
     }
 }
 
