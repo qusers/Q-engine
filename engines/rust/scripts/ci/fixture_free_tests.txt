@@ -10,6 +10,7 @@ qgpu_log_oracle::split_masks_numbers_only
 rustfep::energy_file::tests::round_trip
 rustfep::energy_table::tests::header_counts_columns
 rustfep::energy_table::tests::labels_are_quoted_when_needed
+rustfep::energy_table::tests::tables_hold_runs_with_different_target_counts
 rustfep::foreign_bar::tests::bar_of_constant_works
 rustfep::foreign_bar::tests::bar_of_symmetric_gaussian_works_is_zero
 rustfep::foreign_bar::tests::missing_target_window
