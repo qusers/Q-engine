@@ -6,9 +6,11 @@
 //! The CPU builds Q's pair lists as always and turns them into a per-atom
 //! neighbour table (`crate::neighbours`: each pair under both of its
 //! atoms), which [`MetalPairs::build_lists`] writes into the buffer shared
-//! with the GPU. One GPU thread sums the listed terms of one atom, so no sum
-//! depends on scheduling and each pair is evaluated from both sides, the
-//! two evaluations being exact negatives of each other.
+//! with the GPU. `LANES` GPU threads share the listed terms of one atom
+//! (every `LANES`-th entry each) and a second kernel combines their sums
+//! in lane order, so no sum depends on scheduling and each pair is
+//! evaluated from both sides, the two evaluations being exact negatives
+//! of each other.
 //!
 //! Precision (Apple GPUs have no f64):
 //! - positions: relative to a local origin in f64, then split into two f32
@@ -52,6 +54,11 @@ use std::time::Instant;
 #[allow(unsafe_code)]
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {}
+
+/// GPU threads per atom (see the kernel). Part of the result's bits: the
+/// order of every sum depends on it. 4, 8 and 16 gave the same kernel
+/// time on thrombin (docs/perf-metal.md, D1).
+const LANES: usize = 8;
 
 /// The compute kernel (Metal Shading Language). The arithmetic follows
 /// Q's pair kernels term by term in f32; see the module documentation.
@@ -112,13 +119,18 @@ static inline void pair_term(float3 hi, float3 lo, float qi, Atom aj, float2 cc,
     sum2(eh, el, float2(vel, va - vb));
 }
 
+// LANES consecutive threads share one atom: lane w sums the entries w,
+// w + LANES, w + 2 LANES, ... of each of the atom's segments into its own
+// record of `part`; `reduce_lanes` combines the records in lane order.
 kernel void pair_forces(const device Atom *atoms [[buffer(0)]],
                         const device uint *offsets [[buffer(1)]],
                         const device uint *neigh [[buffer(2)]],
                         const device float2 *lj [[buffer(3)]],
-                        device float *out [[buffer(4)]],
+                        device float *part [[buffer(4)]],
                         constant Uniforms &u [[buffer(5)]],
-                        uint i [[thread_position_in_grid]]) {
+                        uint t [[thread_position_in_grid]]) {
+    uint i = t / LANES;
+    uint lane = t % LANES;
     if (i >= u.natom) {
         return;
     }
@@ -132,7 +144,7 @@ kernel void pair_forces(const device Atom *atoms [[buffer(0)]],
     float2 e1h = float2(0.0f), e1l = float2(0.0f);
     // Segment A: solute partners (atom, LJ code).
     uint row = ai.typ * u.nt;
-    for (uint k = a0; k < a1; k++) {
+    for (uint k = a0 + lane; k < a1; k += LANES) {
         uint n = neigh[k];
         uint c = n >> 30;
         Atom aj = atoms[n & 0x3fffffffu];
@@ -141,7 +153,7 @@ kernel void pair_forces(const device Atom *atoms [[buffer(0)]],
     }
     if (i < u.nat_solute) {
         // Segment B of a solute atom: water atoms (atom, LJ code).
-        for (uint k = b0; k < b1; k++) {
+        for (uint k = b0 + lane; k < b1; k += LANES) {
             uint n = neigh[k];
             uint c = n >> 30;
             Atom aj = atoms[n & 0x3fffffffu];
@@ -153,13 +165,43 @@ kernel void pair_forces(const device Atom *atoms [[buffer(0)]],
         // water-water parameters are the second half of `atoms`.
         Atom bi = atoms[u.natom + i];
         uint base = u.ww_base + bi.typ * u.ww_nt;
-        for (uint k = b0; k < b1; k++) {
+        for (uint k = b0 + lane; k < b1; k += LANES) {
             uint o = u.natom + neigh[k];
             for (uint b = 0; b < 3; b++) {
                 Atom aj = atoms[o + b];
                 pair_term(hi, lo, bi.q, aj, lj[base + aj.typ], 1.0f, gh, gl, e1h, e1l);
             }
         }
+    }
+    device float *r = part + 16 * t;
+    r[0] = gh.x; r[1] = gh.y; r[2] = gh.z;
+    r[3] = gl.x; r[4] = gl.y; r[5] = gl.z;
+    r[6] = e0h.x; r[7] = e0h.y; r[8] = e0l.x; r[9] = e0l.y;
+    r[10] = e1h.x; r[11] = e1h.y; r[12] = e1l.x; r[13] = e1l.y;
+    r[14] = 0.0f; r[15] = 0.0f;
+}
+
+// Per atom: the compensated sum of its lanes' compensated sums, in lane
+// order (two-sum of the high words; the low words are added to the low
+// word).
+kernel void reduce_lanes(const device float *part [[buffer(0)]],
+                         device float *out [[buffer(1)]],
+                         constant Uniforms &u [[buffer(2)]],
+                         uint i [[thread_position_in_grid]]) {
+    if (i >= u.natom) {
+        return;
+    }
+    float3 gh = float3(0.0f), gl = float3(0.0f);
+    float2 e0h = float2(0.0f), e0l = float2(0.0f);
+    float2 e1h = float2(0.0f), e1l = float2(0.0f);
+    for (uint w = 0; w < LANES; w++) {
+        const device float *p = part + 16 * (i * LANES + w);
+        sum3(gh, gl, float3(p[0], p[1], p[2]));
+        gl += float3(p[3], p[4], p[5]);
+        sum2(e0h, e0l, float2(p[6], p[7]));
+        e0l += float2(p[8], p[9]);
+        sum2(e1h, e1l, float2(p[10], p[11]));
+        e1l += float2(p[12], p[13]);
     }
     device float *r = out + 16 * i;
     r[0] = gh.x; r[1] = gh.y; r[2] = gh.z;
@@ -284,6 +326,9 @@ pub struct MetalPairs {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    reduce: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    /// One record of compensated sums per lane.
+    part: Shared<[f32; 16]>,
     atoms: Shared<AtomRecord>,
     offsets: Shared<[u32; 4]>,
     neigh: Shared<u32>,
@@ -420,8 +465,8 @@ impl Tables {
     fn new(sp: &SolutePairs, sv: &Solvent, three_atom: bool) -> Result<Tables, String> {
         let natom = sp.iac.len();
         let ns = sv.nat_solute;
-        // The kernel's 32-bit index arithmetic (16 output words per atom).
-        assert!(natom < 1 << 27, "Metal: too many atoms");
+        // The kernel's 32-bit index arithmetic (16 output words per lane).
+        assert!(natom * LANES < 1 << 27, "Metal: too many atoms");
         if sp.crg.len() != natom || sp.atoms.len() != natom || ns > natom {
             return Err("Metal: inconsistent per-atom tables".into());
         }
@@ -540,25 +585,30 @@ impl MetalPairs {
         // of the two evaluations of a pair depend on them.
         options.setMathMode(MTLMathMode::Safe);
         options.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Precise);
+        let source = format!("#define LANES {LANES}u\n{SHADER}");
         let library = device
-            .newLibraryWithSource_options_error(&NSString::from_str(SHADER), Some(&options))
+            .newLibraryWithSource_options_error(&NSString::from_str(&source), Some(&options))
             .map_err(|e| {
                 format!(
                     "Metal: shader compilation failed: {}",
                     e.localizedDescription()
                 )
             })?;
-        let function = library
-            .newFunctionWithName(&NSString::from_str("pair_forces"))
-            .ok_or("Metal: kernel function not found")?;
-        let pipeline = device
-            .newComputePipelineStateWithFunction_error(&function)
-            .map_err(|e| {
-                format!(
-                    "Metal: pipeline creation failed: {}",
-                    e.localizedDescription()
-                )
-            })?;
+        let pipeline_of = |name: &str| {
+            let function = library
+                .newFunctionWithName(&NSString::from_str(name))
+                .ok_or("Metal: kernel function not found")?;
+            device
+                .newComputePipelineStateWithFunction_error(&function)
+                .map_err(|e| {
+                    format!(
+                        "Metal: pipeline creation failed: {}",
+                        e.localizedDescription()
+                    )
+                })
+        };
+        let pipeline = pipeline_of("pair_forces")?;
+        let reduce = pipeline_of("reduce_lanes")?;
         let width = pipeline.threadExecutionWidth().max(1);
 
         let Tables {
@@ -580,6 +630,8 @@ impl MetalPairs {
             offsets: Shared::new(&device, natom)?,
             neigh: Shared::new(&device, 1 << 16)?,
             out: Shared::new(&device, natom)?,
+            part: Shared::new(&device, natom * LANES)?,
+            reduce,
             lj,
             uniforms,
             device,
@@ -730,17 +782,18 @@ impl MetalPairs {
             &self.offsets.buf,
             &self.neigh.buf,
             &self.lj.buf,
-            &self.out.buf,
+            &self.part.buf,
             &self.uniforms.buf,
         ];
         for (index, buffer) in buffers.into_iter().enumerate() {
             // SAFETY: `index` is one of the kernel's six buffer bindings
             // and the offset is 0; the buffers are owned by `self` and
             // retained by the command buffer until it completes. The
-            // kernel reads `atoms[..2·natom]`, `offsets[..natom]`,
+            // kernel (thread `t`: atom `t / LANES`, returning at once for
+            // an atom beyond `natom`) reads `atoms[..2·natom]`, `offsets[..natom]`,
             // `neigh[..]` below the offsets written by `build_lists`, the LJ
             // table at indices derived from stored types (all below its
-            // length by construction in `new`), and writes `out[..natom]`.
+            // length by construction in `new`), and writes `part[..natom·LANES]`.
             // The offsets and entries are written only by
             // `NeighbourTable::build_into` through `build_lists`, for
             // this system's atom counts and after its checks: every atom
@@ -755,6 +808,18 @@ impl MetalPairs {
             height: 1,
             depth: 1,
         };
+        encoder.dispatchThreads_threadsPerThreadgroup(size(n * LANES), size(self.width));
+        encoder.setComputePipelineState(&self.reduce);
+        for (index, buffer) in [&self.part.buf, &self.out.buf, &self.uniforms.buf]
+            .into_iter()
+            .enumerate()
+        {
+            // SAFETY: the three bindings of `reduce_lanes`, offset 0,
+            // buffers owned by `self`: it reads `part[..natom·LANES]`
+            // (the records `pair_forces` wrote in this command buffer)
+            // and writes `out[..natom]`.
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
         encoder.dispatchThreads_threadsPerThreadgroup(size(n), size(self.width));
         encoder.endEncoding();
         command.commit();
