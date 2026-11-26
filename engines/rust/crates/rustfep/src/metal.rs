@@ -259,6 +259,8 @@ pub struct Stats {
     pub rebuilds: usize,
     /// Neighbour-table build and upload.
     pub lists: f64,
+    /// Parameter check before a force call ([`MetalPairs::sync`]).
+    pub sync: f64,
     /// Position upload, encoding and commit.
     pub submit: f64,
     /// Time blocked in `waitUntilCompleted`.
@@ -294,6 +296,8 @@ pub struct MetalPairs {
     /// Per atom: charge and type for the main table, and for the
     /// water–water table.
     params: Vec<[(f32, u32); 2]>,
+    /// What the parameters were derived from ([`Self::sync`]).
+    key: Key,
     /// f64 values of the LJ table (for [`Self::reference`]).
     lj64: Vec<[f64; 2]>,
     uni: Uniforms,
@@ -341,14 +345,74 @@ pub struct Reference {
 
 /// The data [`MetalPairs`] copies from the system: per atom charge and
 /// type (main and water–water table), the f64 LJ tables and the uniforms.
-/// Rebuilt from `sp` and `sv` before every force call
-/// ([`MetalPairs::sync`]), so the GPU never uses stale parameters.
+/// Rebuilt from `sp` and `sv` when their [`Key`] changes
+/// ([`MetalPairs::sync`], before every force call), so the GPU never uses
+/// stale parameters.
 #[derive(Debug, Clone, PartialEq)]
 struct Tables {
     params: Vec<[(f32, u32); 2]>,
     lj64: Vec<[f64; 2]>,
     uni: Uniforms,
     el14: f64,
+}
+
+/// Everything [`Tables::new`] reads, in a form that is compared before
+/// every force call without allocating: the identity of `sp`'s derived
+/// tables (per-atom charge and type, mixed LJ factors) and the public
+/// fields read beside them (as bits, so that a NaN compares equal to
+/// itself).
+#[derive(Debug, Clone, PartialEq)]
+struct Key {
+    scalars: KeyScalars,
+    ljcod: Vec<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct KeyScalars {
+    tables_id: u64,
+    el14: u64,
+    geometric: bool,
+    three_atom: bool,
+    /// Lengths of `iac` and `crg`, types, solute atoms, waters.
+    counts: [usize; 5],
+    /// Geometric rule: the first water's types and charges, `crg_ow`, `crg_hw`.
+    water_types: [usize; 3],
+    water_charges: [u32; 5],
+}
+
+impl Key {
+    fn scalars(sp: &SolutePairs, sv: &Solvent, three_atom: bool) -> KeyScalars {
+        let ns = sv.nat_solute;
+        let (mut water_types, mut water_charges) = ([0; 3], [0; 5]);
+        if sp.geometric && sv.nwat > 0 {
+            for a in 0..3 {
+                water_types[a] = sp.iac[ns + a];
+                water_charges[a] = sp.crg[ns + a].to_bits();
+            }
+            water_charges[3] = sv.crg_ow.to_bits();
+            water_charges[4] = sv.crg_hw.to_bits();
+        }
+        KeyScalars {
+            tables_id: sp.tables_id(),
+            el14: sp.el14_scale.to_bits(),
+            geometric: sp.geometric,
+            three_atom,
+            counts: [sp.iac.len(), sp.crg.len(), sp.avdw.len(), ns, sv.nwat],
+            water_types,
+            water_charges,
+        }
+    }
+
+    fn new(sp: &SolutePairs, sv: &Solvent, three_atom: bool) -> Key {
+        Key {
+            scalars: Self::scalars(sp, sv, three_atom),
+            ljcod: sp.ljcod.clone(),
+        }
+    }
+
+    fn matches(&self, sp: &SolutePairs, sv: &Solvent, three_atom: bool) -> bool {
+        self.scalars == Self::scalars(sp, sv, three_atom) && self.ljcod == sp.ljcod
+    }
 }
 
 impl Tables {
@@ -503,13 +567,14 @@ impl MetalPairs {
             el14,
         } = Tables::new(sp, sv, three_atom)?;
         let (natom, ns) = (uni.natom as usize, uni.nat_solute as usize);
+        let key = Key::new(sp, sv, three_atom);
         let mut lj = Shared::<[f32; 2]>::new(&device, lj64.len())?;
         for (o, e) in lj.as_mut_slice().iter_mut().zip(&lj64) {
             *o = [e[0] as f32, e[1] as f32];
         }
         let mut uniforms = Shared::<Uniforms>::new(&device, 1)?;
         uniforms.as_mut_slice()[0] = uni;
-        Ok(MetalPairs {
+        let mut pairs = MetalPairs {
             atoms: Shared::new(&device, 2 * natom)?,
             offsets: Shared::new(&device, natom)?,
             neigh: Shared::new(&device, 1 << 16)?,
@@ -524,24 +589,48 @@ impl MetalPairs {
             nat_solute: ns,
             origin,
             params,
+            key,
             lj64,
             uni,
             el14,
             three_atom,
             width,
             stats: Stats::default(),
-        })
+        };
+        pairs.write_params();
+        Ok(pairs)
+    }
+
+    /// Charges and types into the atom records (the positions follow at
+    /// every [`Self::submit`]). The water–water copy of a solute atom is
+    /// never read by the kernel and stays zero.
+    fn write_params(&mut self) {
+        let (n, ns) = (self.natom, self.nat_solute);
+        let (main, water) = self.atoms.as_mut_slice().split_at_mut(n);
+        for (i, &[(q, typ), (qw, typw)]) in self.params.iter().enumerate() {
+            (main[i].q, main[i].typ) = (q, typ);
+            if i >= ns {
+                (water[i].q, water[i].typ) = (qw, typw);
+            }
+        }
     }
 
     /// Refreshes the charges, types, LJ tables and 1-4 scale from `sp` and
     /// `sv` (called before every force call, so that a parameter changed
     /// through the library's public fields reaches the GPU as it reaches
-    /// the CPU kernels). Writes the GPU buffers only if something changed.
+    /// the CPU kernels). Compares what the tables are derived from
+    /// ([`Key`]); rebuilds them and writes the GPU buffers only if that
+    /// changed.
     pub fn sync(&mut self, sp: &SolutePairs, sv: &Solvent) -> Result<(), String> {
         assert!(
             self.pending.is_none(),
             "Metal: parameters changed during a force call"
         );
+        let started = Instant::now();
+        if self.key.matches(sp, sv, self.three_atom) {
+            self.stats.sync += started.elapsed().as_secs_f64();
+            return Ok(());
+        }
         let t = Tables::new(sp, sv, self.three_atom)?;
         if t.uni.natom != self.uni.natom || t.uni.nat_solute != self.uni.nat_solute {
             return Err("Metal: the system's atom counts changed".into());
@@ -556,8 +645,10 @@ impl MetalPairs {
             self.uniforms.as_mut_slice()[0] = t.uni;
             (self.lj64, self.uni) = (t.lj64, t.uni);
         }
-        // Charges and types go to the GPU with the positions (`submit`).
         (self.params, self.el14) = (t.params, t.el14);
+        self.key = Key::new(sp, sv, self.three_atom);
+        self.write_params();
+        self.stats.sync += started.elapsed().as_secs_f64();
         Ok(())
     }
 
@@ -600,8 +691,9 @@ impl MetalPairs {
     pub fn submit(&mut self, x: &[f64]) {
         assert!(self.pending.is_none(), "Metal: force call already pending");
         let t = Instant::now();
-        let (n, origin) = (self.natom, self.origin);
+        let (n, ns, origin) = (self.natom, self.nat_solute, self.origin);
         assert_eq!(x.len(), 3 * n);
+        // Charges and types are in the records already (`write_params`).
         let (main, water) = self.atoms.as_mut_slice().split_at_mut(n);
         for (i, xi) in x.as_chunks::<3>().0.iter().enumerate() {
             let mut hi = [0.0f32; 3];
@@ -611,14 +703,10 @@ impl MetalPairs {
                 hi[c] = v as f32;
                 lo[c] = (v - f64::from(hi[c])) as f32;
             }
-            let [(q, typ), (qw, typw)] = self.params[i];
-            main[i] = AtomRecord { hi, q, lo, typ };
-            water[i] = AtomRecord {
-                hi,
-                q: qw,
-                lo,
-                typ: typw,
-            };
+            (main[i].hi, main[i].lo) = (hi, lo);
+            if i >= ns {
+                (water[i].hi, water[i].lo) = (hi, lo);
+            }
         }
         let command = self
             .queue
@@ -809,13 +897,14 @@ impl MetalPairs {
         let per = |v: f64, n: usize| 1000.0 * v / n.max(1) as f64;
         format!(
             "Metal ({}): {} force calls, {} list rebuilds\n  \
-             per call (ms): upload and commit {:.3}, GPU kernel {:.3}, commit to completion {:.3}, \
+             per call (ms): parameter check {:.3}, upload and commit {:.3}, GPU kernel {:.3}, commit to completion {:.3}, \
              of which blocked in wait {:.3}, read-back {:.3}\n  \
              per neighbour-table build and upload (ms): {:.3}; entries: {} atom, {} water\n  \
              force calls with a nonfinite GPU result, recomputed in f64 on the CPU: {}\n",
             self.device_name(),
             s.calls,
             s.rebuilds,
+            per(s.sync, s.calls),
             per(s.submit, s.calls),
             per(s.gpu, s.calls),
             per(s.turnaround, s.calls),

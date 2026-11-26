@@ -109,6 +109,11 @@ pub struct SolutePairs {
     pub(crate) atoms: Vec<AtomParams>,
     /// Per (type, type, LJ code): the pair's mixed LJ factors (both rules).
     mixed: Vec<[f64; 2]>,
+    /// Identifies the derived tables `atoms` and `mixed`: a new number at
+    /// every construction (a clone carries equal tables and the same
+    /// number). Nothing changes those tables afterwards, so an equal
+    /// number means equal tables (the Metal path's parameter check).
+    tables_id: u64,
     /// Geometric rule only: the four per-atom factors (see [`Self::factors`]).
     factors: Vec<[f64; 4]>,
     list14: Vec<[bool; MAX_NBR_RANGE]>,
@@ -180,6 +185,10 @@ impl SolutePairs {
         let mut sp = SolutePairs {
             atoms: Vec::new(),
             mixed: Vec::new(),
+            tables_id: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
             factors: Vec::new(),
             crg: top
                 .crg
@@ -250,6 +259,12 @@ impl SolutePairs {
             }
         }
         sp
+    }
+
+    /// See the field: equal numbers mean equal `atoms` and `mixed` tables.
+    #[cfg_attr(not(all(feature = "metal", target_os = "macos")), allow(dead_code))]
+    pub(crate) fn tables_id(&self) -> u64 {
+        self.tables_id
     }
 
     #[inline(always)]
