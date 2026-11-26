@@ -786,6 +786,7 @@ impl System {
                     let p = block(r.len(), k);
                     r.start + p.start..r.start + p.end
                 };
+                let tb = profile::start();
                 let (rs, rw) = (0..b.nbonds_solute, b.nbonds_solute..b.bonds.len());
                 o.bonded[0] = b.bond(piece(rs), x, dd);
                 o.bonded[1] = b.bond(piece(rw), x, dd);
@@ -796,13 +797,17 @@ impl System {
                     o.bonded[2] += b.urey_bradley(piece(rs), x, dd);
                     o.bonded[3] += b.urey_bradley(piece(rw), x, dd);
                 }
+                let tt = profile::start();
                 o.bonded[4] = b.torsion(piece(0..b.ntors_solute), x, dd);
                 o.bonded[5] = b.torsion(piece(b.ntors_solute..b.torsions.len()), x, dd);
+                profile::lap(profile::TORSION_KERNEL, tt);
                 o.bonded[6] = b.improper(piece(0..b.nimps_solute), x, dd);
                 o.bonded[7] = b.improper(piece(b.nimps_solute..b.impropers.len()), x, dd);
+                let tb = profile::lap(profile::BONDED_KERNEL, tb);
                 if let Some(lrf) = lrf {
                     o.e.lrf = lrf.energy_range(sp, piece(0..x.len() / 3), x, dd);
                 }
+                profile::lap(profile::LRF_KERNEL, tb);
                 // Block `k` of every pair list.
                 let work = PairWork {
                     pp: &pairs[block(pairs.len(), k)],
