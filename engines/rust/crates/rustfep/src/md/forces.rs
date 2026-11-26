@@ -879,6 +879,11 @@ impl System {
             outs
         };
         profile::lap(profile::REGION, t);
+        // Metal: the CPU buffers are reduced while the GPU still runs; its
+        // buffer is added last, as `reduce_blocks` would add it.
+        let t = profile::start();
+        crate::par::reduce_blocks(&bufs[..nb + 1], d);
+        profile::lap(profile::REDUCE, t);
         let gpu_energies = self.gpu.as_mut().map(|gpu| gpu.finish(&mut bufs[nb + 1]));
         // A nonfinite GPU result (f32 overflow at a very close contact):
         // the same terms on the same lists in f64 with Q's serial kernels.
@@ -889,9 +894,13 @@ impl System {
                 self.cpu_pair_terms(x, buf)
             })
         });
-        let t = profile::start();
-        crate::par::reduce_blocks(&bufs, d);
-        profile::lap(profile::REDUCE, t);
+        if on_gpu {
+            let t = profile::start();
+            for (o, v) in d.iter_mut().zip(&bufs[nb + 1]) {
+                *o += v;
+            }
+            profile::lap(profile::REDUCE, t);
+        }
         self.par.fast_bufs = bufs;
         let mut bonded = [0.0f64; 8];
         for o in &outs[..nb] {
