@@ -407,11 +407,34 @@ impl BondedTerms {
     }
 
     /// `torsion(istart, iend)` over `range` (evaluated last to first).
+    ///
+    /// Two shortcuts that keep every bit of the result
+    /// (docs/perf-torsion.md): a term on the same four atoms as the term
+    /// evaluated just before it (another multiplicity of the same
+    /// dihedral) reuses that term's geometry and gradient factors, and a
+    /// term with a zero force constant is skipped (it adds `+0.0` to the
+    /// energy and `±0.0` to gradient sums that are never `-0.0`).
     pub fn torsion(&self, range: Range<usize>, x: &[f64], d: &mut [f64]) -> f64 {
         let mut e = 0.0;
+        // The last evaluated term's atoms, geometry and, in Q main's
+        // form, the factors of `dv` in the gradient.
+        let mut last: Option<([usize; 4], Geometry, [f64; 12])> = None;
         for t in self.torsions[range].iter().rev() {
             let p = self.torsion_params[t.cod as usize - 1];
-            let g = Geometry::new(t, x, true);
+            if p.fk == 0.0 {
+                continue;
+            }
+            let atoms = [t.i, t.j, t.k, t.l];
+            if last.as_ref().is_none_or(|(a, _, _)| *a != atoms) {
+                let g = Geometry::new(t, x, true);
+                let dp = if self.qgpu_singularity {
+                    [0.0; 12]
+                } else {
+                    g.factors(true)
+                };
+                last = Some((atoms, g, dp));
+            }
+            let (_, g, dp) = last.as_ref().unwrap();
             let (rmult, fk, deltor, paths) = (
                 f64::from(p.rmult),
                 f64::from(p.fk),
@@ -427,7 +450,7 @@ impl BondedTerms {
                 let k = f64::from(p.fk * (p.rmult * p.rmult) * p.paths);
                 g.apply_limit(t, dv, |c| k * cos / c, d, true);
             } else {
-                g.apply(t, dv, d, true);
+                Geometry::add_factors(t, dv, dp, d);
             }
         }
         e
@@ -592,6 +615,12 @@ impl Geometry {
     /// routine's grouping `rnk*(bjinv*bkinv)`; the improper routines use
     /// `rnk*bjinv*bkinv`.
     fn apply(&self, t: &DihedralTerm, dv: f64, d: &mut [f64], torsion_form: bool) {
+        Self::add_factors(t, dv, &self.factors(torsion_form), d);
+    }
+
+    /// The factors of `dv` in the gradient of the four atoms (Q main's
+    /// form, with `-1/sin φ`): they depend on the geometry only.
+    fn factors(&self, torsion_form: bool) -> [f64; 12] {
         let s = self.phi.sin();
         let s = if s.abs() < f64::from(SMALL) {
             f64::from(SMALL)
@@ -606,7 +635,7 @@ impl Geometry {
             di[c] = f1 * a;
             dl[c] = f1 * b;
         }
-        self.add(t, dv, di, dl, d);
+        self.cross(di, dl)
     }
 
     /// Q branch (QGPU) form: `force = −dv/sin φ`, or `limit(±1)` (the
@@ -635,10 +664,15 @@ impl Geometry {
     }
 
     fn add(&self, t: &DihedralTerm, dv: f64, di: [f64; 3], dl: [f64; 3], d: &mut [f64]) {
+        Self::add_factors(t, dv, &self.cross(di, dl), d);
+    }
+
+    /// `dphi/dx` of the four atoms from `di` and `dl`.
+    fn cross(&self, di: [f64; 3], dl: [f64; 3]) -> [f64; 12] {
         let (rji, rjk, rkl) = (self.rji, self.rjk, self.rkl);
         let rki = [rji[0] - rjk[0], rji[1] - rjk[1], rji[2] - rjk[2]];
         let rlj = [-rjk[0] - rkl[0], -rjk[1] - rkl[1], -rjk[2] - rkl[2]];
-        let dp = [
+        [
             rjk[1] * di[2] - rjk[2] * di[1],
             rjk[2] * di[0] - rjk[0] * di[2],
             rjk[0] * di[1] - rjk[1] * di[0],
@@ -651,7 +685,10 @@ impl Geometry {
             rjk[1] * dl[2] - rjk[2] * dl[1],
             rjk[2] * dl[0] - rjk[0] * dl[2],
             rjk[0] * dl[1] - rjk[1] * dl[0],
-        ];
+        ]
+    }
+
+    fn add_factors(t: &DihedralTerm, dv: f64, dp: &[f64; 12], d: &mut [f64]) {
         for (n, atom) in [t.i, t.j, t.k, t.l].into_iter().enumerate() {
             for c in 0..3 {
                 d[3 * atom + c] += dv * dp[3 * n + c];

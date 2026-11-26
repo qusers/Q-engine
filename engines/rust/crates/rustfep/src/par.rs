@@ -479,8 +479,11 @@ pub mod profile {
     pub const QW_KERNEL: usize = 23;
     pub const QQ_KERNEL: usize = 24;
     pub const FOREIGN: usize = 25;
+    pub const BONDED_KERNEL: usize = 26;
+    pub const TORSION_KERNEL: usize = 27;
+    pub const LRF_KERNEL: usize = 28;
 
-    pub const NAMES: [&str; 26] = [
+    pub const NAMES: [&str; 29] = [
         "pair lists and LRF fields",
         "  of which LRF fields",
         "nonbonded forces",
@@ -507,6 +510,9 @@ pub mod profile {
         "  of kernels: qw, task sum",
         "  of rest task: qq",
         "foreign work (energy steps)",
+        "  of kernels: bonded, task sum",
+        "    of bonded: torsions",
+        "  of kernels: LRF energy, task sum",
     ];
     static NS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
 
