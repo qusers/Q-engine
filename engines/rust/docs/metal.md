@@ -791,6 +791,9 @@ Corrections after the two reviews (2026-11-20):
 
 ## Handoff (2026-11-20, at the merge)
 
+*Later speed work on this path (host side, shader probes, 2026-11-26):
+[perf-metal.md](perf-metal.md).*
+
 Merged into `main` with the review fixes, the merge of PR #1, the
 re-evaluation and the user's acceptance of the (e) and extended-(f)
 shortfalls (above). Every result holds for the merged code (byte-identical
