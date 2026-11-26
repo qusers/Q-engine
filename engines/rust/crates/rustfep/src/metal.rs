@@ -5,7 +5,8 @@
 //!
 //! The CPU builds Q's pair lists as always and turns them into a per-atom
 //! neighbour table (`crate::neighbours`: each pair under both of its
-//! atoms), which [`MetalPairs::set_lists`] uploads. One GPU thread sums the listed terms of one atom, so no sum
+//! atoms), which [`MetalPairs::build_lists`] writes into the buffer shared
+//! with the GPU. One GPU thread sums the listed terms of one atom, so no sum
 //! depends on scheduling and each pair is evaluated from both sides, the
 //! two evaluations being exact negatives of each other.
 //!
@@ -30,7 +31,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::neighbours::{ATOM_MASK, NeighbourTable};
-use crate::nonbonded::SolutePairs;
+use crate::nonbonded::{Pair, SolutePairs};
 use crate::solvent::Solvent;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
@@ -242,7 +243,7 @@ impl<T: Plain> Shared<T> {
     fn as_mut_slice(&mut self) -> &mut [T] {
         // SAFETY: as in `as_slice`; `&mut self` makes this the only CPU
         // view, and `MetalPairs` writes its buffers only while no command
-        // buffer is pending (`submit` and `set_lists` assert it), so the
+        // buffer is pending (`submit` and `build_lists` assert it), so the
         // GPU is not reading them.
         unsafe {
             std::slice::from_raw_parts_mut(self.buf.contents().as_ptr().cast::<T>(), self.len)
@@ -657,29 +658,37 @@ impl MetalPairs {
         self.device.name().to_string()
     }
 
-    /// Uploads the neighbour table of Q's current lists (built on the CPU
-    /// by [`NeighbourTable::build`], started at `since`, for the timings).
-    pub fn set_lists(&mut self, table: &NeighbourTable, since: Instant) {
+    /// Builds the neighbour table of Q's current lists
+    /// ([`NeighbourTable::build_into`], which checks them) with its
+    /// entries written straight into the buffer shared with the GPU.
+    pub fn build_lists(
+        &mut self,
+        table: &mut NeighbourTable,
+        pairs: &[Pair],
+        pw: &[Pair],
+        ww: &[Option<usize>],
+    ) {
         assert!(
             self.pending.is_none(),
             "Metal: lists changed during a force call"
         );
-        let t = since;
-        // The kernel trusts the table: it must be this system's (its
-        // indices are checked where it is built, `NeighbourTable::build`).
-        assert_eq!(
-            (table.natom(), table.nat_solute()),
-            (self.natom, self.nat_solute),
-            "Metal: neighbour table of another system"
-        );
-        let (offsets, entries) = (table.offsets(), table.entries());
+        let t = Instant::now();
+        let (device, neigh, gpu_offsets) = (&self.device, &mut self.neigh, &mut self.offsets);
+        // The kernel trusts the table: it is built for this system's atom
+        // counts, and `build_into` checks every index before it asks for
+        // the storage. From then until the new offsets are copied below
+        // the GPU's offsets are zero (no entry is read), so a build that
+        // fails half-way cannot leave old offsets over new entries.
+        table.build_into(self.natom, self.nat_solute, pairs, pw, ww, |n| {
+            gpu_offsets.as_mut_slice().fill([0; 4]);
+            if neigh.len < n {
+                *neigh = Shared::new(device, n + n / 8).unwrap_or_else(|e| panic!("{e}"));
+            }
+            &mut neigh.as_mut_slice()[..n]
+        });
+        let offsets = table.offsets();
         assert_eq!(offsets.len(), self.natom);
-        if self.neigh.len < entries.len() {
-            let n = entries.len();
-            self.neigh = Shared::new(&self.device, n + n / 8).unwrap_or_else(|e| panic!("{e}"));
-        }
         self.offsets.as_mut_slice().copy_from_slice(offsets);
-        self.neigh.as_mut_slice()[..entries.len()].copy_from_slice(entries);
         self.stats.entries = table.sizes();
         self.stats.rebuilds += 1;
         self.stats.lists += t.elapsed().as_secs_f64();
@@ -729,15 +738,16 @@ impl MetalPairs {
             // and the offset is 0; the buffers are owned by `self` and
             // retained by the command buffer until it completes. The
             // kernel reads `atoms[..2·natom]`, `offsets[..natom]`,
-            // `neigh[..]` below the offsets copied by `set_lists`, the LJ
+            // `neigh[..]` below the offsets written by `build_lists`, the LJ
             // table at indices derived from stored types (all below its
             // length by construction in `new`), and writes `out[..natom]`.
-            // The offsets and entries come from a `NeighbourTable`, whose
-            // fields only `NeighbourTable::build` can write and which
-            // `set_lists` accepts only for this system's atom counts: every
-            // atom entry is below `natom` and every water entry is the
-            // first of three atoms below `natom`. Before the first
-            // `set_lists` the offsets are zero (no entries are read).
+            // The offsets and entries are written only by
+            // `NeighbourTable::build_into` through `build_lists`, for
+            // this system's atom counts and after its checks: every atom
+            // entry is below `natom` and every water entry is the first
+            // of three atoms below `natom`. Before the first
+            // `build_lists`, and after one that failed, the offsets are
+            // zero (no entries are read).
             unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
         }
         let size = |width| MTLSize {

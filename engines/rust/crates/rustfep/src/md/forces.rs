@@ -376,10 +376,7 @@ impl System {
         if let Some(gpu) = &mut self.gpu {
             // After the lists (building it inside the list task, beside the
             // LRF fields, was not faster: docs/metal.md, P1).
-            let table = &mut self.par.gpu_table;
-            let t = std::time::Instant::now();
-            table.build(self.natom, self.nat_solute, &self.pairs, &self.pw, &self.ww);
-            gpu.set_lists(table, t);
+            gpu.build_lists(&mut self.par.gpu_table, &self.pairs, &self.pw, &self.ww);
         }
         (self.par.pw, self.par.ww) = solvent_rows;
         if self.rc_lrf.is_some() {
@@ -1126,8 +1123,6 @@ impl System {
             // The current lists go to the GPU before it takes over, so a
             // step before the next rebuild has all its pair terms (before
             // the first rebuild the lists are empty, as the table is).
-            let table = &mut self.par.gpu_table;
-            let t = std::time::Instant::now();
             crate::neighbours::NeighbourTable::validate(
                 self.natom,
                 self.nat_solute,
@@ -1135,8 +1130,7 @@ impl System {
                 &self.pw,
                 &self.ww,
             )?;
-            table.build(self.natom, self.nat_solute, &self.pairs, &self.pw, &self.ww);
-            gpu.set_lists(table, t);
+            gpu.build_lists(&mut self.par.gpu_table, &self.pairs, &self.pw, &self.ww);
             self.gpu = Some(gpu);
             self.par.fast = true;
             // The LRF fields in the fast mode's form as well.
