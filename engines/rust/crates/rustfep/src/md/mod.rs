@@ -49,6 +49,8 @@ use crate::shake::Shake;
 use crate::solvent::Solvent;
 use crate::topology::{Boundary, Topology};
 
+#[cfg(test)]
+mod exterior_tests;
 mod fire;
 mod forces;
 mod minimize;

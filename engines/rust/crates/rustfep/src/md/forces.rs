@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::par::profile;
+use crate::softcore::Nonlinear;
 
 /// Which threaded kernels left their energy sums for
 /// `System::deferred_energies`.
@@ -97,7 +98,15 @@ impl PairKernels<'_> {
 
     /// Kernel `k` over `w` with Q's serial loop: adds the gradient to `d`
     /// and its energies to `e` (`e.q` must have one entry per state).
-    fn run(&self, k: PairKernel, w: &PairWork, x: &[f64], d: &mut [f64], e: &mut Energies) {
+    fn run(
+        &self,
+        k: PairKernel,
+        w: &PairWork,
+        x: &[f64],
+        d: &mut [f64],
+        e: &mut Energies,
+        exterior: Option<&Nonlinear>,
+    ) {
         let (sp, sv, lambdas) = (self.sp, self.sv, self.lambdas);
         let shift = |i: usize| w.shifts.map(|s| s[i].as_slice());
         match k {
@@ -108,13 +117,21 @@ impl PairKernels<'_> {
             }
             PairKernel::Qp => {
                 if let Some(qp) = self.qp {
-                    qp.qp_energy(sp, w.qp, shift(2), lambdas, x, d, &mut e.q);
+                    if let Some(nl) = exterior {
+                        nl.exterior_qp(qp, sp, w.qp, lambdas, x, d, &mut e.q);
+                    } else {
+                        qp.qp_energy(sp, w.qp, shift(2), lambdas, x, d, &mut e.q);
+                    }
                 }
             }
             PairKernel::Qw => {
                 if let Some(qp) = self.qp {
-                    let qbox = w.pbc.map(|b| (b, w.qswitch));
-                    e.qw = sv.qw_energy(sp, qp, w.qw, qbox, lambdas, x, d);
+                    e.qw = if let Some(nl) = exterior {
+                        nl.exterior_qw(qp, sp, sv, w.qw, lambdas, x, d)
+                    } else {
+                        let qbox = w.pbc.map(|b| (b, w.qswitch));
+                        sv.qw_energy(sp, qp, w.qw, qbox, lambdas, x, d)
+                    };
                 }
             }
         }
@@ -422,8 +439,21 @@ impl System {
     /// The nonbonded part of `pot_energy` (and of `new_potential`): pair
     /// kernels in Q's order, then LRF.
     pub(super) fn nonbonded_terms(&self, x: &[f64], d: &mut [f64], e: &mut Energies) {
-        let deferred = self.nonbonded_forces::<true>(x, d, e);
+        let deferred = self.nonbonded_forces::<true>(x, d, e, None);
         self.deferred_energies(&deferred, e, || {});
+    }
+
+    // Only pot_energy_at can opt in. Validation/box readers, general-radius
+    // direct work (even at the source), fast block fallbacks and NEQ must
+    // continue to use their existing kernels.
+    pub(super) fn exterior_source(&self) -> Option<&Nonlinear> {
+        if self.par.fast || self.pbc.is_some() || self.neq.is_some() || self.gpu.is_some() {
+            return None;
+        }
+        let (qp, _) = self.q.as_ref()?;
+        qp.nonlinear
+            .as_deref()
+            .filter(|nl| qp.nstates == 2 && nl.exterior_at(&self.lambdas))
     }
 
     /// The nonbonded part of `pot_energy` without the energy sums of the
@@ -434,6 +464,7 @@ impl System {
         x: &[f64],
         d: &mut [f64],
         e: &mut Energies,
+        exterior: Option<&Nonlinear>,
     ) -> Deferred {
         // Box: per-call group shifts (`nb*_cgp%x/y/z`) and Q-list centres.
         let shifts = self.pbc.as_ref().map(|b| {
@@ -445,7 +476,24 @@ impl System {
                 b.group_shifts(x, &qp_pairs),
             ]
         });
-        let work = PairWork {
+        let work = self.pair_work(shifts.as_ref());
+        let kernels = self.kernels();
+        // Threaded kernels apply their gradients here and leave their energy
+        // terms in their buffers; the sums are replayed at the end, together.
+        let mut deferred = Deferred::default();
+        for k in PairKernel::q_order(self.sp.geometric) {
+            if kernels.runs(k) && !self.threaded_kernel::<RECORD>(k, x, d, e, &mut deferred) {
+                kernels.run(k, &work, x, d, e, exterior);
+            }
+        }
+        if let Some(lrf) = &self.lrf {
+            e.lrf = lrf.energy(&self.sp, x, d);
+        }
+        deferred
+    }
+
+    fn pair_work<'a>(&'a self, shifts: Option<&'a [Vec<[f64; 3]>; 3]>) -> PairWork<'a> {
+        PairWork {
             pp: &self.pairs,
             pw: &self.pw,
             qp: &self.qp_list,
@@ -454,21 +502,21 @@ impl System {
             ww_block: (0, self.sv.nwat, 0),
             pbc: self.pbc.as_ref(),
             qswitch: self.pbc_opts.qswitch,
-            shifts: shifts.as_ref(),
+            shifts,
+        }
+    }
+
+    // Exercise the production exact serial dispatch on JUST one real force
+    // list with controlled incoming accumulators. Never built into the wheel.
+    #[cfg(test)]
+    pub(super) fn shadow_q_kernel(&self, water: bool, x: &[f64], d: &mut [f64], e: &mut Energies) {
+        let k = if water {
+            PairKernel::Qw
+        } else {
+            PairKernel::Qp
         };
-        let kernels = self.kernels();
-        // Threaded kernels apply their gradients here and leave their energy
-        // terms in their buffers; the sums are replayed at the end, together.
-        let mut deferred = Deferred::default();
-        for k in PairKernel::q_order(self.sp.geometric) {
-            if kernels.runs(k) && !self.threaded_kernel::<RECORD>(k, x, d, e, &mut deferred) {
-                kernels.run(k, &work, x, d, e);
-            }
-        }
-        if let Some(lrf) = &self.lrf {
-            e.lrf = lrf.energy(&self.sp, x, d);
-        }
-        deferred
+        self.kernels()
+            .run(k, &self.pair_work(None), x, d, e, self.exterior_source());
     }
 
     /// The pair kernels with the data they read, borrowed apart from the
@@ -697,7 +745,7 @@ impl System {
         }
         let t = std::time::Instant::now();
         let deferred = if full {
-            self.nonbonded_forces::<RECORD>(x, &mut d, &mut e)
+            self.nonbonded_forces::<RECORD>(x, &mut d, &mut e, self.exterior_source())
         } else {
             Deferred::default()
         };

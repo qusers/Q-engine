@@ -24,6 +24,7 @@
 //! - **Water.** The Q–water kernel takes the LJ code from the Q atom's
 //!   topology type, the Q atom's LJ set 1 and the water's set of that code.
 
+pub(crate) mod exterior;
 mod fast;
 
 use crate::fep::{Fep, SoftcoreMethod};
@@ -386,6 +387,8 @@ pub struct Nonlinear {
     lj_rsc: Vec<f64>,
     /// `softcore_q_lambda_factor(q, state)`.
     q_factor: Vec<f64>,
+    /// Bit pattern of the two weights used to build these radius tables.
+    source: Option<[u64; 2]>,
     /// `sqrt(coulomb_constant)`.
     sqrt_cc: f64,
     natyps: usize,
@@ -506,6 +509,10 @@ impl Nonlinear {
             enabled,
             lj_rsc,
             q_factor,
+            source: match lambdas {
+                &[a, b] => Some([a.to_bits(), b.to_bits()]),
+                _ => None,
+            },
             sqrt_cc: cc.sqrt(),
             natyps,
             nstates,
@@ -694,6 +701,9 @@ impl Nonlinear {
     }
 
     /// `nonbon2_qp_nonlinear` (sphere, both rules).
+    // Scalar dispatch and whole-call exterior fallback must execute the same
+    // compiled loop: separate inlined copies can propagate NaN bits differently.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn qp_energy(
         &self,
@@ -809,6 +819,8 @@ impl Nonlinear {
 
     /// `nonbon2_qw_softcore` (SPC and three-atom solvent, both rules):
     /// per-state `(el, vdw)`.
+    // Keep the shared scalar execution path, as for qp_energy above.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn qw_energy(
         &self,
