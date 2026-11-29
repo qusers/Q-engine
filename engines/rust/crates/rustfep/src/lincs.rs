@@ -34,6 +34,30 @@ pub const FATAL_ERROR: f64 = 1.0e-4;
 /// Constraints from which the threaded path is used (with threads > 1).
 const PARALLEL_MIN: usize = 512;
 
+/// Upper bound on rayon tasks per parallel constraint loop (LINCS, SETTLE):
+/// `RUSTFEP_CONSTRAINT_TASKS` (0 or unset: no bound, one task per item as
+/// before; 1: serial). Each step runs about 40 such loops; on many threads
+/// their fork-join cost exceeds the work (docs/perf-throughput.md, T2.1).
+/// Scheduling only: every loop computes per-item values that are gathered
+/// in the same order, so results do not depend on it.
+pub(crate) fn constraint_tasks() -> usize {
+    static TASKS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *TASKS.get_or_init(|| {
+        std::env::var("RUSTFEP_CONSTRAINT_TASKS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// `with_min_len` for `n` items under [`constraint_tasks`].
+pub(crate) fn task_min_len(n: usize) -> usize {
+    match constraint_tasks() {
+        0 => 1,
+        t => n.div_ceil(t).max(1),
+    }
+}
+
 /// Why a LINCS call failed: the 1-based constraint (Q's numbering) and,
 /// when Q reports it, the largest relative error.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -333,8 +357,14 @@ impl Lincs {
     }
 
     fn par(&self) -> bool {
-        self.parallel
-            .unwrap_or_else(|| crate::par::threads() > 1 && self.len() >= PARALLEL_MIN)
+        self.parallel.unwrap_or_else(|| {
+            crate::par::threads() > 1 && self.len() >= PARALLEL_MIN && constraint_tasks() != 1
+        })
+    }
+
+    /// Minimum items per rayon task for `n` items (see [`constraint_tasks`]).
+    fn min_len(&self, n: usize) -> usize {
+        task_min_len(n)
     }
 
     /// `initialize_lincs_positions`: SHAKE-like projection of `x` with the
@@ -508,7 +538,7 @@ impl Lincs {
                 Ok([b[0] / s, b[1] / s, b[2] / s])
             };
             let directions: Vec<Result<[f64; 3], usize>> = if par {
-                (0..ai.len()).into_par_iter().map(dir).collect()
+                (0..ai.len()).into_par_iter().with_min_len(task_min_len(ai.len())).map(dir).collect()
             } else {
                 (0..ai.len()).map(dir).collect()
             };
@@ -529,8 +559,10 @@ impl Lincs {
             scale[k] * (projected - target[k])
         };
         if self.par() {
+            let ml = self.min_len(self.len());
             self.rhs_a
                 .par_iter_mut()
+                .with_min_len(ml)
                 .enumerate()
                 .for_each(|(k, r)| *r = rhs(k));
         } else {
@@ -566,7 +598,8 @@ impl Lincs {
             Ok(scale[k] * (t - projected))
         };
         if self.par() {
-            let r: Vec<Result<f64, usize>> = (0..self.len()).into_par_iter().map(rhs).collect();
+            let r: Vec<Result<f64, usize>> =
+                (0..self.len()).into_par_iter().with_min_len(self.min_len(self.len())).map(rhs).collect();
             for (k, v) in r.into_iter().enumerate() {
                 self.rhs_a[k] = v?;
             }
@@ -604,7 +637,9 @@ impl Lincs {
                 rows.push(head);
                 rest = tail;
             }
+            let ml = task_min_len(rows.len());
             rows.into_par_iter()
+                .with_min_len(ml)
                 .enumerate()
                 .for_each(|(row, out)| row_fill(row, out));
         } else {
@@ -707,7 +742,9 @@ impl Lincs {
                 value
             };
             if par {
-                let values: Vec<f64> = self.complex_rows.par_iter().map(|&r| product(r)).collect();
+                let ml = task_min_len(self.complex_rows.len());
+                let values: Vec<f64> =
+                    self.complex_rows.par_iter().with_min_len(ml).map(|&r| product(r)).collect();
                 for (&row, value) in self.complex_rows.iter().zip(values) {
                     output[row] = value;
                     self.solution[row] += value;
@@ -733,8 +770,9 @@ impl Lincs {
             // Gather per atom in increasing constraint order: the serial
             // loop's order of updates of each atom.
             let corrections: Vec<[f64; 3]> =
-                (0..self.len()).into_par_iter().map(correction).collect();
-            x.par_chunks_mut(3).enumerate().for_each(|(a, xa)| {
+                (0..self.len()).into_par_iter().with_min_len(self.min_len(self.len())).map(correction).collect();
+            let ml = self.min_len(x.len() / 3);
+            x.par_chunks_mut(3).with_min_len(ml).enumerate().for_each(|(a, xa)| {
                 let m = self.inverse_mass[a];
                 for &k in &self.atom_constraints[self.atom_start[a]..self.atom_start[a + 1]] {
                     let c = &corrections[k];

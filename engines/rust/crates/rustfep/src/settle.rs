@@ -110,7 +110,11 @@ impl Settle {
 
     fn par(&self) -> bool {
         self.parallel
-            .unwrap_or_else(|| crate::par::threads() > 1 && self.oxygens.len() >= PARALLEL_MIN)
+            .unwrap_or_else(|| {
+                crate::par::threads() > 1
+                    && self.oxygens.len() >= PARALLEL_MIN
+                    && crate::lincs::constraint_tasks() != 1
+            })
     }
 
     /// `settle_positions`: constrains every water of `x_new` (reference
@@ -130,8 +134,10 @@ impl Settle {
                 rest = tail;
                 start = o + 3;
             }
+            let ml = crate::lincs::task_min_len(parts.len());
             let failed = parts
                 .into_par_iter()
+                .with_min_len(ml)
                 .filter_map(|(o, water)| self.water(x_old, o, water).err().map(|_| o))
                 .min();
             return match failed {
