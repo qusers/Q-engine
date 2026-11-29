@@ -310,7 +310,7 @@ impl System {
             .iter()
             .map(|&t| {
                 self.lambdas = vec![1.0 - t, t];
-                let (e, _) = self.pot_energy_at(istep, x);
+                let (e, _) = self.pot_energy_at(istep, x, false);
                 e.totals(&self.lambdas).potential - source_h
             })
             .collect();

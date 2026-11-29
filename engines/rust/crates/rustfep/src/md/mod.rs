@@ -56,6 +56,8 @@ mod forces;
 mod minimize;
 mod nonlinear;
 mod periodic;
+#[cfg(test)]
+mod qw_replay_tests;
 
 pub use fire::{ConstraintProjector, FS_TO_INTERNAL, Fire};
 pub use forces::FastKernels;
@@ -853,9 +855,9 @@ impl System {
             && self.neq.is_none()
             && self.foreign.is_none()
         {
-            self.pot_energy_at_with::<false>(istep, x)
+            self.pot_energy_at_with::<false>(istep, x, true)
         } else {
-            self.pot_energy(istep, x)
+            self.pot_energy_for(istep, x, true)
         };
         // Q branch: foreign works before the coordinates advance.
         if let Some(fw) = &self.foreign

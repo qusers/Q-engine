@@ -407,7 +407,7 @@ impl System {
             // exclusion radius.
             if !self.qlists_built || self.rcq <= self.rexcl_o {
                 self.qp_list = qp.qp_list(&self.sp, x, self.rcq);
-                // Nonlinear QP replays in pair order; QW remains serial.
+                // Nonlinear kernels don't use per-atom accumulation rows.
                 let rows = rows && qp.nonlinear.is_none();
                 self.par.qp = rows.then(|| qp.qp_rows(self.natom, &self.qp_list));
                 self.qw_list = self
@@ -439,7 +439,7 @@ impl System {
     /// The nonbonded part of `pot_energy` (and of `new_potential`): pair
     /// kernels in Q's order, then LRF.
     pub(super) fn nonbonded_terms(&self, x: &[f64], d: &mut [f64], e: &mut Energies) {
-        let deferred = self.nonbonded_forces::<true>(x, d, e, None);
+        let deferred = self.nonbonded_forces::<true>(x, d, e, None, false);
         self.deferred_energies(&deferred, e, || {});
     }
 
@@ -465,6 +465,7 @@ impl System {
         d: &mut [f64],
         e: &mut Energies,
         exterior: Option<&Nonlinear>,
+        ordinary_step: bool,
     ) -> Deferred {
         // Box: per-call group shifts (`nb*_cgp%x/y/z`) and Q-list centres.
         let shifts = self.pbc.as_ref().map(|b| {
@@ -483,7 +484,11 @@ impl System {
         let mut deferred = Deferred::default();
         for k in PairKernel::q_order(self.sp.geometric) {
             if kernels.runs(k) && !self.threaded_kernel::<RECORD>(k, x, d, e, &mut deferred) {
-                kernels.run(k, &work, x, d, e, exterior);
+                if ordinary_step && k == PairKernel::Qw && let Some(qw) = self.step_qw(x, d) {
+                    e.qw = qw;
+                } else {
+                    kernels.run(k, &work, x, d, e, exterior);
+                }
             }
         }
         if let Some(lrf) = &self.lrf {
@@ -517,6 +522,32 @@ impl System {
         };
         self.kernels()
             .run(k, &self.pair_work(None), x, d, e, self.exterior_source());
+    }
+
+    /// Only the ordinary MD source-force call opts in. No changes to
+    /// general/direct diagnostics, minimizers, NEQ or fast block fallbacks.
+    pub(super) fn step_qw(&self, x: &[f64], d: &mut [f64]) -> Option<Vec<(f64, f64)>> {
+        if !self.par.on
+            || self.par.fast
+            || self.pbc.is_some()
+            || self.gpu.is_some()
+            || self.neq.is_some()
+            || self.sv.nwat == 0
+        {
+            return None;
+        }
+        let (qp, _) = self.q.as_ref()?;
+        let nl = qp.nonlinear.as_deref()?;
+        if qp.nstates != 2
+            || !nl.qw_replay_at(&self.lambdas)
+            || self.qw_list.len().checked_mul(qp.iqseq.len())? < 4096
+            || rayon::current_num_threads() <= 1
+        {
+            return None;
+        }
+        let (sp, sv, list, lam) = (&self.sp, &self.sv, &self.qw_list, &self.lambdas);
+        Some(nl.try_qw_replay(qp, sp, sv, list, lam, x, d)
+            .unwrap_or_else(|| nl.qw_energy(qp, sp, sv, list, lam, x, d)))
     }
 
     /// The pair kernels with the data they read, borrowed apart from the
@@ -677,17 +708,26 @@ impl System {
 
     /// `pot_energy` at step `istep` (water polarisation needs it).
     pub fn pot_energy(&mut self, istep: usize, x: &[f64]) -> (Energies, Vec<f64>) {
+        self.pot_energy_for(istep, x, false)
+    }
+
+    pub(super) fn pot_energy_for(
+        &mut self,
+        istep: usize,
+        x: &[f64],
+        ordinary_step: bool,
+    ) -> (Energies, Vec<f64>) {
         // Q main NEQ: the schedule's λ for this call (restored afterwards)
         // and the λ step of the work integral.
         let Some(neq) = self.neq else {
-            return self.pot_energy_at(istep, x);
+            return self.pot_energy_at(istep, x, ordinary_step);
         };
         let old = self.lambdas.clone();
         let lam = neq.schedule(istep, old[0]);
         let next = neq.schedule(istep + 1, old[0]);
         self.lambdas = lam.to_vec();
         self.dlambda = next[0] - lam[0];
-        let (e, d) = self.pot_energy_at(istep, x);
+        let (e, d) = self.pot_energy_at(istep, x, false);
         let state = |s: usize| {
             let q = e.q_bonded.get(s).copied().unwrap_or([0.0; 4]);
             let p = e.q.get(s).copied().unwrap_or_default();
@@ -714,8 +754,13 @@ impl System {
         (e, d)
     }
 
-    pub(super) fn pot_energy_at(&mut self, istep: usize, x: &[f64]) -> (Energies, Vec<f64>) {
-        self.pot_energy_at_with::<true>(istep, x)
+    pub(super) fn pot_energy_at(
+        &mut self,
+        istep: usize,
+        x: &[f64],
+        ordinary_step: bool,
+    ) -> (Energies, Vec<f64>) {
+        self.pot_energy_at_with::<true>(istep, x, ordinary_step)
     }
 
     /// Without RECORD, threaded kernels still apply their gradient in Q's
@@ -725,6 +770,7 @@ impl System {
         &mut self,
         istep: usize,
         x: &[f64],
+        ordinary_step: bool,
     ) -> (Energies, Vec<f64>) {
         let n = x.len();
         let mut d = vec![0.0; n];
@@ -745,7 +791,7 @@ impl System {
         }
         let t = std::time::Instant::now();
         let deferred = if full {
-            self.nonbonded_forces::<RECORD>(x, &mut d, &mut e, self.exterior_source())
+            self.nonbonded_forces::<RECORD>(x, &mut d, &mut e, self.exterior_source(), ordinary_step)
         } else {
             Deferred::default()
         };

@@ -26,6 +26,7 @@
 
 pub(crate) mod exterior;
 mod fast;
+pub(crate) mod qw_replay;
 
 use crate::fep::{Fep, SoftcoreMethod};
 use crate::nonbonded::SolutePairs;
@@ -387,7 +388,7 @@ pub struct Nonlinear {
     lj_rsc: Vec<f64>,
     /// `softcore_q_lambda_factor(q, state)`.
     q_factor: Vec<f64>,
-    /// Bit pattern of the two weights used to build these radius tables.
+    /// Weights used to construct the startup radii (including signed zero).
     source: Option<[u64; 2]>,
     /// `sqrt(coulomb_constant)`.
     sqrt_cc: f64,
@@ -819,7 +820,8 @@ impl Nonlinear {
 
     /// `nonbon2_qw_softcore` (SPC and three-atom solvent, both rules):
     /// per-state `(el, vdw)`.
-    // Keep the shared scalar execution path, as for qp_energy above.
+    // The exceptional fallback and its oracle must run the same compiled
+    // scalar loop; distinct inlined copies need not propagate NaNs alike.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn qw_energy(
