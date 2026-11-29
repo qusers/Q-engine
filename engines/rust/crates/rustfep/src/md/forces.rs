@@ -390,7 +390,7 @@ impl System {
             // exclusion radius.
             if !self.qlists_built || self.rcq <= self.rexcl_o {
                 self.qp_list = qp.qp_list(&self.sp, x, self.rcq);
-                // The nonlinear soft-core kernels run serially.
+                // Nonlinear QP replays in pair order; QW remains serial.
                 let rows = rows && qp.nonlinear.is_none();
                 self.par.qp = rows.then(|| qp.qp_rows(self.natom, &self.qp_list));
                 self.qw_list = self
@@ -461,7 +461,7 @@ impl System {
         // terms in their buffers; the sums are replayed at the end, together.
         let mut deferred = Deferred::default();
         for k in PairKernel::q_order(self.sp.geometric) {
-            if kernels.runs(k) && !self.threaded_kernel::<RECORD>(k, x, d, &mut deferred) {
+            if kernels.runs(k) && !self.threaded_kernel::<RECORD>(k, x, d, e, &mut deferred) {
                 kernels.run(k, &work, x, d, e);
             }
         }
@@ -491,6 +491,7 @@ impl System {
         k: PairKernel,
         x: &[f64],
         d: &mut [f64],
+        e: &mut Energies,
         deferred: &mut Deferred,
     ) -> bool {
         if self.pbc.is_some() {
@@ -512,6 +513,22 @@ impl System {
                 let mut buf = par.ww_buf.borrow_mut();
                 Solvent::pair_forces_with::<RECORD>(sp, pairs, rows, &mut buf, x, d);
                 deferred.ww = RECORD;
+            }
+            (PairKernel::Qp, Some(qp))
+                if par.on
+                    && !par.fast
+                    && let Some(nl) = &qp.nonlinear =>
+            {
+                nl.qp_energy_parallel(
+                    qp,
+                    sp,
+                    &self.qp_list,
+                    &self.lambdas,
+                    x,
+                    d,
+                    &mut e.q,
+                    &mut par.qp_buf.borrow_mut().terms,
+                );
             }
             (PairKernel::Qp, Some(qp)) if let Some(rows) = &par.qp => {
                 let mut buf = par.qp_buf.borrow_mut();
