@@ -598,31 +598,46 @@ pub fn run_loaded(
     }
     let start = std::time::Instant::now();
     for istep in 0..nsteps {
-        let (mut e, temps) = sys.step(istep, &mut x, &mut v)?;
-        t = temps;
+        let log_block = qgpu_log::wants_block(istep, inp.iout_cycle);
+        let sample =
+            inp.iene_cycle > 0 && istep > 0 && istep.is_multiple_of(inp.iene_cycle as usize);
+        let volume = sys.volume_step(istep);
+        let mut observed = None;
+        t = if log_block || sample || volume {
+            let (e, t) = sys.step(istep, &mut x, &mut v)?;
+            observed = Some(e);
+            t
+        } else {
+            sys.step_unobserved(istep, &mut x, &mut v)?
+        };
         qgpu_log::temperature(log, &sys, &v, &t).map_err(logerr)?;
-        let mut eq = q_state_energies(&e, &sys.lambdas);
-        if sys.volume_step(istep) {
-            let stale = eq;
-            summary.volume_moves.push(sys.mc_volume(&mut x, &mut e)?);
-            eq = q_state_energies(&e, &sys.lambdas);
-            for (now, then) in eq.iter_mut().zip(&stale) {
-                now.total = then.total;
-                now.q = then.q;
+        let frame = if let Some(mut e) = observed {
+            let mut eq = q_state_energies(&e, &sys.lambdas);
+            if volume {
+                let stale = eq;
+                summary.volume_moves.push(sys.mc_volume(&mut x, &mut e)?);
+                eq = q_state_energies(&e, &sys.lambdas);
+                for (now, then) in eq.iter_mut().zip(&stale) {
+                    now.total = then.total;
+                    now.q = then.q;
+                }
             }
-        }
-        if qgpu_log::wants_block(istep, inp.iout_cycle) {
-            let block = if istep == 0 {
-                Block::Initial
-            } else {
-                Block::Step(istep)
-            };
-            qgpu_log::energies(log, block, &e, &eq, &sys.lambdas, &sys, &t).map_err(logerr)?;
-            work_line(log, istep, &sys).map_err(logerr)?;
-            if inp.force_rms {
-                sum_line(log, &e, &sys, &t, sys.last_grms).map_err(logerr)?;
+            if log_block {
+                let block = if istep == 0 {
+                    Block::Initial
+                } else {
+                    Block::Step(istep)
+                };
+                qgpu_log::energies(log, block, &e, &eq, &sys.lambdas, &sys, &t).map_err(logerr)?;
+                work_line(log, istep, &sys).map_err(logerr)?;
+                if inp.force_rms {
+                    sum_line(log, &e, &sys, &t, sys.last_grms).map_err(logerr)?;
+                }
             }
-        }
+            Some((e, eq))
+        } else {
+            None
+        };
         if let Some(trj) = &mut trj
             && istep.is_multiple_of(inp.itrj_cycle as usize)
             && istep > 0
@@ -630,20 +645,23 @@ pub fn run_loaded(
             trj.write(&x).map_err(|e| err("trajectory", e))?;
             summary.trajectory_frames += 1;
         }
-        if inp.iene_cycle > 0 && istep.is_multiple_of(inp.iene_cycle as usize) && istep > 0 {
+        if sample {
+            let (e, eq) = frame.as_ref().expect("energy sampling requested");
             if let Some(out) = &mut ene {
-                put_ene(out, &eq, &e.offd).map_err(|e| err("energy file", e))?;
+                put_ene(out, eq, &e.offd).map_err(|e| err("energy file", e))?;
             }
             summary.energy_frames += 1;
             on_frame(Frame {
                 istep,
-                energies: &e,
-                q: &eq,
+                energies: e,
+                q: eq,
                 temperatures: &t,
                 system: &sys,
             });
         }
-        if let Some(m) = e.foreign.as_ref().and_then(|row| row.max_difference)
+        if let Some(m) = frame
+            .as_ref()
+            .and_then(|(e, _)| e.foreign.as_ref()?.max_difference)
             && inp.iene_cycle > 0
         {
             writeln!(

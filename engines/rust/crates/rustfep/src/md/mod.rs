@@ -811,6 +811,27 @@ impl System {
         x: &mut [f64],
         v: &mut [f64],
     ) -> Result<(Energies, Temperatures), String> {
+        self.step_impl(istep, x, v, true)
+    }
+
+    /// Driver-only step with no external consumer of potential energy.
+    /// Do not expose partial energies; still honor internal energy users.
+    pub(crate) fn step_unobserved(
+        &mut self,
+        istep: usize,
+        x: &mut [f64],
+        v: &mut [f64],
+    ) -> Result<Temperatures, String> {
+        self.step_impl(istep, x, v, false).map(|(_, t)| t)
+    }
+
+    fn step_impl(
+        &mut self,
+        istep: usize,
+        x: &mut [f64],
+        v: &mut [f64],
+        observed: bool,
+    ) -> Result<(Energies, Temperatures), String> {
         use crate::par::profile;
         if crate::par::spin() {
             crate::par::keep_awake(20);
@@ -823,7 +844,17 @@ impl System {
             self.make_pair_lists(x);
         }
         profile::add(0, t);
-        let (mut e, d) = self.pot_energy(istep, x);
+        let (mut e, d) = if !observed
+            && self.par.on
+            && !self.par.fast
+            && self.pbc.is_none()
+            && self.neq.is_none()
+            && self.foreign.is_none()
+        {
+            self.pot_energy_at_with::<false>(istep, x)
+        } else {
+            self.pot_energy(istep, x)
+        };
         // Q branch: foreign works before the coordinates advance.
         if let Some(fw) = &self.foreign
             && istep.is_multiple_of(fw.iene_cycle)

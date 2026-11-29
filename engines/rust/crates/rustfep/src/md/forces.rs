@@ -422,14 +422,19 @@ impl System {
     /// The nonbonded part of `pot_energy` (and of `new_potential`): pair
     /// kernels in Q's order, then LRF.
     pub(super) fn nonbonded_terms(&self, x: &[f64], d: &mut [f64], e: &mut Energies) {
-        let deferred = self.nonbonded_forces(x, d, e);
+        let deferred = self.nonbonded_forces::<true>(x, d, e);
         self.deferred_energies(&deferred, e, || {});
     }
 
     /// The nonbonded part of `pot_energy` without the energy sums of the
     /// threaded kernels (see [`Self::deferred_energies`]): the pair kernels
     /// in Q's order, each threaded when it can be, then LRF.
-    fn nonbonded_forces(&self, x: &[f64], d: &mut [f64], e: &mut Energies) -> Deferred {
+    fn nonbonded_forces<const RECORD: bool>(
+        &self,
+        x: &[f64],
+        d: &mut [f64],
+        e: &mut Energies,
+    ) -> Deferred {
         // Box: per-call group shifts (`nb*_cgp%x/y/z`) and Q-list centres.
         let shifts = self.pbc.as_ref().map(|b| {
             let qs = self.pbc_opts.qswitch;
@@ -456,7 +461,7 @@ impl System {
         // terms in their buffers; the sums are replayed at the end, together.
         let mut deferred = Deferred::default();
         for k in PairKernel::q_order(self.sp.geometric) {
-            if kernels.runs(k) && !self.threaded_kernel(k, x, d, &mut deferred) {
+            if kernels.runs(k) && !self.threaded_kernel::<RECORD>(k, x, d, &mut deferred) {
                 kernels.run(k, &work, x, d, e);
             }
         }
@@ -481,7 +486,7 @@ impl System {
     /// (`par`), when its accumulation rows exist (threads, default mode,
     /// sphere): applies the gradient, leaves the energy terms for
     /// [`Self::deferred_energies`] and returns `true`.
-    fn threaded_kernel(
+    fn threaded_kernel<const RECORD: bool>(
         &self,
         k: PairKernel,
         x: &[f64],
@@ -495,29 +500,36 @@ impl System {
         let qp = self.q.as_ref().map(|(qp, _)| qp);
         match (k, qp) {
             (PairKernel::Pp, _) if let Some(rows) = &par.pp => {
-                sp.forces_par(&self.pairs, rows, &mut par.pp_buf.borrow_mut(), x, d);
-                deferred.pp = true;
+                sp.forces_par_with::<RECORD>(&self.pairs, rows, &mut par.pp_buf.borrow_mut(), x, d);
+                deferred.pp = RECORD;
             }
             (PairKernel::Pw, _) if let Some(rows) = &par.pw => {
                 let mut buf = par.pw_buf.borrow_mut();
-                Solvent::pair_forces(sp, &self.pw, rows, &mut buf, x, d);
-                deferred.pw = true;
+                Solvent::pair_forces_with::<RECORD>(sp, &self.pw, rows, &mut buf, x, d);
+                deferred.pw = RECORD;
             }
             (PairKernel::Ww, _) if let Some((rows, pairs)) = &par.ww => {
                 let mut buf = par.ww_buf.borrow_mut();
-                Solvent::pair_forces(sp, pairs, rows, &mut buf, x, d);
-                deferred.ww = true;
+                Solvent::pair_forces_with::<RECORD>(sp, pairs, rows, &mut buf, x, d);
+                deferred.ww = RECORD;
             }
             (PairKernel::Qp, Some(qp)) if let Some(rows) = &par.qp => {
                 let mut buf = par.qp_buf.borrow_mut();
-                qp.qp_forces(sp, &self.qp_list, rows, &mut buf, &self.lambdas, x, d);
-                deferred.qp = true;
+                qp.qp_forces_with::<RECORD>(sp, &self.qp_list, rows, &mut buf, &self.lambdas, x, d);
+                deferred.qp = RECORD;
             }
             (PairKernel::Qw, Some(qp)) if let Some(rows) = &par.qw => {
                 let mut buf = par.qw_buf.borrow_mut();
-                self.sv
-                    .qw_forces(qp, &self.qw_list, rows, &mut buf, &self.lambdas, x, d);
-                deferred.qw = true;
+                self.sv.qw_forces_with::<RECORD>(
+                    qp,
+                    &self.qw_list,
+                    rows,
+                    &mut buf,
+                    &self.lambdas,
+                    x,
+                    d,
+                );
+                deferred.qw = RECORD;
             }
             _ => return false,
         }
@@ -638,6 +650,17 @@ impl System {
     }
 
     pub(super) fn pot_energy_at(&mut self, istep: usize, x: &[f64]) -> (Energies, Vec<f64>) {
+        self.pot_energy_at_with::<true>(istep, x)
+    }
+
+    /// Without RECORD, threaded kernels still apply their gradient in Q's
+    /// order but leave no terms for `deferred_energies` to replay. Such an
+    /// `Energies` is incomplete and must not be reported or used for work.
+    pub(super) fn pot_energy_at_with<const RECORD: bool>(
+        &mut self,
+        istep: usize,
+        x: &[f64],
+    ) -> (Energies, Vec<f64>) {
         let n = x.len();
         let mut d = vec![0.0; n];
         let ns = self.lambdas.len();
@@ -657,7 +680,7 @@ impl System {
         }
         let t = std::time::Instant::now();
         let deferred = if full {
-            self.nonbonded_forces(x, &mut d, &mut e)
+            self.nonbonded_forces::<RECORD>(x, &mut d, &mut e)
         } else {
             Deferred::default()
         };

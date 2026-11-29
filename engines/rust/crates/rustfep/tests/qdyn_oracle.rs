@@ -115,3 +115,59 @@ fn window_pipeline_reproduces_qfep() {
         println!("{name}: qdyn x5 + qfep reproduce Q's report");
     }
 }
+
+/// Exercise all five exact sphere pair streams on both sides of a list
+/// rebuild. A second run with energy=1 is an always-observed control even
+/// though neither run writes any files. The log interval is independent.
+#[test]
+fn sparse_in_memory_frames_match_always_observed_steps() {
+    let meta: Value =
+        serde_json::from_slice(&std::fs::read(fixture("solvated/thrombin_relaxed.json")).unwrap())
+            .unwrap();
+    let mut inp = rustfep::input::parse(meta["input"].as_str().unwrap()).unwrap();
+    inp.top_file = "thrombin.top".into();
+    inp.fep_file = "thrombin_mid.fep".into();
+    inp.nsteps = 13;
+    inp.nb_cycle = 5;
+    inp.iout_cycle = 3;
+    let restart = fixture("solvated/thrombin_relaxed.re");
+    let loaded = qdyn::load(&inp, restart.parent().unwrap()).unwrap();
+    let mut run = |energy| {
+        inp.iene_cycle = energy;
+        let mut frames = Vec::new();
+        let mut log = Vec::new();
+        let end = qdyn::run_loaded(
+            &inp,
+            &loaded,
+            qdyn::Start::RestartFile {
+                path: restart.clone(),
+                name: "restart.re".into(),
+            },
+            &qdyn::Outputs::default(),
+            |f| frames.push(qdyn::table_frame(&inp, &f)),
+            &mut log,
+        )
+        .unwrap();
+        let log = String::from_utf8(log)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with("MD loop: "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        (end.state.restart_bytes(), log, frames)
+    };
+    let (state, log, all) = run(1);
+    let (sparse_state, sparse_log, sparse) = run(4);
+    assert!(sparse_state == state, "final restart changed");
+    assert_eq!(sparse_log, log);
+    assert_eq!(all.len(), 12);
+    assert_eq!(
+        sparse.iter().map(|f| f.step).collect::<Vec<_>>(),
+        [4, 8, 12]
+    );
+    let selected: Vec<_> = all.into_iter().filter(|f| f.step % 4 == 0).collect();
+    assert_eq!(
+        rustfep::energy_table::rows("", 1, &selected),
+        rustfep::energy_table::rows("", 1, &sparse)
+    );
+}

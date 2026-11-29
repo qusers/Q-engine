@@ -641,14 +641,25 @@ impl SolutePairs {
         x: &[f64],
         d: &mut [f64],
     ) {
+        self.forces_par_with::<true>(pairs, rows, buf, x, d);
+    }
+
+    pub(crate) fn forces_par_with<const RECORD: bool>(
+        &self,
+        pairs: &[Pair],
+        rows: &Rows,
+        buf: &mut Buffers<[f64; 3]>,
+        x: &[f64],
+        d: &mut [f64],
+    ) {
         if self.geometric {
-            self.forces_par_at::<true>(pairs, rows, buf, x, d)
+            self.forces_par_at::<true, RECORD>(pairs, rows, buf, x, d)
         } else {
-            self.forces_par_at::<false>(pairs, rows, buf, x, d)
+            self.forces_par_at::<false, RECORD>(pairs, rows, buf, x, d)
         }
     }
 
-    fn forces_par_at<const GEOMETRIC: bool>(
+    fn forces_par_at<const GEOMETRIC: bool, const RECORD: bool>(
         &self,
         pairs: &[Pair],
         rows: &Rows,
@@ -666,9 +677,12 @@ impl SolutePairs {
             let (_, velb, vab, vbb, dvb) = self.pair_at::<GEOMETRIC, false>(&pairs[k + 1], x, &[]);
             ([dva, dvb], [[vela, vaa, vba], [velb, vab, vbb]])
         };
-        rows.compute2(&mut buf.terms, &mut buf.dv, one, two);
+        if RECORD {
+            rows.compute2(&mut buf.terms, &mut buf.dv, one, two);
+        } else {
+            rows.compute2_dv(&mut buf.dv, one, two);
+        }
         rows.apply(&buf.dv, x, d);
-        buf.terms.truncate(rows.units());
     }
 
     /// `(E%pp%el, E%pp%vdw)` in Q's order in one pass (two independent

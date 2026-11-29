@@ -400,6 +400,22 @@ impl Rows {
             });
     }
 
+    /// Same two-pair loop and `dv` slots as `compute2`, but no energy
+    /// stream. Unit is zero-sized: neither `Vec<()>` nor `[(); 2]` stores
+    /// any bytes, and the unused tuple components can be dropped by LLVM.
+    pub(crate) fn compute2_dv<E, F, F2>(&self, dv: &mut Vec<f64>, f: F, f2: F2)
+    where
+        F: Fn(usize) -> (f64, E) + Sync,
+        F2: Fn(usize) -> ([f64; 2], [E; 2]) + Sync,
+    {
+        self.compute2(
+            &mut Vec::new(),
+            dv,
+            |k| (f(k).0, ()),
+            |k| (f2(k).0, [(); 2]),
+        );
+    }
+
     /// Phase 2: adds `dv·(x_a − x_o)` to each atom's gradient in row order
     /// (see the module notes); rows run in parallel.
     pub fn apply(&self, dv: &[f64], x: &[f64], d: &mut [f64]) {
