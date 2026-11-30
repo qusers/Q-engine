@@ -124,6 +124,9 @@ pub struct Lincs {
     /// The parts, built on first use: whole connected components, each a
     /// serial solver over its own atoms.
     split: Vec<Part>,
+    /// What `split` was built from: (n, expansion order, rotations, maximum
+    /// rotations, tolerance bits, target bits), checked before each use.
+    split_key: Option<(usize, usize, usize, usize, u64, Vec<u64>)>,
     // Work arrays.
     coupling: Vec<f64>,
     direction: Vec<[f64; 3]>,
@@ -364,6 +367,7 @@ impl Lincs {
             parallel: None,
             parts: None,
             split: Vec::new(),
+            split_key: None,
             coupling: vec![0.0; total],
             direction: vec![[0.0; 3]; k_count],
             rhs_a: vec![0.0; k_count],
@@ -630,8 +634,16 @@ impl Lincs {
     /// which reproduces Q's error and message exactly.
     fn positions_split(&mut self, n: usize, x_old: &[f64], x_new: &mut [f64]) -> Option<f64> {
         use rayon::prelude::*;
-        if self.split.is_empty() && self.build_split(n).is_err() {
-            return None;
+        let key = (n, self.expansion_order, self.rotations, self.max_rotations, self.tolerance.to_bits(),
+                   self.target.iter().map(|t| t.to_bits()).collect::<Vec<u64>>());
+        if self.split_key.as_ref() != Some(&key) {
+            // Public settings or targets changed since the parts were built.
+            self.split.clear();
+            self.split_key = None;
+            if self.build_split(n).is_err() {
+                return None;
+            }
+            self.split_key = Some(key);
         }
         let run = |split: &mut Vec<Part>, f: &(dyn Fn(&mut Part) -> Option<f64> + Sync)| -> Option<f64> {
             let r: Vec<Option<f64>> = split.par_iter_mut().with_max_len(1).map(f).collect();
@@ -1434,6 +1446,38 @@ mod tests {
             assert_eq!(ea.to_bits(), ec.to_bits(), "parts {n}");
             assert!(a.iter().zip(&c).all(|(u, v)| u.to_bits() == v.to_bits()), "parts {n}");
             assert!(split.split.len() > 1);
+        }
+        // Changing settings or a target after a split solve rebuilds the
+        // parts (Astra's review of fc826d5): compare with the whole solver.
+        let mut split = serial.clone();
+        split.parts = Some(2);
+        let mut c = cand2.clone();
+        split.positions(&old, &mut c).unwrap();
+        for change in 0..3 {
+            let mut whole = serial.clone();
+            whole.parts = Some(1);
+            match change {
+                0 => {
+                    split.target[5] *= 1.001;
+                    whole.target[5] = split.target[5];
+                }
+                1 => {
+                    split.expansion_order = 4;
+                    whole.target[5] = split.target[5];
+                    whole.expansion_order = 4;
+                }
+                _ => {
+                    split.parts = Some(8);
+                    whole.target[5] = split.target[5];
+                    whole.expansion_order = 4;
+                }
+            }
+            let (mut w, mut c) = (cand2.clone(), cand2.clone());
+            let ew = whole.positions(&old, &mut w);
+            let ec = split.positions(&old, &mut c);
+            assert_eq!(ew.map(f64::to_bits), ec.map(f64::to_bits), "change {change}");
+            assert!(w.iter().zip(&c).all(|(u, v)| u.to_bits() == v.to_bits()), "change {change}");
+            assert_eq!(whole.measure(&w), split.measure(&c), "change {change}");
         }
         // A failure leaves the parts path to the whole solver: same error.
         let mut bad = cand2.clone();
