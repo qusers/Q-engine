@@ -118,6 +118,12 @@ pub struct Lincs {
     atom_constraints: Vec<usize>,
     /// Use the threaded loops (`None`: decide from the thread count).
     pub parallel: Option<bool>,
+    /// Number of independent parts for [`Lincs::positions`] (`None`:
+    /// `RUSTFEP_LINCS_PARTS`; 0 or 1: the single-solver path).
+    pub parts: Option<usize>,
+    /// The parts, built on first use: whole connected components, each a
+    /// serial solver over its own atoms.
+    split: Vec<Part>,
     // Work arrays.
     coupling: Vec<f64>,
     direction: Vec<[f64; 3]>,
@@ -139,6 +145,53 @@ fn bond(x: &[f64], i: usize, j: usize) -> [f64; 3] {
         x[3 * i + 1] - x[3 * j + 1],
         x[3 * i + 2] - x[3 * j + 2],
     ]
+}
+
+/// One part of a split solver: a serial [`Lincs`] over whole connected
+/// components, with its atoms (increasing global indices) and local copies
+/// of their coordinates.
+#[derive(Debug, Clone)]
+struct Part {
+    lincs: Lincs,
+    atoms: Vec<usize>,
+    x_old: Vec<f64>,
+    x_new: Vec<f64>,
+}
+
+impl Part {
+    fn gather(&mut self, x_old: &[f64], x_new: &[f64]) {
+        for (l, &a) in self.atoms.iter().enumerate() {
+            self.x_old[3 * l..3 * l + 3].copy_from_slice(&x_old[3 * a..3 * a + 3]);
+            self.x_new[3 * l..3 * l + 3].copy_from_slice(&x_new[3 * a..3 * a + 3]);
+        }
+    }
+
+    /// Rotation steps `from..=to` (after the linear step when `from` is 1
+    /// and `linear`), then the measure if `measure`: `None` on any failure.
+    fn advance(&mut self, linear: bool, from: usize, to: usize, measure: bool) -> Option<f64> {
+        let l = &mut self.lincs;
+        if linear && l.linear_step(&self.x_old, &mut self.x_new).is_err() {
+            return None;
+        }
+        for _ in from..=to {
+            if l.rotation_step(&mut self.x_new).is_err() {
+                return None;
+            }
+        }
+        if !measure {
+            return Some(0.0);
+        }
+        let (e, _, finite) = l.measure(&self.x_new);
+        finite.then_some(e)
+    }
+}
+
+/// `RUSTFEP_LINCS_PARTS` (unset: 0, the single-solver path).
+fn env_parts() -> usize {
+    static PARTS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PARTS.get_or_init(|| {
+        std::env::var("RUSTFEP_LINCS_PARTS").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+    })
 }
 
 impl Lincs {
@@ -309,6 +362,8 @@ impl Lincs {
             atom_start,
             atom_constraints,
             parallel: None,
+            parts: None,
+            split: Vec::new(),
             coupling: vec![0.0; total],
             direction: vec![[0.0; 3]; k_count],
             rhs_a: vec![0.0; k_count],
@@ -484,6 +539,143 @@ impl Lincs {
         if self.is_empty() {
             return Ok(0.0);
         }
+        let parts = self.parts.unwrap_or_else(env_parts);
+        if parts > 1
+            && (crate::par::threads() > 1 || self.parts.is_some())
+            && let Some(e) = self.positions_split(parts, x_old, x_new)
+        {
+            return Ok(e);
+        }
+        self.positions_whole(x_old, x_new)
+    }
+
+    /// The connected components of the constraint graph (constraints that
+    /// share an atom), as lists of constraints in increasing order, ordered
+    /// by their first constraint.
+    fn connected(&self) -> Vec<Vec<usize>> {
+        let n = self.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(p: &mut [usize], mut k: usize) -> usize {
+            while p[k] != k {
+                p[k] = p[p[k]];
+                k = p[k];
+            }
+            k
+        }
+        for a in 0..self.atom_start.len() - 1 {
+            let cs = &self.atom_constraints[self.atom_start[a]..self.atom_start[a + 1]];
+            for w in cs.windows(2) {
+                let (r0, r1) = (find(&mut parent, w[0]), find(&mut parent, w[1]));
+                if r0 != r1 {
+                    parent[r0.max(r1)] = r0.min(r1);
+                }
+            }
+        }
+        let mut index = vec![usize::MAX; n];
+        let mut out: Vec<Vec<usize>> = Vec::new();
+        for k in 0..n {
+            let r = find(&mut parent, k);
+            if index[r] == usize::MAX {
+                index[r] = out.len();
+                out.push(Vec::new());
+            }
+            out[index[r]].push(k);
+        }
+        out
+    }
+
+    /// Builds `n` parts of nearly equal constraint counts from whole
+    /// components; each part's constraints and atoms keep increasing global
+    /// order, so every per-row coupling sum, every per-atom update sequence
+    /// and the triple/pair classification are those of the whole solver.
+    fn build_split(&mut self, n: usize) -> Result<(), String> {
+        let comps = self.connected();
+        let target = self.len().div_ceil(n);
+        let mut groups: Vec<Vec<usize>> = vec![Vec::new()];
+        for c in comps {
+            if groups.last().unwrap().len() >= target && groups.len() < n {
+                groups.push(Vec::new());
+            }
+            groups.last_mut().unwrap().extend(c);
+        }
+        let mut split = Vec::with_capacity(groups.len());
+        for mut ks in groups {
+            ks.sort_unstable();
+            let mut atoms: Vec<usize> = ks.iter().flat_map(|&k| [self.atom_i[k], self.atom_j[k]]).collect();
+            atoms.sort_unstable();
+            atoms.dedup();
+            let local = |a: usize| atoms.binary_search(&a).unwrap();
+            let ai: Vec<usize> = ks.iter().map(|&k| local(self.atom_i[k])).collect();
+            let aj: Vec<usize> = ks.iter().map(|&k| local(self.atom_j[k])).collect();
+            let target: Vec<f64> = ks.iter().map(|&k| self.target[k]).collect();
+            let mass: Vec<f64> = atoms.iter().map(|&a| self.inverse_mass[a]).collect();
+            let mut l = Lincs::new(
+                &ai, &aj, &target, &mass,
+                self.expansion_order, self.rotations, self.tolerance, self.max_rotations,
+            )?;
+            l.parallel = Some(false);
+            l.parts = Some(1);
+            let m = 3 * atoms.len();
+            split.push(Part { lincs: l, atoms, x_old: vec![0.0; m], x_new: vec![0.0; m] });
+        }
+        self.split = split;
+        Ok(())
+    }
+
+    /// [`Lincs::positions`] on independent parts, one task per part per
+    /// batch (the linear step and the rotations up to the first measure,
+    /// then one rotation and measure per batch), with the whole solver's
+    /// iteration control on the global largest error. `None` (and `x_new`
+    /// untouched) on any failure: the caller then runs the whole solver,
+    /// which reproduces Q's error and message exactly.
+    fn positions_split(&mut self, n: usize, x_old: &[f64], x_new: &mut [f64]) -> Option<f64> {
+        use rayon::prelude::*;
+        if self.split.is_empty() && self.build_split(n).is_err() {
+            return None;
+        }
+        let run = |split: &mut Vec<Part>, f: &(dyn Fn(&mut Part) -> Option<f64> + Sync)| -> Option<f64> {
+            let r: Vec<Option<f64>> = split.par_iter_mut().with_max_len(1).map(f).collect();
+            let mut max = 0.0f64;
+            for e in r {
+                let e = e?;
+                if e > max {
+                    max = e;
+                }
+            }
+            Some(max)
+        };
+        let (rot, max_rot, tol) = (self.rotations, self.max_rotations, self.tolerance);
+        let x_cur: &[f64] = x_new;
+        let max_error = if max_rot == 0 {
+            run(&mut self.split, &|p| {
+                p.gather(x_old, x_cur);
+                p.advance(true, 1, 0, true)
+            })?
+        } else {
+            let first = rot.max(1);
+            let mut e = run(&mut self.split, &|p| {
+                p.gather(x_old, x_cur);
+                p.advance(true, 1, first, true)
+            })?;
+            let mut iteration = first;
+            while e > tol && iteration < max_rot {
+                iteration += 1;
+                e = run(&mut self.split, &|p| p.advance(false, 1, 1, true))?;
+            }
+            e
+        };
+        if max_error.is_nan() || max_error > tol {
+            return None;
+        }
+        for p in &self.split {
+            for (l, &a) in p.atoms.iter().enumerate() {
+                x_new[3 * a..3 * a + 3].copy_from_slice(&p.x_new[3 * l..3 * l + 3]);
+            }
+        }
+        Some(max_error)
+    }
+
+    fn positions_whole(&mut self, x_old: &[f64], x_new: &mut [f64]) -> Result<f64, LincsFailure> {
         if let Err(k) = self.linear_step(x_old, x_new) {
             return Err(LincsFailure {
                 constraint: k + 1,
@@ -1225,6 +1417,7 @@ mod tests {
         let mut threaded = serial.clone();
         serial.parallel = Some(false);
         threaded.parallel = Some(true);
+        let cand2 = cand.clone();
         let (mut a, mut b) = (cand.clone(), cand);
         let ea = serial.positions(&old, &mut a).unwrap();
         let eb = threaded.positions(&old, &mut b).unwrap();
@@ -1232,5 +1425,25 @@ mod tests {
         assert!(a.iter().zip(&b).all(|(u, v)| u.to_bits() == v.to_bits()));
         // The initial projection is serial in both; the measure is shared.
         assert_eq!(serial.measure(&a), threaded.measure(&b));
+        // Split into independent parts: the same bits and error value.
+        for n in [2, 3, 8, 64] {
+            let mut split = serial.clone();
+            split.parts = Some(n);
+            let mut c = cand2.clone();
+            let ec = split.positions(&old, &mut c).unwrap();
+            assert_eq!(ea.to_bits(), ec.to_bits(), "parts {n}");
+            assert!(a.iter().zip(&c).all(|(u, v)| u.to_bits() == v.to_bits()), "parts {n}");
+            assert!(split.split.len() > 1);
+        }
+        // A failure leaves the parts path to the whole solver: same error.
+        let mut bad = cand2.clone();
+        bad[3 * ai[7]] = f64::NAN;
+        let mut whole = serial.clone();
+        whole.parts = Some(1);
+        let mut split = serial.clone();
+        split.parts = Some(4);
+        let (mut b1, mut b2) = (bad.clone(), bad);
+        assert_eq!(whole.positions(&old, &mut b1).unwrap_err(), split.positions(&old, &mut b2).unwrap_err());
+        assert!(b1.iter().zip(&b2).all(|(u, v)| u.to_bits() == v.to_bits()));
     }
 }
