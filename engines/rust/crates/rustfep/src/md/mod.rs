@@ -918,19 +918,37 @@ impl System {
         let xx = x.to_vec();
         // Q main: excluded atoms use their own factor unless legacy.
         let split_excl = self.nexats > 0 && self.excluded_thermostat != ExcludedThermostat::Legacy;
-        for i in 0..self.natom {
-            let w = f64::from(self.shake.winv[i]);
-            let ts = if split_excl && self.sp.excl[i] {
-                self.tscale_excl
-            } else if i < self.nat_solute {
-                tsu
-            } else {
-                tsw
-            };
-            for k in 3 * i..3 * i + 3 {
-                v[k] = (v[k] - d[k] * w * self.dt) * ts;
-                x[k] += v[k] * self.dt;
+        // Per-atom updates (no cross-atom sums): any split gives the same bits.
+        let (winv, excl, nsol, dt, te) =
+            (&self.shake.winv, &self.sp.excl, self.nat_solute, self.dt, self.tscale_excl);
+        let update = |i0: usize, xs: &mut [f64], vs: &mut [f64]| {
+            for (a, (xa, va)) in xs.chunks_mut(3).zip(vs.chunks_mut(3)).enumerate() {
+                let i = i0 + a;
+                let w = f64::from(winv[i]);
+                let ts = if split_excl && excl[i] {
+                    te
+                } else if i < nsol {
+                    tsu
+                } else {
+                    tsw
+                };
+                for c in 0..3 {
+                    let k = 3 * i + c;
+                    va[c] = (va[c] - d[k] * w * dt) * ts;
+                    xa[c] += va[c] * dt;
+                }
             }
+        };
+        let n = 3 * self.natom;
+        if let Some(chunk) = update_chunk(self.natom) {
+            use rayon::prelude::*;
+            x[..n]
+                .par_chunks_mut(3 * chunk)
+                .zip(v[..n].par_chunks_mut(3 * chunk))
+                .enumerate()
+                .for_each(|(c, (xs, vs))| update(c * chunk, xs, vs));
+        } else {
+            update(0, &mut x[..n], &mut v[..n]);
         }
         crate::par::profile::add(8, t_upd);
         let mut iterations = 0;
@@ -939,8 +957,20 @@ impl System {
             iterations = self.apply_constraints(&xx, x)?;
             crate::par::profile::add(7, ts);
             let t_vel = std::time::Instant::now();
-            for k in 0..x.len() {
-                v[k] = (x[k] - xx[k]) / self.dt;
+            let dt = self.dt;
+            if let Some(chunk) = update_chunk(self.natom) {
+                use rayon::prelude::*;
+                v.par_chunks_mut(3 * chunk)
+                    .zip(x.par_chunks(3 * chunk).zip(xx.par_chunks(3 * chunk)))
+                    .for_each(|(vs, (xs, xxs))| {
+                        for k in 0..vs.len() {
+                            vs[k] = (xs[k] - xxs[k]) / dt;
+                        }
+                    });
+            } else {
+                for k in 0..x.len() {
+                    v[k] = (x[k] - xx[k]) / self.dt;
+                }
             }
             crate::par::profile::add(8, t_vel);
         }
@@ -949,6 +979,18 @@ impl System {
         crate::par::profile::add(9, t_temp);
         Ok((iterations, t))
     }
+}
+
+/// Atoms per task of the parallel leap-frog updates, or `None` for the
+/// serial loop: `RUSTFEP_UPDATE_TASKS = k` (unset or 0: serial, as before)
+/// splits the atoms into about `k` tasks when more than one thread runs.
+/// Scheduling only: every element is updated by the same expression.
+fn update_chunk(natom: usize) -> Option<usize> {
+    static TASKS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let t = *TASKS.get_or_init(|| {
+        std::env::var("RUSTFEP_UPDATE_TASKS").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+    });
+    (t > 1 && crate::par::threads() > 1 && natom >= 4096).then(|| natom.div_ceil(t))
 }
 
 impl System {

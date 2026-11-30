@@ -16,6 +16,19 @@ const TOL: f64 = 1.0e-12;
 /// Waters from which the threaded path is used (with threads > 1).
 const PARALLEL_MIN: usize = 256;
 
+/// Task bound for the parallel SETTLE loop: `RUSTFEP_SETTLE_TASKS`, else
+/// `RUSTFEP_CONSTRAINT_TASKS` (see `lincs::constraint_tasks`; 0: one task
+/// per water, 1: serial). Scheduling only: each water is independent.
+fn settle_tasks() -> usize {
+    static TASKS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *TASKS.get_or_init(|| {
+        std::env::var("RUSTFEP_SETTLE_TASKS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(crate::lincs::constraint_tasks)
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct Settle {
     pub mass_o: f64,
@@ -113,7 +126,7 @@ impl Settle {
             .unwrap_or_else(|| {
                 crate::par::threads() > 1
                     && self.oxygens.len() >= PARALLEL_MIN
-                    && crate::lincs::constraint_tasks() != 1
+                    && settle_tasks() != 1
             })
     }
 
@@ -134,7 +147,10 @@ impl Settle {
                 rest = tail;
                 start = o + 3;
             }
-            let ml = crate::lincs::task_min_len(parts.len());
+            let ml = match settle_tasks() {
+                0 => 1,
+                t => parts.len().div_ceil(t).max(1),
+            };
             let failed = parts
                 .into_par_iter()
                 .with_min_len(ml)
