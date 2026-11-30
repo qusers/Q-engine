@@ -913,6 +913,11 @@ impl System {
         v: &mut [f64],
         d: &[f64],
     ) -> Result<(usize, Temperatures), String> {
+        if fused_integrate() && crate::par::threads() > 1 {
+            if let Some(r) = self.integrate_fused(x, v, d) {
+                return r;
+            }
+        }
         let (tsu, tsw) = self.tscale;
         let t_upd = std::time::Instant::now();
         let xx = x.to_vec();
@@ -978,6 +983,145 @@ impl System {
         let t = self.temperature(v);
         crate::par::profile::add(9, t_temp);
         Ok((iterations, t))
+    }
+}
+
+/// `RUSTFEP_FUSED_INTEGRATE` set to anything but `0` (opt-in): see
+/// [`System::integrate_fused`].
+fn fused_integrate() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RUSTFEP_FUSED_INTEGRATE").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// Waters per task of the fused water pass.
+const FUSED_WATERS: usize = 512;
+
+impl System {
+    /// The leap-frog update, LINCS, SETTLE and `v = (x - x_old)/dt` of
+    /// [`System::integrate`] in one pass, for runs whose LINCS atoms all
+    /// precede the first SETTLE water and that have no SHAKE constraints:
+    /// the solute part (update, LINCS, velocities) runs beside a parallel
+    /// pass over chunks of the remaining atoms (update, SETTLE of the
+    /// chunk's waters, velocities). Every atom gets exactly the same
+    /// operations as in the sequential path and no value depends on
+    /// another atom of another task, so the bits are identical. Errors:
+    /// LINCS's first, then the lowest failing water, as sequentially.
+    /// `None`: not applicable (the caller runs the sequential path).
+    fn integrate_fused(
+        &mut self,
+        x: &mut [f64],
+        v: &mut [f64],
+        d: &[f64],
+    ) -> Option<Result<(usize, Temperatures), String>> {
+        use rayon::prelude::*;
+        let n = self.natom;
+        if self.shake.constraints() > 0 || x.len() != 3 * n || v.len() != 3 * n {
+            return None;
+        }
+        let (Some(lincs), Some(settle)) = (&self.constraints.lincs, &self.constraints.settle) else {
+            return None;
+        };
+        let ox = &settle.oxygens;
+        let first = *ox.first()?;
+        if !ox.windows(2).all(|w| w[1] >= w[0] + 3)
+            || *ox.last()? + 3 > n
+            || lincs.atom_i.iter().chain(&lincs.atom_j).any(|&a| a >= first)
+        {
+            return None;
+        }
+        let t_upd = std::time::Instant::now();
+        let (tsu, tsw) = self.tscale;
+        let split_excl = self.nexats > 0 && self.excluded_thermostat != ExcludedThermostat::Legacy;
+        let (winv, excl, nsol, dt, te) =
+            (&self.shake.winv, &self.sp.excl, self.nat_solute, self.dt, self.tscale_excl);
+        let leap = |i0: usize, xs: &mut [f64], vs: &mut [f64]| {
+            for (a, (xa, va)) in xs.chunks_mut(3).zip(vs.chunks_mut(3)).enumerate() {
+                let i = i0 + a;
+                let w = f64::from(winv[i]);
+                let ts = if split_excl && excl[i] {
+                    te
+                } else if i < nsol {
+                    tsu
+                } else {
+                    tsw
+                };
+                for c in 0..3 {
+                    let k = 3 * i + c;
+                    va[c] = (va[c] - d[k] * w * dt) * ts;
+                    xa[c] += va[c] * dt;
+                }
+            }
+        };
+        let velocity = |vs: &mut [f64], xs: &[f64], xxs: &[f64]| {
+            for k in 0..vs.len() {
+                vs[k] = (xs[k] - xxs[k]) / dt;
+            }
+        };
+        let mut xx = vec![0.0; 3 * n];
+        xx.par_chunks_mut(3 * 4096).zip(x.par_chunks(3 * 4096)).for_each(|(a, b)| a.copy_from_slice(b));
+        // Chunk boundaries (atoms) of the tail [first, n): at oxygens.
+        let mut bounds: Vec<usize> = ox.iter().step_by(FUSED_WATERS).copied().collect();
+        bounds.push(n);
+        let (xs, xt) = x.split_at_mut(3 * first);
+        let (vs, vt) = v.split_at_mut(3 * first);
+        let xx: &[f64] = &xx;
+        let lincs = self.constraints.lincs.as_mut().unwrap();
+        let settle = self.constraints.settle.as_ref().unwrap();
+        let (rl, rw) = rayon::join(
+            || {
+                leap(0, xs, vs);
+                let r = lincs.positions(xx, xs);
+                velocity(vs, xs, &xx[..3 * first]);
+                r
+            },
+            || {
+                let mut parts = Vec::with_capacity(bounds.len());
+                let (mut xr, mut vr) = (xt, vt);
+                for w in bounds.windows(2) {
+                    let len = 3 * (w[1] - w[0]);
+                    let (xa, xb) = xr.split_at_mut(len);
+                    let (va, vb) = vr.split_at_mut(len);
+                    parts.push((w[0], w[1], xa, va));
+                    (xr, vr) = (xb, vb);
+                }
+                parts
+                    .into_par_iter()
+                    .with_max_len(1)
+                    .filter_map(|(a0, a1, xc, vc)| {
+                        leap(a0, xc, vc);
+                        let lo = ox.partition_point(|&o| o < a0);
+                        let hi = ox.partition_point(|&o| o < a1);
+                        let mut failed = None;
+                        for &o in &ox[lo..hi] {
+                            let w = &mut xc[3 * (o - a0)..3 * (o - a0) + 9];
+                            if settle.water(xx, o, w).is_err() && failed.is_none() {
+                                failed = Some(o);
+                            }
+                        }
+                        velocity(vc, xc, &xx[3 * a0..3 * a1]);
+                        failed
+                    })
+                    .min()
+            },
+        );
+        crate::par::profile::add(8, t_upd);
+        let error = match rl {
+            Ok(e) => e,
+            Err(f) => return Some(Err(f.message())),
+        };
+        if error > crate::lincs::FATAL_ERROR {
+            return Some(Err(format!(
+                "LINCS maximum relative constraint error = {}",
+                crate::lincs::es12_4(error)
+            )));
+        }
+        if let Some(o) = rw {
+            return Some(Err(format!("SETTLE failed for HOH oxygen atom {}", o + 1)));
+        }
+        let t_temp = std::time::Instant::now();
+        let t = self.temperature(v);
+        crate::par::profile::add(9, t_temp);
+        Some(Ok((0, t)))
     }
 }
 

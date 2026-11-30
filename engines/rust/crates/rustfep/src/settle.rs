@@ -172,7 +172,7 @@ impl Settle {
 
     /// One water: `new` holds O, H1, H2 of the unconstrained update.
     #[allow(clippy::many_single_char_names)]
-    fn water(&self, x_old: &[f64], o: usize, new: &mut [f64]) -> Result<(), ()> {
+    pub(crate) fn water(&self, x_old: &[f64], o: usize, new: &mut [f64]) -> Result<(), ()> {
         let at = |a: usize| [x_old[3 * a], x_old[3 * a + 1], x_old[3 * a + 2]];
         let old_o = at(o);
         let old_h1 = at(o + 1);
