@@ -924,8 +924,13 @@ impl System {
         // Q main: excluded atoms use their own factor unless legacy.
         let split_excl = self.nexats > 0 && self.excluded_thermostat != ExcludedThermostat::Legacy;
         // Per-atom updates (no cross-atom sums): any split gives the same bits.
-        let (winv, excl, nsol, dt, te) =
-            (&self.shake.winv, &self.sp.excl, self.nat_solute, self.dt, self.tscale_excl);
+        let (winv, excl, nsol, dt, te) = (
+            &self.shake.winv,
+            &self.sp.excl,
+            self.nat_solute,
+            self.dt,
+            self.tscale_excl,
+        );
         let update = |i0: usize, xs: &mut [f64], vs: &mut [f64]| {
             for (a, (xa, va)) in xs.chunks_mut(3).zip(vs.chunks_mut(3)).enumerate() {
                 let i = i0 + a;
@@ -990,22 +995,32 @@ impl System {
         if self.shake.constraints() > 0 || x.len() != 3 * n || v.len() != 3 * n {
             return None;
         }
-        let (Some(lincs), Some(settle)) = (&self.constraints.lincs, &self.constraints.settle) else {
+        let (Some(lincs), Some(settle)) = (&self.constraints.lincs, &self.constraints.settle)
+        else {
             return None;
         };
         let ox = &settle.oxygens;
         let first = *ox.first()?;
         if !ox.windows(2).all(|w| w[1] >= w[0] + 3)
             || *ox.last()? + 3 > n
-            || lincs.atom_i.iter().chain(&lincs.atom_j).any(|&a| a >= first)
+            || lincs
+                .atom_i
+                .iter()
+                .chain(&lincs.atom_j)
+                .any(|&a| a >= first)
         {
             return None;
         }
         let t_upd = std::time::Instant::now();
         let (tsu, tsw) = self.tscale;
         let split_excl = self.nexats > 0 && self.excluded_thermostat != ExcludedThermostat::Legacy;
-        let (winv, excl, nsol, dt, te) =
-            (&self.shake.winv, &self.sp.excl, self.nat_solute, self.dt, self.tscale_excl);
+        let (winv, excl, nsol, dt, te) = (
+            &self.shake.winv,
+            &self.sp.excl,
+            self.nat_solute,
+            self.dt,
+            self.tscale_excl,
+        );
         let leap = |i0: usize, xs: &mut [f64], vs: &mut [f64]| {
             for (a, (xa, va)) in xs.chunks_mut(3).zip(vs.chunks_mut(3)).enumerate() {
                 let i = i0 + a;
@@ -1030,7 +1045,9 @@ impl System {
             }
         };
         let mut xx = vec![0.0; 3 * n];
-        xx.par_chunks_mut(3 * 4096).zip(x.par_chunks(3 * 4096)).for_each(|(a, b)| a.copy_from_slice(b));
+        xx.par_chunks_mut(3 * 4096)
+            .zip(x.par_chunks(3 * 4096))
+            .for_each(|(a, b)| a.copy_from_slice(b));
         // Chunk boundaries (atoms) of the tail [first, n): at oxygens.
         let mut bounds: Vec<usize> = ox.iter().step_by(FUSED_WATERS).copied().collect();
         bounds.push(n);

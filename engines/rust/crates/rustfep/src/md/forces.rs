@@ -484,7 +484,10 @@ impl System {
         let mut deferred = Deferred::default();
         for k in PairKernel::q_order(self.sp.geometric) {
             if kernels.runs(k) && !self.threaded_kernel::<RECORD>(k, x, d, e, &mut deferred) {
-                if ordinary_step && k == PairKernel::Qw && let Some(qw) = self.step_qw(x, d) {
+                if ordinary_step
+                    && k == PairKernel::Qw
+                    && let Some(qw) = self.step_qw(x, d)
+                {
                     e.qw = qw;
                 } else {
                     kernels.run(k, &work, x, d, e, exterior);
@@ -546,8 +549,10 @@ impl System {
             return None;
         }
         let (sp, sv, list, lam) = (&self.sp, &self.sv, &self.qw_list, &self.lambdas);
-        Some(nl.try_qw_replay(qp, sp, sv, list, lam, x, d)
-            .unwrap_or_else(|| nl.qw_energy(qp, sp, sv, list, lam, x, d)))
+        Some(
+            nl.try_qw_replay(qp, sp, sv, list, lam, x, d)
+                .unwrap_or_else(|| nl.qw_energy(qp, sp, sv, list, lam, x, d)),
+        )
     }
 
     /// The pair kernels with the data they read, borrowed apart from the
@@ -791,7 +796,13 @@ impl System {
         }
         let t = std::time::Instant::now();
         let deferred = if full {
-            self.nonbonded_forces::<RECORD>(x, &mut d, &mut e, self.exterior_source(), ordinary_step)
+            self.nonbonded_forces::<RECORD>(
+                x,
+                &mut d,
+                &mut e,
+                self.exterior_source(),
+                ordinary_step,
+            )
         } else {
             Deferred::default()
         };

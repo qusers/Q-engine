@@ -582,7 +582,10 @@ impl Lincs {
         let mut split = Vec::with_capacity(groups.len());
         for mut ks in groups {
             ks.sort_unstable();
-            let mut atoms: Vec<usize> = ks.iter().flat_map(|&k| [self.atom_i[k], self.atom_j[k]]).collect();
+            let mut atoms: Vec<usize> = ks
+                .iter()
+                .flat_map(|&k| [self.atom_i[k], self.atom_j[k]])
+                .collect();
             atoms.sort_unstable();
             atoms.dedup();
             let local = |a: usize| atoms.binary_search(&a).unwrap();
@@ -591,13 +594,24 @@ impl Lincs {
             let target: Vec<f64> = ks.iter().map(|&k| self.target[k]).collect();
             let mass: Vec<f64> = atoms.iter().map(|&a| self.inverse_mass[a]).collect();
             let mut l = Lincs::new(
-                &ai, &aj, &target, &mass,
-                self.expansion_order, self.rotations, self.tolerance, self.max_rotations,
+                &ai,
+                &aj,
+                &target,
+                &mass,
+                self.expansion_order,
+                self.rotations,
+                self.tolerance,
+                self.max_rotations,
             )?;
             l.parallel = Some(false);
             l.parts = Some(1);
             let m = 3 * atoms.len();
-            split.push(Part { lincs: l, atoms, x_old: vec![0.0; m], x_new: vec![0.0; m] });
+            split.push(Part {
+                lincs: l,
+                atoms,
+                x_old: vec![0.0; m],
+                x_new: vec![0.0; m],
+            });
         }
         self.split = split;
         Ok(())
@@ -611,8 +625,17 @@ impl Lincs {
     /// which reproduces Q's error and message exactly.
     fn positions_split(&mut self, n: usize, x_old: &[f64], x_new: &mut [f64]) -> Option<f64> {
         use rayon::prelude::*;
-        let key = (n, self.expansion_order, self.rotations, self.max_rotations, self.tolerance.to_bits(),
-                   self.target.iter().map(|t| t.to_bits()).collect::<Vec<u64>>());
+        let key = (
+            n,
+            self.expansion_order,
+            self.rotations,
+            self.max_rotations,
+            self.tolerance.to_bits(),
+            self.target
+                .iter()
+                .map(|t| t.to_bits())
+                .collect::<Vec<u64>>(),
+        );
         if self.split_key.as_ref() != Some(&key) {
             // Public settings or targets changed since the parts were built.
             self.split.clear();
@@ -622,17 +645,18 @@ impl Lincs {
             }
             self.split_key = Some(key);
         }
-        let run = |split: &mut Vec<Part>, f: &(dyn Fn(&mut Part) -> Option<f64> + Sync)| -> Option<f64> {
-            let r: Vec<Option<f64>> = split.par_iter_mut().with_max_len(1).map(f).collect();
-            let mut max = 0.0f64;
-            for e in r {
-                let e = e?;
-                if e > max {
-                    max = e;
+        let run =
+            |split: &mut Vec<Part>, f: &(dyn Fn(&mut Part) -> Option<f64> + Sync)| -> Option<f64> {
+                let r: Vec<Option<f64>> = split.par_iter_mut().with_max_len(1).map(f).collect();
+                let mut max = 0.0f64;
+                for e in r {
+                    let e = e?;
+                    if e > max {
+                        max = e;
+                    }
                 }
-            }
-            Some(max)
-        };
+                Some(max)
+            };
         let (rot, max_rot, tol) = (self.rotations, self.max_rotations, self.tolerance);
         let mut rotations = 0;
         let x_cur: &[f64] = x_new;
@@ -783,8 +807,7 @@ impl Lincs {
             Ok(scale[k] * (t - projected))
         };
         if self.par() {
-            let r: Vec<Result<f64, usize>> =
-                (0..self.len()).into_par_iter().map(rhs).collect();
+            let r: Vec<Result<f64, usize>> = (0..self.len()).into_par_iter().map(rhs).collect();
             for (k, v) in r.into_iter().enumerate() {
                 self.rhs_a[k] = v?;
             }
@@ -1423,7 +1446,10 @@ mod tests {
             let mut c = cand2.clone();
             let ec = split.positions(&old, &mut c).unwrap();
             assert_eq!(ea.to_bits(), ec.to_bits(), "parts {n}");
-            assert!(a.iter().zip(&c).all(|(u, v)| u.to_bits() == v.to_bits()), "parts {n}");
+            assert!(
+                a.iter().zip(&c).all(|(u, v)| u.to_bits() == v.to_bits()),
+                "parts {n}"
+            );
             assert!(split.split.len() > 1);
         }
         // Changing settings or a target after a split solve rebuilds the
@@ -1454,8 +1480,15 @@ mod tests {
             let (mut w, mut c) = (cand2.clone(), cand2.clone());
             let ew = whole.positions(&old, &mut w);
             let ec = split.positions(&old, &mut c);
-            assert_eq!(ew.map(f64::to_bits), ec.map(f64::to_bits), "change {change}");
-            assert!(w.iter().zip(&c).all(|(u, v)| u.to_bits() == v.to_bits()), "change {change}");
+            assert_eq!(
+                ew.map(f64::to_bits),
+                ec.map(f64::to_bits),
+                "change {change}"
+            );
+            assert!(
+                w.iter().zip(&c).all(|(u, v)| u.to_bits() == v.to_bits()),
+                "change {change}"
+            );
             assert_eq!(whole.measure(&w), split.measure(&c), "change {change}");
         }
         // A failure leaves the parts path to the whole solver: same error.
@@ -1466,7 +1499,10 @@ mod tests {
         let mut split = serial.clone();
         split.parts = Some(4);
         let (mut b1, mut b2) = (bad.clone(), bad);
-        assert_eq!(whole.positions(&old, &mut b1).unwrap_err(), split.positions(&old, &mut b2).unwrap_err());
+        assert_eq!(
+            whole.positions(&old, &mut b1).unwrap_err(),
+            split.positions(&old, &mut b2).unwrap_err()
+        );
         assert!(b1.iter().zip(&b2).all(|(u, v)| u.to_bits() == v.to_bits()));
     }
 
@@ -1475,10 +1511,13 @@ mod tests {
     #[allow(clippy::type_complexity)]
     fn network(mut seed: u64, n: usize) -> (Vec<usize>, Vec<usize>, Vec<f64>, Vec<f64>, Vec<f64>) {
         let mut rnd = || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((seed >> 11) as f64) / ((1u64 << 53) as f64)
         };
-        let (mut ai, mut aj, mut target, mut mass, mut x) = (vec![], vec![], vec![], vec![], vec![]);
+        let (mut ai, mut aj, mut target, mut mass, mut x) =
+            (vec![], vec![], vec![], vec![], vec![]);
         let mut atom = 0usize;
         while ai.len() < n {
             let heavy = 1 + (rnd() * 6.0) as usize;
@@ -1487,7 +1526,11 @@ mod tests {
             for h in 0..heavy {
                 let c = atom;
                 mass.push(1.0 / 12.011);
-                x.extend([base[0] + 1.5 * h as f64, base[1] + 0.3 * (h % 2) as f64, base[2]]);
+                x.extend([
+                    base[0] + 1.5 * h as f64,
+                    base[1] + 0.3 * (h % 2) as f64,
+                    base[2],
+                ]);
                 atom += 1;
                 if let Some(p) = previous {
                     ai.push(p);
@@ -1499,7 +1542,11 @@ mod tests {
                 for k in 0..(rnd() * 4.0) as usize {
                     mass.push(1.0 / 1.008);
                     let ang = k as f64 * 2.1;
-                    x.extend([x[3 * c] + 0.3 * ang.cos(), x[3 * c + 1] + 1.0, x[3 * c + 2] + 0.9 * ang.sin()]);
+                    x.extend([
+                        x[3 * c] + 0.3 * ang.cos(),
+                        x[3 * c + 1] + 1.0,
+                        x[3 * c + 2] + 0.9 * ang.sin(),
+                    ]);
                     ai.push(c);
                     aj.push(atom);
                     let b = bond(&x, c, atom);
@@ -1515,7 +1562,9 @@ mod tests {
         let mut s = seed;
         x.iter()
             .map(|v| {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 v + scale * (((s >> 11) as f64) / ((1u64 << 53) as f64) - 0.5)
             })
             .collect()
@@ -1542,7 +1591,11 @@ mod tests {
         for n in [2, 3, 8, 64, 10_000] {
             let mut s = l.clone();
             s.build_split(n).unwrap();
-            assert!(s.split.len() > 1 && s.split.len() <= n, "n {n}: {} parts", s.split.len());
+            assert!(
+                s.split.len() > 1 && s.split.len() <= n,
+                "n {n}: {} parts",
+                s.split.len()
+            );
             let mut owner = vec![usize::MAX; mass.len()];
             for (p, part) in s.split.iter().enumerate() {
                 for &a in &part.atoms {
@@ -1551,13 +1604,23 @@ mod tests {
                 }
                 assert!(part.atoms.windows(2).all(|w| w[0] < w[1]));
             }
-            assert_eq!(s.split.iter().map(|p| p.lincs.len()).sum::<usize>(), l.len());
+            assert_eq!(
+                s.split.iter().map(|p| p.lincs.len()).sum::<usize>(),
+                l.len()
+            );
             for k in 0..l.len() {
                 let (i, j) = (l.atom_i[k], l.atom_j[k]);
-                assert!(owner[i] != usize::MAX && owner[i] == owner[j], "constraint {k} split");
+                assert!(
+                    owner[i] != usize::MAX && owner[i] == owner[j],
+                    "constraint {k} split"
+                );
             }
-            let constrained: std::collections::BTreeSet<usize> = ai.iter().chain(&aj).copied().collect();
-            assert_eq!(owner.iter().filter(|&&o| o != usize::MAX).count(), constrained.len());
+            let constrained: std::collections::BTreeSet<usize> =
+                ai.iter().chain(&aj).copied().collect();
+            assert_eq!(
+                owner.iter().filter(|&&o| o != usize::MAX).count(),
+                constrained.len()
+            );
         }
     }
 
@@ -1569,7 +1632,12 @@ mod tests {
     #[test]
     fn split_matches_whole_per_step_iterations_and_residuals() {
         let (ai, aj, target, mass, x0) = network(11, 2500);
-        for (tol, rot, max_rot) in [(1.0e-6, 2, 8), (1.0e-9, 2, 8), (1.0e-12, 1, 4), (1.0e-4, 1, 8)] {
+        for (tol, rot, max_rot) in [
+            (1.0e-6, 2, 8),
+            (1.0e-9, 2, 8),
+            (1.0e-12, 1, 4),
+            (1.0e-4, 1, 8),
+        ] {
             let l = Lincs::new(&ai, &aj, &target, &mass, 8, rot, tol, max_rot).unwrap();
             for n in [2, 3, 8, 64] {
                 let (mut w, mut s) = whole_and_split(&l, n);
@@ -1584,7 +1652,10 @@ mod tests {
                     match (&rw, &rs) {
                         (Ok(a), Ok(b)) => {
                             assert_eq!(a.to_bits(), b.to_bits(), "tol {tol} n {n} step {step}");
-                            assert_eq!(w.last_rotations, s.last_rotations, "tol {tol} n {n} step {step}");
+                            assert_eq!(
+                                w.last_rotations, s.last_rotations,
+                                "tol {tol} n {n} step {step}"
+                            );
                             seen.insert(w.last_rotations);
                         }
                         _ => assert_eq!(rw, rs, "tol {tol} n {n} step {step}"),
@@ -1619,17 +1690,32 @@ mod tests {
         let last_atom = *s0.split.last().unwrap().atoms.last().unwrap();
         type Edit = Box<dyn Fn(&mut Vec<f64>)>;
         let cases: Vec<(&str, Edit)> = vec![
-            ("nan in one part", Box::new(move |c: &mut Vec<f64>| c[3 * last_atom] = f64::NAN)),
-            ("nan in two parts", Box::new(move |c: &mut Vec<f64>| {
-                c[3 * first_atom + 1] = f64::NAN;
-                c[3 * last_atom] = f64::NAN;
-            })),
-            ("inf", Box::new(move |c: &mut Vec<f64>| c[3 * first_atom + 2] = f64::INFINITY)),
-            ("negative nan payload", Box::new(move |c: &mut Vec<f64>| c[3 * last_atom + 1] = -f64::NAN)),
-            ("huge displacement", Box::new(move |c: &mut Vec<f64>| {
-                c[3 * first_atom] += 1.0e6;
-                c[3 * last_atom] -= 1.0e6;
-            })),
+            (
+                "nan in one part",
+                Box::new(move |c: &mut Vec<f64>| c[3 * last_atom] = f64::NAN),
+            ),
+            (
+                "nan in two parts",
+                Box::new(move |c: &mut Vec<f64>| {
+                    c[3 * first_atom + 1] = f64::NAN;
+                    c[3 * last_atom] = f64::NAN;
+                }),
+            ),
+            (
+                "inf",
+                Box::new(move |c: &mut Vec<f64>| c[3 * first_atom + 2] = f64::INFINITY),
+            ),
+            (
+                "negative nan payload",
+                Box::new(move |c: &mut Vec<f64>| c[3 * last_atom + 1] = -f64::NAN),
+            ),
+            (
+                "huge displacement",
+                Box::new(move |c: &mut Vec<f64>| {
+                    c[3 * first_atom] += 1.0e6;
+                    c[3 * last_atom] -= 1.0e6;
+                }),
+            ),
         ];
         for (name, edit) in &cases {
             for n in [2, 8, 64] {
@@ -1639,7 +1725,10 @@ mod tests {
                 let mut direct = s.clone();
                 let mut untouched = bad.clone();
                 if direct.positions_split(n, &x0, &mut untouched).is_none() {
-                    assert!(same_bits(&untouched, &bad), "{name}: split modified x before falling back");
+                    assert!(
+                        same_bits(&untouched, &bad),
+                        "{name}: split modified x before falling back"
+                    );
                 }
                 let (mut bw, mut bs) = (bad.clone(), bad);
                 let rw = w.positions(&x0, &mut bw);

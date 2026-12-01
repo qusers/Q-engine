@@ -183,7 +183,9 @@ impl Nonlinear {
         // Native lists group all Q partners for a given j. Check Cartesian
         // inputs once per Q atom / j run, not twice per pair in every state.
         let mut last_j = None;
-        let finite = eq.iter().take(self.nstates)
+        let finite = eq
+            .iter()
+            .take(self.nstates)
             .all(|e| e.qp_el.is_finite() && e.qp_vdw.is_finite())
             && qp.iqseq.iter().all(|&i| finite_atoms(x, d, i, 1))
             && list.iter().all(|p| {
@@ -337,8 +339,10 @@ impl Nonlinear {
                     }
                 }
                 for k in 0..3 {
-                    d[i][k] =
-                        d[i][k] - dvs[0] * sites[0].0[k] - dvs[1] * sites[1].0[k] - dvs[2] * sites[2].0[k];
+                    d[i][k] = d[i][k]
+                        - dvs[0] * sites[0].0[k]
+                        - dvs[1] * sites[1].0[k]
+                        - dvs[2] * sites[2].0[k];
                 }
                 for site in 0..3 {
                     for k in 0..3 {

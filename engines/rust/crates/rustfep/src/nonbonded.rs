@@ -1517,7 +1517,16 @@ mod fast_pp_lanes {
                 typ: u32::from(q == 0.0),
             };
         }
-        let entries = [(1, 1), (2, 1), (3, 2), (2, 1), (4, 3), (2, 1), (3, 2), (2, 1)];
+        let entries = [
+            (1, 1),
+            (2, 1),
+            (3, 2),
+            (2, 1),
+            (4, 3),
+            (2, 1),
+            (3, 2),
+            (2, 1),
+        ];
         let pairs = entries.map(|(j, code)| Pair::new(0, j, code, 0));
         let fp = FastPairs::from_slice(&pairs);
         for axis in 0..3 {

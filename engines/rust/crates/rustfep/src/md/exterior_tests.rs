@@ -10,7 +10,11 @@ use std::fs;
 
 fn fixture_inputs(rule: &str, method: &str) -> (Topology, Fep, QdynInput) {
     let prefix = "softcore-constraints";
-    let tag = if rule == "geometric" { "_geometric" } else { "" };
+    let tag = if rule == "geometric" {
+        "_geometric"
+    } else {
+        ""
+    };
     let case = format!("{prefix}/{method}{tag}_lincs_settle_l050");
     let top = topology::read(&fixture(&format!("{prefix}/{rule}.top"))).unwrap();
     let text = |name: &str| fs::read_to_string(fixture(&format!("{case}/{name}"))).unwrap();
@@ -27,20 +31,36 @@ fn sys_at(top: &Topology, f: &Fep, inp: &QdynInput, x: &[f64]) -> System {
 }
 
 fn grad(n: usize) -> Vec<f64> {
-    (0..n).map(|k| [0.03125, -0.0, 0.0, -2.75, -0.0][k % 5]).collect()
+    (0..n)
+        .map(|k| [0.03125, -0.0, 0.0, -2.75, -0.0][k % 5])
+        .collect()
 }
 
 fn energies() -> Vec<QEnergies> {
     vec![
-        QEnergies { qp_el: -0.0, qp_vdw: 0.09375, qq_el: -0.5, qq_vdw: 0.0 },
-        QEnergies { qp_el: -1.125, qp_vdw: -0.0, qq_el: -0.0, qq_vdw: 0.5 },
+        QEnergies {
+            qp_el: -0.0,
+            qp_vdw: 0.09375,
+            qq_el: -0.5,
+            qq_vdw: 0.0,
+        },
+        QEnergies {
+            qp_el: -1.125,
+            qp_vdw: -0.0,
+            qq_el: -0.0,
+            qq_vdw: 0.5,
+        },
     ]
 }
 
 fn bits(label: &str, candidate: &[f64], scalar: &[f64]) {
     assert_eq!(candidate.len(), scalar.len());
     for (i, (&c, &s)) in candidate.iter().zip(scalar).enumerate() {
-        assert_eq!(c.to_bits(), s.to_bits(), "{label}[{i}]: candidate {c:e}, scalar {s:e}");
+        assert_eq!(
+            c.to_bits(),
+            s.to_bits(),
+            "{label}[{i}]: candidate {c:e}, scalar {s:e}"
+        );
     }
 }
 
@@ -69,14 +89,29 @@ fn compare_seeded(
         es.qw = nl.qw_energy(qp, &sys.sp, &sys.sv, &sys.qw_list, &sys.lambdas, x, &mut ds);
         sys.qw_list.len() * qp.iqseq.len() * 3
     } else {
-        nl.qp_energy(qp, &sys.sp, &sys.qp_list, &sys.lambdas, x, &mut ds, &mut es.q);
+        nl.qp_energy(
+            qp,
+            &sys.sp,
+            &sys.qp_list,
+            &sys.lambdas,
+            x,
+            &mut ds,
+            &mut es.q,
+        );
         sys.qp_list.len()
     };
     take_counts();
     sys.shadow_q_kernel(water, x, &mut d, &mut e);
     let counts = take_counts();
     let k = usize::from(water);
-    assert_eq!(counts[k][0], if sys.exterior_source().is_some() { n } else { 0 });
+    assert_eq!(
+        counts[k][0],
+        if sys.exterior_source().is_some() {
+            n
+        } else {
+            0
+        }
+    );
     assert_eq!(counts[1 - k], [0; 3]);
     bits(if water { "QW gradient" } else { "QP gradient" }, &d, &ds);
     let terms = |e: &Energies, s: usize| {
@@ -98,9 +133,17 @@ fn compare_qw(sys: &System, x: &[f64]) -> [usize; 3] {
 }
 
 fn report(label: &str, [n, e, x]: [usize; 3]) {
-    assert!(0 < x && x <= e && e <= n, "{label}: {n} total, {e} eligible, {x} exterior");
-    println!("exterior-shadow {label} total={n} eligible={e} exterior={x} fallback={}", n - x);
-    println!("{label}: checked both states' startup radii on {e} eligible entries; checked both states' four scalar terms on {x} exterior entries");
+    assert!(
+        0 < x && x <= e && e <= n,
+        "{label}: {n} total, {e} eligible, {x} exterior"
+    );
+    println!(
+        "exterior-shadow {label} total={n} eligible={e} exterior={x} fallback={}",
+        n - x
+    );
+    println!(
+        "{label}: checked both states' startup radii on {e} eligible entries; checked both states' four scalar terms on {x} exterior entries"
+    );
 }
 
 fn real_lists(rule: &str) {
@@ -131,7 +174,11 @@ fn adjacent_radius_signed_updates_and_repeats() {
     let (top, mut f, inp) = fixture_inputs("arithmetic", "gapsys");
     // Single controlling *actual* startup radius on all atoms and both site
     // types. Duplicate both partners to test ordered sums after nonzero terms.
-    f.softcore_method = SoftcoreMethod::Gapsys { alpha_lj: 0.01, alpha_q: 2.3, sigma_q: 0.0 };
+    f.softcore_method = SoftcoreMethod::Gapsys {
+        alpha_lj: 0.01,
+        alpha_q: 2.3,
+        sigma_q: 0.0,
+    };
     let bound = f.softcore_method.coulomb_radius(0.0, 0.0, 0.5);
     let mut sys = sys_at(&top, &f, &inp, &top.xtop);
     let p = *sys.qp_list.iter().find(|p| p.ljcod == 1).unwrap();
@@ -162,7 +209,11 @@ fn lj_transition_uses_the_rounded_startup_radius() {
             sigma_q: 0.0,
         };
         let mut sys = sys_at(&top, &f, &inp, &top.xtop);
-        let p = *sys.qp_list.iter().find(|p| p.iq == 0 && p.ljcod == 1).unwrap();
+        let p = *sys
+            .qp_list
+            .iter()
+            .find(|p| p.iq == 0 && p.ljcod == 1)
+            .unwrap();
         let (qp, _) = sys.q.as_ref().unwrap();
         let (i, ti, tj) = (qp.iqseq[0], qp.qiac[0][0], sys.sp.iac[p.j]);
         let (_, _, sigma) = crate::softcore::lj_pair(
@@ -246,7 +297,11 @@ fn fast_partial_qp_and_general_qw_keep_full_scalar_fallbacks() {
     assert_eq!(take_counts(), [[0; 3]; 2]);
     bits("fast partial QP gradient", &df, &ds);
     for s in 0..2 {
-        bits("fast partial QP energy", &[ef[s].qp_el, ef[s].qp_vdw], &[es[s].qp_el, es[s].qp_vdw]);
+        bits(
+            "fast partial QP energy",
+            &[ef[s].qp_el, ef[s].qp_vdw],
+            &[es[s].qp_el, es[s].qp_vdw],
+        );
     }
     qp.nonlinear.as_mut().unwrap().general = true;
     let nl = qp.nonlinear.as_ref().unwrap();
@@ -255,13 +310,19 @@ fn fast_partial_qp_and_general_qw_keep_full_scalar_fallbacks() {
     assert_eq!(take_counts(), [[0; 3]; 2]);
     bits("fast general QW gradient", &df, &ds);
     for s in 0..2 {
-        bits("fast general QW energy", &[ef[s].0, ef[s].1], &[es[s].0, es[s].1]);
+        bits(
+            "fast general QW energy",
+            &[ef[s].0, ef[s].1],
+            &[es[s].0, es[s].1],
+        );
     }
 }
 
 fn panics_with(f: impl FnOnce(), message: &str) {
     let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_err();
-    let text = err.downcast_ref::<String>().map(String::as_str)
+    let text = err
+        .downcast_ref::<String>()
+        .map(String::as_str)
         .or_else(|| err.downcast_ref::<&str>().copied());
     assert_eq!(text, Some(message));
 }
@@ -281,26 +342,40 @@ fn overlap_unsupported_lj_and_nonfinite_fallbacks() {
     let (qp, _) = sys.q.as_ref().unwrap();
     let nl = sys.exterior_source().unwrap();
     for scalar in [true, false] {
-        for (code, message) in [(1, "nonlinear softcore encountered exact overlap in an active Q-protein pair"),
-                                (2, "nonlinear softcore does not support exponential Q-protein pairs")] {
+        for (code, message) in [
+            (
+                1,
+                "nonlinear softcore encountered exact overlap in an active Q-protein pair",
+            ),
+            (
+                2,
+                "nonlinear softcore does not support exponential Q-protein pairs",
+            ),
+        ] {
             p.ljcod = code;
-            panics_with(|| {
-                let (mut d, mut e) = (grad(x.len()), energies());
-                if scalar {
-                    nl.qp_energy(qp, &sys.sp, &[p], &sys.lambdas, &x, &mut d, &mut e);
-                } else {
-                    nl.exterior_qp(qp, &sys.sp, &[p], &sys.lambdas, &x, &mut d, &mut e);
-                }
-            }, message);
+            panics_with(
+                || {
+                    let (mut d, mut e) = (grad(x.len()), energies());
+                    if scalar {
+                        nl.qp_energy(qp, &sys.sp, &[p], &sys.lambdas, &x, &mut d, &mut e);
+                    } else {
+                        nl.exterior_qp(qp, &sys.sp, &[p], &sys.lambdas, &x, &mut d, &mut e);
+                    }
+                },
+                message,
+            );
         }
-        panics_with(|| {
-            let mut d = grad(x.len());
-            if scalar {
-                nl.qw_energy(qp, &sys.sp, &sys.sv, &[water], &sys.lambdas, &x, &mut d);
-            } else {
-                nl.exterior_qw(qp, &sys.sp, &sys.sv, &[water], &sys.lambdas, &x, &mut d);
-            }
-        }, "nonlinear softcore encountered exact overlap in an active Q-water oxygen pair");
+        panics_with(
+            || {
+                let mut d = grad(x.len());
+                if scalar {
+                    nl.qw_energy(qp, &sys.sp, &sys.sv, &[water], &sys.lambdas, &x, &mut d);
+                } else {
+                    nl.exterior_qw(qp, &sys.sp, &sys.sv, &[water], &sys.lambdas, &x, &mut d);
+                }
+            },
+            "nonlinear softcore encountered exact overlap in an active Q-water oxygen pair",
+        );
     }
     p.ljcod = 1;
     sys.qp_list = vec![p];
@@ -327,7 +402,10 @@ fn signed_nan_payload_and_incoming_sums_use_whole_scalar_call() {
     let p = *sys.qp_list.iter().find(|p| p.ljcod == 1).unwrap();
     let iqseq = &sys.q.as_ref().unwrap().0.iqseq;
     assert!(iqseq.len() >= 2 && sys.qw_list.len() >= 2);
-    let later = QPPair { iq: (p.iq + 1) % iqseq.len(), ..p };
+    let later = QPPair {
+        iq: (p.iq + 1) % iqseq.len(),
+        ..p
+    };
     sys.qp_list = vec![p, later];
     sys.qw_list.truncate(2);
     let nqw = 3 * iqseq.len() * sys.qw_list.len();
@@ -396,10 +474,28 @@ fn method_mode_and_source_dispatch() {
         sys.lambdas = vec![0.25, 0.75];
         none(&mut sys);
         sys.lambdas = source;
-        sys.q.as_mut().unwrap().0.nonlinear.as_mut().unwrap().general = true;
+        sys.q
+            .as_mut()
+            .unwrap()
+            .0
+            .nonlinear
+            .as_mut()
+            .unwrap()
+            .general = true;
         none(&mut sys); // direct foreign evaluation, including at source λ
-        sys.q.as_mut().unwrap().0.nonlinear.as_mut().unwrap().general = false;
-        sys.neq = Some(Neq { sigmoidal: false, l_sigmoid: 1.0, nsteps: 10 });
+        sys.q
+            .as_mut()
+            .unwrap()
+            .0
+            .nonlinear
+            .as_mut()
+            .unwrap()
+            .general = false;
+        sys.neq = Some(Neq {
+            sigmoidal: false,
+            l_sigmoid: 1.0,
+            nsteps: 10,
+        });
         none(&mut sys); // even step 0 at the identical midpoint
         sys.neq = None;
         sys.set_fast(true);
@@ -420,19 +516,35 @@ fn sealed_t15_matches_scalar() {
     use sha2::{Digest, Sha256};
     use std::path::PathBuf;
 
-    let case = PathBuf::from(std::env::var_os("RUSTFEP_EXTERIOR_T15_CASE").expect("T15 case directory"));
+    let case =
+        PathBuf::from(std::env::var_os("RUSTFEP_EXTERIOR_T15_CASE").expect("T15 case directory"));
     let restart = std::env::var_os("RUSTFEP_EXTERIOR_RESTART").expect("sealed restart fd path");
     let data = fs::read(restart).unwrap();
     let digest = |bytes: &[u8]| -> String {
-        Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
     };
-    assert_eq!(digest(&data), "51bc119ee624c8ae206ac9be6f20f884bdb86f9412f58bf630c3622de39e45f8");
+    assert_eq!(
+        digest(&data),
+        "51bc119ee624c8ae206ac9be6f20f884bdb86f9412f58bf630c3622de39e45f8"
+    );
     let text = fs::read_to_string(case.join("md_0500_0500.inp")).unwrap();
-    assert_eq!(digest(text.as_bytes()), "22d9247acd7d4ff6bf86613e1ff22762cc65533fc80e60835409299d61d09315");
+    assert_eq!(
+        digest(text.as_bytes()),
+        "22d9247acd7d4ff6bf86613e1ff22762cc65533fc80e60835409299d61d09315"
+    );
     let inp = input::parse(&text).unwrap();
     for (file, pin) in [
-        (&inp.top_file, "579d78ac842931a0e027519377fb5f39cd9d909d5b54e8567258cc3bb608bc3a"),
-        (&inp.fep_file, "5ebb748984e73f675cb6f94b5f044ef3c4f5339966d0d9a1a4fe2347b4c64744"),
+        (
+            &inp.top_file,
+            "579d78ac842931a0e027519377fb5f39cd9d909d5b54e8567258cc3bb608bc3a",
+        ),
+        (
+            &inp.fep_file,
+            "5ebb748984e73f675cb6f94b5f044ef3c4f5339966d0d9a1a4fe2347b4c64744",
+        ),
     ] {
         assert_eq!(digest(&fs::read(case.join(file)).unwrap()), pin, "{file}");
     }

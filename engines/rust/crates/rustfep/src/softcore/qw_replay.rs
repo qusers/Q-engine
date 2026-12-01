@@ -96,7 +96,9 @@ impl Nonlinear {
         // including the startup vs general radii distinction for other codes.
         let params = self.water_params(qp, sp, sv, lam);
         if !params.iter().flatten().all(|w| {
-            [w.c12, w.c6, w.qq, w.rlj, w.rq, w.sigma, w.qfactor].iter().all(|v| v.is_finite())
+            [w.c12, w.c6, w.qq, w.rlj, w.rq, w.sigma, w.qfactor]
+                .iter()
+                .all(|v| v.is_finite())
         }) {
             return None;
         }
@@ -113,20 +115,27 @@ impl Nonlinear {
         };
         for batch in list.chunks(rows) {
             let tile = &mut terms[..batch.len() * nq];
-            tile.par_chunks_mut(CHUNK).enumerate().try_for_each(|(k, chunk)| {
-                for (offset, t) in chunk.iter_mut().enumerate() {
-                    let pair = k * CHUNK + offset;
-                    let (j, iq) = (batch[pair / nq], pair % nq);
-                    *t = term(x[qp.iqseq[iq]], &x[j..j + 3], &params[2 * iq..2 * iq + 2], lam)?;
-                }
-                #[cfg(test)]
-                {
-                    use std::sync::atomic::Ordering::Relaxed;
-                    pairs.fetch_add(chunk.len(), Relaxed);
-                    chunks.fetch_add(1, Relaxed);
-                }
-                Some(())
-            })?;
+            tile.par_chunks_mut(CHUNK)
+                .enumerate()
+                .try_for_each(|(k, chunk)| {
+                    for (offset, t) in chunk.iter_mut().enumerate() {
+                        let pair = k * CHUNK + offset;
+                        let (j, iq) = (batch[pair / nq], pair % nq);
+                        *t = term(
+                            x[qp.iqseq[iq]],
+                            &x[j..j + 3],
+                            &params[2 * iq..2 * iq + 2],
+                            lam,
+                        )?;
+                    }
+                    #[cfg(test)]
+                    {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        pairs.fetch_add(chunk.len(), Relaxed);
+                        chunks.fetch_add(1, Relaxed);
+                    }
+                    Some(())
+                })?;
             for (&j, row) in batch.iter().zip(tile.chunks_exact(nq)) {
                 for (&i, t) in qp.iqseq.iter().zip(row) {
                     for (e, sites) in eq.iter_mut().zip(&t.energy) {

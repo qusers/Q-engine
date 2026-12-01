@@ -38,7 +38,10 @@ pub(super) fn whole_fallback(kernel: usize, n: usize) {
 fn check(r2: f64, bound: f64, g: Option<Geometry>, lj: (f64, f64, f64), q: (f64, f64)) {
     let (a, b, rlj) = lj;
     let (qq, rq) = q;
-    assert!(rlj <= bound && rq <= bound, "scalar radii ({rlj}, {rq}) exceed {bound}");
+    assert!(
+        rlj <= bound && rq <= bound,
+        "scalar radii ({rlj}, {rq}) exceed {bound}"
+    );
     if let Some(g) = g {
         let t = g.terms(a, b, qq);
         let (lj, dlj, ol) = eval_gapsys_lj(a, b, rlj, r2);
@@ -101,8 +104,12 @@ fn rounded_transition_and_signed_zero_terms() {
         assert_eq!(r2.sqrt(), r);
         let g = Geometry::exterior(r2, bound);
         assert_eq!(g.is_some(), r >= bound);
-        for (a, b, qq) in [(9.7, 3.13, -1.43), (-0.0, 0.0, -0.0),
-                           (0.0, 3.13, 0.0), (9.7, -0.0, -1.43)] {
+        for (a, b, qq) in [
+            (9.7, 3.13, -1.43),
+            (-0.0, 0.0, -0.0),
+            (0.0, 3.13, 0.0),
+            (9.7, -0.0, -1.43),
+        ] {
             check(r2, bound, g, (a, b, bound), (qq, bound));
         }
     }

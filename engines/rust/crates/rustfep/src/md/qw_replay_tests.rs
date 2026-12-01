@@ -16,7 +16,11 @@ fn pool(n: usize, f: impl FnOnce() + Send) {
 }
 
 fn case(rule: &str, method: &str, lam: [f64; 2]) -> (System, Vec<f64>) {
-    let tag = if rule == "geometric" { "_geometric" } else { "" };
+    let tag = if rule == "geometric" {
+        "_geometric"
+    } else {
+        ""
+    };
     let dir = format!("softcore-constraints/{method}{tag}_lincs_settle_l050");
     let text = |name: &str| fs::read_to_string(fixture(&format!("{dir}/{name}"))).unwrap();
     let top = topology::read(&fixture(&format!("softcore-constraints/{rule}.top"))).unwrap();
@@ -31,25 +35,37 @@ fn case(rule: &str, method: &str, lam: [f64; 2]) -> (System, Vec<f64>) {
     let w = sys.nat_solute;
     assert!(sys.sv.nwat >= 4);
     assert_eq!(sys.q.as_ref().unwrap().0.iqseq.len(), 4);
-    sys.qw_list = [w + 6, w, w + 3, w].into_iter().cycle().take(2048).collect();
+    sys.qw_list = [w + 6, w, w + 3, w]
+        .into_iter()
+        .cycle()
+        .take(2048)
+        .collect();
     sys.qw_list.push(w + 9); // unique late water after two full replay tiles
     (sys, top.xtop)
 }
 
 fn seed(n: usize) -> Vec<f64> {
-    (0..n).map(|k| [-0.0, 0.03125, 0.0, -2.75, 17.33][k % 5]).collect()
+    (0..n)
+        .map(|k| [-0.0, 0.03125, 0.0, -2.75, 17.33][k % 5])
+        .collect()
 }
 
 fn bits(label: &str, got: &[f64], want: &[f64]) {
     assert_eq!(got.len(), want.len());
     for (k, (a, b)) in got.iter().zip(want).enumerate() {
-        assert_eq!(a.to_bits(), b.to_bits(), "{label}[{k}] = {a:e}, expected {b:e}");
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "{label}[{k}] = {a:e}, expected {b:e}"
+        );
     }
 }
 
 fn scalar(sys: &System, x: &[f64], d: &mut [f64]) -> Vec<(f64, f64)> {
     let qp = &sys.q.as_ref().unwrap().0;
-    qp.nonlinear.as_ref().unwrap()
+    qp.nonlinear
+        .as_ref()
+        .unwrap()
         .qw_energy(qp, &sys.sp, &sys.sv, &sys.qw_list, &sys.lambdas, x, d)
 }
 
@@ -72,8 +88,13 @@ fn compare(sys: &System, x: &[f64], incoming: &[f64]) -> (Vec<f64>, (usize, usiz
 fn abandoned(sys: &System, x: &[f64], incoming: &[f64]) {
     let qp = &sys.q.as_ref().unwrap().0;
     let mut d = incoming.to_vec();
-    assert!(qp.nonlinear.as_ref().unwrap()
-        .try_qw_replay(qp, &sys.sp, &sys.sv, &sys.qw_list, &sys.lambdas, x, &mut d).is_none());
+    assert!(
+        qp.nonlinear
+            .as_ref()
+            .unwrap()
+            .try_qw_replay(qp, &sys.sp, &sys.sv, &sys.qw_list, &sys.lambdas, x, &mut d)
+            .is_none()
+    );
     bits("before scalar fallback", &d, incoming);
 }
 
@@ -84,10 +105,15 @@ fn completed(sys: &System, (pairs, chunks): (usize, usize)) {
 }
 
 fn site_counts(sys: &System, before: &[f64], after: &[f64]) -> [usize; 3] {
-    std::array::from_fn(|site| sys.qw_list.iter().filter(|&&j| {
-        let a = 3 * (j + site);
-        (a..a + 3).any(|k| before[k] != after[k])
-    }).count())
+    std::array::from_fn(|site| {
+        sys.qw_list
+            .iter()
+            .filter(|&&j| {
+                let a = 3 * (j + site);
+                (a..a + 3).any(|k| before[k] != after[k])
+            })
+            .count()
+    })
 }
 
 // Repeated and nonmonotone water rows and Q indices, missing water rows,
@@ -116,7 +142,11 @@ fn ordered(rule: &str) {
             let (d, counts) = compare(&sys, &x, &incoming);
             completed(&sys, counts);
             assert!(site_counts(&sys, &incoming, &d).iter().all(|&n| n > 0));
-            bits("unlisted waters", &d[3 * (sys.nat_solute + 12)..], &incoming[3 * (sys.nat_solute + 12)..]);
+            bits(
+                "unlisted waters",
+                &d[3 * (sys.nat_solute + 12)..],
+                &incoming[3 * (sys.nat_solute + 12)..],
+            );
         }
     });
 }
@@ -145,11 +175,24 @@ fn late_overlap_preserves_scalar_panic_and_prefix() {
             let run = |candidate| {
                 let mut d = incoming.clone();
                 let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if candidate { sys.step_qw(&x, &mut d).unwrap() } else { scalar(&sys, &x, &mut d) }
-                })).unwrap_err();
-                let message = err.downcast_ref::<String>().map(String::as_str)
-                    .or_else(|| err.downcast_ref::<&str>().copied()).unwrap();
-                assert_eq!(message, format!("nonlinear softcore encountered exact overlap in an active Q-water {name} pair"));
+                    if candidate {
+                        sys.step_qw(&x, &mut d).unwrap()
+                    } else {
+                        scalar(&sys, &x, &mut d)
+                    }
+                }))
+                .unwrap_err();
+                let message = err
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| err.downcast_ref::<&str>().copied())
+                    .unwrap();
+                assert_eq!(
+                    message,
+                    format!(
+                        "nonlinear softcore encountered exact overlap in an active Q-water {name} pair"
+                    )
+                );
                 d
             };
             let ds = run(false);
@@ -172,8 +215,12 @@ fn signed_nan_inputs_and_nonfinite_results_abandon_whole_call() {
         };
         for (bad_x, bad_d) in [(true, false), (false, true), (true, true)] {
             let (mut x, mut d) = (x.clone(), incoming.clone());
-            if bad_x { x[3 * j] = f64::from_bits(0xfff8_0000_000a_bcde); }
-            if bad_d { d[3 * j] = f64::from_bits(0x7ff8_1234_0000_0001); }
+            if bad_x {
+                x[3 * j] = f64::from_bits(0xfff8_0000_000a_bcde);
+            }
+            if bad_d {
+                d[3 * j] = f64::from_bits(0x7ff8_1234_0000_0001);
+            }
             check(&sys, &x, &d);
         }
         let mut huge = x.clone();
@@ -277,7 +324,11 @@ fn ordinary_step_enters_only_at_or_above_threshold() {
         let incoming = seed(x.len());
         let (d, counts) = compare(&sys, &x, &incoming);
         completed(&sys, counts);
-        bits("excluded water", &d[3 * absent..3 * absent + 9], &incoming[3 * absent..3 * absent + 9]);
+        bits(
+            "excluded water",
+            &d[3 * absent..3 * absent + 9],
+            &incoming[3 * absent..3 * absent + 9],
+        );
         sys.pot_energy_for(1, &x, true);
         assert_eq!(COMPLETED.take(), counts); // the actual step's force assembly
         sys.pot_energy(0, &x); // public/diagnostic, SD and FIRE both phases
@@ -306,13 +357,24 @@ fn method_thread_mode_source_and_foreign_exclusions() {
         sys.pbc = Some(PbcBox::new([40.0; 3], [0.0; 3]));
         excluded(&sys, &x);
         sys.pbc = None;
-        sys.neq = Some(Neq { sigmoidal: false, l_sigmoid: 1.0, nsteps: 10 });
+        sys.neq = Some(Neq {
+            sigmoidal: false,
+            l_sigmoid: 1.0,
+            nsteps: 10,
+        });
         excluded(&sys, &x);
         sys.neq = None;
         sys.par.fast = true;
         excluded(&sys, &x);
         sys.par.fast = false;
-        sys.q.as_mut().unwrap().0.nonlinear.as_mut().unwrap().general = true;
+        sys.q
+            .as_mut()
+            .unwrap()
+            .0
+            .nonlinear
+            .as_mut()
+            .unwrap()
+            .general = true;
         excluded(&sys, &x); // direct foreign, even at startup lambda
         // The fast kernel's general-radius fallback is still the scalar call.
         let qp = &sys.q.as_ref().unwrap().0;
@@ -320,11 +382,17 @@ fn method_thread_mode_source_and_foreign_exclusions() {
         let mut ds = d.clone();
         let es = scalar(&sys, &x, &mut ds);
         COMPLETED.take();
-        let e = sys.sv.qw_energy_fast(&sys.sp, qp, &sys.qw_list, &sys.lambdas, &x, &mut d);
+        let e = sys
+            .sv
+            .qw_energy_fast(&sys.sp, qp, &sys.qw_list, &sys.lambdas, &x, &mut d);
         assert_eq!(COMPLETED.take(), (0, 0));
         bits("fast fallback", &d, &ds);
         for s in 0..2 {
-            bits("fast fallback energy", &[e[s].0, e[s].1], &[es[s].0, es[s].1]);
+            bits(
+                "fast fallback energy",
+                &[e[s].0, e[s].1],
+                &[es[s].0, es[s].1],
+            );
         }
         let qp = &mut sys.q.as_mut().unwrap().0;
         qp.nonlinear.as_mut().unwrap().general = false;
@@ -345,19 +413,37 @@ fn sealed_t15_matches_scalar() {
 
     let case = PathBuf::from(std::env::var_os("RUSTFEP_QW_T15_CASE").expect("T15 case directory"));
     let path = std::env::var("RUSTFEP_QW_RESTART").expect("inherited sealed restart fd path");
-    path.strip_prefix("/proc/self/fd/").expect("expected fd path").parse::<u32>().unwrap();
+    path.strip_prefix("/proc/self/fd/")
+        .expect("expected fd path")
+        .parse::<u32>()
+        .unwrap();
     let data = fs::read(path).unwrap(); // seal and pass_fds are the launching harness's responsibility
     let digest = |bytes: &[u8]| -> String {
-        Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
     };
     assert_eq!(data.len(), 375312);
-    assert_eq!(digest(&data), "51bc119ee624c8ae206ac9be6f20f884bdb86f9412f58bf630c3622de39e45f8");
+    assert_eq!(
+        digest(&data),
+        "51bc119ee624c8ae206ac9be6f20f884bdb86f9412f58bf630c3622de39e45f8"
+    );
     let text = fs::read_to_string(case.join("md_0500_0500.inp")).unwrap();
-    assert_eq!(digest(text.as_bytes()), "22d9247acd7d4ff6bf86613e1ff22762cc65533fc80e60835409299d61d09315");
+    assert_eq!(
+        digest(text.as_bytes()),
+        "22d9247acd7d4ff6bf86613e1ff22762cc65533fc80e60835409299d61d09315"
+    );
     let inp = input::parse(&text).unwrap();
     for (file, pin) in [
-        (&inp.top_file, "579d78ac842931a0e027519377fb5f39cd9d909d5b54e8567258cc3bb608bc3a"),
-        (&inp.fep_file, "5ebb748984e73f675cb6f94b5f044ef3c4f5339966d0d9a1a4fe2347b4c64744"),
+        (
+            &inp.top_file,
+            "579d78ac842931a0e027519377fb5f39cd9d909d5b54e8567258cc3bb608bc3a",
+        ),
+        (
+            &inp.fep_file,
+            "5ebb748984e73f675cb6f94b5f044ef3c4f5339966d0d9a1a4fe2347b4c64744",
+        ),
     ] {
         assert_eq!(digest(&fs::read(case.join(file)).unwrap()), pin, "{file}");
     }
@@ -366,7 +452,10 @@ fn sealed_t15_matches_scalar() {
     let r = Restart::read(&data, loaded.top.nat_pro, inp.periodic).unwrap();
     let mut sys = System::new(&loaded.top, loaded.fep.as_ref(), &inp);
     assert!(sys.par.on && !sys.par.fast && sys.gpu.is_none());
-    assert_eq!((crate::par::threads(), rayon::current_num_threads()), (4, 4));
+    assert_eq!(
+        (crate::par::threads(), rayon::current_num_threads()),
+        (4, 4)
+    );
     sys.make_pair_lists(&r.x);
     let incoming = seed(r.x.len());
     let (d, (pairs, chunks)) = compare(&sys, &r.x, &incoming);
@@ -375,6 +464,9 @@ fn sealed_t15_matches_scalar() {
     assert!(o > 0 && h1 > 0 && h2 > 0);
     sys.pot_energy_for(1, &r.x, true);
     assert_eq!(COMPLETED.take(), (pairs, chunks));
-    println!("qw-replay-shadow waters={} q_atoms={} pairs={pairs} chunks={chunks} oxygen={o} h1={h1} h2={h2}",
-        sys.qw_list.len(), sys.q.as_ref().unwrap().0.iqseq.len());
+    println!(
+        "qw-replay-shadow waters={} q_atoms={} pairs={pairs} chunks={chunks} oxygen={o} h1={h1} h2={h2}",
+        sys.qw_list.len(),
+        sys.q.as_ref().unwrap().0.iqseq.len()
+    );
 }
