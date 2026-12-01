@@ -32,6 +32,9 @@ use crate::pbc::PbcBox;
 use crate::qnonbonded::QPairs;
 use crate::topology::Topology;
 
+#[cfg(target_arch = "x86_64")]
+mod pw_avx;
+
 /// Bounds for a solute charge group in a sphere without switching atoms.
 /// Each component gap is bounded by that component of every finite atom
 /// distance. Squaring and adding in Q's order preserves that lower bound
@@ -1083,7 +1086,7 @@ impl Solvent {
     /// Fast-mode SPC/TIP3P solute–water kernel over compact `i`-grouped water
     /// oxygen indices ([`FastPw`]): hoists `x[i]`, `d[i]`, charge products and
     /// oxygen LJ `[a_o, b_o]` per solute atom `i`, evaluates electrostatics
-    /// only on water hydrogens, and processes two waters per iteration.
+    /// only on water hydrogens, and processes four waters per AVX tile.
     pub(crate) fn pw_energy_fast(
         &self,
         sp: &SolutePairs,
@@ -1091,10 +1094,32 @@ impl Solvent {
         x: &[f64],
         d: &mut [f64],
     ) -> (f64, f64) {
+        let to = sp.iac[self.nat_solute];
+        let params = |i: usize| {
+            let pi = sp.atoms[i];
+            let code = sp.ljcod[pi.typ as usize][to];
+            let [a, b] = sp.mixed(pi.typ, to as u32, code);
+            let co = f64::from(pi.crg * self.crg_ow);
+            let ch = f64::from(pi.crg * self.crg_hw);
+            (co, ch, a, b)
+        };
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx") {
+            // SAFETY: the CPU and OS support AVX at this call site.
+            #[allow(unsafe_code)]
+            return unsafe { pw_avx::energy(fp, x, d, params) };
+        }
+        Self::pw_energy_fast_scalar(fp, x, d, params)
+    }
+
+    fn pw_energy_fast_scalar(
+        fp: &FastPw,
+        x: &[f64],
+        d: &mut [f64],
+        params: impl Fn(usize) -> (f64, f64, f64, f64),
+    ) -> (f64, f64) {
         let x3 = x.as_chunks::<3>().0;
         let d3 = d.as_chunks_mut::<3>().0;
-        let to = sp.iac[self.nat_solute];
-        let (ow, hw) = (self.crg_ow, self.crg_hw);
         let waters = &fp.waters;
         let mut el2 = [0.0; 2];
         let mut vdw2 = [0.0; 2];
@@ -1104,12 +1129,7 @@ impl Solvent {
             let i = i_u32 as usize;
             let end = end_u32 as usize;
             let xi = x3[i];
-            let pi = sp.atoms[i];
-            let ti = pi.typ as usize;
-            let code_o = sp.ljcod[ti][to];
-            let [a_o, b_o] = sp.mixed(pi.typ, to as u32, code_o);
-            let co = f64::from(pi.crg * ow);
-            let ch = f64::from(pi.crg * hw);
+            let (co, ch, a_o, b_o) = params(i);
             let mut dix2 = [0.0; 2];
             let mut diy2 = [0.0; 2];
             let mut diz2 = [0.0; 2];
