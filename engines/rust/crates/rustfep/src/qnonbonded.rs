@@ -1514,7 +1514,11 @@ fn qp_segment_avx4(
     (
         reduce(el) + e,
         reduce(vdw) + v,
-        [reduce(dj[0]) + f[0], reduce(dj[1]) + f[1], reduce(dj[2]) + f[2]],
+        [
+            reduce(dj[0]) + f[0],
+            reduce(dj[1]) + f[1],
+            reduce(dj[2]) + f[2],
+        ],
     )
 }
 
@@ -1524,7 +1528,9 @@ mod qp_segment_tests {
 
     /// A deterministic pseudo-random sequence in [0, 1).
     fn lcg(state: &mut u64) -> f64 {
-        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (*state >> 11) as f64 / (1u64 << 53) as f64
     }
 
@@ -1577,9 +1583,27 @@ mod qp_segment_tests {
         let n = c.qx.len();
         let (mut dx, mut dy, mut dz) = (vec![0.25; n], vec![-0.5; n], vec![0.0; n]);
         let (e, v, f) = if simd {
-            qp_segment(true, [1.0, -2.0, 0.5], -0.417, 0.37, &seg, &mut dx, &mut dy, &mut dz)
+            qp_segment(
+                true,
+                [1.0, -2.0, 0.5],
+                -0.417,
+                0.37,
+                &seg,
+                &mut dx,
+                &mut dy,
+                &mut dz,
+            )
         } else {
-            qp_segment_scalar([1.0, -2.0, 0.5], -0.417, 0.37, &seg, 0, &mut dx, &mut dy, &mut dz)
+            qp_segment_scalar(
+                [1.0, -2.0, 0.5],
+                -0.417,
+                0.37,
+                &seg,
+                0,
+                &mut dx,
+                &mut dy,
+                &mut dz,
+            )
         };
         let mut dq = dx;
         dq.extend(dy);
@@ -1607,8 +1631,14 @@ mod qp_segment_tests {
                 // Sums of n terms of magnitude <= max|term|: reordering
                 // changes them by at most ~n·eps·Σ|t|; 1e-13 relative to the
                 // largest of 1 and |sum| is generous for n <= 61 here.
-                assert!(close(e0, e1, e0.abs() * n as f64), "el n={n} soft={soft}: {e0} {e1}");
-                assert!(close(v0, v1, v0.abs() * n as f64), "vdw n={n} soft={soft}: {v0} {v1}");
+                assert!(
+                    close(e0, e1, e0.abs() * n as f64),
+                    "el n={n} soft={soft}: {e0} {e1}"
+                );
+                assert!(
+                    close(v0, v1, v0.abs() * n as f64),
+                    "vdw n={n} soft={soft}: {v0} {v1}"
+                );
                 for c3 in 0..3 {
                     assert!(close(f0[c3], f1[c3], f0[c3].abs() * n as f64), "dj n={n}");
                 }
