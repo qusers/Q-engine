@@ -928,7 +928,8 @@ mod tests {
             assert!(
                 (got[k] - want[k]).abs() <= tol,
                 "n={n} phi[{k}]: {} vs {}, tol={tol:e}",
-                got[k], want[k]
+                got[k],
+                want[k]
             );
         }
     }
