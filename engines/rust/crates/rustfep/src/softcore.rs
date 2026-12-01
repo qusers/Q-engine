@@ -24,6 +24,8 @@
 //! - **Water.** The Q–water kernel takes the LJ code from the Q atom's
 //!   topology type, the Q atom's LJ set 1 and the water's set of that code.
 
+#[cfg(target_arch = "x86_64")]
+mod beutler_work;
 pub(crate) mod exterior;
 mod fast;
 #[cfg(target_arch = "x86_64")]
@@ -1279,13 +1281,36 @@ impl Nonlinear {
             // Single parallel pass over the fixed blocks of `par::blocks` for
             // both Q–protein and Q–water, summed in block order (thread-invariant).
             use rayon::prelude::*;
+            #[cfg(target_arch = "x86_64")]
+            let avx = (!gapsys && std::arch::is_x86_feature_detected!("avx")).then(|| {
+                beutler_work::states(targets, &src_lj, &src_q, &tgt_lj, &tgt_q)
+            });
             let parts: Vec<Vec<f64>> = (0..crate::par::blocks())
                 .into_par_iter()
                 .map(|b| {
+                    let pairs = &qp_list[crate::par::block_range(qp_list.len(), b)];
+                    let waters = &qw_list[crate::par::block_range(qw_list.len(), b)];
+                    #[cfg(target_arch = "x86_64")]
+                    if let Some(states) = &avx {
+                        let (p4, pt) = pairs.as_chunks::<4>();
+                        let (w4, wt) = waters.as_chunks::<4>();
+                        // SAFETY: states is Some only after runtime AVX detection.
+                        #[allow(unsafe_code)]
+                        let packed = unsafe {
+                            beutler_work::block(
+                                self, qp, sp, cache, x3, states, &qw_atoms, p4, w4, nt,
+                            )
+                        };
+                        if let Some(mut c) = packed {
+                            qp_part(&mut c, pt);
+                            qw_part(&mut c, wt);
+                            return c;
+                        }
+                    }
                     let mut c = vec![0.0; nt];
-                    qp_part(&mut c, &qp_list[crate::par::block_range(qp_list.len(), b)]);
+                    qp_part(&mut c, pairs);
                     if has_wat {
-                        qw_part(&mut c, &qw_list[crate::par::block_range(qw_list.len(), b)]);
+                        qw_part(&mut c, waters);
                     }
                     c
                 })
