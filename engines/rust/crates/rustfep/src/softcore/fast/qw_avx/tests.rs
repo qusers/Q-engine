@@ -14,8 +14,15 @@ struct Case {
 impl Case {
     fn new<const MODE: u8, const H_LJ: bool>(geom: bool) -> Self {
         let method = match MODE {
-            GAPSYS => SoftcoreMethod::Gapsys { alpha_lj: 0.9, alpha_q: 2.3, sigma_q: 1.0 },
-            BEUTLER => SoftcoreMethod::Beutler { alpha_lj: 0.5, alpha_c: 12.0 },
+            GAPSYS => SoftcoreMethod::Gapsys {
+                alpha_lj: 0.9,
+                alpha_q: 2.3,
+                sigma_q: 1.0,
+            },
+            BEUTLER => SoftcoreMethod::Beutler {
+                alpha_lj: 0.5,
+                alpha_c: 12.0,
+            },
             _ => SoftcoreMethod::Standard,
         };
         let sites = std::array::from_fn(|s| {
@@ -44,19 +51,45 @@ impl Case {
                     SHIFT => 20.0,
                     _ => 0.0,
                 };
-                QwSite1 { c12, c6, rlj, rq, rq2, qq, aux }
+                QwSite1 {
+                    c12,
+                    c6,
+                    rlj,
+                    rq,
+                    rq2,
+                    qq,
+                    aux,
+                }
             })
         });
         let o = sites[0][0];
-        let (a, b) = if MODE == GAPSYS { (o.rlj, o.rq) } else { (3.0, 2.8) };
+        let (a, b) = if MODE == GAPSYS {
+            (o.rlj, o.rq)
+        } else {
+            (3.0, 2.8)
+        };
         let mut x = vec![[0.0; 3]];
         let mut list = Vec::new();
-        for r in [a.next_down(), a, a.next_up(), 4.1, b.next_up(), b.next_down(), b, 2.4] {
+        for r in [
+            a.next_down(),
+            a,
+            a.next_up(),
+            4.1,
+            b.next_up(),
+            b.next_down(),
+            b,
+            2.4,
+        ] {
             list.push(x.len());
             x.extend([[r, 0.0, 0.0], [r + 0.7, 0.6, -0.2], [r - 0.1, -0.8, 0.5]]);
         }
         list.push(list[1]); // nonmonotone repeated scatter, and a one-lane tail
-        Self { method, sites, x, list }
+        Self {
+            method,
+            sites,
+            x,
+            list,
+        }
     }
 
     #[target_feature(enable = "avx")]
@@ -67,7 +100,13 @@ impl Case {
         let mut t = waters(list, &self.x);
         for (s, &lam) in LAM.iter().enumerate() {
             atom::<MODE, H_LJ>(
-                &mut t, self.x[0], &mut d[0], &self.sites[s], &self.method, lam, &mut e[s],
+                &mut t,
+                self.x[0],
+                &mut d[0],
+                &self.sites[s],
+                &self.method,
+                lam,
+                &mut e[s],
             );
         }
         scatter(&t, list, &mut d);
@@ -84,7 +123,17 @@ impl Case {
                 for (s, &lam) in LAM.iter().enumerate() {
                     let p = self.sites[s][usize::from(k != 0)];
                     let (ve, vl, dv) = if MODE >= GAPSYS {
-                        water_general(&self.method, p.c12, p.c6, p.rlj, p.qq, p.rq, rr, lam, k == 0)
+                        water_general(
+                            &self.method,
+                            p.c12,
+                            p.c6,
+                            p.rlj,
+                            p.qq,
+                            p.rq,
+                            rr,
+                            lam,
+                            k == 0,
+                        )
                     } else {
                         // nonbon2_qw scalar arithmetic: unshifted inverse sixth
                         // power supplies the derivative factor for shifted LJ.
@@ -93,7 +142,11 @@ impl Case {
                         let r6 = 1.0 / (1.0 / hc + p.aux);
                         let (va, vb) = (p.c12 * r6 * r6, p.c6 * r6);
                         let ve = p.qq * r2.sqrt();
-                        (ve, va - vb, r2 * (-ve - (12.0 * va - 6.0 * vb) * r6 / hc) * lam)
+                        (
+                            ve,
+                            va - vb,
+                            r2 * (-ve - (12.0 * va - 6.0 * vb) * r6 / hc) * lam,
+                        )
                     };
                     e[s].0 += ve;
                     e[s].1 += vl;
@@ -138,7 +191,10 @@ fn check<const MODE: u8, const H_LJ: bool>(geom: bool) {
             let mut energy = |offset| {
                 c.x[i][k] = x + offset;
                 let (e, _) = c.simd::<MODE, H_LJ>(n);
-                e.into_iter().zip(LAM).map(|((a, b), l)| l * (a + b)).sum::<f64>()
+                e.into_iter()
+                    .zip(LAM)
+                    .map(|((a, b), l)| l * (a + b))
+                    .sum::<f64>()
             };
             let h = 1e-5;
             near((energy(h) - energy(-h)) / (2.0 * h), g, 1e-6);
@@ -189,10 +245,25 @@ fn exceptional<const MODE: u8>() {
     c.x[c.list[n - 1]] = [0.0; 3];
     let list = &c.list[..n];
     let mut tiles = waters(list, &c.x);
-    let p = QwSite1 { rlj: 0.0, aux: 0.0, rq: 0.0, rq2: 0.0, ..c.sites[0][0] };
+    let p = QwSite1 {
+        rlj: 0.0,
+        aux: 0.0,
+        rq: 0.0,
+        rq2: 0.0,
+        ..c.sites[0][0]
+    };
     let mut g = [0.0; 3];
     let mut e = (0.0, 0.0);
-    row::<MODE, true>(&mut tiles[0], c.x[0], &mut g, &p, &c.method, true, 0.0, &mut e);
+    row::<MODE, true>(
+        &mut tiles[0],
+        c.x[0],
+        &mut g,
+        &p,
+        &c.method,
+        true,
+        0.0,
+        &mut e,
+    );
     let (ve, vl, _) = water_general(&c.method, p.c12, p.c6, p.rlj, p.qq, p.rq, 0.0, 0.0, true);
     assert_eq!(e, (ve, vl));
     assert_eq!(g, [0.0; 3]);
@@ -200,7 +271,16 @@ fn exceptional<const MODE: u8>() {
     scatter(&tiles, list, &mut d);
     assert!(d.iter().flatten().all(|&v| v == 0.0));
     let active = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        row::<MODE, true>(&mut tiles[0], c.x[0], &mut g, &p, &c.method, true, 1.0, &mut e);
+        row::<MODE, true>(
+            &mut tiles[0],
+            c.x[0],
+            &mut g,
+            &p,
+            &c.method,
+            true,
+            1.0,
+            &mut e,
+        );
     }));
     assert!(active.is_err());
 }
@@ -236,13 +316,24 @@ fn qw_avx_fixture_dispatch_and_foreign_work() {
     ] {
         let prefix = "softcore-constraints";
         let top = crate::topology::read(&fixture(&format!("{prefix}/{rule}.top"))).unwrap();
-        let tag = if rule == "geometric" { "_geometric" } else { "" };
-        let source = if method == "standard" { "gapsys" } else { method };
+        let tag = if rule == "geometric" {
+            "_geometric"
+        } else {
+            ""
+        };
+        let source = if method == "standard" {
+            "gapsys"
+        } else {
+            method
+        };
         let text = std::fs::read_to_string(fixture(&format!(
             "{prefix}/{source}{tag}_lincs_settle_l050/system.fep"
         )))
         .unwrap()
-        .replace(&format!("softcore_method {source}"), &format!("softcore_method {method}"));
+        .replace(
+            &format!("softcore_method {source}"),
+            &format!("softcore_method {method}"),
+        );
         let fep = crate::fep::load(&text, &top).unwrap();
         let indices: Vec<_> = fep.iqseq.iter().map(|&i| i as usize - 1).collect();
         let sp = SolutePairs::new(&top, &indices);
@@ -272,7 +363,18 @@ fn qw_avx_fixture_dispatch_and_foreign_work() {
         if let Some(nl) = &qp.nonlinear {
             let work = |e: &[(f64, f64)]| {
                 let totals = e.iter().map(|&(a, b)| a + b).collect::<Vec<_>>();
-                nl.correction_work(&qp, &sp, &sv, &[], &list, &LAM, &totals, &[0.2, 0.8], x, false)
+                nl.correction_work(
+                    &qp,
+                    &sp,
+                    &sv,
+                    &[],
+                    &list,
+                    &LAM,
+                    &totals,
+                    &[0.2, 0.8],
+                    x,
+                    false,
+                )
             };
             for (a, b) in work(&e).into_iter().zip(work(&es)) {
                 near(a, b, 2e-12);

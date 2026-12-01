@@ -282,7 +282,12 @@ impl Nonlinear {
             let xj = xc[j];
             let cj = sp.atoms[j].crg;
             let qj_abs = (f64::from(cj) / self.sqrt_cc).abs();
-            let partner = Partner { xj, cj, qj_abs, sigma_q };
+            let partner = Partner {
+                xj,
+                cj,
+                qj_abs,
+                sigma_q,
+            };
             let mut dj = [[0.0f64; 4]; 3];
             for s in 0..ns {
                 let lam = lambdas[s];
@@ -292,9 +297,19 @@ impl Nonlinear {
                 let start = 4 * nc;
                 let n = st.atoms.len();
                 qp_row::<BEUTLER>(
-                    &self.method, &packed[s], rows, &mut dq[s], &st.atoms[start..],
-                    &st.lj[jt * n + start..(jt + 1) * n], xc, &mut dq_tail[s], partner,
-                    lam, &mut el4[s], &mut vdw4[s], &mut dj,
+                    &self.method,
+                    &packed[s],
+                    rows,
+                    &mut dq[s],
+                    &st.atoms[start..],
+                    &st.lj[jt * n + start..(jt + 1) * n],
+                    xc,
+                    &mut dq_tail[s],
+                    partner,
+                    lam,
+                    &mut el4[s],
+                    &mut vdw4[s],
+                    &mut dj,
                 );
             }
             let dc = d.as_chunks_mut::<3>().0;
@@ -342,12 +357,21 @@ fn qp_row<const BEUTLER: bool>(
     if !packed.is_empty() {
         qp_tiles::<BEUTLER>(method, packed, rows, dq, partner, lam, els, vdws, dj);
     }
-    let Partner { xj, cj, qj_abs, sigma_q } = partner;
+    let Partner {
+        xj,
+        cj,
+        qj_abs,
+        sigma_q,
+    } = partner;
     for ((a, l), g) in tail.iter().zip(tail_lj).zip(dq_tail) {
         let dx: [_; 3] = std::array::from_fn(|k| xj[k] - xc[a.i][k]);
         let rr = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
         let qq = f64::from(a.crg * cj);
-        let rq = if BEUTLER { a.qf } else { a.qf * (1.0 + sigma_q * (a.qi_abs * qj_abs)) };
+        let rq = if BEUTLER {
+            a.qf
+        } else {
+            a.qf * (1.0 + sigma_q * (a.qi_abs * qj_abs))
+        };
         let site = [l[0], l[1], l[2], l[3], qq, rq];
         let (vel, vlj, dv) = scalar_site::<BEUTLER>(method, &site, rr, lam);
         els[0] += vel;
@@ -377,12 +401,15 @@ fn qp_tiles<const BEUTLER: bool>(
         // SAFETY: CPU and OS support AVX, including the stores in qp_tiles_avx4.
         #[allow(unsafe_code)]
         return unsafe {
-            qp_tiles_avx4::<BEUTLER>(
-                method, packed, rows, dq, partner, lam, els, vdws, dj,
-            )
+            qp_tiles_avx4::<BEUTLER>(method, packed, rows, dq, partner, lam, els, vdws, dj)
         };
     }
-    let Partner { xj, cj, qj_abs, sigma_q } = partner;
+    let Partner {
+        xj,
+        cj,
+        qj_abs,
+        sigma_q,
+    } = partner;
     for ((q, l), g) in packed.iter().zip(rows).zip(dq) {
         for m in 0..4 {
             let dx: [_; 3] = std::array::from_fn(|k| xj[k] - q.x[k][m]);
@@ -422,11 +449,11 @@ fn qp_tiles_avx4<const BEUTLER: bool>(
     dj: &mut [[f64; 4]; 3],
 ) {
     use std::arch::x86_64::{
-        __m256d, _CMP_GT_OQ, _CMP_LT_OQ, _mm256_add_pd as add, _mm256_and_pd,
-        _mm256_blendv_pd as blend, _mm256_cmp_pd, _mm256_cvtps_pd, _mm256_div_pd as div,
-        _mm256_movemask_pd as bits, _mm256_mul_pd as mul, _mm256_or_pd, _mm256_set1_pd as splat,
-        _mm256_setr_pd, _mm256_sqrt_pd as sqrt, _mm256_storeu_pd, _mm256_sub_pd as sub,
-        _mm_mul_ps, _mm_set1_ps, _mm_setr_ps,
+        __m256d, _CMP_GT_OQ, _CMP_LT_OQ, _mm_mul_ps, _mm_set1_ps, _mm_setr_ps,
+        _mm256_add_pd as add, _mm256_and_pd, _mm256_blendv_pd as blend, _mm256_cmp_pd,
+        _mm256_cvtps_pd, _mm256_div_pd as div, _mm256_movemask_pd as bits, _mm256_mul_pd as mul,
+        _mm256_or_pd, _mm256_set1_pd as splat, _mm256_setr_pd, _mm256_sqrt_pd as sqrt,
+        _mm256_storeu_pd, _mm256_sub_pd as sub,
     };
     let pack = |[a, b, c, d]: [f64; 4]| _mm256_setr_pd(a, b, c, d);
     let unpack = |v: __m256d| {
@@ -443,7 +470,12 @@ fn qp_tiles_avx4<const BEUTLER: bool>(
     let mut el = pack(*els);
     let mut vdw = pack(*vdws);
     let mut fj = dj.map(pack);
-    let Partner { xj, cj, qj_abs, sigma_q } = partner;
+    let Partner {
+        xj,
+        cj,
+        qj_abs,
+        sigma_q,
+    } = partner;
     for ((q, l), g) in packed.iter().zip(rows).zip(dq) {
         let dx: [_; 3] = std::array::from_fn(|k| sub(splat(xj[k]), pack(q.x[k])));
         let [xx, yy, zz] = dx.map(|v| mul(v, v));
@@ -453,7 +485,10 @@ fn qp_tiles_avx4<const BEUTLER: bool>(
         let rq = if BEUTLER {
             pack(q.qf)
         } else {
-            mul(pack(q.qf), add(one, mul(splat(sigma_q), mul(pack(q.qi_abs), splat(qj_abs)))))
+            mul(
+                pack(q.qf),
+                add(one, mul(splat(sigma_q), mul(pack(q.qi_abs), splat(qj_abs)))),
+            )
         };
         let rq2 = mul(rq, rq);
         let rr2 = mul(rr, rr);
@@ -474,16 +509,25 @@ fn qp_tiles_avx4<const BEUTLER: bool>(
             // when lambda is zero. Do not accumulate a singular reciprocal.
             let (rr, qq, rq) = (unpack(rr), unpack(qq), unpack(rq));
             let t: [_; 4] = std::array::from_fn(|i| {
-                pair_general(method, l.c12[i], l.c6[i], l.rlj[i], qq[i], rq[i], rr[i], lam)
+                pair_general(
+                    method, l.c12[i], l.c6[i], l.rlj[i], qq[i], rq[i], rr[i], lam,
+                )
             });
-            (pack(t.map(|v| v.0)), pack(t.map(|v| v.1)), pack(t.map(|v| v.2)))
+            (
+                pack(t.map(|v| v.0)),
+                pack(t.map(|v| v.1)),
+                pack(t.map(|v| v.2)),
+            )
         } else if BEUTLER {
             let iq = div(one, den_q);
             let vel = mul(qq, sqrt(iq));
             let inv = div(one, den_lj);
             let va = mul(mul(c12, inv), inv);
             let vb = mul(c6, inv);
-            let lj_d = mul(mul(sub(mul(splat(6.0), vb), mul(splat(12.0), va)), rr2), inv);
+            let lj_d = mul(
+                mul(sub(mul(splat(6.0), vb), mul(splat(12.0), va)), rr2),
+                inv,
+            );
             (vel, sub(va, vb), mul(sub(lj_d, mul(vel, iq)), splat(lam)))
         } else {
             let inv2 = div(one, rr);
@@ -519,7 +563,10 @@ fn qp_tiles_avx4<const BEUTLER: bool>(
                     let term = |k, v, p| mul(mul(splat(k), v), p);
                     let (v, d) = quadratic(
                         sub(term(78.0, c12, mul(i12, i2)), term(21.0, c6, mul(i6, i2))),
-                        sub(term(168.0, c12, mul(i12, inv)), term(48.0, c6, mul(i6, inv))),
+                        sub(
+                            term(168.0, c12, mul(i12, inv)),
+                            term(48.0, c6, mul(i6, inv)),
+                        ),
                         sub(term(91.0, c12, i12), term(28.0, c6, i6)),
                     );
                     vlj = blend(vlj, v, lj);

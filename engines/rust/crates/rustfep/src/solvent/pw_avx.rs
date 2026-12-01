@@ -14,14 +14,18 @@ use std::arch::x86_64::{
 fn load(a: &[f64; 4]) -> V {
     // SAFETY: four readable doubles, no vector alignment requirement.
     #[allow(unsafe_code)]
-    unsafe { _mm256_loadu_pd(a.as_ptr()) }
+    unsafe {
+        _mm256_loadu_pd(a.as_ptr())
+    }
 }
 
 #[target_feature(enable = "avx")]
 fn store(a: &mut [f64; 4], v: V) {
     // SAFETY: four writable doubles, no vector alignment requirement.
     #[allow(unsafe_code)]
-    unsafe { _mm256_storeu_pd(a.as_mut_ptr(), v) }
+    unsafe {
+        _mm256_storeu_pd(a.as_mut_ptr(), v)
+    }
 }
 
 #[target_feature(enable = "avx")]

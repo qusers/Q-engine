@@ -16,11 +16,24 @@ struct Case {
 impl Case {
     fn new<const B: bool>(n: usize, geom: bool, lam: f64) -> Self {
         let method = if B {
-            SoftcoreMethod::Beutler { alpha_lj: 0.5, alpha_c: 8.0 }
+            SoftcoreMethod::Beutler {
+                alpha_lj: 0.5,
+                alpha_c: 8.0,
+            }
         } else {
-            SoftcoreMethod::Gapsys { alpha_lj: 0.9, alpha_q: 2.0, sigma_q: SIGMA_Q }
+            SoftcoreMethod::Gapsys {
+                alpha_lj: 0.9,
+                alpha_q: 2.0,
+                sigma_q: SIGMA_Q,
+            }
         };
-        let mut c = Case { method, atoms: vec![], lj: vec![], x: vec![], lam };
+        let mut c = Case {
+            method,
+            atoms: vec![],
+            lj: vec![],
+            x: vec![],
+            lam,
+        };
         for i in 0..n {
             let crg = if i % 2 == 0 { 4.7123 } else { -5.2145 };
             let qi_abs = f64::from(crg).abs() / CC_ROOT;
@@ -77,8 +90,19 @@ impl Case {
             sigma_q: SIGMA_Q,
         };
         qp_row::<B>(
-            &self.method, &q, &lj, &mut dq, tail, lj_tail, &self.x, &mut dt, partner,
-            self.lam, &mut el, &mut vdw, &mut dj,
+            &self.method,
+            &q,
+            &lj,
+            &mut dq,
+            tail,
+            lj_tail,
+            &self.x,
+            &mut dt,
+            partner,
+            self.lam,
+            &mut el,
+            &mut vdw,
+            &mut dj,
         );
         let mut d = Vec::new();
         for tile in dq {
@@ -98,9 +122,19 @@ impl Case {
         for (a, l) in self.atoms.iter().zip(&self.lj) {
             let dx: [_; 3] = std::array::from_fn(|k| xj[k] - self.x[a.i][k]);
             let rr = dx.iter().map(|v| v * v).sum();
-            let rq = a.qf * self.method.charge_factor(a.qi_abs, f64::from(CJ).abs() / CC_ROOT);
+            let rq = a.qf
+                * self
+                    .method
+                    .charge_factor(a.qi_abs, f64::from(CJ).abs() / CC_ROOT);
             let (el, vdw, dv) = pair_general(
-                &self.method, l[0], l[1], l[2], f64::from(a.crg * CJ), rq, rr, self.lam,
+                &self.method,
+                l[0],
+                l[1],
+                l[2],
+                f64::from(a.crg * CJ),
+                rq,
+                rr,
+                self.lam,
             );
             e[0] += el;
             e[1] += vdw;

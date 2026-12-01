@@ -8,8 +8,8 @@ use crate::solvent::Solvent;
 use std::arch::x86_64::{
     __m256d as V, _CMP_GT_OQ, _CMP_LT_OQ, _mm256_add_pd as add, _mm256_and_pd as and,
     _mm256_blendv_pd as blend, _mm256_cmp_pd as cmp, _mm256_div_pd as div,
-    _mm256_movemask_pd as bits, _mm256_mul_pd as mul, _mm256_set1_pd as splat,
-    _mm256_setr_pd, _mm256_sqrt_pd as sqrt, _mm256_storeu_pd, _mm256_sub_pd as sub,
+    _mm256_movemask_pd as bits, _mm256_mul_pd as mul, _mm256_set1_pd as splat, _mm256_setr_pd,
+    _mm256_sqrt_pd as sqrt, _mm256_storeu_pd, _mm256_sub_pd as sub,
 };
 
 const HARD: u8 = 0;
@@ -95,7 +95,11 @@ fn row<const MODE: u8, const LJ: bool>(
         let rr2 = mul(rr, rr);
         let rr3 = mul(rr2, rr);
         let den = add(rr3, splat(p.aux));
-        let den_q = if MODE == BEUTLER { add(rr, splat(p.rq2)) } else { rr };
+        let den_q = if MODE == BEUTLER {
+            add(rr, splat(p.rq2))
+        } else {
+            rr
+        };
         let valid = if MODE == BEUTLER && LJ {
             and(cmp::<_CMP_GT_OQ>(den, zero), cmp::<_CMP_GT_OQ>(den_q, zero))
         } else {
@@ -104,10 +108,13 @@ fn row<const MODE: u8, const LJ: bool>(
         let (ve, vl, dv) = if MODE >= GAPSYS && bits(valid) != 15 {
             // Exact contacts have special energy/overlap semantics. Don't
             // compute a singular reciprocal before the scalar decision.
-            let terms = lanes(rr).map(|r| {
-                water_general(method, p.c12, p.c6, p.rlj, p.qq, p.rq, r, lam, oxygen)
-            });
-            (pack(terms.map(|t| t.0)), pack(terms.map(|t| t.1)), pack(terms.map(|t| t.2)))
+            let terms = lanes(rr)
+                .map(|r| water_general(method, p.c12, p.c6, p.rlj, p.qq, p.rq, r, lam, oxygen));
+            (
+                pack(terms.map(|t| t.0)),
+                pack(terms.map(|t| t.1)),
+                pack(terms.map(|t| t.2)),
+            )
         } else {
             let inv = div(one, den_q);
             let mut ve = mul(splat(p.qq), sqrt(inv));
@@ -119,7 +126,11 @@ fn row<const MODE: u8, const LJ: bool>(
             let has_lj = LJ && (MODE < GAPSYS || p.c12 != 0.0 || p.c6 != 0.0);
             if has_lj {
                 let shifted = MODE == SHIFT || MODE == BEUTLER;
-                let r6 = if shifted { div(one, den) } else { mul(mul(inv, inv), inv) };
+                let r6 = if shifted {
+                    div(one, den)
+                } else {
+                    mul(mul(inv, inv), inv)
+                };
                 let va = mul(mul(splat(p.c12), r6), r6);
                 let vb = mul(splat(p.c6), r6);
                 vl = sub(va, vb);
@@ -220,7 +231,10 @@ pub(crate) fn linear(
                     rq: 0.0,
                     rq2: 0.0,
                 };
-                let h = QwSite1 { qq: f64::from(q.crg * sv.crg_hw), ..o };
+                let h = QwSite1 {
+                    qq: f64::from(q.crg * sv.crg_hw),
+                    ..o
+                };
                 let sites = [o, h];
                 let (p, dq, m, e) = (x[q.i], &mut d[q.i], &SoftcoreMethod::Standard, &mut eq[s]);
                 if shift {
