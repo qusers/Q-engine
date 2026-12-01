@@ -1303,7 +1303,7 @@ impl PpShells {
 }
 
 #[cfg(test)]
-mod fast_pp_lanes {
+pub(crate) mod fast_pp_lanes {
     use super::*;
 
     // Small, non-collinear sphere rows; no external Q fixtures needed.
@@ -1317,7 +1317,7 @@ mod fast_pp_lanes {
         [2.15, -1.62, 1.70],
     ];
 
-    fn model(geometric: bool) -> SolutePairs {
+    pub(crate) fn model(geometric: bool) -> SolutePairs {
         let avdw = vec![[0.81, 0.64, 0.59], [0.72, 0.89, 0.54]];
         let bvdw = vec![[0.41, 0.53, 0.39], [0.31, 0.62, 0.47]];
         let crg = vec![1.234567, -2.345678, -0.654321, 0.479, -0.231, 1.21, 0.67];
