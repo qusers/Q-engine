@@ -14,7 +14,9 @@ fn system(geom: bool) -> (Nonlinear, QPairs, SolutePairs, Solvent, Vec<f64>) {
         name: name.into(),
         sybyl: String::new(),
     };
-    let mut x = vec![0.0, 0.0, 0.0, 1.6, 0.4, -0.5, 3.8, -0.6, 0.4, -2.9, 0.2, 1.0];
+    let mut x = vec![
+        0.0, 0.0, 0.0, 1.6, 0.4, -0.5, 3.8, -0.6, 0.4, -2.9, 0.2, 1.0,
+    ];
     let mut iac = vec![1; 4];
     let mut crg = vec![0.3, -0.1, 0.15, -0.27];
     for i in 0..4 {
@@ -61,7 +63,11 @@ fn system(geom: bool) -> (Nonlinear, QPairs, SolutePairs, Solvent, Vec<f64>) {
         // Include H LJ for the geometric case, SPC H (no LJ) for arithmetic.
         atom_types: vec![
             atom_type("C", a, b),
-            atom_type("H", if geom { 28.0 } else { 0.0 }, if geom { 2.0 } else { 0.0 }),
+            atom_type(
+                "H",
+                if geom { 28.0 } else { 0.0 },
+                if geom { 2.0 } else { 0.0 },
+            ),
         ],
         lj2: vec![],
         heavy: vec![true; n],

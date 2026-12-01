@@ -1282,9 +1282,8 @@ impl Nonlinear {
             // both Q–protein and Q–water, summed in block order (thread-invariant).
             use rayon::prelude::*;
             #[cfg(target_arch = "x86_64")]
-            let avx = (!gapsys && std::arch::is_x86_feature_detected!("avx")).then(|| {
-                beutler_work::states(targets, &src_lj, &src_q, &tgt_lj, &tgt_q)
-            });
+            let avx = (!gapsys && std::arch::is_x86_feature_detected!("avx"))
+                .then(|| beutler_work::states(targets, &src_lj, &src_q, &tgt_lj, &tgt_q));
             let parts: Vec<Vec<f64>> = (0..crate::par::blocks())
                 .into_par_iter()
                 .map(|b| {
