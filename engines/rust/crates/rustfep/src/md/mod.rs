@@ -913,10 +913,10 @@ impl System {
         v: &mut [f64],
         d: &[f64],
     ) -> Result<(usize, Temperatures), String> {
-        if crate::par::threads() > 1 {
-            if let Some(r) = self.integrate_fused(x, v, d) {
-                return r;
-            }
+        if crate::par::threads() > 1
+            && let Some(r) = self.integrate_fused(x, v, d)
+        {
+            return r;
         }
         let (tsu, tsw) = self.tscale;
         let t_upd = std::time::Instant::now();

@@ -131,8 +131,9 @@ fn ordered(rule: &str) {
             for (iq, &i) in qp.iqseq.iter().enumerate() {
                 x[3 * i..3 * i + 3].copy_from_slice(&[-(iq as f64), -0.0, 0.0]);
             }
-            for (k, xyz) in x[3 * sys.nat_solute..].chunks_exact_mut(3).enumerate() {
-                xyz.copy_from_slice(&[1.1 + 0.37 * k as f64, 0.0, -0.0]);
+            let waters = x[3 * sys.nat_solute..].as_chunks_mut::<3>().0;
+            for (k, xyz) in waters.iter_mut().enumerate() {
+                *xyz = [1.1 + 0.37 * k as f64, 0.0, -0.0];
             }
             // Exercise non-code-1 water parameters too (the scalar QW
             // routine does not reject code 3). Keep the O path at code 1.
@@ -259,8 +260,8 @@ fn finite_terms_overflow_replayed_gradient_or_energy() {
             for (iq, &i) in qp.iqseq.iter().enumerate() {
                 x[3 * i..3 * i + 3].copy_from_slice(&[-10.0 * iq as f64, 0.0, 0.0]);
             }
-            for xyz in x[3 * sys.nat_solute..].chunks_exact_mut(3) {
-                xyz.copy_from_slice(&[100.0, 0.0, 0.0]);
+            for xyz in x[3 * sys.nat_solute..].as_chunks_mut::<3>().0 {
+                *xyz = [100.0, 0.0, 0.0];
             }
             let i = qp.iqseq[0];
             let near = *sys.qw_list.last().unwrap();
@@ -404,6 +405,9 @@ fn method_thread_mode_source_and_foreign_exclusions() {
     });
 }
 
+// Needs a sealed T15 restart that only the Hábrók harness provides, so it is
+// compiled only with the `sealed-t15` feature (not in `scripts/check.sh`).
+#[cfg(feature = "sealed-t15")]
 #[test]
 #[ignore = "requires reconstructed T15, exact4 and the baseline-fast16 sealed restart fd"]
 fn sealed_t15_matches_scalar() {

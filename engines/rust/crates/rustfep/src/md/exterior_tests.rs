@@ -509,6 +509,9 @@ fn method_mode_and_source_dispatch() {
     }
 }
 
+// Needs a sealed T15 restart that only the Hábrók harness provides, so it is
+// compiled only with the `sealed-t15` feature (not in `scripts/check.sh`).
+#[cfg(feature = "sealed-t15")]
 #[test]
 #[ignore = "requires the pinned T15 midpoint and baseline fast16 sealed restart"]
 fn sealed_t15_matches_scalar() {
