@@ -156,7 +156,11 @@ fn real_lists(rule: &str) {
     // Prove actual entry from an exact force call, not just entry from the
     // isolated seeded oracle above. Neither lookup nor a list scan suffices.
     sys.pot_energy(0, &top.xtop);
-    assert_eq!(take_counts(), expected);
+    // A threaded exact call gives Q-solute pairs to the parallel ordered
+    // replay kernel (`qp_energy_parallel`) before the exterior path is
+    // tried, so only the Q-water list enters it there.
+    let qp = if sys.par.on { [0; 3] } else { expected[0] };
+    assert_eq!(take_counts(), [qp, expected[1]]);
 }
 
 #[test]
