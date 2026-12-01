@@ -7,20 +7,17 @@
 //!
 //! - Q atoms that are dummies in a state (no charge, no LJ) are not
 //!   visited in that state (their terms are exactly zero).
-//! - Two Q atoms at a time in 2-wide AoSoA layout with the partner's
-//!   position and gradient in registers, gradients of the Q atoms in a
-//!   flat local array, and O/H1/H2 unrolled for water.
-//! - Gapsys: a pair at or beyond both soft-core radii (`r² ≥ r_sc²`) is
-//!   plain LJ and Coulomb, computed without branches; only pairs inside a
-//!   radius (or at zero distance) go to the scalar soft-core functions,
-//!   with the exact kernels' overlap check. Beutler has no such radius
-//!   and is computed without branches throughout, with the scalar path
-//!   only where a denominator is not positive.
+//! - Four Q atoms at a time for solute (two for O/H1/H2), with local
+//!   gradients in lane order and the partner shared across lanes.
+//! - Gapsys: outside both soft radii only plain LJ and Coulomb are needed;
+//!   AVX solute tiles blend the interior quadratic potentials per lane.
+//!   Beutler uses positive softened denominators throughout. Singular
+//!   tiles use the scalar overlap and contact-energy handling.
 //!
 //! The radii are the exact kernels' table path (`general == false`); the
 //! direct foreign evaluation (`general`) keeps the exact kernels.
 
-use super::{Nonlinear, overlap_die, pow6};
+use super::{Nonlinear, SoftcoreMethod, overlap_die, pow6};
 use crate::nonbonded::SolutePairs;
 use crate::qnonbonded::{QEnergies, QPPair, QPairs};
 
@@ -38,6 +35,33 @@ pub(super) struct QpAtom {
     qf: f64,
 }
 
+/// Four non-dummy Q atoms, repacked once per force block.
+struct Q4 {
+    x: [[f64; 4]; 3],
+    crg: [f32; 4],
+    qi_abs: [f64; 4],
+    qf: [f64; 4],
+}
+
+impl Q4 {
+    fn new(q: &[QpAtom; 4], xc: &[[f64; 3]]) -> Self {
+        Self {
+            x: std::array::from_fn(|k| q.map(|a| xc[a.i][k])),
+            crg: q.map(|a| a.crg),
+            qi_abs: q.map(|a| a.qi_abs),
+            qf: q.map(|a| a.qf),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Partner {
+    xj: [f64; 3],
+    cj: f32,
+    qj_abs: f64,
+    sigma_q: f64,
+}
+
 /// Per state: the Q atoms that are not dummies and, per topology type of
 /// the partner, `[c12, c6, r_lj, aux]` for each of them (`aux` = `r_lj²`
 /// for Gapsys, `r_lj⁶` for Beutler), indexed `jt * n + p`.
@@ -45,18 +69,29 @@ pub(super) struct QpAtom {
 pub(super) struct QpState {
     atoms: Vec<QpAtom>,
     lj: Vec<[f64; 4]>,
-    /// The same, two Q atoms per entry, lanes contiguous (pairs of
-    /// `atoms`, without an odd last one), indexed `jt * (n / 2) + c`.
-    lj2: Vec<Lj2>,
+    /// The same, four Q atoms per entry, lanes contiguous (quartets of
+    /// `atoms`, without the tail), indexed `jt * (n / 4) + c`.
+    lj4: Vec<Lj4>,
 }
 
-/// `[c12, c6, r_lj, aux]` of two Q atoms, one array per field.
+/// `[c12, c6, r_lj, aux]` of four Q atoms, one array per field.
 #[derive(Debug, Clone, Copy, Default)]
-pub(super) struct Lj2 {
-    c12: [f64; 2],
-    c6: [f64; 2],
-    rlj: [f64; 2],
-    aux: [f64; 2],
+struct Lj4 {
+    c12: [f64; 4],
+    c6: [f64; 4],
+    rlj: [f64; 4],
+    aux: [f64; 4],
+}
+
+impl Lj4 {
+    fn new(tile: &[[f64; 4]; 4]) -> Self {
+        Self {
+            c12: tile.map(|v| v[0]),
+            c6: tile.map(|v| v[1]),
+            rlj: tile.map(|v| v[2]),
+            aux: tile.map(|v| v[3]),
+        }
+    }
 }
 
 /// Fast-mode Q–ordinary tables, built once with the start-up radii.
@@ -110,19 +145,13 @@ impl FastQp {
                 }
             }
             let n = active.len();
-            let mut lj2 = Vec::with_capacity(natyps * (n / 2));
+            let mut lj4 = Vec::with_capacity(natyps * (n / 4));
             for jt in 0..natyps {
-                for c in 0..n / 2 {
-                    let (a, b) = (lj[jt * n + 2 * c], lj[jt * n + 2 * c + 1]);
-                    lj2.push(Lj2 {
-                        c12: [a[0], b[0]],
-                        c6: [a[1], b[1]],
-                        rlj: [a[2], b[2]],
-                        aux: [a[3], b[3]],
-                    });
+                for tile in lj[jt * n..(jt + 1) * n].as_chunks::<4>().0 {
+                    lj4.push(Lj4::new(tile));
                 }
             }
-            states.push(QpState { atoms, lj, lj2 });
+            states.push(QpState { atoms, lj, lj4 });
         }
         let type_ok = (0..natyps)
             .map(|jt| (0..nqat).all(|iq| sp.ljcod[jt][sp.iac[qp.iqseq[iq]]] == 1))
@@ -137,7 +166,7 @@ impl FastQp {
 #[cold]
 #[inline(never)]
 fn pair_general(
-    nl: &Nonlinear,
+    method: &SoftcoreMethod,
     c12: f64,
     c6: f64,
     rlj: f64,
@@ -146,8 +175,8 @@ fn pair_general(
     rr: f64,
     lam: f64,
 ) -> (f64, f64, f64) {
-    let (va, dv_lj, ov_lj) = nl.method.eval_lj(c12, c6, rlj, rr);
-    let (vel, dv_el, ov_q) = nl.method.eval_coulomb(qq, rq, rr);
+    let (va, dv_lj, ov_lj) = method.eval_lj(c12, c6, rlj, rr);
+    let (vel, dv_el, ov_q) = method.eval_coulomb(qq, rq, rr);
     if (ov_lj || ov_q) && lam > 1.0e-12 && (c12 != 0.0 || c6 != 0.0 || qq != 0.0) {
         overlap_die("Q-protein");
     }
@@ -207,42 +236,25 @@ impl Nonlinear {
         };
         let fq = &self.fast_qp;
         let xc = x.as_chunks::<3>().0;
-        /// Two Q atoms, lanes contiguous.
-        struct Q2 {
-            x: [[f64; 2]; 3],
-            crg: [f32; 2],
-            qi_abs: [f64; 2],
-            qf: [f64; 2],
-        }
-        let packed: Vec<Vec<Q2>> = fq
+        let packed: Vec<Vec<Q4>> = fq
             .states
             .iter()
             .map(|st| {
                 st.atoms
-                    .as_chunks::<2>()
+                    .as_chunks::<4>()
                     .0
                     .iter()
-                    .map(|[a, b]| {
-                        let (xa, xb) = (xc[a.i], xc[b.i]);
-                        Q2 {
-                            x: [[xa[0], xb[0]], [xa[1], xb[1]], [xa[2], xb[2]]],
-                            crg: [a.crg, b.crg],
-                            qi_abs: [a.qi_abs, b.qi_abs],
-                            qf: [a.qf, b.qf],
-                        }
-                    })
+                    .map(|q| Q4::new(q, xc))
                     .collect()
             })
             .collect();
-        // Gradients of the Q atoms: per state, per pair, component, lane;
-        // and of an odd last atom.
-        let mut dq: Vec<Vec<[[f64; 2]; 3]>> = packed
+        let mut dq: Vec<Vec<[[f64; 4]; 3]>> = packed
             .iter()
-            .map(|p| vec![[[0.0; 2]; 3]; p.len()])
+            .map(|p| vec![[[0.0; 4]; 3]; p.len()])
             .collect();
-        let mut dq_tail = vec![[0.0f64; 3]; ns];
-        let mut el2 = vec![[0.0f64; 2]; ns];
-        let mut vdw2 = vec![[0.0f64; 2]; ns];
+        let mut dq_tail = vec![[[0.0f64; 3]; 3]; ns];
+        let mut el4 = vec![[0.0f64; 4]; ns];
+        let mut vdw4 = vec![[0.0f64; 4]; ns];
         let mut idx = 0;
         while idx < list.len() {
             let j = list[idx].j;
@@ -265,105 +277,271 @@ impl Nonlinear {
             let xj = xc[j];
             let cj = sp.atoms[j].crg;
             let qj_abs = (f64::from(cj) / self.sqrt_cc).abs();
-            let mut dj = [[0.0f64; 2]; 3];
+            let partner = Partner { xj, cj, qj_abs, sigma_q };
+            let mut dj = [[0.0f64; 4]; 3];
             for s in 0..ns {
                 let lam = lambdas[s];
                 let st = &fq.states[s];
                 let nc = packed[s].len();
-                let rows = &st.lj2[jt * nc..(jt + 1) * nc];
-                let mut els = el2[s];
-                let mut vdws = vdw2[s];
-                for ((q, l), g) in packed[s].iter().zip(rows).zip(dq[s].iter_mut()) {
-                    let mut dx = [[0.0; 2]; 3];
-                    let mut rr = [0.0; 2];
-                    let mut qq = [0.0; 2];
-                    let mut rq = [0.0; 2];
-                    let mut vel = [0.0; 2];
-                    let mut vlj = [0.0; 2];
-                    let mut dv = [0.0; 2];
-                    let mut ok = true;
-                    for m in 0..2 {
-                        for k in 0..3 {
-                            dx[k][m] = xj[k] - q.x[k][m];
-                        }
-                        rr[m] = dx[0][m] * dx[0][m] + dx[1][m] * dx[1][m] + dx[2][m] * dx[2][m];
-                        qq[m] = f64::from(q.crg[m] * cj);
-                        rq[m] = if BEUTLER {
-                            q.qf[m]
-                        } else {
-                            q.qf[m] * (1.0 + sigma_q * (q.qi_abs[m] * qj_abs))
-                        };
-                        let site = [l.c12[m], l.c6[m], l.rlj[m], l.aux[m], qq[m], rq[m]];
-                        ok &= is_plain::<BEUTLER>(&site, rr[m]);
-                        (vel[m], vlj[m], dv[m]) = plain::<BEUTLER>(&site, rr[m], lam);
-                    }
-                    if !ok {
-                        for m in 0..2 {
-                            (vel[m], vlj[m], dv[m]) = pair_general(
-                                self, l.c12[m], l.c6[m], l.rlj[m], qq[m], rq[m], rr[m], lam,
-                            );
-                        }
-                    }
-                    for m in 0..2 {
-                        els[m] += vel[m];
-                        vdws[m] += vlj[m];
-                        for k in 0..3 {
-                            let f = dv[m] * dx[k][m];
-                            g[k][m] -= f;
-                            dj[k][m] += f;
-                        }
-                    }
-                }
-                if st.atoms.len() % 2 == 1 {
-                    let n = st.atoms.len();
-                    let a = &st.atoms[n - 1];
-                    let l = &st.lj[jt * n + n - 1];
-                    let p = xc[a.i];
-                    let dx = [xj[0] - p[0], xj[1] - p[1], xj[2] - p[2]];
-                    let rr = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
-                    let qq = f64::from(a.crg * cj);
-                    let rq = if BEUTLER {
-                        a.qf
-                    } else {
-                        a.qf * (1.0 + sigma_q * (a.qi_abs * qj_abs))
-                    };
-                    let (vel, vlj, dv) = pair_general(self, l[0], l[1], l[2], qq, rq, rr, lam);
-                    els[0] += vel;
-                    vdws[0] += vlj;
-                    for k in 0..3 {
-                        let f = dv * dx[k];
-                        dq_tail[s][k] -= f;
-                        dj[k][0] += f;
-                    }
-                }
-                el2[s] = els;
-                vdw2[s] = vdws;
+                let rows = &st.lj4[jt * nc..(jt + 1) * nc];
+                let start = 4 * nc;
+                let n = st.atoms.len();
+                qp_row::<BEUTLER>(
+                    &self.method, &packed[s], rows, &mut dq[s], &st.atoms[start..],
+                    &st.lj[jt * n + start..(jt + 1) * n], xc, &mut dq_tail[s], partner,
+                    lam, &mut el4[s], &mut vdw4[s], &mut dj,
+                );
             }
             let dc = d.as_chunks_mut::<3>().0;
             for k in 0..3 {
-                dc[j][k] += dj[k][0] + dj[k][1];
+                dc[j][k] += dj[k].iter().sum::<f64>();
             }
             idx += nqat;
         }
         let dc = d.as_chunks_mut::<3>().0;
         for (s, st) in fq.states.iter().enumerate() {
-            for (pair, g) in st.atoms.as_chunks::<2>().0.iter().zip(&dq[s]) {
-                for m in 0..2 {
-                    for k in 0..3 {
-                        dc[pair[m].i][k] += g[k][m];
+            for (tile, g) in st.atoms.as_chunks::<4>().0.iter().zip(&dq[s]) {
+                for (m, a) in tile.iter().enumerate() {
+                    for (dst, v) in dc[a.i].iter_mut().zip(g) {
+                        *dst += v[m];
                     }
                 }
             }
-            if st.atoms.len() % 2 == 1 {
-                let i = st.atoms[st.atoms.len() - 1].i;
-                for k in 0..3 {
-                    dc[i][k] += dq_tail[s][k];
+            for (m, a) in st.atoms.as_chunks::<4>().1.iter().enumerate() {
+                for (dst, v) in dc[a.i].iter_mut().zip(dq_tail[s][m]) {
+                    *dst += v;
                 }
             }
-            eq[s].qp_el += el2[s][0] + el2[s][1];
-            eq[s].qp_vdw += vdw2[s][0] + vdw2[s][1];
+            eq[s].qp_el += el4[s].iter().sum::<f64>();
+            eq[s].qp_vdw += vdw4[s].iter().sum::<f64>();
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn qp_row<const BEUTLER: bool>(
+    method: &SoftcoreMethod,
+    packed: &[Q4],
+    rows: &[Lj4],
+    dq: &mut [[[f64; 4]; 3]],
+    tail: &[QpAtom],
+    tail_lj: &[[f64; 4]],
+    xc: &[[f64; 3]],
+    dq_tail: &mut [[f64; 3]; 3],
+    partner: Partner,
+    lam: f64,
+    els: &mut [f64; 4],
+    vdws: &mut [f64; 4],
+    dj: &mut [[f64; 4]; 3],
+) {
+    if !packed.is_empty() {
+        qp_tiles::<BEUTLER>(method, packed, rows, dq, partner, lam, els, vdws, dj);
+    }
+    let Partner { xj, cj, qj_abs, sigma_q } = partner;
+    for ((a, l), g) in tail.iter().zip(tail_lj).zip(dq_tail) {
+        let dx: [_; 3] = std::array::from_fn(|k| xj[k] - xc[a.i][k]);
+        let rr = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
+        let qq = f64::from(a.crg * cj);
+        let rq = if BEUTLER { a.qf } else { a.qf * (1.0 + sigma_q * (a.qi_abs * qj_abs)) };
+        let site = [l[0], l[1], l[2], l[3], qq, rq];
+        let (vel, vlj, dv) = scalar_site::<BEUTLER>(method, &site, rr, lam);
+        els[0] += vel;
+        vdws[0] += vlj;
+        for k in 0..3 {
+            let f = dv * dx[k];
+            g[k] -= f;
+            dj[k][0] += f;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn qp_tiles<const BEUTLER: bool>(
+    method: &SoftcoreMethod,
+    packed: &[Q4],
+    rows: &[Lj4],
+    dq: &mut [[[f64; 4]; 3]],
+    partner: Partner,
+    lam: f64,
+    els: &mut [f64; 4],
+    vdws: &mut [f64; 4],
+    dj: &mut [[f64; 4]; 3],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx") {
+        // SAFETY: CPU and OS support AVX, including the stores in qp_tiles_avx4.
+        #[allow(unsafe_code)]
+        return unsafe {
+            qp_tiles_avx4::<BEUTLER>(
+                method, packed, rows, dq, partner, lam, els, vdws, dj,
+            )
+        };
+    }
+    let Partner { xj, cj, qj_abs, sigma_q } = partner;
+    for ((q, l), g) in packed.iter().zip(rows).zip(dq) {
+        for m in 0..4 {
+            let dx: [_; 3] = std::array::from_fn(|k| xj[k] - q.x[k][m]);
+            let rr = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
+            let qq = f64::from(q.crg[m] * cj);
+            let rq = if BEUTLER {
+                q.qf[m]
+            } else {
+                q.qf[m] * (1.0 + sigma_q * (q.qi_abs[m] * qj_abs))
+            };
+            let site = [l.c12[m], l.c6[m], l.rlj[m], l.aux[m], qq, rq];
+            let (vel, vlj, dv) = scalar_site::<BEUTLER>(method, &site, rr, lam);
+            els[m] += vel;
+            vdws[m] += vlj;
+            for k in 0..3 {
+                let f = dv * dx[k];
+                g[k][m] -= f;
+                dj[k][m] += f;
+            }
+        }
+    }
+}
+
+/// One partner and state; sums stay in lane order until all partners are done.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+#[allow(clippy::too_many_arguments)]
+fn qp_tiles_avx4<const BEUTLER: bool>(
+    method: &SoftcoreMethod,
+    packed: &[Q4],
+    rows: &[Lj4],
+    dq: &mut [[[f64; 4]; 3]],
+    partner: Partner,
+    lam: f64,
+    els: &mut [f64; 4],
+    vdws: &mut [f64; 4],
+    dj: &mut [[f64; 4]; 3],
+) {
+    use std::arch::x86_64::{
+        __m256d, _CMP_GT_OQ, _CMP_LT_OQ, _mm256_add_pd as add, _mm256_and_pd,
+        _mm256_blendv_pd as blend, _mm256_cmp_pd, _mm256_cvtps_pd, _mm256_div_pd as div,
+        _mm256_movemask_pd as bits, _mm256_mul_pd as mul, _mm256_or_pd, _mm256_set1_pd as splat,
+        _mm256_setr_pd, _mm256_sqrt_pd as sqrt, _mm256_storeu_pd, _mm256_sub_pd as sub,
+        _mm_mul_ps, _mm_set1_ps, _mm_setr_ps,
+    };
+    let pack = |[a, b, c, d]: [f64; 4]| _mm256_setr_pd(a, b, c, d);
+    let unpack = |v: __m256d| {
+        let mut a = [0.0; 4];
+        // SAFETY: four writable f64 slots, no vector alignment required.
+        #[allow(unsafe_code)]
+        unsafe {
+            _mm256_storeu_pd(a.as_mut_ptr(), v);
+        }
+        a
+    };
+    let one = splat(1.0);
+    let zero = splat(0.0);
+    let mut el = pack(*els);
+    let mut vdw = pack(*vdws);
+    let mut fj = dj.map(pack);
+    let Partner { xj, cj, qj_abs, sigma_q } = partner;
+    for ((q, l), g) in packed.iter().zip(rows).zip(dq) {
+        let dx: [_; 3] = std::array::from_fn(|k| sub(splat(xj[k]), pack(q.x[k])));
+        let [xx, yy, zz] = dx.map(|v| mul(v, v));
+        let rr = add(add(xx, yy), zz);
+        let [a, b, c, d] = q.crg;
+        let qq = _mm256_cvtps_pd(_mm_mul_ps(_mm_setr_ps(a, b, c, d), _mm_set1_ps(cj)));
+        let rq = if BEUTLER {
+            pack(q.qf)
+        } else {
+            mul(pack(q.qf), add(one, mul(splat(sigma_q), mul(pack(q.qi_abs), splat(qj_abs)))))
+        };
+        let rq2 = mul(rq, rq);
+        let rr2 = mul(rr, rr);
+        let den_lj = add(mul(rr2, rr), pack(l.aux));
+        let den_q = add(rr, rq2);
+        let valid = if BEUTLER {
+            _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_GT_OQ>(den_lj, zero),
+                _mm256_cmp_pd::<_CMP_GT_OQ>(den_q, zero),
+            )
+        } else {
+            _mm256_cmp_pd::<_CMP_GT_OQ>(rr, zero)
+        };
+        let c12 = pack(l.c12);
+        let c6 = pack(l.c6);
+        let (vel, vlj, dv) = if bits(valid) != 15 {
+            // Exact contacts have special energy/overlap semantics, even
+            // when lambda is zero. Do not accumulate a singular reciprocal.
+            let (rr, qq, rq) = (unpack(rr), unpack(qq), unpack(rq));
+            let t: [_; 4] = std::array::from_fn(|i| {
+                pair_general(method, l.c12[i], l.c6[i], l.rlj[i], qq[i], rq[i], rr[i], lam)
+            });
+            (pack(t.map(|v| v.0)), pack(t.map(|v| v.1)), pack(t.map(|v| v.2)))
+        } else if BEUTLER {
+            let iq = div(one, den_q);
+            let vel = mul(qq, sqrt(iq));
+            let inv = div(one, den_lj);
+            let va = mul(mul(c12, inv), inv);
+            let vb = mul(c6, inv);
+            let lj_d = mul(mul(sub(mul(splat(6.0), vb), mul(splat(12.0), va)), rr2), inv);
+            (vel, sub(va, vb), mul(sub(lj_d, mul(vel, iq)), splat(lam)))
+        } else {
+            let inv2 = div(one, rr);
+            let inv6 = mul(mul(inv2, inv2), inv2);
+            let va = mul(mul(c12, inv6), inv6);
+            let vb = mul(c6, inv6);
+            let mut vel = mul(qq, sqrt(inv2));
+            let mut vlj = sub(va, vb);
+            let mut lj_d = mul(sub(mul(splat(6.0), vb), mul(splat(12.0), va)), inv2);
+            let mut q_d = mul(sub(zero, vel), inv2);
+            let inside = _mm256_or_pd(
+                _mm256_cmp_pd::<_CMP_LT_OQ>(rr, pack(l.aux)),
+                _mm256_cmp_pd::<_CMP_LT_OQ>(rr, rq2),
+            );
+            if bits(inside) != 0 {
+                // Match the general functions' strict sqrt(rr) < radius
+                // at the actual switch. Evaluate coefficients only with a
+                // positive radius, and blend before adding LJ and Coulomb.
+                let r = sqrt(rr);
+                let rlj = pack(l.rlj);
+                let lj = _mm256_cmp_pd::<_CMP_LT_OQ>(r, rlj);
+                let q = _mm256_cmp_pd::<_CMP_LT_OQ>(r, rq);
+                let quadratic = |a, b, c| {
+                    let v = add(sub(mul(a, rr), mul(b, r)), c);
+                    let d = div(sub(mul(mul(splat(2.0), a), r), b), r);
+                    (v, d)
+                };
+                if bits(lj) != 0 {
+                    let inv = div(one, blend(one, rlj, lj));
+                    let i2 = mul(inv, inv);
+                    let i6 = mul(mul(i2, i2), i2);
+                    let i12 = mul(i6, i6);
+                    let term = |k, v, p| mul(mul(splat(k), v), p);
+                    let (v, d) = quadratic(
+                        sub(term(78.0, c12, mul(i12, i2)), term(21.0, c6, mul(i6, i2))),
+                        sub(term(168.0, c12, mul(i12, inv)), term(48.0, c6, mul(i6, inv))),
+                        sub(term(91.0, c12, i12), term(28.0, c6, i6)),
+                    );
+                    vlj = blend(vlj, v, lj);
+                    lj_d = blend(lj_d, d, lj);
+                }
+                if bits(q) != 0 {
+                    let inv = div(one, blend(one, rq, q));
+                    let i2 = mul(inv, inv);
+                    let qq3 = mul(splat(3.0), qq);
+                    let (v, d) = quadratic(mul(qq, mul(i2, inv)), mul(qq3, i2), mul(qq3, inv));
+                    vel = blend(vel, v, q);
+                    q_d = blend(q_d, d, q);
+                }
+            }
+            (vel, vlj, mul(add(lj_d, q_d), splat(lam)))
+        };
+        el = add(el, vel);
+        vdw = add(vdw, vlj);
+        for k in 0..3 {
+            let f = mul(dv, dx[k]);
+            g[k] = unpack(sub(pack(g[k]), f));
+            fj[k] = add(fj[k], f);
+        }
+    }
+    *els = unpack(el);
+    *vdws = unpack(vdw);
+    *dj = fj.map(unpack);
 }
 
 /// Plain (outside soft-core radii for Gapsys, or positive-denominator Beutler)
@@ -412,18 +590,24 @@ fn plain_scalar<const BEUTLER: bool, const LJ: bool>(
 /// `c12, c6, r_lj, aux (r_lj² or r_lj⁶), qq, r_q`.
 type Site = [f64; 6];
 
-/// `(V_el, V_lj, dv)` of a Q–protein pair on the plain path.
-#[inline(always)]
-fn plain<const BEUTLER: bool>(p: &Site, rr: f64, lam: f64) -> (f64, f64, f64) {
-    plain_scalar::<BEUTLER, true>(p[0], p[1], p[3], p[4], p[5] * p[5], rr, lam)
-}
-
-#[inline(always)]
-fn is_plain<const BEUTLER: bool>(p: &Site, rr: f64) -> bool {
-    if BEUTLER {
-        (rr * rr * rr + p[3] > 0.0) & (rr + p[5] * p[5] > 0.0)
+/// Scalar fallback and the 0–3 remaining Q atoms of an AVX row.
+#[inline]
+fn scalar_site<const BEUTLER: bool>(
+    method: &SoftcoreMethod,
+    p: &Site,
+    rr: f64,
+    lam: f64,
+) -> (f64, f64, f64) {
+    let rq2 = p[5] * p[5];
+    let plain = if BEUTLER {
+        (rr * rr * rr + p[3] > 0.0) & (rr + rq2 > 0.0)
     } else {
-        (rr > 0.0) & (rr >= p[3]) & (rr >= p[5] * p[5])
+        (rr > 0.0) & (rr >= p[3]) & (rr >= rq2)
+    };
+    if plain {
+        plain_scalar::<BEUTLER, true>(p[0], p[1], p[3], p[4], rq2, rr, lam)
+    } else {
+        pair_general(method, p[0], p[1], p[2], p[4], p[5], rr, lam)
     }
 }
 
@@ -950,3 +1134,6 @@ impl Nonlinear {
         eq
     }
 }
+
+#[cfg(test)]
+mod qp_row_tests;
