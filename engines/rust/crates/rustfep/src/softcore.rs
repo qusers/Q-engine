@@ -26,6 +26,8 @@
 
 pub(crate) mod exterior;
 mod fast;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use fast::qw_avx::linear as qw_linear_avx;
 pub(crate) mod qw_replay;
 
 use crate::fep::{Fep, SoftcoreMethod};
