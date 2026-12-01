@@ -77,7 +77,18 @@ fn signed_dihedrals_and_angles_match_libm() {
         let phi = 6.2 * sample() - 3.1;
         let theta = 0.1 + 2.9 * sample();
         let x = [
-            theta.cos(), theta.sin(), 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.3, phi.cos(), phi.sin(),
+            theta.cos(),
+            theta.sin(),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            1.3,
+            phi.cos(),
+            phi.sin(),
         ];
         for n in [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 2.5, 0.0, -2.0, 7.0] {
             for delta in [0.0, PI_F32, -0.37] {
@@ -104,7 +115,20 @@ fn planar_and_clamped_dihedrals_keep_libm_bits() {
     for direction in [-1.0, 1.0] {
         for z in [0.0, 1.0] {
             // z=0: raw cosine ±1; z=1: ±2*sqrt(0.5)^2, one ulp outside.
-            let x = [0.0, 1.0, z, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, direction, direction * z];
+            let x = [
+                0.0,
+                1.0,
+                z,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                1.0,
+                direction,
+                direction * z,
+            ];
             let g = Geometry::new(&TERM, &x, true, true);
             let expected = if direction > 0.0 {
                 0.0
@@ -160,7 +184,9 @@ fn near_linear_angles_use_energy_cosine_for_sine() {
 #[test]
 fn mixed_multiplicities_and_torsion_finite_difference() {
     let mut b = terms(3.0, -0.37);
-    let mut x = [0.2, 1.1, 0.3, -0.3, 0.4, -0.1, 1.0, 0.2, 0.1, 1.4, -0.5, 0.9];
+    let mut x = [
+        0.2, 1.1, 0.3, -0.3, 0.4, -0.1, 1.0, 0.2, 0.1, 1.4, -0.5, 0.9,
+    ];
     b.torsions.extend([DihedralTerm { cod: 2, ..TERM }, TERM]);
     b.torsion_params.push(TorsionParams {
         rmult: 2.5,
