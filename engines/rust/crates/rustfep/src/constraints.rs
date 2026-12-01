@@ -359,9 +359,6 @@ impl Constraints {
     /// LINCS then SETTLE of `apply_constraints` (SHAKE follows in the
     /// caller).
     pub fn apply(&mut self, x_reference: &[f64], x: &mut [f64]) -> Result<(), String> {
-        if overlap() && crate::par::threads() > 1 && self.disjoint() {
-            return self.apply_overlapped(x_reference, x);
-        }
         if let Some(l) = &mut self.lincs {
             let error = l
                 .positions(x_reference, x)
@@ -379,44 +376,4 @@ impl Constraints {
         }
         Ok(())
     }
-
-    /// Whether LINCS and SETTLE touch disjoint atoms (both present).
-    fn disjoint(&self) -> bool {
-        let (Some(l), Some(s)) = (&self.lincs, &self.settle) else {
-            return false;
-        };
-        let mut water = std::collections::HashSet::with_capacity(3 * s.oxygens.len());
-        for &o in &s.oxygens {
-            water.extend([o, o + 1, o + 2]);
-        }
-        l.atom_i.iter().chain(&l.atom_j).all(|a| !water.contains(a))
-    }
-
-    /// LINCS and SETTLE at the same time on disjoint atoms: every atom is
-    /// changed by one solver only, with the same operations, so the bits
-    /// equal the sequential order. Errors: LINCS's first, as sequentially;
-    /// on a LINCS error the waters have also been settled (the run stops).
-    fn apply_overlapped(&mut self, x_reference: &[f64], x: &mut [f64]) -> Result<(), String> {
-        let (l, s) = (self.lincs.as_mut().unwrap(), self.settle.as_ref().unwrap());
-        // Two disjoint views of x: copy LINCS's result back from a private
-        // buffer to keep the borrow simple (only LINCS atoms change in it).
-        let mut xl = x.to_vec();
-        let (rl, rs) = rayon::join(|| l.positions(x_reference, &mut xl), || s.positions(x_reference, x));
-        let error = rl.map_err(|f: LincsFailure| f.message())?;
-        for (&i, &j) in l.atom_i.iter().zip(&l.atom_j) {
-            x[3 * i..3 * i + 3].copy_from_slice(&xl[3 * i..3 * i + 3]);
-            x[3 * j..3 * j + 3].copy_from_slice(&xl[3 * j..3 * j + 3]);
-        }
-        if error > crate::lincs::FATAL_ERROR {
-            return Err(format!("LINCS maximum relative constraint error = {}", es12_4(error)));
-        }
-        rs.map_err(|o| format!("SETTLE failed for HOH oxygen atom {o}"))
-    }
-}
-
-/// `RUSTFEP_CONSTRAINT_OVERLAP` set to anything but `0`: run LINCS and
-/// SETTLE concurrently when their atoms are disjoint (opt-in; scheduling).
-fn overlap() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("RUSTFEP_CONSTRAINT_OVERLAP").is_ok_and(|v| !v.is_empty() && v != "0"))
 }

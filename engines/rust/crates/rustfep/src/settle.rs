@@ -16,18 +16,10 @@ const TOL: f64 = 1.0e-12;
 /// Waters from which the threaded path is used (with threads > 1).
 const PARALLEL_MIN: usize = 256;
 
-/// Task bound for the parallel SETTLE loop: `RUSTFEP_SETTLE_TASKS`, else
-/// `RUSTFEP_CONSTRAINT_TASKS` (see `lincs::constraint_tasks`; 0: one task
-/// per water, 1: serial). Scheduling only: each water is independent.
-fn settle_tasks() -> usize {
-    static TASKS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *TASKS.get_or_init(|| {
-        std::env::var("RUSTFEP_SETTLE_TASKS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or_else(crate::lincs::constraint_tasks)
-    })
-}
+/// Tasks of the parallel SETTLE loop (waters are independent; one task per
+/// water cost more than the work, docs/perf-throughput.md T2.6). Scheduling
+/// only.
+const TASKS: usize = 8;
 
 #[derive(Debug, Clone)]
 pub struct Settle {
@@ -123,11 +115,7 @@ impl Settle {
 
     fn par(&self) -> bool {
         self.parallel
-            .unwrap_or_else(|| {
-                crate::par::threads() > 1
-                    && self.oxygens.len() >= PARALLEL_MIN
-                    && settle_tasks() != 1
-            })
+            .unwrap_or_else(|| crate::par::threads() > 1 && self.oxygens.len() >= PARALLEL_MIN)
     }
 
     /// `settle_positions`: constrains every water of `x_new` (reference
@@ -147,10 +135,7 @@ impl Settle {
                 rest = tail;
                 start = o + 3;
             }
-            let ml = match settle_tasks() {
-                0 => 1,
-                t => parts.len().div_ceil(t).max(1),
-            };
+            let ml = parts.len().div_ceil(TASKS).max(1);
             let failed = parts
                 .into_par_iter()
                 .with_min_len(ml)

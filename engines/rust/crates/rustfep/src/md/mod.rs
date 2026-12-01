@@ -913,7 +913,7 @@ impl System {
         v: &mut [f64],
         d: &[f64],
     ) -> Result<(usize, Temperatures), String> {
-        if fused_integrate() && crate::par::threads() > 1 {
+        if crate::par::threads() > 1 {
             if let Some(r) = self.integrate_fused(x, v, d) {
                 return r;
             }
@@ -945,16 +945,7 @@ impl System {
             }
         };
         let n = 3 * self.natom;
-        if let Some(chunk) = update_chunk(self.natom) {
-            use rayon::prelude::*;
-            x[..n]
-                .par_chunks_mut(3 * chunk)
-                .zip(v[..n].par_chunks_mut(3 * chunk))
-                .enumerate()
-                .for_each(|(c, (xs, vs))| update(c * chunk, xs, vs));
-        } else {
-            update(0, &mut x[..n], &mut v[..n]);
-        }
+        update(0, &mut x[..n], &mut v[..n]);
         crate::par::profile::add(8, t_upd);
         let mut iterations = 0;
         if self.constraint_count() > 0 {
@@ -962,20 +953,8 @@ impl System {
             iterations = self.apply_constraints(&xx, x)?;
             crate::par::profile::add(7, ts);
             let t_vel = std::time::Instant::now();
-            let dt = self.dt;
-            if let Some(chunk) = update_chunk(self.natom) {
-                use rayon::prelude::*;
-                v.par_chunks_mut(3 * chunk)
-                    .zip(x.par_chunks(3 * chunk).zip(xx.par_chunks(3 * chunk)))
-                    .for_each(|(vs, (xs, xxs))| {
-                        for k in 0..vs.len() {
-                            vs[k] = (xs[k] - xxs[k]) / dt;
-                        }
-                    });
-            } else {
-                for k in 0..x.len() {
-                    v[k] = (x[k] - xx[k]) / self.dt;
-                }
+            for k in 0..x.len() {
+                v[k] = (x[k] - xx[k]) / self.dt;
             }
             crate::par::profile::add(8, t_vel);
         }
@@ -984,13 +963,6 @@ impl System {
         crate::par::profile::add(9, t_temp);
         Ok((iterations, t))
     }
-}
-
-/// `RUSTFEP_FUSED_INTEGRATE` set to anything but `0` (opt-in): see
-/// [`System::integrate_fused`].
-fn fused_integrate() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("RUSTFEP_FUSED_INTEGRATE").is_ok_and(|v| !v.is_empty() && v != "0"))
 }
 
 /// Waters per task of the fused water pass.
@@ -1123,18 +1095,6 @@ impl System {
         crate::par::profile::add(9, t_temp);
         Some(Ok((0, t)))
     }
-}
-
-/// Atoms per task of the parallel leap-frog updates, or `None` for the
-/// serial loop: `RUSTFEP_UPDATE_TASKS = k` (unset or 0: serial, as before)
-/// splits the atoms into about `k` tasks when more than one thread runs.
-/// Scheduling only: every element is updated by the same expression.
-fn update_chunk(natom: usize) -> Option<usize> {
-    static TASKS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let t = *TASKS.get_or_init(|| {
-        std::env::var("RUSTFEP_UPDATE_TASKS").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
-    });
-    (t > 1 && crate::par::threads() > 1 && natom >= 4096).then(|| natom.div_ceil(t))
 }
 
 impl System {
