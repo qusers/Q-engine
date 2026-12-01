@@ -123,6 +123,136 @@ fn accumulate(phi: &mut Phi, tile: &[Radial]) {
     plane::<2>(phi, tile);
 }
 
+/// Exact scalar fallback (also the coefficient-by-coefficient test oracle).
+fn exact_scalar(phi: &mut Phi, centre: [f64; 3], list: &[Source]) {
+    const TILE: usize = 32;
+    let mut tile = [Radial::default(); TILE];
+    for chunk in list.chunks(TILE) {
+        for (entry, src) in tile.iter_mut().zip(chunk) {
+            *entry = Radial::new(std::array::from_fn(|a| src.x[a] - centre[a]), src.q);
+        }
+        accumulate(phi, &tile[..chunk.len()]);
+    }
+}
+
+fn exact_sources(phi: &mut Phi, centre: [f64; 3], list: &[Source]) {
+    #[cfg(target_arch = "x86_64")]
+    if list.len() >= 4 && std::arch::is_x86_feature_detected!("avx") {
+        // SAFETY: the CPU and OS support AVX at this call site.
+        #[allow(unsafe_code)]
+        return unsafe { exact_avx::sum(phi, centre, list) };
+    }
+    exact_scalar(phi, centre, list);
+}
+
+#[cfg(target_arch = "x86_64")]
+mod exact_avx {
+    use super::{Phi, Source, exact_scalar};
+    use std::arch::x86_64::*;
+
+    /// Each vector holds four consecutive sources, NOT four partial sums.
+    /// Transpose four independent coefficients' contributions into rows by
+    /// source; only then add those rows, in the original sequence.
+    #[inline]
+    #[target_feature(enable = "avx")]
+    fn rows([a, b, c, d]: [__m256d; 4]) -> [__m256d; 4] {
+        let ab0 = _mm256_unpacklo_pd(a, b);
+        let ab1 = _mm256_unpackhi_pd(a, b);
+        let cd0 = _mm256_unpacklo_pd(c, d);
+        let cd1 = _mm256_unpackhi_pd(c, d);
+        [
+            _mm256_permute2f128_pd::<0x20>(ab0, cd0),
+            _mm256_permute2f128_pd::<0x20>(ab1, cd1),
+            _mm256_permute2f128_pd::<0x31>(ab0, cd0),
+            _mm256_permute2f128_pd::<0x31>(ab1, cd1),
+        ]
+    }
+
+    #[target_feature(enable = "avx")]
+    pub(super) fn sum(phi: &mut Phi, centre: [f64; 3], list: &[Source]) {
+        let pack = |v: &[f64; 4]| _mm256_setr_pd(v[0], v[1], v[2], v[3]);
+        // One vector per four consecutive coefficients, no horizontal sum.
+        let mut sums: [__m256d; 10] = std::array::from_fn(|i| pack(&phi.as_chunks::<4>().0[i]));
+        let (groups, tail) = list.as_chunks::<4>();
+        for group in groups {
+            let [x, y, z, q] = rows(group.map(|s| _mm256_setr_pd(s.x[0], s.x[1], s.x[2], s.q)));
+            let d = [
+                _mm256_sub_pd(x, _mm256_set1_pd(centre[0])),
+                _mm256_sub_pd(y, _mm256_set1_pd(centre[1])),
+                _mm256_sub_pd(z, _mm256_set1_pd(centre[2])),
+            ];
+            let [xx, yy, zz] = d.map(|v| _mm256_mul_pd(v, v));
+            let r2 = _mm256_add_pd(_mm256_add_pd(xx, yy), zz);
+            let three = _mm256_set1_pd(3.0);
+            let f0 = _mm256_div_pd(q, _mm256_mul_pd(r2, _mm256_sqrt_pd(r2)));
+            let f1 = _mm256_div_pd(_mm256_mul_pd(three, f0), r2);
+            let f2 = _mm256_div_pd(_mm256_xor_pd(f1, _mm256_set1_pd(-0.0)), r2);
+            let mut terms = [_mm256_setzero_pd(); 40];
+            terms[0] = _mm256_mul_pd(f0, r2);
+            let correction = d.map(|v| _mm256_mul_pd(r2, v));
+            for a in 0..3 {
+                terms[1 + a] = _mm256_mul_pd(f0, d[a]);
+                for b in 0..3 {
+                    terms[4 + 3 * a + b] = _mm256_mul_pd(_mm256_mul_pd(f1, d[a]), d[b]);
+                    let prefix = _mm256_mul_pd(_mm256_mul_pd(_mm256_set1_pd(5.0), d[a]), d[b]);
+                    for c in 0..3 {
+                        let cube = _mm256_mul_pd(prefix, d[c]);
+                        let t = if a == b && b == c {
+                            _mm256_sub_pd(cube, _mm256_mul_pd(_mm256_mul_pd(r2, three), d[a]))
+                        } else if a == b {
+                            _mm256_sub_pd(cube, correction[c])
+                        } else if a == c {
+                            _mm256_sub_pd(cube, correction[b])
+                        } else if b == c {
+                            _mm256_sub_pd(cube, correction[a])
+                        } else {
+                            cube
+                        };
+                        terms[13 + 9 * a + 3 * b + c] = _mm256_mul_pd(f2, t);
+                    }
+                }
+            }
+            let blocks = terms.as_chunks::<4>().0;
+            for row in rows(blocks[0]) {
+                // phi0 adds; the three first derivatives subtract.
+                let sum = sums[0];
+                sums[0] = _mm256_blend_pd::<14>(_mm256_add_pd(sum, row), _mm256_sub_pd(sum, row));
+            }
+            // Low lanes contain f0 for sources 0..4, respectively. Only the
+            // low lane is selected when applying the diagonal correction.
+            let high = _mm256_permute2f128_pd::<0x11>(f0, f0);
+            let diag = [
+                f0,
+                _mm256_permute_pd::<5>(f0),
+                high,
+                _mm256_permute_pd::<5>(high),
+            ];
+            for i in 1..=3 {
+                for (row, v) in rows(blocks[i]).into_iter().zip(diag) {
+                    // phi2 diagonals (4,8,12) subtract f0 AFTER the addition.
+                    let added = _mm256_add_pd(sums[i], row);
+                    sums[i] = _mm256_blend_pd::<1>(added, _mm256_sub_pd(added, v));
+                }
+            }
+            for i in 4..10 {
+                for row in rows(blocks[i]) {
+                    sums[i] = _mm256_add_pd(sums[i], row);
+                }
+            }
+        }
+        for (dst, sum) in phi.as_chunks_mut::<4>().0.iter_mut().zip(sums) {
+            // SAFETY: dst has four writable f64 slots; no alignment required.
+            #[allow(unsafe_code)]
+            unsafe {
+                _mm256_storeu_pd(dst.as_mut_ptr(), sum);
+            }
+        }
+        if !tail.is_empty() {
+            exact_scalar(phi, centre, tail);
+        }
+    }
+}
+
 const SYM_BUF: usize = 128;
 
 /// Fast-mode streaming LRF accumulator: exploits the symmetry of `phi2` (6
@@ -641,17 +771,7 @@ impl Lrf {
             .for_each_init(Vec::new, |list, (g, ph)| {
                 list.clear();
                 sources(g, list);
-                // A tile of 32 radial records fits in 2 KiB; the three planes
-                // replay it before moving on to the next sources in Q’s order.
-                const TILE: usize = 32;
-                let mut tile = [Radial::default(); TILE];
-                for chunk in list.chunks(TILE) {
-                    for (entry, src) in tile.iter_mut().zip(chunk) {
-                        *entry =
-                            Radial::new(std::array::from_fn(|a| src.x[a] - centre[g][a]), src.q);
-                    }
-                    accumulate(ph, &tile[..chunk.len()]);
-                }
+                exact_sources(ph, centre[g], list);
             });
         Lrf {
             centre,
@@ -1055,6 +1175,44 @@ mod tests {
                 // Smooth O(1) fields several angstroms from any singularity:
                 // allow O(h^2 + eps/h) truncation and subtraction error.
                 assert!((numerical - analytic).abs() <= 1e-9 * (1.0 + analytic.abs()));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod exact_tests {
+    use super::*;
+
+    #[test]
+    fn exact_sources_match_scalar_bits() {
+        let centre = [4.625, -2.9375, 1.3125];
+        let mut state = 0x9e37_79b9_u64;
+        let mut sample = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 11) as f64 * (2.0 / (1_u64 << 53) as f64) - 1.0
+        };
+        let sources: [Source; 97] = std::array::from_fn(|i| Source {
+            x: std::array::from_fn(|a| {
+                if (i + a).is_multiple_of(7) {
+                    centre[a]
+                } else {
+                    centre[a] + 30.0 * sample()
+                }
+            }),
+            q: if i.is_multiple_of(11) {
+                -0.0
+            } else {
+                f64::from(sample() as f32)
+            },
+        });
+        for n in (0..=33).chain([63, 64, 65, 97]) {
+            for init in [[0.0; 40], std::array::from_fn(|_| sample() * 0.001)] {
+                let mut want = init;
+                exact_scalar(&mut want, centre, &sources[..n]);
+                let mut got = init;
+                exact_sources(&mut got, centre, &sources[..n]);
+                assert_eq!(got.map(f64::to_bits), want.map(f64::to_bits), "n={n}");
             }
         }
     }
