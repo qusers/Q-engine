@@ -7,8 +7,10 @@
 //!
 //! - Q atoms that are dummies in a state (no charge, no LJ) are not
 //!   visited in that state (their terms are exactly zero).
-//! - Four Q atoms at a time for solute (two for O/H1/H2), with local
-//!   gradients in lane order and the partner shared across lanes.
+//! - Four Q atoms at a time for solute (two for O/H1/H2 on the scalar
+//!   water path), with local gradients in lane order and the partner shared
+//!   across lanes. AVX Q–water instead broadcasts each Q atom across four
+//!   waters and reuses their packed sites.
 //! - Gapsys: outside both soft radii only plain LJ and Coulomb are needed;
 //!   AVX solute tiles blend the interior quadratic potentials per lane.
 //!   Beutler uses positive softened denominators throughout. Singular
@@ -16,6 +18,9 @@
 //!
 //! The radii are the exact kernels' table path (`general == false`); the
 //! direct foreign evaluation (`general`) keeps the exact kernels.
+
+#[cfg(target_arch = "x86_64")]
+pub(super) mod qw_avx;
 
 use super::{Nonlinear, SoftcoreMethod, overlap_die, pow6};
 use crate::nonbonded::SolutePairs;
@@ -682,7 +687,7 @@ impl QwSite2 {
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn water_general(
-    nl: &Nonlinear,
+    method: &crate::fep::SoftcoreMethod,
     c12: f64,
     c6: f64,
     rlj: f64,
@@ -692,8 +697,8 @@ fn water_general(
     lam: f64,
     oxygen: bool,
 ) -> (f64, f64, f64) {
-    let (e_lj, dv_lj, ov_lj) = nl.method.eval_lj(c12, c6, rlj, rr);
-    let (e_el, dv_el, ov_q) = nl.method.eval_coulomb(qq, rq, rr);
+    let (e_lj, dv_lj, ov_lj) = method.eval_lj(c12, c6, rlj, rr);
+    let (e_el, dv_el, ov_q) = method.eval_coulomb(qq, rq, rr);
     if (ov_lj || ov_q) && lam > 1.0e-12 && (c12 != 0.0 || c6 != 0.0 || qq != 0.0) {
         overlap_die(if oxygen {
             "Q-water oxygen"
@@ -720,7 +725,7 @@ fn water_lanes_cold(
     let mut dv = [0.0; 2];
     for m in 0..2 {
         (vel[m], vlj[m], dv[m]) = water_general(
-            nl, w.c12[m], w.c6[m], w.rlj[m], w.qq[m], w.rq[m], rr[m], lam, oxygen,
+            &nl.method, w.c12[m], w.c6[m], w.rlj[m], w.qq[m], w.rq[m], rr[m], lam, oxygen,
         );
     }
     (vel, vlj, dv)
@@ -783,7 +788,7 @@ fn water_tail_site<const BEUTLER: bool, const LJ: bool>(
     if ok {
         plain_scalar::<BEUTLER, LJ>(w.c12, w.c6, w.aux, w.qq, w.rq2, rr, lam)
     } else {
-        water_general(nl, w.c12, w.c6, w.rlj, w.qq, w.rq, rr, lam, oxygen)
+        water_general(&nl.method, w.c12, w.c6, w.rlj, w.qq, w.rq, rr, lam, oxygen)
     }
 }
 
@@ -791,6 +796,9 @@ fn water_tail_site<const BEUTLER: bool, const LJ: bool>(
 /// plus an optional odd tail atom.
 #[derive(Debug, Clone)]
 struct QwState {
+    // One Q atom per row, broadcast across four waters in the AVX kernel.
+    #[cfg(target_arch = "x86_64")]
+    rows: Vec<(usize, [QwSite1; 2])>,
     pair_atoms: Vec<[usize; 2]>,
     sites2: Vec<(QwSite2, QwSite2)>,
     tail: Option<(usize, QwSite1, QwSite1)>,
@@ -845,6 +853,12 @@ impl QwTables {
                     None
                 };
                 QwState {
+                    #[cfg(target_arch = "x86_64")]
+                    rows: atoms
+                        .into_iter()
+                        .zip(o_sites.into_iter().zip(h_sites))
+                        .map(|(i, (o, h))| (i, [o, h]))
+                        .collect(),
                     pair_atoms,
                     sites2,
                     tail,
@@ -884,6 +898,12 @@ impl Nonlinear {
                 &built
             }
         };
+        #[cfg(target_arch = "x86_64")]
+        if list.len() >= 4 && std::arch::is_x86_feature_detected!("avx") {
+            // SAFETY: CPU and OS support the AVX instructions in nonlinear().
+            #[allow(unsafe_code)]
+            return unsafe { qw_avx::nonlinear(self, tables, list, lambdas, x, d) };
+        }
         match (self.method.beutler(), tables.h_lj) {
             (true, true) => self.qw_fast_impl::<true, true>(tables, list, lambdas, x, d),
             (true, false) => self.qw_fast_impl::<true, false>(tables, list, lambdas, x, d),

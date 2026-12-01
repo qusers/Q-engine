@@ -1819,12 +1819,8 @@ impl Solvent {
     /// Q–solvent pairs, or with `qbox` their `_box` forms: per-state
     /// `(el, vdw)` (Q's `EQ%qw`). Arithmetic rule `nonbon2_qw`; geometric
     /// rule `nonbond_qw_spc` or `nonbond_qw_3atom`.
-    /// Fast-mode arithmetic sphere Q–water kernel for SPC/TIP3P water:
-    /// packs active hardcore/softcore Q atoms per state into contiguous L1-hot
-    /// SoA buffers (precomputing `ow*crg` and `hw*crg` once), processes 4 Q
-    /// atoms per iteration (2× 2-lane NEON on aarch64, 4-wide AVX2 on x86_64),
-    /// evaluates electrostatics-only on water hydrogens, accumulates Q-atom
-    /// gradients into contiguous SoA arrays, and flushes them once at the end.
+    /// Fast-mode sphere kernel: four waters per AVX vector, or the portable
+    /// two-Q-atom path. Linear SPC/TIP3P hydrogens have Coulomb terms only.
     #[allow(clippy::too_many_arguments)]
     pub fn qw_energy_fast(
         &self,
@@ -1842,6 +1838,12 @@ impl Solvent {
         }
         if qp.nonlinear.is_some() || sp.geometric || !qp.fast_qw_spc {
             return self.qw_energy(sp, qp, list, None, lambdas, x, d);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if list.len() >= 4 && std::arch::is_x86_feature_detected!("avx") {
+            // SAFETY: CPU and OS support the AVX instructions in qw_linear_avx().
+            #[allow(unsafe_code)]
+            return unsafe { crate::softcore::qw_linear_avx(self, qp, list, lambdas, x, d) };
         }
         let x = x.as_chunks::<3>().0;
         let d = d.as_chunks_mut::<3>().0;
