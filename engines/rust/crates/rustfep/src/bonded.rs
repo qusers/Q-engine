@@ -1,7 +1,7 @@
 //! Ordinary bonded terms (`md.f90`: `bond`, `angle`, `urey_bradley`,
 //! `torsion`, `improper`, `improper2`, `pot_energy_bonds`), Q main `ebb00769`.
 //!
-//! Each routine repeats Q's arithmetic operation for operation: the same
+//! In exact mode each routine repeats Q's arithmetic operation for operation: the same
 //! association, f32 parameters promoted where Q promotes them (torsion and
 //! improper libraries are default `REAL`; `rmult*fk` is an f32 product),
 //! f32 literals (`1.e-12`, `-1.e12`, `acos(±1.0)`), and Q's loop order
@@ -61,6 +61,26 @@ pub struct DihedralTerm {
     pub cod: i32,
 }
 
+/// Cache from the final, REAL-rounded phase, not its topology input.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Phase {
+    radians: f32,
+    sin: f64,
+    cos: f64,
+}
+
+impl Phase {
+    fn new(radians: f32) -> Self {
+        let (sin, cos) = sin_cos(f64::from(radians));
+        Self { radians, sin, cos }
+    }
+
+    fn matches(self, radians: f32) -> bool {
+        // Parameters are public; a caller may have changed the phase.
+        radians.is_finite() && radians.to_bits() == self.radians.to_bits()
+    }
+}
+
 /// Torsion parameters after `topology`: `deltor` in radians and `paths`
 /// inverted, both still default `REAL`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -69,12 +89,38 @@ pub struct TorsionParams {
     pub rmult: f32,
     pub deltor: f32,
     pub paths: f32,
+    phase: Phase,
+}
+
+impl TorsionParams {
+    /// From the converted Q parameters (phase in radians, inverted paths).
+    pub fn new(fk: f32, rmult: f32, deltor: f32, paths: f32) -> Self {
+        Self {
+            fk,
+            rmult,
+            deltor,
+            paths,
+            phase: Phase::new(deltor),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ImproperParams {
     pub fk: f32,
     pub imp0: f32,
+    phase: Phase,
+}
+
+impl ImproperParams {
+    /// From the converted Q parameters (phase in radians).
+    pub fn new(fk: f32, imp0: f32) -> Self {
+        Self {
+            fk,
+            imp0,
+            phase: Phase::new(imp0),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -288,11 +334,9 @@ impl BondedTerms {
             torsion_params: top
                 .torsion_types
                 .iter()
-                .map(|t| TorsionParams {
-                    fk: t.fk,
-                    rmult: t.rmult,
-                    deltor: (d2r * f64::from(t.deltor)) as f32,
-                    paths: 1.0f32 / t.paths,
+                .map(|t| {
+                    let deltor = (d2r * f64::from(t.deltor)) as f32;
+                    TorsionParams::new(t.fk, t.rmult, deltor, 1.0f32 / t.paths)
                 })
                 .collect(),
             impropers,
@@ -300,9 +344,9 @@ impl BondedTerms {
             improper_params: top
                 .improper_types
                 .iter()
-                .map(|t| ImproperParams {
-                    fk: t.fk,
-                    imp0: (d2r * f64::from(t.imp0)) as f32,
+                .map(|t| {
+                    let imp0 = (d2r * f64::from(t.imp0)) as f32;
+                    ImproperParams::new(t.fk, imp0)
                 })
                 .collect(),
         }
@@ -331,6 +375,15 @@ impl BondedTerms {
 
     /// `angle(istart, iend)` over `range`.
     pub fn angle(&self, range: Range<usize>, x: &[f64], d: &mut [f64]) -> f64 {
+        self.angle_mode::<false>(range, x, d)
+    }
+
+    pub(crate) fn angle_mode<const FAST: bool>(
+        &self,
+        range: Range<usize>,
+        x: &[f64],
+        d: &mut [f64],
+    ) -> f64 {
         let mut e = 0.0;
         for a in &self.angles[range] {
             let p = self.angle_params[a.cod as usize - 1];
@@ -354,7 +407,7 @@ impl BondedTerms {
             let da = angv - p.ang0;
             e += 0.5 * p.fk * (da * da);
             let dv = p.fk * da;
-            let s = angv.sin();
+            let s = if FAST { sine_abs(scp) } else { angv.sin() };
             let (f1, scp) = if self.qgpu_singularity {
                 (-1.0 / s, scp_force)
             } else if s.abs() < f64::from(SMALL) {
@@ -415,24 +468,39 @@ impl BondedTerms {
     /// term with a zero force constant is skipped (it adds `+0.0` to the
     /// energy and `±0.0` to gradient sums that are never `-0.0`).
     pub fn torsion(&self, range: Range<usize>, x: &[f64], d: &mut [f64]) -> f64 {
+        self.torsion_mode::<false>(range, x, d)
+    }
+
+    pub(crate) fn torsion_mode<const FAST: bool>(
+        &self,
+        range: Range<usize>,
+        x: &[f64],
+        d: &mut [f64],
+    ) -> f64 {
         let mut e = 0.0;
         // The last evaluated term's atoms, geometry and, in Q main's
         // form, the factors of `dv` in the gradient.
-        let mut last: Option<([usize; 4], Geometry, [f64; 12])> = None;
+        let mut last = None::<(DihedralKey, Geometry, [f64; 12])>;
         for t in self.torsions[range].iter().rev() {
             let p = self.torsion_params[t.cod as usize - 1];
             if p.fk == 0.0 {
                 continue;
             }
-            let atoms = [t.i, t.j, t.k, t.l];
-            if last.as_ref().is_none_or(|(a, _, _)| *a != atoms) {
-                let g = Geometry::new(t, x, true);
+            let algebraic = FAST
+                && (1.0..=6.0).contains(&p.rmult)
+                && p.rmult == p.rmult.round()
+                && p.phase.matches(p.deltor)
+                && p.fk.is_finite()
+                && p.paths.is_finite();
+            let key = ([t.i, t.j, t.k, t.l], algebraic);
+            if last.as_ref().is_none_or(|(a, _, _)| *a != key) {
+                let g = Geometry::new(t, x, true, algebraic);
                 let dp = if self.qgpu_singularity {
                     [0.0; 12]
                 } else {
                     g.factors(true)
                 };
-                last = Some((atoms, g, dp));
+                last = Some((key, g, dp));
             }
             let (_, g, dp) = last.as_ref().unwrap();
             let (rmult, fk, deltor, paths) = (
@@ -441,8 +509,7 @@ impl BondedTerms {
                 f64::from(p.deltor),
                 f64::from(p.paths),
             );
-            let arg = rmult * g.phi - deltor;
-            let (sin, cos) = sin_cos(arg);
+            let (sin, cos) = g.periodic(rmult, deltor, &p.phase);
             e += fk * (1.0 + cos) * paths;
             let dv = -(f64::from(p.rmult * p.fk) * sin * paths);
             if self.qgpu_singularity {
@@ -459,15 +526,24 @@ impl BondedTerms {
     /// `improper` (harmonic) or `improper2` (periodic) over `range`, chosen
     /// by force-field type as in `pot_energy_bonds`.
     pub fn improper(&self, range: Range<usize>, x: &[f64], d: &mut [f64]) -> f64 {
+        self.improper_mode::<false>(range, x, d)
+    }
+
+    pub(crate) fn improper_mode<const FAST: bool>(
+        &self,
+        range: Range<usize>,
+        x: &[f64],
+        d: &mut [f64],
+    ) -> f64 {
         let periodic = self.ff_type == FF_AMBER;
         let mut e = 0.0;
         for t in self.impropers[range].iter().rev() {
             let p = self.improper_params[t.cod as usize - 1];
-            let g = Geometry::new(t, x, false);
+            let algebraic = FAST && p.phase.matches(p.imp0) && p.fk.is_finite();
+            let g = Geometry::new(t, x, false, algebraic);
             let (fk, imp0) = (f64::from(p.fk), f64::from(p.imp0));
             let dv = if periodic {
-                let arg = 2.0 * g.phi - imp0;
-                let (sin, cos) = sin_cos(arg);
+                let (sin, cos) = g.periodic(2.0, imp0, &p.phase);
                 e += fk * (1.0 + cos);
                 let dv = -(f64::from(2.0 * p.fk) * sin);
                 if self.qgpu_singularity {
@@ -476,7 +552,7 @@ impl BondedTerms {
                 }
                 dv
             } else {
-                let mut arg = g.phi - imp0;
+                let mut arg = g.phi() - imp0;
                 let two_pi = 2.0 * pi();
                 arg -= two_pi * (arg / two_pi).round();
                 let dv = fk * arg;
@@ -504,6 +580,17 @@ impl BondedTerms {
     }
 }
 
+fn sine_abs(c: f64) -> f64 {
+    ((1.0 - c) * (1.0 + c)).sqrt()
+}
+
+type DihedralKey = ([usize; 4], bool);
+
+enum Azimuth {
+    Libm(f64),
+    Algebraic { sin: f64, negative: bool },
+}
+
 /// Shared dihedral geometry of `torsion`, `improper` and `improper2`.
 struct Geometry {
     rji: [f64; 3],
@@ -516,13 +603,13 @@ struct Geometry {
     bj2inv: f64,
     bk2inv: f64,
     scp: f64,
-    phi: f64,
+    azimuth: Azimuth,
 }
 
 impl Geometry {
     /// `torsion_form` selects the torsion routine's special cases (f32
     /// `acos(±1.0)` when clamping).
-    fn new(t: &DihedralTerm, x: &[f64], torsion_form: bool) -> Geometry {
+    fn new(t: &DihedralTerm, x: &[f64], torsion_form: bool, algebraic: bool) -> Geometry {
         let at = |a: usize, c: usize| x[3 * a + c];
         let rji = [
             at(t.i, 0) - at(t.j, 0),
@@ -554,30 +641,37 @@ impl Geometry {
         let bjinv = bj2inv.sqrt();
         let bkinv = bk2inv.sqrt();
         let mut scp = (rnj[0] * rnk[0] + rnj[1] * rnk[1] + rnj[2] * rnk[2]) * (bjinv * bkinv);
-        let mut phi;
-        if scp > 1.0 {
-            scp = 1.0;
-            phi = if torsion_form {
-                f64::from(1.0f32.acos())
-            } else {
-                1.0f64.acos()
-            };
-        } else if scp < -1.0 {
-            scp = -1.0;
-            phi = if torsion_form {
-                f64::from((-1.0f32).acos())
-            } else {
-                (-1.0f64).acos()
-            };
-        } else {
-            phi = scp.acos();
-        }
         let sign = rjk[0] * (rnj[1] * rnk[2] - rnj[2] * rnk[1])
             + rjk[1] * (rnj[2] * rnk[0] - rnj[0] * rnk[2])
             + rjk[2] * (rnj[0] * rnk[1] - rnj[1] * rnk[0]);
-        if sign < 0.0 {
-            phi = -phi;
-        }
+        let negative = sign < 0.0;
+        let signed = |v: f64| if negative { -v } else { v };
+        // Endpoints too stay on libm: sin(f64::PI) is not exactly zero.
+        let azimuth = if algebraic && scp.abs() < 1.0 && sign.is_finite() && sign != 0.0 {
+            Azimuth::Algebraic {
+                sin: signed(sine_abs(scp)),
+                negative,
+            }
+        } else {
+            let phi = if scp > 1.0 {
+                scp = 1.0;
+                if torsion_form {
+                    f64::from(1.0f32.acos())
+                } else {
+                    1.0f64.acos()
+                }
+            } else if scp < -1.0 {
+                scp = -1.0;
+                if torsion_form {
+                    f64::from((-1.0f32).acos())
+                } else {
+                    (-1.0f64).acos()
+                }
+            } else {
+                scp.acos()
+            };
+            Azimuth::Libm(signed(phi))
+        };
         Geometry {
             rji,
             rjk,
@@ -589,7 +683,32 @@ impl Geometry {
             bj2inv,
             bk2inv,
             scp,
-            phi,
+            azimuth,
+        }
+    }
+
+    fn phi(&self) -> f64 {
+        match self.azimuth {
+            Azimuth::Libm(phi) => phi,
+            Azimuth::Algebraic { negative: true, .. } => -self.scp.acos(),
+            Azimuth::Algebraic { .. } => self.scp.acos(),
+        }
+    }
+
+    fn periodic(&self, n: f64, delta: f64, phase: &Phase) -> (f64, f64) {
+        match self.azimuth {
+            Azimuth::Libm(phi) => sin_cos(n * phi - delta),
+            Azimuth::Algebraic { sin, .. } => {
+                let c = self.scp;
+                let (mut sn, mut cn) = (sin, c);
+                for _ in 1..n as u8 {
+                    (sn, cn) = (sn * c + cn * sin, cn * c - sn * sin);
+                }
+                (
+                    sn * phase.cos - cn * phase.sin,
+                    cn * phase.cos + sn * phase.sin,
+                )
+            }
         }
     }
 
@@ -621,7 +740,10 @@ impl Geometry {
     /// The factors of `dv` in the gradient of the four atoms (Q main's
     /// form, with `-1/sin φ`): they depend on the geometry only.
     fn factors(&self, torsion_form: bool) -> [f64; 12] {
-        let s = self.phi.sin();
+        let s = match self.azimuth {
+            Azimuth::Libm(phi) => phi.sin(),
+            Azimuth::Algebraic { sin, .. } => sin,
+        };
         let s = if s.abs() < f64::from(SMALL) {
             f64::from(SMALL)
         } else {
@@ -649,7 +771,8 @@ impl Geometry {
         d: &mut [f64],
         torsion_form: bool,
     ) {
-        let s = self.phi.sin();
+        // Keep QGPU's decision and denominator on libm even in fast mode.
+        let s = self.phi().sin();
         let force = if s.abs() < DIHEDRAL_SIN_THRESHOLD {
             limit(if self.scp < 0.0 { -1.0 } else { 1.0 })
         } else {
@@ -707,3 +830,6 @@ impl Geometry {
 pub(crate) fn sin_cos(x: f64) -> (f64, f64) {
     (std::hint::black_box(x).sin(), x.cos())
 }
+
+#[cfg(test)]
+mod trig_tests;

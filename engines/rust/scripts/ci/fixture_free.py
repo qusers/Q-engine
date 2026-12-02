@@ -14,11 +14,16 @@ in a tree without reference/system and exits 0 only if
   - every failing test failed with the missing-fixture panic of
     rustfep::reference::fixture.
 
+A roster line `[x86_64] name` lists a test that exists on that machine
+architecture only (tests of `cfg(target_arch)` modules); CI runs on arm64,
+the Habrok gate on x86_64.
+
 Usage:
   python3 scripts/ci/fixture_free.py            # check (CI)
   python3 scripts/ci/fixture_free.py --write    # rewrite the list after
                                                 # inspecting every new entry
 """
+import platform
 import re
 import subprocess
 import sys
@@ -83,13 +88,22 @@ def main():
         if FIXTURE_PANIC not in failures.get(name, ""):
             problems.append(f"failed without the missing-fixture panic: {name}")
     problems += [f"ignored despite --include-ignored: {n}" for n in ignored]
+    arch = platform.machine().replace("aarch64", "arm64")
+    tagged = re.compile(r"\[(\w+)\] (\S+)$")
+    lines = [n for n in LIST.read_text().splitlines() if n and not n.startswith("#")]
+    other = [n for n in lines if (m := tagged.match(n)) and m.group(1) != arch]
+    here = {m.group(2): n for n in lines if (m := tagged.match(n)) and m.group(1) == arch}
     if write:
+        # Entries of other architectures cannot be checked here: keep them.
+        entries = sorted(other + [here.get(n, n) for n in passed],
+                         key=lambda n: n.split("] ")[-1])
         LIST.write_text("# Tests that pass without reference/system (scripts/ci/fixture_free.py).\n"
                         "# Each entry was inspected: it builds its inputs in memory.\n"
-                        + "".join(f"{n}\n" for n in passed))
-        print(f"wrote {LIST} ({len(passed)} tests)")
+                        "# `[arch] name`: the test exists on that architecture only.\n"
+                        + "".join(f"{n}\n" for n in entries))
+        print(f"wrote {LIST} ({len(passed)} tests here, {len(other)} of other architectures kept)")
     else:
-        want = {n for n in LIST.read_text().splitlines() if n and not n.startswith("#")}
+        want = {n for n in lines if not tagged.match(n)} | set(here)
         problems += [f"passes without fixtures but is not listed (vacuous?): {n}"
                      for n in passed if n not in want]
         problems += [f"listed but did not pass: {n}" for n in sorted(want - set(passed))]

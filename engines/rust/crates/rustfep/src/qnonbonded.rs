@@ -663,6 +663,10 @@ impl QPairs {
         let x_chunks = x.as_chunks::<3>().0;
         let d_chunks = d.as_chunks_mut::<3>().0;
         let ns = self.nstates;
+        #[cfg(target_arch = "x86_64")]
+        let avx = std::arch::is_x86_feature_detected!("avx");
+        #[cfg(not(target_arch = "x86_64"))]
+        let avx = false;
 
         QP_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
@@ -751,29 +755,21 @@ impl QPairs {
                             let dqy = &mut dqy_all[r.clone()];
                             let dqz = &mut dqz_all[r];
 
-                            for p in 0..hc_len {
-                                let dx = xj[0] - qx[p];
-                                let dy = xj[1] - qy[p];
-                                let dz = xj[2] - qz[p];
-                                let r2 = 1.0 / (dx * dx + dy * dy + dz * dz);
-                                let r = r2.sqrt();
-                                let r6 = r2 * r2 * r2;
-                                let vel = f64::from(crg[p] * cj) * r;
-                                let va = a_row[p] * r6 * r6;
-                                let vb = b_row[p] * r6;
-                                let dv = r2 * (-vel - (12.0 * va - 6.0 * vb)) * lam;
-                                els += vel;
-                                vdws += va - vb;
-                                let fx = dv * dx;
-                                let fy = dv * dy;
-                                let fz = dv * dz;
-                                dqx[p] -= fx;
-                                dqy[p] -= fy;
-                                dqz[p] -= fz;
-                                djx += fx;
-                                djy += fy;
-                                djz += fz;
-                            }
+                            let seg = QpSeg {
+                                qx,
+                                qy,
+                                qz,
+                                crg,
+                                a: a_row,
+                                b: b_row,
+                                sc: None,
+                            };
+                            let (e, v, f) = qp_segment(avx, xj, cj, lam, &seg, dqx, dqy, dqz);
+                            els += e;
+                            vdws += v;
+                            djx += f[0];
+                            djy += f[1];
+                            djz += f[2];
                         }
 
                         // Softcore active Q atoms (sc > 0, unit-stride flat SoA,
@@ -793,34 +789,21 @@ impl QPairs {
                             let dqy = &mut dqy_all[r.clone()];
                             let dqz = &mut dqz_all[r];
 
-                            for p in 0..sc_len {
-                                let dx = xj[0] - qx[p];
-                                let dy = xj[1] - qy[p];
-                                let dz = xj[2] - qz[p];
-                                let rr = dx * dx + dy * dy + dz * dz;
-                                let rr2 = rr * rr;
-                                let rr3 = rr2 * rr;
-                                let d_lj = rr3 + sc_row[p];
-                                let inv = 1.0 / (rr * d_lj);
-                                let r2 = d_lj * inv;
-                                let r6 = rr * inv;
-                                let r = r2.sqrt();
-                                let vel = f64::from(crg[p] * cj) * r;
-                                let va = a_row[p] * r6 * r6;
-                                let vb = b_row[p] * r6;
-                                let dv = (-vel * r2 - (12.0 * va - 6.0 * vb) * (r6 * rr2)) * lam;
-                                els += vel;
-                                vdws += va - vb;
-                                let fx = dv * dx;
-                                let fy = dv * dy;
-                                let fz = dv * dz;
-                                dqx[p] -= fx;
-                                dqy[p] -= fy;
-                                dqz[p] -= fz;
-                                djx += fx;
-                                djy += fy;
-                                djz += fz;
-                            }
+                            let seg = QpSeg {
+                                qx,
+                                qy,
+                                qz,
+                                crg,
+                                a: a_row,
+                                b: b_row,
+                                sc: Some(sc_row),
+                            };
+                            let (e, v, f) = qp_segment(avx, xj, cj, lam, &seg, dqx, dqy, dqz);
+                            els += e;
+                            vdws += v;
+                            djx += f[0];
+                            djy += f[1];
+                            djz += f[2];
                         }
 
                         el_acc[s] = els;
@@ -1312,6 +1295,401 @@ fn find_bonded(
                 if new < 4 {
                     find_bonded(qconn, bonds, fep, state, next, new, at);
                 }
+            }
+        }
+    }
+}
+
+/// One state's hardcore (`sc: None`) or soft-core (`sc: Some`) run of
+/// active Q atoms against one solute atom, in the fast Q–ordinary kernel.
+struct QpSeg<'a> {
+    qx: &'a [f64],
+    qy: &'a [f64],
+    qz: &'a [f64],
+    crg: &'a [f32],
+    a: &'a [f64],
+    b: &'a [f64],
+    sc: Option<&'a [f64]>,
+}
+
+/// Energies `(el, vdw)` and the solute atom's gradient of one run; each Q
+/// atom's gradient goes to `dq*[p]`. With AVX the run is evaluated four Q
+/// atoms at a time with lane accumulators (fast mode: sums reordered,
+/// every operation binary64); otherwise in list order.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn qp_segment(
+    avx: bool,
+    xj: [f64; 3],
+    cj: f32,
+    lam: f64,
+    seg: &QpSeg,
+    dqx: &mut [f64],
+    dqy: &mut [f64],
+    dqz: &mut [f64],
+) -> (f64, f64, [f64; 3]) {
+    #[cfg(target_arch = "x86_64")]
+    if avx {
+        // SAFETY: `avx` is true only where the CPU and OS support AVX.
+        #[allow(unsafe_code)]
+        return unsafe { qp_segment_avx4(xj, cj, lam, seg, dqx, dqy, dqz) };
+    }
+    let _ = avx;
+    qp_segment_scalar(xj, cj, lam, seg, 0, dqx, dqy, dqz)
+}
+
+/// The scalar run from Q atom `from` on (the pre-SIMD fast kernel's
+/// arithmetic, in list order).
+#[allow(clippy::too_many_arguments)]
+fn qp_segment_scalar(
+    xj: [f64; 3],
+    cj: f32,
+    lam: f64,
+    seg: &QpSeg,
+    from: usize,
+    dqx: &mut [f64],
+    dqy: &mut [f64],
+    dqz: &mut [f64],
+) -> (f64, f64, [f64; 3]) {
+    let (mut els, mut vdws) = (0.0, 0.0);
+    let (mut djx, mut djy, mut djz) = (0.0, 0.0, 0.0);
+    let QpSeg {
+        qx,
+        qy,
+        qz,
+        crg,
+        a,
+        b,
+        sc,
+    } = *seg;
+    for p in from..qx.len() {
+        let dx = xj[0] - qx[p];
+        let dy = xj[1] - qy[p];
+        let dz = xj[2] - qz[p];
+        let (vel, va, vb, dv) = match sc {
+            None => {
+                let r2 = 1.0 / (dx * dx + dy * dy + dz * dz);
+                let r = r2.sqrt();
+                let r6 = r2 * r2 * r2;
+                let vel = f64::from(crg[p] * cj) * r;
+                let va = a[p] * r6 * r6;
+                let vb = b[p] * r6;
+                (vel, va, vb, r2 * (-vel - (12.0 * va - 6.0 * vb)) * lam)
+            }
+            Some(sc) => {
+                let rr = dx * dx + dy * dy + dz * dz;
+                let rr2 = rr * rr;
+                let rr3 = rr2 * rr;
+                let d_lj = rr3 + sc[p];
+                let inv = 1.0 / (rr * d_lj);
+                let r2 = d_lj * inv;
+                let r6 = rr * inv;
+                let r = r2.sqrt();
+                let vel = f64::from(crg[p] * cj) * r;
+                let va = a[p] * r6 * r6;
+                let vb = b[p] * r6;
+                let dv = (-vel * r2 - (12.0 * va - 6.0 * vb) * (r6 * rr2)) * lam;
+                (vel, va, vb, dv)
+            }
+        };
+        els += vel;
+        vdws += va - vb;
+        let fx = dv * dx;
+        let fy = dv * dy;
+        let fz = dv * dz;
+        dqx[p] -= fx;
+        dqy[p] -= fy;
+        dqz[p] -= fz;
+        djx += fx;
+        djy += fy;
+        djz += fz;
+    }
+    (els, vdws, [djx, djy, djz])
+}
+
+/// [`qp_segment_scalar`] four Q atoms at a time (packed binary64 AVX, no
+/// FMA). Lane sums are reduced as `(l0 + l1) + (l2 + l3)`, then the scalar
+/// tail is added, so the result depends only on the run, not on threads.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+#[inline(never)]
+fn qp_segment_avx4(
+    xj: [f64; 3],
+    cj: f32,
+    lam: f64,
+    seg: &QpSeg,
+    dqx: &mut [f64],
+    dqy: &mut [f64],
+    dqz: &mut [f64],
+) -> (f64, f64, [f64; 3]) {
+    use std::arch::x86_64::*;
+
+    let n = seg.qx.len();
+    let tiles = n / 4;
+    let ld = |v: &[f64], p: usize| _mm256_setr_pd(v[p], v[p + 1], v[p + 2], v[p + 3]);
+    let unpack = |v: __m256d| {
+        let mut out = [0.0; 4];
+        // SAFETY: exactly four initialized, writable f64 slots; the
+        // unaligned store needs no alignment beyond f64's.
+        #[allow(unsafe_code)]
+        unsafe {
+            _mm256_storeu_pd(out.as_mut_ptr(), v);
+        }
+        out
+    };
+    let reduce = |v: __m256d| {
+        let [a, b, c, d] = unpack(v);
+        (a + b) + (c + d)
+    };
+    let zero = _mm256_setzero_pd();
+    let (mut el, mut vdw) = (zero, zero);
+    let mut dj = [zero; 3];
+    let xjv = xj.map(|v| _mm256_set1_pd(v));
+    let lamv = _mm256_set1_pd(lam);
+    let one = _mm256_set1_pd(1.0);
+    let twelve = _mm256_set1_pd(12.0);
+    let six = _mm256_set1_pd(6.0);
+    let sign = _mm256_set1_pd(-0.0);
+    for t in 0..tiles {
+        let p = 4 * t;
+        let dx = _mm256_sub_pd(xjv[0], ld(seg.qx, p));
+        let dy = _mm256_sub_pd(xjv[1], ld(seg.qy, p));
+        let dz = _mm256_sub_pd(xjv[2], ld(seg.qz, p));
+        let rr = _mm256_add_pd(
+            _mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)),
+            _mm256_mul_pd(dz, dz),
+        );
+        // Q's REAL charges: the f32 product, then widened, as in the scalar code.
+        let qq = _mm256_setr_pd(
+            f64::from(seg.crg[p] * cj),
+            f64::from(seg.crg[p + 1] * cj),
+            f64::from(seg.crg[p + 2] * cj),
+            f64::from(seg.crg[p + 3] * cj),
+        );
+        let (a, b) = (ld(seg.a, p), ld(seg.b, p));
+        let (vel, va, vb, dv) = match seg.sc {
+            None => {
+                let r2 = _mm256_div_pd(one, rr);
+                let r6 = _mm256_mul_pd(_mm256_mul_pd(r2, r2), r2);
+                let vel = _mm256_mul_pd(qq, _mm256_sqrt_pd(r2));
+                let va = _mm256_mul_pd(_mm256_mul_pd(a, r6), r6);
+                let vb = _mm256_mul_pd(b, r6);
+                let lj = _mm256_sub_pd(_mm256_mul_pd(twelve, va), _mm256_mul_pd(six, vb));
+                let inner = _mm256_sub_pd(_mm256_xor_pd(vel, sign), lj);
+                (vel, va, vb, _mm256_mul_pd(_mm256_mul_pd(r2, inner), lamv))
+            }
+            Some(sc) => {
+                let rr2 = _mm256_mul_pd(rr, rr);
+                let rr3 = _mm256_mul_pd(rr2, rr);
+                let d_lj = _mm256_add_pd(rr3, ld(sc, p));
+                let inv = _mm256_div_pd(one, _mm256_mul_pd(rr, d_lj));
+                let r2 = _mm256_mul_pd(d_lj, inv);
+                let r6 = _mm256_mul_pd(rr, inv);
+                let vel = _mm256_mul_pd(qq, _mm256_sqrt_pd(r2));
+                let va = _mm256_mul_pd(_mm256_mul_pd(a, r6), r6);
+                let vb = _mm256_mul_pd(b, r6);
+                let lj = _mm256_sub_pd(_mm256_mul_pd(twelve, va), _mm256_mul_pd(six, vb));
+                let inner = _mm256_sub_pd(
+                    _mm256_mul_pd(_mm256_xor_pd(vel, sign), r2),
+                    _mm256_mul_pd(lj, _mm256_mul_pd(r6, rr2)),
+                );
+                (vel, va, vb, _mm256_mul_pd(inner, lamv))
+            }
+        };
+        el = _mm256_add_pd(el, vel);
+        vdw = _mm256_add_pd(vdw, _mm256_sub_pd(va, vb));
+        for (c, (delta, dq)) in [(dx, &mut *dqx), (dy, &mut *dqy), (dz, &mut *dqz)]
+            .into_iter()
+            .enumerate()
+        {
+            let f = _mm256_mul_pd(dv, delta);
+            dj[c] = _mm256_add_pd(dj[c], f);
+            let f = unpack(f);
+            for k in 0..4 {
+                dq[p + k] -= f[k];
+            }
+        }
+    }
+    let (e, v, f) = qp_segment_scalar(xj, cj, lam, seg, 4 * tiles, dqx, dqy, dqz);
+    (
+        reduce(el) + e,
+        reduce(vdw) + v,
+        [
+            reduce(dj[0]) + f[0],
+            reduce(dj[1]) + f[1],
+            reduce(dj[2]) + f[2],
+        ],
+    )
+}
+
+#[cfg(test)]
+mod qp_segment_tests {
+    use super::*;
+
+    /// A deterministic pseudo-random sequence in [0, 1).
+    fn lcg(state: &mut u64) -> f64 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (*state >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    struct Case {
+        qx: Vec<f64>,
+        qy: Vec<f64>,
+        qz: Vec<f64>,
+        crg: Vec<f32>,
+        a: Vec<f64>,
+        b: Vec<f64>,
+        sc: Vec<f64>,
+    }
+
+    fn case(n: usize, seed: u64) -> Case {
+        let mut s = seed;
+        let mut v = |lo: f64, hi: f64| lo + (hi - lo) * lcg(&mut s);
+        let mut c = Case {
+            qx: vec![],
+            qy: vec![],
+            qz: vec![],
+            crg: vec![],
+            a: vec![],
+            b: vec![],
+            sc: vec![],
+        };
+        for _ in 0..n {
+            // Partners 2.5-9 Å from the solute atom at the origin-ish point below.
+            let (r, th, ph) = (v(2.5, 9.0), v(0.0, 3.1), v(0.0, 6.2));
+            c.qx.push(1.0 + r * th.sin() * ph.cos());
+            c.qy.push(-2.0 + r * th.sin() * ph.sin());
+            c.qz.push(0.5 + r * th.cos());
+            c.crg.push(v(-0.9, 0.9) as f32);
+            c.a.push(v(1.0e5, 2.0e6));
+            c.b.push(v(100.0, 1500.0));
+            c.sc.push(v(0.0, 20.0));
+        }
+        c
+    }
+
+    fn eval(c: &Case, soft: bool, simd: bool) -> (f64, f64, [f64; 3], Vec<f64>) {
+        let seg = QpSeg {
+            qx: &c.qx,
+            qy: &c.qy,
+            qz: &c.qz,
+            crg: &c.crg,
+            a: &c.a,
+            b: &c.b,
+            sc: soft.then_some(&c.sc[..]),
+        };
+        let n = c.qx.len();
+        let (mut dx, mut dy, mut dz) = (vec![0.25; n], vec![-0.5; n], vec![0.0; n]);
+        let (e, v, f) = if simd {
+            qp_segment(
+                true,
+                [1.0, -2.0, 0.5],
+                -0.417,
+                0.37,
+                &seg,
+                &mut dx,
+                &mut dy,
+                &mut dz,
+            )
+        } else {
+            qp_segment_scalar(
+                [1.0, -2.0, 0.5],
+                -0.417,
+                0.37,
+                &seg,
+                0,
+                &mut dx,
+                &mut dy,
+                &mut dz,
+            )
+        };
+        let mut dq = dx;
+        dq.extend(dy);
+        dq.extend(dz);
+        (e, v, f, dq)
+    }
+
+    fn close(a: f64, b: f64, scale: f64) -> bool {
+        (a - b).abs() <= 1e-13 * scale.max(1.0)
+    }
+
+    #[test]
+    fn avx4_matches_scalar_runs() {
+        // Without AVX (or off x86_64) `qp_segment` is the scalar run itself.
+        #[cfg(target_arch = "x86_64")]
+        let avx = std::arch::is_x86_feature_detected!("avx");
+        #[cfg(not(target_arch = "x86_64"))]
+        let avx = false;
+        if !avx {
+            return;
+        }
+        for n in [0, 1, 3, 4, 5, 7, 8, 9, 31, 32, 33, 61] {
+            for soft in [false, true] {
+                let c = case(n, 7 + n as u64);
+                let (e0, v0, f0, d0) = eval(&c, soft, false);
+                let (e1, v1, f1, d1) = eval(&c, soft, true);
+                // Sums of n terms of magnitude <= max|term|: reordering
+                // changes them by at most ~n·eps·Σ|t|; 1e-13 relative to the
+                // largest of 1 and |sum| is generous for n <= 61 here.
+                assert!(
+                    close(e0, e1, e0.abs() * n as f64),
+                    "el n={n} soft={soft}: {e0} {e1}"
+                );
+                assert!(
+                    close(v0, v1, v0.abs() * n as f64),
+                    "vdw n={n} soft={soft}: {v0} {v1}"
+                );
+                for c3 in 0..3 {
+                    assert!(close(f0[c3], f1[c3], f0[c3].abs() * n as f64), "dj n={n}");
+                }
+                // Each Q atom's gradient is a single term: identical bits.
+                assert_eq!(
+                    d0.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    d1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "dq n={n} soft={soft}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn segment_gradient_matches_finite_differences() {
+        // The run's energy as a function of the solute atom's position.
+        #[cfg(target_arch = "x86_64")]
+        let avx = std::arch::is_x86_feature_detected!("avx");
+        #[cfg(not(target_arch = "x86_64"))]
+        let avx = false;
+        let c = case(13, 99);
+        for soft in [false, true] {
+            let energy = |xj: [f64; 3]| {
+                let seg = QpSeg {
+                    qx: &c.qx,
+                    qy: &c.qy,
+                    qz: &c.qz,
+                    crg: &c.crg,
+                    a: &c.a,
+                    b: &c.b,
+                    sc: soft.then_some(&c.sc[..]),
+                };
+                let n = c.qx.len();
+                let (mut dx, mut dy, mut dz) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+                let (e, v, f) = qp_segment(avx, xj, -0.417, 1.0, &seg, &mut dx, &mut dy, &mut dz);
+                (e + v, f)
+            };
+            let x0 = [1.0, -2.0, 0.5];
+            let (_, g) = energy(x0);
+            let h = 1e-4;
+            for k in 0..3 {
+                let at = |s: f64| {
+                    let mut x = x0;
+                    x[k] += s * h;
+                    energy(x).0
+                };
+                let fd = (-at(2.0) + 8.0 * at(1.0) - 8.0 * at(-1.0) + at(-2.0)) / (12.0 * h);
+                let ok = (fd - g[k]).abs() <= 1e-6 + 1e-6 * g[k].abs();
+                assert!(ok, "k={k} soft={soft}: {fd} {}", g[k]);
             }
         }
     }

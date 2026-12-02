@@ -123,36 +123,166 @@ fn accumulate(phi: &mut Phi, tile: &[Radial]) {
     plane::<2>(phi, tile);
 }
 
+/// Exact scalar fallback (also the coefficient-by-coefficient test oracle).
+fn exact_scalar(phi: &mut Phi, centre: [f64; 3], list: &[Source]) {
+    const TILE: usize = 32;
+    let mut tile = [Radial::default(); TILE];
+    for chunk in list.chunks(TILE) {
+        for (entry, src) in tile.iter_mut().zip(chunk) {
+            *entry = Radial::new(std::array::from_fn(|a| src.x[a] - centre[a]), src.q);
+        }
+        accumulate(phi, &tile[..chunk.len()]);
+    }
+}
+
+fn exact_sources(phi: &mut Phi, centre: [f64; 3], list: &[Source]) {
+    #[cfg(target_arch = "x86_64")]
+    if list.len() >= 4 && std::arch::is_x86_feature_detected!("avx") {
+        // SAFETY: the CPU and OS support AVX at this call site.
+        #[allow(unsafe_code)]
+        return unsafe { exact_avx::sum(phi, centre, list) };
+    }
+    exact_scalar(phi, centre, list);
+}
+
+#[cfg(target_arch = "x86_64")]
+mod exact_avx {
+    use super::{Phi, Source, exact_scalar};
+    use std::arch::x86_64::*;
+
+    /// Each vector holds four consecutive sources, NOT four partial sums.
+    /// Transpose four independent coefficients' contributions into rows by
+    /// source; only then add those rows, in the original sequence.
+    #[inline]
+    #[target_feature(enable = "avx")]
+    fn rows([a, b, c, d]: [__m256d; 4]) -> [__m256d; 4] {
+        let ab0 = _mm256_unpacklo_pd(a, b);
+        let ab1 = _mm256_unpackhi_pd(a, b);
+        let cd0 = _mm256_unpacklo_pd(c, d);
+        let cd1 = _mm256_unpackhi_pd(c, d);
+        [
+            _mm256_permute2f128_pd::<0x20>(ab0, cd0),
+            _mm256_permute2f128_pd::<0x20>(ab1, cd1),
+            _mm256_permute2f128_pd::<0x31>(ab0, cd0),
+            _mm256_permute2f128_pd::<0x31>(ab1, cd1),
+        ]
+    }
+
+    #[target_feature(enable = "avx")]
+    pub(super) fn sum(phi: &mut Phi, centre: [f64; 3], list: &[Source]) {
+        let pack = |v: &[f64; 4]| _mm256_setr_pd(v[0], v[1], v[2], v[3]);
+        // One vector per four consecutive coefficients, no horizontal sum.
+        let mut sums: [__m256d; 10] = std::array::from_fn(|i| pack(&phi.as_chunks::<4>().0[i]));
+        let (groups, tail) = list.as_chunks::<4>();
+        for group in groups {
+            let [x, y, z, q] = rows(group.map(|s| _mm256_setr_pd(s.x[0], s.x[1], s.x[2], s.q)));
+            let d = [
+                _mm256_sub_pd(x, _mm256_set1_pd(centre[0])),
+                _mm256_sub_pd(y, _mm256_set1_pd(centre[1])),
+                _mm256_sub_pd(z, _mm256_set1_pd(centre[2])),
+            ];
+            let [xx, yy, zz] = d.map(|v| _mm256_mul_pd(v, v));
+            let r2 = _mm256_add_pd(_mm256_add_pd(xx, yy), zz);
+            let three = _mm256_set1_pd(3.0);
+            let f0 = _mm256_div_pd(q, _mm256_mul_pd(r2, _mm256_sqrt_pd(r2)));
+            let f1 = _mm256_div_pd(_mm256_mul_pd(three, f0), r2);
+            let f2 = _mm256_div_pd(_mm256_xor_pd(f1, _mm256_set1_pd(-0.0)), r2);
+            let mut terms = [_mm256_setzero_pd(); 40];
+            terms[0] = _mm256_mul_pd(f0, r2);
+            let correction = d.map(|v| _mm256_mul_pd(r2, v));
+            for a in 0..3 {
+                terms[1 + a] = _mm256_mul_pd(f0, d[a]);
+                for b in 0..3 {
+                    terms[4 + 3 * a + b] = _mm256_mul_pd(_mm256_mul_pd(f1, d[a]), d[b]);
+                    let prefix = _mm256_mul_pd(_mm256_mul_pd(_mm256_set1_pd(5.0), d[a]), d[b]);
+                    for c in 0..3 {
+                        let cube = _mm256_mul_pd(prefix, d[c]);
+                        let t = if a == b && b == c {
+                            _mm256_sub_pd(cube, _mm256_mul_pd(_mm256_mul_pd(r2, three), d[a]))
+                        } else if a == b {
+                            _mm256_sub_pd(cube, correction[c])
+                        } else if a == c {
+                            _mm256_sub_pd(cube, correction[b])
+                        } else if b == c {
+                            _mm256_sub_pd(cube, correction[a])
+                        } else {
+                            cube
+                        };
+                        terms[13 + 9 * a + 3 * b + c] = _mm256_mul_pd(f2, t);
+                    }
+                }
+            }
+            let blocks = terms.as_chunks::<4>().0;
+            for row in rows(blocks[0]) {
+                // phi0 adds; the three first derivatives subtract.
+                let sum = sums[0];
+                sums[0] = _mm256_blend_pd::<14>(_mm256_add_pd(sum, row), _mm256_sub_pd(sum, row));
+            }
+            // Low lanes contain f0 for sources 0..4, respectively. Only the
+            // low lane is selected when applying the diagonal correction.
+            let high = _mm256_permute2f128_pd::<0x11>(f0, f0);
+            let diag = [
+                f0,
+                _mm256_permute_pd::<5>(f0),
+                high,
+                _mm256_permute_pd::<5>(high),
+            ];
+            for i in 1..=3 {
+                for (row, v) in rows(blocks[i]).into_iter().zip(diag) {
+                    // phi2 diagonals (4,8,12) subtract f0 AFTER the addition.
+                    let added = _mm256_add_pd(sums[i], row);
+                    sums[i] = _mm256_blend_pd::<1>(added, _mm256_sub_pd(added, v));
+                }
+            }
+            for i in 4..10 {
+                for row in rows(blocks[i]) {
+                    sums[i] = _mm256_add_pd(sums[i], row);
+                }
+            }
+        }
+        for (dst, sum) in phi.as_chunks_mut::<4>().0.iter_mut().zip(sums) {
+            // SAFETY: dst has four writable f64 slots; no alignment required.
+            #[allow(unsafe_code)]
+            unsafe {
+                _mm256_storeu_pd(dst.as_mut_ptr(), sum);
+            }
+        }
+        if !tail.is_empty() {
+            exact_scalar(phi, centre, tail);
+        }
+    }
+}
+
 const SYM_BUF: usize = 128;
 
 /// Fast-mode streaming LRF accumulator: exploits the symmetry of `phi2` (6
 /// distinct entries) and `phi3` (10 distinct entries), stages incoming sources
-/// in a 32-element L1-resident SoA stack buffer, and flushes packed 2-lane
-/// pairs without materialising a per-target `Vec<Source>`.
-struct SymAcc {
+/// in a 128-element SoA buffer, and flushes fixed-width packs. Production uses
+/// four independent binary64 lanes; tests also instantiate the former pair width.
+struct SymAcc<const N: usize> {
     cx: f64,
     cy: f64,
     cz: f64,
-    p0: [f64; 2],
-    p1x: [f64; 2],
-    p1y: [f64; 2],
-    p1z: [f64; 2],
-    p2xx: [f64; 2],
-    p2xy: [f64; 2],
-    p2xz: [f64; 2],
-    p2yy: [f64; 2],
-    p2yz: [f64; 2],
-    p2zz: [f64; 2],
-    p000: [f64; 2],
-    p111: [f64; 2],
-    p222: [f64; 2],
-    p001: [f64; 2],
-    p002: [f64; 2],
-    p110: [f64; 2],
-    p112: [f64; 2],
-    p220: [f64; 2],
-    p221: [f64; 2],
-    p012: [f64; 2],
+    p0: [f64; N],
+    p1x: [f64; N],
+    p1y: [f64; N],
+    p1z: [f64; N],
+    p2xx: [f64; N],
+    p2xy: [f64; N],
+    p2xz: [f64; N],
+    p2yy: [f64; N],
+    p2yz: [f64; N],
+    p2zz: [f64; N],
+    p000: [f64; N],
+    p111: [f64; N],
+    p222: [f64; N],
+    p001: [f64; N],
+    p002: [f64; N],
+    p110: [f64; N],
+    p112: [f64; N],
+    p220: [f64; N],
+    p221: [f64; N],
+    p012: [f64; N],
     bx: [f64; SYM_BUF],
     by: [f64; SYM_BUF],
     bz: [f64; SYM_BUF],
@@ -160,33 +290,34 @@ struct SymAcc {
     len: usize,
 }
 
-impl SymAcc {
+impl<const N: usize> SymAcc<N> {
     #[inline]
     fn new(cent: [f64; 3]) -> Self {
+        const { assert!(N != 0 && SYM_BUF.is_multiple_of(N)) };
         Self {
             cx: cent[0],
             cy: cent[1],
             cz: cent[2],
-            p0: [0.0; 2],
-            p1x: [0.0; 2],
-            p1y: [0.0; 2],
-            p1z: [0.0; 2],
-            p2xx: [0.0; 2],
-            p2xy: [0.0; 2],
-            p2xz: [0.0; 2],
-            p2yy: [0.0; 2],
-            p2yz: [0.0; 2],
-            p2zz: [0.0; 2],
-            p000: [0.0; 2],
-            p111: [0.0; 2],
-            p222: [0.0; 2],
-            p001: [0.0; 2],
-            p002: [0.0; 2],
-            p110: [0.0; 2],
-            p112: [0.0; 2],
-            p220: [0.0; 2],
-            p221: [0.0; 2],
-            p012: [0.0; 2],
+            p0: [0.0; N],
+            p1x: [0.0; N],
+            p1y: [0.0; N],
+            p1z: [0.0; N],
+            p2xx: [0.0; N],
+            p2xy: [0.0; N],
+            p2xz: [0.0; N],
+            p2yy: [0.0; N],
+            p2yz: [0.0; N],
+            p2zz: [0.0; N],
+            p000: [0.0; N],
+            p111: [0.0; N],
+            p222: [0.0; N],
+            p001: [0.0; N],
+            p002: [0.0; N],
+            p110: [0.0; N],
+            p112: [0.0; N],
+            p220: [0.0; N],
+            p221: [0.0; N],
+            p012: [0.0; N],
             bx: [0.0; SYM_BUF],
             by: [0.0; SYM_BUF],
             bz: [0.0; SYM_BUF],
@@ -196,7 +327,35 @@ impl SymAcc {
     }
 
     #[inline(always)]
-    fn flush_pairs(&mut self, pairs: usize) {
+    fn flush_packs(&mut self, packs: usize) {
+        #[cfg(target_arch = "x86_64")]
+        if N == 4
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: the CPU and OS support AVX2 and FMA, both of which
+            // `flush_packs_fma` enables (FMA alone does not imply AVX2).
+            #[allow(unsafe_code)]
+            unsafe {
+                self.flush_packs_fma(packs)
+            };
+            return;
+        }
+        self.flush_impl::<false>(packs);
+    }
+
+    /// [`Self::flush_impl`] compiled with FMA: `mul_add` becomes one fused
+    /// instruction (fast mode, tier 1: one rounding fewer per product-sum).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    fn flush_packs_fma(&mut self, packs: usize) {
+        self.flush_impl::<true>(packs);
+    }
+
+    #[inline(always)]
+    fn flush_impl<const FMA: bool>(&mut self, packs: usize) {
+        // a * b + c, fused when FMA (only inside `flush_packs_fma`).
+        let fma = |a: f64, b: f64, c: f64| if FMA { a.mul_add(b, c) } else { a * b + c };
         let (cx, cy, cz) = (self.cx, self.cy, self.cz);
         let mut p0 = self.p0;
         let (mut p1x, mut p1y, mut p1z) = (self.p1x, self.p1y, self.p1z);
@@ -207,61 +366,63 @@ impl SymAcc {
         let (mut p001, mut p002, mut p110, mut p112, mut p220, mut p221, mut p012) = (
             self.p001, self.p002, self.p110, self.p112, self.p220, self.p221, self.p012,
         );
-        for p in 0..pairs {
-            let idx = 2 * p;
-            let mut dx = [0.0; 2];
-            let mut dy = [0.0; 2];
-            let mut dz = [0.0; 2];
-            let mut q = [0.0; 2];
-            for k in 0..2 {
-                dx[k] = self.bx[idx + k] - cx;
-                dy[k] = self.by[idx + k] - cy;
-                dz[k] = self.bz[idx + k] - cz;
-                q[k] = self.bq[idx + k];
-            }
-            for k in 0..2 {
-                let x2 = dx[k] * dx[k];
-                let y2 = dy[k] * dy[k];
-                let z2 = dz[k] * dz[k];
-                let r2 = x2 + y2 + z2;
+        // Bounds checks stay outside the fixed-trip-count lane loop, so LLVM
+        // can pack the operations without reassociating floating-point sums.
+        let xs = &self.bx.as_chunks::<N>().0[..packs];
+        let ys = &self.by.as_chunks::<N>().0[..packs];
+        let zs = &self.bz.as_chunks::<N>().0[..packs];
+        let qs = &self.bq.as_chunks::<N>().0[..packs];
+        for p in 0..packs {
+            for k in 0..N {
+                let dx = xs[p][k] - cx;
+                let dy = ys[p][k] - cy;
+                let dz = zs[p][k] - cz;
+                let x2 = dx * dx;
+                let y2 = dy * dy;
+                let z2 = dz * dz;
+                let r2 = if FMA {
+                    fma(dz, dz, fma(dy, dy, x2))
+                } else {
+                    x2 + y2 + z2
+                };
                 let inv_r2 = 1.0 / r2;
                 let inv_r = inv_r2.sqrt();
-                let f0_r2 = q[k] * inv_r;
+                let f0_r2 = qs[p][k] * inv_r;
                 let f0 = f0_r2 * inv_r2;
                 let f1 = 3.0 * f0 * inv_r2;
                 let f2 = -f1 * inv_r2;
 
                 p0[k] += f0_r2;
-                p1x[k] -= f0 * dx[k];
-                p1y[k] -= f0 * dy[k];
-                p1z[k] -= f0 * dz[k];
+                p1x[k] = fma(-f0, dx, p1x[k]);
+                p1y[k] = fma(-f0, dy, p1y[k]);
+                p1z[k] = fma(-f0, dz, p1z[k]);
 
-                let f1x = f1 * dx[k];
-                let f1y = f1 * dy[k];
-                p2xx[k] += f1x * dx[k] - f0;
-                p2xy[k] += f1x * dy[k];
-                p2xz[k] += f1x * dz[k];
-                p2yy[k] += f1y * dy[k] - f0;
-                p2yz[k] += f1y * dz[k];
+                let f1x = f1 * dx;
+                let f1y = f1 * dy;
+                p2xx[k] += f1x * dx - f0;
+                p2xy[k] = fma(f1x, dy, p2xy[k]);
+                p2xz[k] = fma(f1x, dz, p2xz[k]);
+                p2yy[k] += f1y * dy - f0;
+                p2yz[k] = fma(f1y, dz, p2yz[k]);
                 p2zz[k] += f1 * z2 - f0;
 
-                let sx = f2 * dx[k];
-                let sy = f2 * dy[k];
-                let sz = f2 * dz[k];
+                let sx = f2 * dx;
+                let sy = f2 * dy;
+                let sz = f2 * dz;
                 let f5x2 = 5.0 * x2;
                 let f5y2 = 5.0 * y2;
                 let f5z2 = 5.0 * z2;
                 let r2_3 = 3.0 * r2;
-                p000[k] += sx * (f5x2 - r2_3);
-                p111[k] += sy * (f5y2 - r2_3);
-                p222[k] += sz * (f5z2 - r2_3);
-                p001[k] += sy * (f5x2 - r2);
-                p002[k] += sz * (f5x2 - r2);
-                p110[k] += sx * (f5y2 - r2);
-                p112[k] += sz * (f5y2 - r2);
-                p220[k] += sx * (f5z2 - r2);
-                p221[k] += sy * (f5z2 - r2);
-                p012[k] += sx * (5.0 * dy[k] * dz[k]);
+                p000[k] = fma(sx, f5x2 - r2_3, p000[k]);
+                p111[k] = fma(sy, f5y2 - r2_3, p111[k]);
+                p222[k] = fma(sz, f5z2 - r2_3, p222[k]);
+                p001[k] = fma(sy, f5x2 - r2, p001[k]);
+                p002[k] = fma(sz, f5x2 - r2, p002[k]);
+                p110[k] = fma(sx, f5y2 - r2, p110[k]);
+                p112[k] = fma(sz, f5y2 - r2, p112[k]);
+                p220[k] = fma(sx, f5z2 - r2, p220[k]);
+                p221[k] = fma(sy, f5z2 - r2, p221[k]);
+                p012[k] = fma(sx, 5.0 * dy * dz, p012[k]);
             }
         }
         self.p0 = p0;
@@ -273,24 +434,6 @@ impl SymAcc {
         (
             self.p001, self.p002, self.p110, self.p112, self.p220, self.p221, self.p012,
         ) = (p001, p002, p110, p112, p220, p221, p012);
-    }
-
-    #[inline(always)]
-    fn flush_even(&mut self) {
-        let pairs = self.len / 2;
-        if pairs > 0 {
-            self.flush_pairs(pairs);
-        }
-        if self.len & 1 == 1 {
-            let last = self.len - 1;
-            self.bx[0] = self.bx[last];
-            self.by[0] = self.by[last];
-            self.bz[0] = self.bz[last];
-            self.bq[0] = self.bq[last];
-            self.len = 1;
-        } else {
-            self.len = 0;
-        }
     }
 
     #[inline(always)]
@@ -306,7 +449,7 @@ impl SymAcc {
             self.len += take;
             i += take;
             if self.len == SYM_BUF {
-                self.flush_pairs(SYM_BUF / 2);
+                self.flush_packs(SYM_BUF / N);
                 self.len = 0;
             }
         }
@@ -315,7 +458,13 @@ impl SymAcc {
     #[inline(always)]
     fn push_water(&mut self, base: usize, wx: &[f64], wy: &[f64], wz: &[f64], wq: &[f64]) {
         if self.len + 3 > SYM_BUF {
-            self.flush_even();
+            self.push_slice(
+                &wx[base..base + 3],
+                &wy[base..base + 3],
+                &wz[base..base + 3],
+                &wq[base..base + 3],
+            );
+            return;
         }
         let l = self.len;
         self.bx[l] = wx[base];
@@ -334,55 +483,17 @@ impl SymAcc {
     }
 
     fn finish(mut self, phi: &mut Phi) {
-        self.flush_even();
-        if self.len == 1 {
-            let dx = self.bx[0] - self.cx;
-            let dy = self.by[0] - self.cy;
-            let dz = self.bz[0] - self.cz;
-            let x2 = dx * dx;
-            let y2 = dy * dy;
-            let z2 = dz * dz;
-            let r2 = x2 + y2 + z2;
-            let inv_r2 = 1.0 / r2;
-            let inv_r = inv_r2.sqrt();
-            let f0_r2 = self.bq[0] * inv_r;
-            let f0 = f0_r2 * inv_r2;
-            let f1 = 3.0 * f0 * inv_r2;
-            let f2 = -f1 * inv_r2;
-
-            self.p0[0] += f0_r2;
-            self.p1x[0] -= f0 * dx;
-            self.p1y[0] -= f0 * dy;
-            self.p1z[0] -= f0 * dz;
-
-            let f1x = f1 * dx;
-            let f1y = f1 * dy;
-            self.p2xx[0] += f1x * dx - f0;
-            self.p2xy[0] += f1x * dy;
-            self.p2xz[0] += f1x * dz;
-            self.p2yy[0] += f1y * dy - f0;
-            self.p2yz[0] += f1y * dz;
-            self.p2zz[0] += f1 * z2 - f0;
-
-            let sx = f2 * dx;
-            let sy = f2 * dy;
-            let sz = f2 * dz;
-            let f5x2 = 5.0 * x2;
-            let f5y2 = 5.0 * y2;
-            let f5z2 = 5.0 * z2;
-            let r2_3 = 3.0 * r2;
-            self.p000[0] += sx * (f5x2 - r2_3);
-            self.p111[0] += sy * (f5y2 - r2_3);
-            self.p222[0] += sz * (f5z2 - r2_3);
-            self.p001[0] += sy * (f5x2 - r2);
-            self.p002[0] += sz * (f5x2 - r2);
-            self.p110[0] += sx * (f5y2 - r2);
-            self.p112[0] += sz * (f5y2 - r2);
-            self.p220[0] += sx * (f5z2 - r2);
-            self.p221[0] += sy * (f5z2 - r2);
-            self.p012[0] += sx * (5.0 * dy * dz);
+        // Copy a real position for dummy lanes: zero charge at the centre
+        // would give 0 * infinity rather than a neutral contribution.
+        let packs = self.len.div_ceil(N);
+        for k in self.len..packs * N {
+            self.bx[k] = self.bx[self.len - 1];
+            self.by[k] = self.by[self.len - 1];
+            self.bz[k] = self.bz[self.len - 1];
+            self.bq[k] = 0.0;
         }
-        let s = |v: [f64; 2]| v[0] + v[1];
+        self.flush_packs(packs);
+        let s = |v: [f64; N]| v.into_iter().sum::<f64>();
         let (p0, p1x, p1y, p1z) = (s(self.p0), s(self.p1x), s(self.p1y), s(self.p1z));
         let (p2xx, p2xy, p2xz, p2yy, p2yz, p2zz) = (
             s(self.p2xx),
@@ -570,7 +681,7 @@ impl Lrf {
             }
 
             phi.par_iter_mut().enumerate().for_each(|(g, ph)| {
-                let mut acc = SymAcc::new(centre[g]);
+                let mut acc = SymAcc::<4>::new(centre[g]);
                 if g < sp.ncgp_solute {
                     if excl(sp.groups[g].0) {
                         return;
@@ -692,17 +803,7 @@ impl Lrf {
             .for_each_init(Vec::new, |list, (g, ph)| {
                 list.clear();
                 sources(g, list);
-                // A tile of 32 radial records fits in 2 KiB; the three planes
-                // replay it before moving on to the next sources in Q’s order.
-                const TILE: usize = 32;
-                let mut tile = [Radial::default(); TILE];
-                for chunk in list.chunks(TILE) {
-                    for (entry, src) in tile.iter_mut().zip(chunk) {
-                        *entry =
-                            Radial::new(std::array::from_fn(|a| src.x[a] - centre[g][a]), src.q);
-                    }
-                    accumulate(ph, &tile[..chunk.len()]);
-                }
+                exact_sources(ph, centre[g], list);
             });
         Lrf {
             centre,
@@ -963,5 +1064,188 @@ impl Lrf {
             }
         }
         e
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_field(got: &Phi, want: &Phi, scale: &Phi, n: usize) {
+        // Forward summation error scales with n * eps * sum(|contributions|),
+        // not with a possibly cancelled result. Allow for both sums and for
+        // rounding the products/divisions in the exact vs symmetric formulas.
+        for k in 0..40 {
+            let tol = 32.0 * (n + 1) as f64 * f64::EPSILON * scale[k];
+            assert!(
+                (got[k] - want[k]).abs() <= tol,
+                "n={n} phi[{k}]: {} vs {}, tol={tol:e}",
+                got[k],
+                want[k]
+            );
+        }
+    }
+
+    #[test]
+    fn four_lanes_match_pairs_at_pack_and_buffer_edges() {
+        let mut state = 398_231_u32;
+        let mut sample = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            2.0 * f64::from(state) / f64::from(u32::MAX) - 1.0
+        };
+        let [xs, ys, zs, qs]: [[f64; 131]; 4] =
+            std::array::from_fn(|_| std::array::from_fn(|_| sample()));
+        // A tail padded at the origin instead of a real source would be singular.
+        let centre = [0.0; 3];
+        for n in (0..=9).chain(127..=131) {
+            let mut pair = SymAcc::<2>::new(centre);
+            pair.push_slice(&xs[..n], &ys[..n], &zs[..n], &qs[..n]);
+            let mut want = [0.0; 40];
+            pair.finish(&mut want);
+
+            let mut quad = SymAcc::<4>::new(centre);
+            let m = n % 3;
+            quad.push_slice(&xs[..m], &ys[..m], &zs[..m], &qs[..m]);
+            for i in (m..n).step_by(3) {
+                quad.push_water(i, &xs, &ys, &zs, &qs);
+            }
+            let mut got = [0.0; 40];
+            quad.finish(&mut got);
+            let mut scale = [0.0; 40];
+            for i in 0..n {
+                let mut term = [0.0; 40];
+                let d = [xs[i] - centre[0], ys[i] - centre[1], zs[i] - centre[2]];
+                accumulate(&mut term, &[Radial::new(d, qs[i])]);
+                for k in 0..40 {
+                    scale[k] += term[k].abs();
+                }
+            }
+            check_field(&got, &want, &scale, n);
+        }
+    }
+
+    #[test]
+    fn fast_and_exact_shell_fields_agree() {
+        // Two solute groups (one includes a Q atom) and one water. All three
+        // inter-group distances are inside the LRF shell; no intra-group ones are.
+        let coords = [
+            [1.2, 0.3, -0.5],
+            [1.8, -0.1, 0.3],
+            [5.1, -3.2, 1.3],
+            [4.7, -3.9, 0.8],
+            [-2.4, 3.2, 1.5],
+            [-2.7, 3.8, 2.1],
+            [-1.6, 3.4, 1.1],
+        ];
+        let x = coords.as_flattened();
+        for geometric in [false, true] {
+            let mut sp = crate::nonbonded::fast_pp_lanes::model(geometric);
+            sp.groups = vec![(0, vec![0, 1]), (2, vec![2, 3]), (4, vec![4, 5, 6])];
+            sp.ncgp_solute = 2;
+            sp.nat_solute = 4;
+            sp.is_q[1] = true;
+            let sv = Solvent {
+                nat_solute: 4,
+                nwat: 1,
+                crg_ow: sp.crg[4],
+                crg_hw: sp.crg[5],
+                three_atom: true,
+                uniform: false,
+            };
+            let pp = PpShells::new(&sp, x, 2.0, 16.0);
+            let pw = PwShells::new(&sp, &sv, x, 2.0, 16.0);
+            let ww = WwShells::new(&sp, &sv, x, 2.0, 16.0);
+            let build = |fast| Lrf::build_with_shells(&sp, &sv, x, &pp, &pw, &ww, fast);
+            let (exact, fast) = (build(false), build(true));
+            assert_eq!(fast.group_of, exact.group_of);
+            assert_eq!(fast.centre, exact.centre);
+            for g in 0..sp.groups.len() {
+                let mut scale = [0.0; 40];
+                let mut n = 0;
+                for (i, pos) in coords.iter().enumerate() {
+                    if exact.group_of[i] != g && !sp.is_q[i] {
+                        n += 1;
+                        let mut term = [0.0; 40];
+                        add(&mut term, exact.centre[g], pos, sp.crg[i], [0.0; 3]);
+                        for k in 0..40 {
+                            scale[k] += term[k].abs();
+                        }
+                    }
+                }
+                assert_ne!(exact.phi[g][0], 0.0);
+                check_field(&fast.phi[g], &exact.phi[g], &scale, n);
+            }
+        }
+    }
+
+    #[test]
+    fn four_lane_taylor_coefficients_are_consistent_derivatives() {
+        let field = |centre| {
+            let mut acc = SymAcc::<4>::new(centre);
+            acc.push_slice(
+                &[2.4, -1.5, 1.4, 3.2, -2.0],
+                &[1.3, 3.1, 2.3, -2.8, 3.0],
+                &[-0.7, 0.1, 1.7, 0.6, 2.1],
+                &[1.3, -0.2, -0.7, 2.0, -0.4],
+            );
+            let mut phi = [0.0; 40];
+            acc.finish(&mut phi);
+            phi
+        };
+        let centre = [0.3, -0.1, 0.7];
+        let phi = field(centre);
+        let h = 1e-5;
+        for axis in 0..3 {
+            let (mut plus, mut minus) = (centre, centre);
+            plus[axis] += h;
+            minus[axis] -= h;
+            let (plus, minus) = (field(plus), field(minus));
+            for k in 0..13 {
+                // The displacement is source minus centre, hence the minus sign.
+                let numerical = (minus[k] - plus[k]) / (2.0 * h);
+                let analytic = phi[1 + 3 * k + axis];
+                // Smooth O(1) fields several angstroms from any singularity:
+                // allow O(h^2 + eps/h) truncation and subtraction error.
+                assert!((numerical - analytic).abs() <= 1e-9 * (1.0 + analytic.abs()));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod exact_tests {
+    use super::*;
+
+    #[test]
+    fn exact_sources_match_scalar_bits() {
+        let centre = [4.625, -2.9375, 1.3125];
+        let mut state = 0x9e37_79b9_u64;
+        let mut sample = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 11) as f64 * (2.0 / (1_u64 << 53) as f64) - 1.0
+        };
+        let sources: [Source; 97] = std::array::from_fn(|i| Source {
+            x: std::array::from_fn(|a| {
+                if (i + a).is_multiple_of(7) {
+                    centre[a]
+                } else {
+                    centre[a] + 30.0 * sample()
+                }
+            }),
+            q: if i.is_multiple_of(11) {
+                -0.0
+            } else {
+                f64::from(sample() as f32)
+            },
+        });
+        for n in (0..=33).chain([63, 64, 65, 97]) {
+            for init in [[0.0; 40], std::array::from_fn(|_| sample() * 0.001)] {
+                let mut want = init;
+                exact_scalar(&mut want, centre, &sources[..n]);
+                let mut got = init;
+                exact_sources(&mut got, centre, &sources[..n]);
+                assert_eq!(got.map(f64::to_bits), want.map(f64::to_bits), "n={n}");
+            }
+        }
     }
 }

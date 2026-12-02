@@ -712,7 +712,23 @@ impl SolutePairs {
         x: &[f64],
         d: &mut [f64],
     ) -> (f64, f64) {
-        let (mut el, mut vdw) = (0.0, 0.0);
+        #[cfg(target_arch = "x86_64")]
+        if pairs.len() >= 4 && std::arch::is_x86_feature_detected!("avx") {
+            // SAFETY: the CPU and OS support AVX at this call site.
+            #[allow(unsafe_code)]
+            return unsafe { self.energy_exact_avx4::<GEOMETRIC, SHIFT>(pairs, shifts, x, d) };
+        }
+        self.energy_scalar_at::<GEOMETRIC, SHIFT>(pairs, shifts, x, d, (0.0, 0.0))
+    }
+
+    fn energy_scalar_at<const GEOMETRIC: bool, const SHIFT: bool>(
+        &self,
+        pairs: &[Pair],
+        shifts: &[[f64; 3]],
+        x: &[f64],
+        d: &mut [f64],
+        (mut el, mut vdw): (f64, f64),
+    ) -> (f64, f64) {
         let (twos, rest) = pairs.as_chunks::<2>();
         // Whole atoms at a time (one bounds check each). Per component an
         // atom still receives pair a's update before pair b's, and the `i`
@@ -750,6 +766,104 @@ impl SolutePairs {
             vdw = vdw + vaa - vba;
         }
         (el, vdw)
+    }
+
+    /// Four independent evaluations of `pair_at`, followed by two ordinary Q
+    /// doublets. In particular neither the energy sums nor conflicting gradient
+    /// writes are lane reductions.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx")]
+    fn energy_exact_avx4<const GEOMETRIC: bool, const SHIFT: bool>(
+        &self,
+        pairs: &[Pair],
+        shifts: &[[f64; 3]],
+        x: &[f64],
+        d: &mut [f64],
+    ) -> (f64, f64) {
+        use std::arch::x86_64::*;
+
+        let pack = |[a, b, c, d]: [f64; 4]| _mm256_setr_pd(a, b, c, d);
+        let unpack = |v: __m256d| {
+            let mut out = [0.0; 4];
+            // SAFETY: the unaligned store writes exactly these four f64s.
+            #[allow(unsafe_code)]
+            unsafe {
+                _mm256_storeu_pd(out.as_mut_ptr(), v);
+            }
+            out
+        };
+        let x3 = x.as_chunks::<3>().0;
+        let d3 = d.as_chunks_mut::<3>().0;
+        let (tiles, tail) = pairs.as_chunks::<4>();
+        let (mut el, mut vdw) = (0.0, 0.0);
+        for tile in tiles {
+            let xi = tile.map(|p| x3[p.i()]);
+            let xj = tile.map(|p| x3[p.j()]);
+            let pi = tile.map(|p| self.atoms[p.i()]);
+            let pj = tile.map(|p| self.atoms[p.j()]);
+            let delta: [_; 3] = std::array::from_fn(|c| {
+                let dx = _mm256_sub_pd(pack(xj.map(|v| v[c])), pack(xi.map(|v| v[c])));
+                if SHIFT {
+                    _mm256_sub_pd(dx, pack(tile.map(|p| shifts[p.cgp()][c])))
+                } else {
+                    dx
+                }
+            });
+            let [xx, yy, zz] = delta.map(|v| _mm256_mul_pd(v, v));
+            let rr = _mm256_add_pd(_mm256_add_pd(xx, yy), zz);
+            let r2 = _mm256_div_pd(_mm256_set1_pd(1.0), rr);
+            let r6 = _mm256_mul_pd(_mm256_mul_pd(r2, r2), r2);
+            let qq = pack(std::array::from_fn(|k| f64::from(pi[k].crg * pj[k].crg)));
+            let mut vel = _mm256_mul_pd(qq, _mm256_sqrt_pd(r2));
+            if tile.iter().any(|p| p.ljcod == 3) {
+                let mask = pack(tile.map(|p| if p.ljcod == 3 { -0.0 } else { 0.0 }));
+                let scaled = _mm256_mul_pd(vel, _mm256_set1_pd(self.el14_scale));
+                vel = _mm256_blendv_pd(vel, scaled, mask);
+            }
+            let (va, vb) = if GEOMETRIC {
+                let lj: [_; 4] =
+                    std::array::from_fn(|k| self.factors(pi[k].typ, pj[k].typ, tile[k].ljcod));
+                let prod = _mm256_mul_pd(_mm256_mul_pd(r6, r6), pack(lj.map(|v| v[0])));
+                let attr = _mm256_mul_pd(r6, pack(lj.map(|v| v[2])));
+                (
+                    _mm256_mul_pd(prod, pack(lj.map(|v| v[1]))),
+                    _mm256_mul_pd(attr, pack(lj.map(|v| v[3]))),
+                )
+            } else {
+                let lj: [_; 4] =
+                    std::array::from_fn(|k| self.mixed(pi[k].typ, pj[k].typ, tile[k].ljcod));
+                (
+                    _mm256_mul_pd(_mm256_mul_pd(pack(lj.map(|v| v[0])), r6), r6),
+                    _mm256_mul_pd(pack(lj.map(|v| v[1])), r6),
+                )
+            };
+            let neg_vel = _mm256_xor_pd(vel, _mm256_set1_pd(-0.0));
+            let rep = _mm256_sub_pd(neg_vel, _mm256_mul_pd(_mm256_set1_pd(12.0), va));
+            let attr = _mm256_mul_pd(_mm256_set1_pd(6.0), vb);
+            let dv = _mm256_mul_pd(r2, _mm256_add_pd(rep, attr));
+            let force = delta.map(|dx| unpack(_mm256_mul_pd(dv, dx)));
+            let (vel, va, vb) = (unpack(vel), unpack(va), unpack(vb));
+            for a in [0, 2] {
+                let b = a + 1;
+                for k in [a, b] {
+                    for (dst, f) in d3[tile[k].i()].iter_mut().zip(&force) {
+                        *dst -= f[k];
+                    }
+                }
+                for k in [a, b] {
+                    for (dst, f) in d3[tile[k].j()].iter_mut().zip(&force) {
+                        *dst += f[k];
+                    }
+                }
+                el = el + vel[a] + vel[b];
+                vdw = if GEOMETRIC {
+                    vdw + va[a] + va[b] - vb[a] - vb[b]
+                } else {
+                    vdw + va[a] - vb[a] + va[b] - vb[b]
+                };
+            }
+        }
+        self.energy_scalar_at::<GEOMETRIC, SHIFT>(tail, shifts, x, d, (el, vdw))
     }
 
     /// Fast sphere pp (`HAS_14`) or general pw over compact `i`-runs.
@@ -1303,7 +1417,7 @@ impl PpShells {
 }
 
 #[cfg(test)]
-mod fast_pp_lanes {
+pub(crate) mod fast_pp_lanes {
     use super::*;
 
     // Small, non-collinear sphere rows; no external Q fixtures needed.
@@ -1317,7 +1431,7 @@ mod fast_pp_lanes {
         [2.15, -1.62, 1.70],
     ];
 
-    fn model(geometric: bool) -> SolutePairs {
+    pub(crate) fn model(geometric: bool) -> SolutePairs {
         let avdw = vec![[0.81, 0.64, 0.59], [0.72, 0.89, 0.54]];
         let bvdw = vec![[0.41, 0.53, 0.39], [0.31, 0.62, 0.47]];
         let crg = vec![1.234567, -2.345678, -0.654321, 0.479, -0.231, 1.21, 0.67];
@@ -1377,6 +1491,52 @@ mod fast_pp_lanes {
             }
         }
         pairs
+    }
+
+    #[test]
+    fn exact_pp_doublets_match_scalar_bits() {
+        fn check<const GEOMETRIC: bool, const SHIFT: bool>() {
+            let sp = model(GEOMETRIC);
+            let mut coords = X;
+            coords[0][0] = 0.0;
+            coords[1][0] = -0.0;
+            let x = coords.as_flattened();
+            let shifts = [[0.0, -0.0, 0.0], [1.73, -2.49, 0.81]];
+            // Atom 1 is j then i in a doublet: a pair-by-pair scatter
+            // instead of Q's i,i,j,j would change its rounding history.
+            let pattern = [(0, 1), (1, 3), (0, 2), (0, 2), (4, 1), (2, 1), (3, 5)];
+            let pairs: Vec<_> = (0..33)
+                .map(|k| {
+                    let (i, j) = pattern[k % pattern.len()];
+                    Pair::new(i, j, 1 + (k % 3) as u8, k % 2)
+                })
+                .collect();
+            let incoming: Vec<_> = (0..x.len())
+                .map(|c| if c % 3 == 0 { -0.0 } else { c as f64 * -0.17 })
+                .collect();
+            for n in (0..=9).chain(31..=33) {
+                let mut want = incoming.clone();
+                let mut got = incoming.clone();
+                let (ee, ve) = sp.energy_scalar_at::<GEOMETRIC, SHIFT>(
+                    &pairs[..n],
+                    &shifts,
+                    x,
+                    &mut want,
+                    (0.0, 0.0),
+                );
+                let (el, vdw) = sp.energy(&pairs[..n], SHIFT.then_some(&shifts[..]), x, &mut got);
+                let case = format!("geometric={GEOMETRIC} shift={SHIFT} pairs={n}");
+                assert_eq!(el.to_bits(), ee.to_bits(), "{case} el");
+                assert_eq!(vdw.to_bits(), ve.to_bits(), "{case} vdw");
+                for (c, (a, b)) in got.iter().zip(want).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "{case} gradient[{c}]");
+                }
+            }
+        }
+        check::<false, false>();
+        check::<false, true>();
+        check::<true, false>();
+        check::<true, true>();
     }
 
     fn policy_a(actual: f64, exact: f64, n: usize, abs_sum: f64, label: std::fmt::Arguments<'_>) {

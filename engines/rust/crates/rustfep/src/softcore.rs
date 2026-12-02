@@ -24,8 +24,12 @@
 //! - **Water.** The Q–water kernel takes the LJ code from the Q atom's
 //!   topology type, the Q atom's LJ set 1 and the water's set of that code.
 
+#[cfg(target_arch = "x86_64")]
+mod beutler_work;
 pub(crate) mod exterior;
 mod fast;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use fast::qw_avx::linear as qw_linear_avx;
 pub(crate) mod qw_replay;
 
 use crate::fep::{Fep, SoftcoreMethod};
@@ -950,6 +954,26 @@ impl Nonlinear {
                           qfactor: f64,
                           r2s: &[f64],
                           what: &str| {
+            let (src_l, src_c) = (src_lj[s] * sigma, src_q[s] * qfactor);
+            let has_lj = c12 != 0.0 || c6 != 0.0;
+            // Beutler: the source-state energies do not depend on the target,
+            // so evaluate them once per distance; each difference keeps
+            // `target - source` (and 0 for equal radii), the same values.
+            let src_e: [[f64; 2]; 3] = if gapsys {
+                [[0.0; 2]; 3]
+            } else {
+                std::array::from_fn(|n| match r2s.get(n) {
+                    Some(&r2) => [
+                        if has_lj {
+                            eval_beutler_lj(c12, c6, src_l, r2).0
+                        } else {
+                            0.0
+                        },
+                        eval_beutler_coulomb(qq, src_c, r2).0,
+                    ],
+                    None => [0.0; 2],
+                })
+            };
             for k in 0..nt {
                 let w = if s == 0 { 1.0 - targets[k] } else { targets[k] };
                 if r2s.iter().any(|&r2| r2 <= 0.0)
@@ -961,17 +985,29 @@ impl Nonlinear {
                 if w == 0.0 {
                     continue;
                 }
-                let (src_l, src_c) = (src_lj[s] * sigma, src_q[s] * qfactor);
                 let (tl, tc) = (tgt_lj[s][k] * sigma, tgt_q[s][k] * qfactor);
-                let has_lj = c12 != 0.0 || c6 != 0.0;
                 let mut delta = 0.0;
                 for (n, &r2) in r2s.iter().enumerate() {
-                    let dl = if has_lj {
-                        self.method.lj_difference(c12, c6, src_l, tl, r2)
+                    let (dl, dq) = if gapsys {
+                        let dl = if has_lj {
+                            gapsys_lj_energy_difference(c12, c6, src_l, tl, r2)
+                        } else {
+                            0.0
+                        };
+                        (dl, gapsys_coulomb_energy_difference(qq, src_c, tc, r2))
                     } else {
-                        0.0
+                        let dl = if !has_lj || src_l == tl {
+                            0.0
+                        } else {
+                            eval_beutler_lj(c12, c6, tl, r2).0 - src_e[n][0]
+                        };
+                        let dq = if src_c == tc {
+                            0.0
+                        } else {
+                            eval_beutler_coulomb(qq, tc, r2).0 - src_e[n][1]
+                        };
+                        (dl, dq)
                     };
-                    let dq = self.method.coulomb_difference(qq, src_c, tc, r2);
                     // Q's expression order: (lj + q) for one distance, then
                     // (... + lj) + q for the second.
                     delta = if n == 0 { dl + dq } else { (delta + dl) + dq };
@@ -1245,13 +1281,35 @@ impl Nonlinear {
             // Single parallel pass over the fixed blocks of `par::blocks` for
             // both Q–protein and Q–water, summed in block order (thread-invariant).
             use rayon::prelude::*;
+            #[cfg(target_arch = "x86_64")]
+            let avx = (!gapsys && std::arch::is_x86_feature_detected!("avx"))
+                .then(|| beutler_work::states(targets, &src_lj, &src_q, &tgt_lj, &tgt_q));
             let parts: Vec<Vec<f64>> = (0..crate::par::blocks())
                 .into_par_iter()
                 .map(|b| {
+                    let pairs = &qp_list[crate::par::block_range(qp_list.len(), b)];
+                    let waters = &qw_list[crate::par::block_range(qw_list.len(), b)];
+                    #[cfg(target_arch = "x86_64")]
+                    if let Some(states) = &avx {
+                        let (p4, pt) = pairs.as_chunks::<4>();
+                        let (w4, wt) = waters.as_chunks::<4>();
+                        // SAFETY: states is Some only after runtime AVX detection.
+                        #[allow(unsafe_code)]
+                        let packed = unsafe {
+                            beutler_work::block(
+                                self, qp, sp, cache, x3, states, &qw_atoms, p4, w4, nt,
+                            )
+                        };
+                        if let Some(mut c) = packed {
+                            qp_part(&mut c, pt);
+                            qw_part(&mut c, wt);
+                            return c;
+                        }
+                    }
                     let mut c = vec![0.0; nt];
-                    qp_part(&mut c, &qp_list[crate::par::block_range(qp_list.len(), b)]);
+                    qp_part(&mut c, pairs);
                     if has_wat {
-                        qw_part(&mut c, &qw_list[crate::par::block_range(qw_list.len(), b)]);
+                        qw_part(&mut c, waters);
                     }
                     c
                 })

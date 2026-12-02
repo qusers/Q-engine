@@ -32,6 +32,11 @@ use crate::pbc::PbcBox;
 use crate::qnonbonded::QPairs;
 use crate::topology::Topology;
 
+#[cfg(target_arch = "x86_64")]
+mod pw_avx;
+#[cfg(target_arch = "x86_64")]
+mod ww_avx;
+
 /// Bounds for a solute charge group in a sphere without switching atoms.
 /// Each component gap is bounded by that component of every finite atom
 /// distance. Squaring and adding in Q's order preserves that lower bound
@@ -1083,7 +1088,7 @@ impl Solvent {
     /// Fast-mode SPC/TIP3P solute–water kernel over compact `i`-grouped water
     /// oxygen indices ([`FastPw`]): hoists `x[i]`, `d[i]`, charge products and
     /// oxygen LJ `[a_o, b_o]` per solute atom `i`, evaluates electrostatics
-    /// only on water hydrogens, and processes two waters per iteration.
+    /// only on water hydrogens, and processes four waters per AVX tile.
     pub(crate) fn pw_energy_fast(
         &self,
         sp: &SolutePairs,
@@ -1091,10 +1096,32 @@ impl Solvent {
         x: &[f64],
         d: &mut [f64],
     ) -> (f64, f64) {
+        let to = sp.iac[self.nat_solute];
+        let params = |i: usize| {
+            let pi = sp.atoms[i];
+            let code = sp.ljcod[pi.typ as usize][to];
+            let [a, b] = sp.mixed(pi.typ, to as u32, code);
+            let co = f64::from(pi.crg * self.crg_ow);
+            let ch = f64::from(pi.crg * self.crg_hw);
+            (co, ch, a, b)
+        };
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx") {
+            // SAFETY: the CPU and OS support AVX at this call site.
+            #[allow(unsafe_code)]
+            return unsafe { pw_avx::energy(fp, x, d, params) };
+        }
+        Self::pw_energy_fast_scalar(fp, x, d, params)
+    }
+
+    fn pw_energy_fast_scalar(
+        fp: &FastPw,
+        x: &[f64],
+        d: &mut [f64],
+        params: impl Fn(usize) -> (f64, f64, f64, f64),
+    ) -> (f64, f64) {
         let x3 = x.as_chunks::<3>().0;
         let d3 = d.as_chunks_mut::<3>().0;
-        let to = sp.iac[self.nat_solute];
-        let (ow, hw) = (self.crg_ow, self.crg_hw);
         let waters = &fp.waters;
         let mut el2 = [0.0; 2];
         let mut vdw2 = [0.0; 2];
@@ -1104,12 +1131,7 @@ impl Solvent {
             let i = i_u32 as usize;
             let end = end_u32 as usize;
             let xi = x3[i];
-            let pi = sp.atoms[i];
-            let ti = pi.typ as usize;
-            let code_o = sp.ljcod[ti][to];
-            let [a_o, b_o] = sp.mixed(pi.typ, to as u32, code_o);
-            let co = f64::from(pi.crg * ow);
-            let ch = f64::from(pi.crg * hw);
+            let (co, ch, a_o, b_o) = params(i);
             let mut dix2 = [0.0; 2];
             let mut diy2 = [0.0; 2];
             let mut diz2 = [0.0; 2];
@@ -1267,6 +1289,19 @@ impl Solvent {
 
         let waters = x.as_chunks::<3>().0[ns..].as_chunks::<3>().0;
         let gradients = d.as_chunks_mut::<3>().0[ns..].as_chunks_mut::<3>().0;
+        Self::ww_compact_block::<true>(fw, block_idx, waters, gradients, charges, [a_oo, b_oo])
+    }
+
+    fn ww_compact_block<const SIMD: bool>(
+        fw: &FastWw,
+        block_idx: usize,
+        waters: &[[[f64; 3]; 3]],
+        gradients: &mut [[[f64; 3]; 3]],
+        charges: [[f64; 3]; 3],
+        [a_oo, b_oo]: [f64; 2],
+    ) -> (f64, f64) {
+        #[cfg(target_arch = "x86_64")]
+        let avx = SIMD && std::arch::is_x86_feature_detected!("avx");
         let (mut el, mut vdw) = (0.0, 0.0);
         let (iw_start, iw_end) = fw.blocks[block_idx];
         let mut start = if iw_start == 0 {
@@ -1279,6 +1314,28 @@ impl Solvent {
             let xi = waters[iw];
             let mut di = gradients[iw];
             let slice = &fw.partners[start..end];
+            #[cfg(target_arch = "x86_64")]
+            let slice = if avx && slice.len() >= 4 {
+                let (tiles, tail) = slice.as_chunks::<4>();
+                // SAFETY: the CPU and OS support AVX, checked above.
+                #[allow(unsafe_code)]
+                let (ee, vv) = unsafe {
+                    ww_avx::row(
+                        &xi,
+                        &mut di,
+                        waters,
+                        gradients,
+                        tiles,
+                        charges,
+                        [a_oo, b_oo],
+                    )
+                };
+                el += ee;
+                vdw += vv;
+                tail
+            } else {
+                slice
+            };
             let (chunks, rem) = slice.as_chunks::<2>();
             for &[jw0_u32, jw1_u32] in chunks {
                 let jw0 = jw0_u32 as usize;
@@ -1819,12 +1876,8 @@ impl Solvent {
     /// Q–solvent pairs, or with `qbox` their `_box` forms: per-state
     /// `(el, vdw)` (Q's `EQ%qw`). Arithmetic rule `nonbon2_qw`; geometric
     /// rule `nonbond_qw_spc` or `nonbond_qw_3atom`.
-    /// Fast-mode arithmetic sphere Q–water kernel for SPC/TIP3P water:
-    /// packs active hardcore/softcore Q atoms per state into contiguous L1-hot
-    /// SoA buffers (precomputing `ow*crg` and `hw*crg` once), processes 4 Q
-    /// atoms per iteration (2× 2-lane NEON on aarch64, 4-wide AVX2 on x86_64),
-    /// evaluates electrostatics-only on water hydrogens, accumulates Q-atom
-    /// gradients into contiguous SoA arrays, and flushes them once at the end.
+    /// Fast-mode sphere kernel: four waters per AVX vector, or the portable
+    /// two-Q-atom path. Linear SPC/TIP3P hydrogens have Coulomb terms only.
     #[allow(clippy::too_many_arguments)]
     pub fn qw_energy_fast(
         &self,
@@ -1842,6 +1895,12 @@ impl Solvent {
         }
         if qp.nonlinear.is_some() || sp.geometric || !qp.fast_qw_spc {
             return self.qw_energy(sp, qp, list, None, lambdas, x, d);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if list.len() >= 4 && std::arch::is_x86_feature_detected!("avx") {
+            // SAFETY: CPU and OS support the AVX instructions in qw_linear_avx().
+            #[allow(unsafe_code)]
+            return unsafe { crate::softcore::qw_linear_avx(self, qp, list, lambdas, x, d) };
         }
         let x = x.as_chunks::<3>().0;
         let d = d.as_chunks_mut::<3>().0;
