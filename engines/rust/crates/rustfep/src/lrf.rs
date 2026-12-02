@@ -329,8 +329,12 @@ impl<const N: usize> SymAcc<N> {
     #[inline(always)]
     fn flush_packs(&mut self, packs: usize) {
         #[cfg(target_arch = "x86_64")]
-        if N == 4 && std::arch::is_x86_feature_detected!("fma") {
-            // SAFETY: the CPU and OS support FMA (and AVX) here.
+        if N == 4
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: the CPU and OS support AVX2 and FMA, both of which
+            // `flush_packs_fma` enables (FMA alone does not imply AVX2).
             #[allow(unsafe_code)]
             unsafe {
                 self.flush_packs_fma(packs)
