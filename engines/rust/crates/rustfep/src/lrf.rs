@@ -376,7 +376,11 @@ impl<const N: usize> SymAcc<N> {
                 let x2 = dx * dx;
                 let y2 = dy * dy;
                 let z2 = dz * dz;
-                let r2 = if FMA { fma(dz, dz, fma(dy, dy, x2)) } else { x2 + y2 + z2 };
+                let r2 = if FMA {
+                    fma(dz, dz, fma(dy, dy, x2))
+                } else {
+                    x2 + y2 + z2
+                };
                 let inv_r2 = 1.0 / r2;
                 let inv_r = inv_r2.sqrt();
                 let f0_r2 = qs[p][k] * inv_r;
