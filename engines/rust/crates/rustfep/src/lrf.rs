@@ -328,6 +328,30 @@ impl<const N: usize> SymAcc<N> {
 
     #[inline(always)]
     fn flush_packs(&mut self, packs: usize) {
+        #[cfg(target_arch = "x86_64")]
+        if N == 4 && std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: the CPU and OS support FMA (and AVX) here.
+            #[allow(unsafe_code)]
+            unsafe {
+                self.flush_packs_fma(packs)
+            };
+            return;
+        }
+        self.flush_impl::<false>(packs);
+    }
+
+    /// [`Self::flush_impl`] compiled with FMA: `mul_add` becomes one fused
+    /// instruction (fast mode, tier 1: one rounding fewer per product-sum).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    fn flush_packs_fma(&mut self, packs: usize) {
+        self.flush_impl::<true>(packs);
+    }
+
+    #[inline(always)]
+    fn flush_impl<const FMA: bool>(&mut self, packs: usize) {
+        // a * b + c, fused when FMA (only inside `flush_packs_fma`).
+        let fma = |a: f64, b: f64, c: f64| if FMA { a.mul_add(b, c) } else { a * b + c };
         let (cx, cy, cz) = (self.cx, self.cy, self.cz);
         let mut p0 = self.p0;
         let (mut p1x, mut p1y, mut p1z) = (self.p1x, self.p1y, self.p1z);
@@ -352,7 +376,7 @@ impl<const N: usize> SymAcc<N> {
                 let x2 = dx * dx;
                 let y2 = dy * dy;
                 let z2 = dz * dz;
-                let r2 = x2 + y2 + z2;
+                let r2 = if FMA { fma(dz, dz, fma(dy, dy, x2)) } else { x2 + y2 + z2 };
                 let inv_r2 = 1.0 / r2;
                 let inv_r = inv_r2.sqrt();
                 let f0_r2 = qs[p][k] * inv_r;
@@ -361,17 +385,17 @@ impl<const N: usize> SymAcc<N> {
                 let f2 = -f1 * inv_r2;
 
                 p0[k] += f0_r2;
-                p1x[k] -= f0 * dx;
-                p1y[k] -= f0 * dy;
-                p1z[k] -= f0 * dz;
+                p1x[k] = fma(-f0, dx, p1x[k]);
+                p1y[k] = fma(-f0, dy, p1y[k]);
+                p1z[k] = fma(-f0, dz, p1z[k]);
 
                 let f1x = f1 * dx;
                 let f1y = f1 * dy;
                 p2xx[k] += f1x * dx - f0;
-                p2xy[k] += f1x * dy;
-                p2xz[k] += f1x * dz;
+                p2xy[k] = fma(f1x, dy, p2xy[k]);
+                p2xz[k] = fma(f1x, dz, p2xz[k]);
                 p2yy[k] += f1y * dy - f0;
-                p2yz[k] += f1y * dz;
+                p2yz[k] = fma(f1y, dz, p2yz[k]);
                 p2zz[k] += f1 * z2 - f0;
 
                 let sx = f2 * dx;
@@ -381,16 +405,16 @@ impl<const N: usize> SymAcc<N> {
                 let f5y2 = 5.0 * y2;
                 let f5z2 = 5.0 * z2;
                 let r2_3 = 3.0 * r2;
-                p000[k] += sx * (f5x2 - r2_3);
-                p111[k] += sy * (f5y2 - r2_3);
-                p222[k] += sz * (f5z2 - r2_3);
-                p001[k] += sy * (f5x2 - r2);
-                p002[k] += sz * (f5x2 - r2);
-                p110[k] += sx * (f5y2 - r2);
-                p112[k] += sz * (f5y2 - r2);
-                p220[k] += sx * (f5z2 - r2);
-                p221[k] += sy * (f5z2 - r2);
-                p012[k] += sx * (5.0 * dy * dz);
+                p000[k] = fma(sx, f5x2 - r2_3, p000[k]);
+                p111[k] = fma(sy, f5y2 - r2_3, p111[k]);
+                p222[k] = fma(sz, f5z2 - r2_3, p222[k]);
+                p001[k] = fma(sy, f5x2 - r2, p001[k]);
+                p002[k] = fma(sz, f5x2 - r2, p002[k]);
+                p110[k] = fma(sx, f5y2 - r2, p110[k]);
+                p112[k] = fma(sz, f5y2 - r2, p112[k]);
+                p220[k] = fma(sx, f5z2 - r2, p220[k]);
+                p221[k] = fma(sy, f5z2 - r2, p221[k]);
+                p012[k] = fma(sx, 5.0 * dy * dz, p012[k]);
             }
         }
         self.p0 = p0;
