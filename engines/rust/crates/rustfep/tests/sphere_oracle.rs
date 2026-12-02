@@ -390,6 +390,40 @@ fn sphere_static_terms_match_q() {
     }
 }
 
+/// `Summary::neq_work` is the work of the run's own final NEQ log line,
+/// and absent without `[lambda_scaling]`. Platform-independent (the Q
+/// bit-identity tests above hold only on the fixtures' platform, macOS ARM;
+/// on Linux x86 they differ in the last bit, docs/neq.md).
+#[test]
+#[ignore = "needs the sphere fixtures: cargo test --release --test sphere_oracle -- --ignored"]
+fn sphere_neq_work_reported() {
+    for case in NEQ_CASES.iter().chain(&["na_water_minimize"]) {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("work_{case}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (src, dst) in [("top", "system.top"), ("fep", "system.fep")] {
+            std::fs::copy(fixture(&format!("sphere/{case}.{src}")), dir.join(dst)).unwrap();
+        }
+        let meta = load(case).meta;
+        for f in meta["files"].as_array().into_iter().flatten() {
+            let name = f.as_str().unwrap();
+            std::fs::copy(fixture(&format!("sphere/{case}.{name}")), dir.join(name)).unwrap();
+        }
+        let text = std::fs::read_to_string(fixture(&format!("sphere/{case}_driver.inp"))).unwrap();
+        let mut log = Vec::new();
+        let summary = qdyn::run(&text, &dir, &mut log).unwrap();
+        let log = String::from_utf8(log).unwrap();
+        match log.lines().filter(|l| l.starts_with("At step ")).last() {
+            Some(last) => {
+                let work = summary.neq_work.expect("NEQ run reports its work");
+                let fin = rustfep::fortran::e_edit(24, 16, work);
+                assert!(last.contains(fin.as_str()), "{case}: {fin} not in {last}");
+                println!("{case}: neq_work {work:e} equals the final work line");
+            }
+            None => assert!(summary.neq_work.is_none(), "{case}: neq_work without NEQ"),
+        }
+    }
+}
+
 // T8.5.
 #[test]
 #[ignore = "long: cargo test --release --test sphere_oracle -- --ignored"]

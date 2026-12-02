@@ -97,3 +97,14 @@ after every context reset, and keep its Status section and
 
 - 2026-12-02: contract written; awaiting fable's answers on the physics
   questions.
+- 2026-12-03: `Summary::neq_work` / `RunResult.neq_work` added (`e03899d`).
+  **Platform finding:** the sphere Q bit-identity oracles (dynamics,
+  minimisation, NEQ) fail on Hábrók Linux x86 on every commit since NEQ
+  landed (`13dc4db` … `f2b6430`; bisection array 35191006, all-oracle job
+  35191144 on spreeuw35 and vink38): last-bit differences (NEQ dU/dλ at
+  step 4, −56.33678572953225 vs …227; minimisation potential 1.06546729127827
+  03 vs …08; thrombin run.en bytes). Steps 0–3 are identical, so this is a
+  libm/platform rounding difference against fixtures generated on macOS
+  ARM, not an NEQ regression. Consequence: on Linux, NEQ changes are checked
+  against rustFEP's own log (`sphere_neq_work_reported`) and analytic/physics
+  tests; Q bit-identity is re-checked on macOS (CI) when available.
