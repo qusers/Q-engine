@@ -344,12 +344,21 @@ fn driver(case: &str) {
     }
     let text = std::fs::read_to_string(fixture(&format!("sphere/{case}_driver.inp"))).unwrap();
     let mut log = Vec::new();
-    qdyn::run(&text, &dir, &mut log).unwrap();
+    let summary = qdyn::run(&text, &dir, &mut log).unwrap();
     if let Some(want) = meta["driver_work_lines"].as_array() {
         let log = String::from_utf8(log.clone()).unwrap();
         let ours: Vec<&str> = log.lines().filter(|l| l.starts_with("At step ")).collect();
         let want: Vec<&str> = want.iter().map(|l| l.as_str().unwrap()).collect();
         assert_eq!(ours, want, "{case}: work lines");
+        // Summary::neq_work is the work of Q's final NEQ line.
+        let work = summary.neq_work.expect("NEQ run reports its work");
+        let fin = rustfep::fortran::e_edit(24, 16, work);
+        assert!(
+            want.last().unwrap().contains(fin.as_str()),
+            "{case}: neq_work {fin} not in Q's last work line"
+        );
+    } else {
+        assert!(summary.neq_work.is_none(), "{case}: neq_work without NEQ");
     }
     if let Some(want) = meta["driver_sum_lines"].as_array() {
         let log = String::from_utf8(log.clone()).unwrap();

@@ -374,6 +374,7 @@ impl NativeEngine {
         d.set_item("log", String::from_utf8_lossy(&log).into_owned())?;
         d.set_item("n_steps", fin.summary.steps)?;
         d.set_item("volume_moves", fin.summary.volume_moves.len())?;
+        d.set_item("neq_work", fin.summary.neq_work)?;
         Ok(d)
     }
 

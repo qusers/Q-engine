@@ -76,6 +76,10 @@ pub struct Summary {
     /// Per FIRE phase: the largest constraint violation after any step,
     /// per solver (LINCS, SETTLE, SHAKE; see `System::fire_violations`).
     pub fire_violations: Vec<[f64; 3]>,
+    /// NEQ runs (`[lambda_scaling]`): the accumulated work, kcal/mol (Q's
+    /// `work_accumulated` at the end of the run, as in the log's last
+    /// NEQ line).
+    pub neq_work: Option<f64>,
 }
 
 /// Optional outputs beyond Q's.
@@ -709,6 +713,7 @@ pub fn run_loaded(
     }
     summary.steps = nsteps;
     summary.final_tfree = t.tfree;
+    summary.neq_work = sys.neq.map(|_| sys.work);
     let state = State {
         periodic_box: sys.pbc.map(|b| (b.len, b.center)),
         theta_corr: theta(&sys),

@@ -90,6 +90,7 @@ class RunResult:
     log: str = field(repr=False)
     _energy_file: bytes = field(repr=False)
     _frames: object = field(repr=False)
+    neq_work: object = None      # NEQ ([lambda_scaling]) runs: accumulated work, kcal/mol
     q_term_names: tuple = Q_TERM_NAMES
     system_term_names: tuple = SYSTEM_TERM_NAMES
 
@@ -133,6 +134,7 @@ class RunResult:
             softcore_parameters=(tuple(a["softcore_parameters"])
                                  if a["softcore_parameters"] is not None else None),
             n_steps=int(d["n_steps"]),
+            neq_work=(float(d["neq_work"]) if d.get("neq_work") is not None else None),
             stepsize=float(stepsize),
             log=d["log"],
             _energy_file=bytes(d["energy_file_bytes"]),
