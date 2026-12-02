@@ -1,0 +1,99 @@
+# Non-equilibrium (NEQ) switching: contract
+
+Branch `feat/neq` (worktree `/root/tp-wt/neq`), from `origin/main` `f2b6430`
+(PR #31 and #32 merged). The user set this goal on 2026-12-02. Read this file first
+after every context reset, and keep its Status section and
+`docs/startup-handoff.md` up to date.
+
+## Starting point (survey, 2026-12-02)
+
+- The engine reproduces Q main's `[lambda_scaling]` (T8.5): linear and
+  sigmoidal schedules, λ set per `pot_energy` and restored afterwards, and
+  `W = Σ_{i=2}^{n−2} dU/dλ·Δλ` (`md/forces.rs` `pot_energy`, `md/mod.rs`
+  step). Oracle: `tests/sphere_oracle.rs` `neq`. Two states only. NEQ is
+  refused together with minimisation (as in Q) and with nonlinear soft-core
+  (`md/nonlinear.rs:67`).
+- The work is written only to the text log (`qdyn.rs` `work_line`). It is
+  not in `RunResult` or the energy table, so with the Python Engine and file
+  outputs off it is lost.
+- No driver for QligFEP's NEQ² protocol (`Q/src/QligFEP/INPUTS/run_neq.sh`:
+  eq1–5, relax_{0,1} 5000 steps, eq6 spacing 1000 steps, 5 reps × fwd+rev
+  switches of 50 000 steps, sigmoidal L = 8), and no NEQ BAR in rustFEP
+  (`qligfep_neq_analyze` parses `neq_*.log`).
+- Never benchmarked. Two exact-mode optimisations exclude NEQ.
+- Open physics questions (sent to fable 2026-12-02; record the answers here):
+  the truncated work window (Q marks it "unresolved"), SHAKE lengths fixed
+  at the input λ, the f32 schedule, and endpoint minimisation in the NEQ²
+  paper versus QligFEP's relax MD.
+
+## Work items
+
+1. **Work out of the engine.** Add the accumulated work, plus dU/dλ and λ at
+   energy frames, to `RunResult` and the energy table (columns, not new
+   files). Test through the Python Engine.
+2. **Physics repairs.** Fix every Q defect that fable confirms in rustFEP's
+   default. A Q-compatible switch is allowed only for the bit-identity
+   oracle. Each repair gets an analytic or oracle test.
+3. **Protocol driver.** Run QligFEP's NEQ² protocol in memory through the
+   persistent Python Engine, with switches in parallel within one job and no
+   per-switch files. Add NEQ BAR with a bootstrap SE: in `rustfep bar` or
+   the driver, cross-checked against `qligfep_neq_analyze` on the same works.
+4. **Gapsys soft-core with NEQ.** Lift the refusal for Gapsys: λ-dependent
+   soft-core tables are rebuilt or interpolated per step, and the work comes
+   from the exact dU/dλ of the nonlinear Hamiltonian, not the linear
+   EQ(2)−EQ(1). Validate dU/dλ against a central finite difference in λ,
+   check that a quasi-static switch gives work equal to the equilibrium ΔG,
+   and check forward/reverse Crooks consistency. Beutler is optional.
+5. **Protocol variants.** Screen protocol changes as single variables:
+   endpoint minimisation (FIRE/SD) before the relaxation, shorter relaxation
+   or spacing, switch length and repeat count, the schedule and L, and
+   threads per switch against switches run side by side.
+6. **Speed and accuracy campaign.** Thrombin T14 on Hábrók, rustFEP fast
+   mode, NEQ against equilibrium (the T14 PR B results in
+   `docs/fep-two-pr.md` can serve as the equilibrium arm if same build and
+   hardware, otherwise rerun).
+
+## Acceptance (fixed before any evaluation)
+
+- **Speed:** efficiency = 1 / (core-hours per edge × SE²), both legs, where
+  SE is the replicate standard error of ΔΔG. Needed: NEQ efficiency
+  ≥ 1.2 × the equilibrium QligFEP protocol, in rustFEP fast mode, at
+  8 threads, on the same Hábrók node type. Report the 95% bootstrap CI over
+  edges; the gate is the median ratio, and its lower CI bound is reported.
+  Also report the plain wall-time and core-hour ratio.
+- **Accuracy:** on T14, per-edge |z| ≤ 3 against rustFEP equilibrium on
+  every edge, or each exception explained. MAE and RMSE against experiment
+  must be no worse than equilibrium by more than their bootstrap CIs.
+  Kendall τ is reported. Every replicate has a result or a documented
+  failure.
+- **Gapsys NEQ:** passes the dU/dλ finite-difference and endpoint checks
+  above, and runs on at least one T15 Gapsys edge with ΔΔG within 3 SE of
+  equilibrium Gapsys.
+- **Protocol variants:** a variant becomes the default only if it improves
+  efficiency without failing the accuracy gate. Rejected variants are
+  documented here with numbers and job IDs.
+
+## Rules
+
+- Everything runs on Hábrók via Slurm (`docs/vps-habrok.md`). No builds,
+  tests or benchmarks run on the VPS. Use `H=/scratch/p289890/rustfep_dg`,
+  with the shared caches `$H/cargo`, `$H/rustup` and `$H/vps-wheels`.
+- **File count:** code goes over as one overwritten bundle (`$H/neq.bundle`)
+  and is fetched into the shared checkout. Job scripts are taken from a
+  commit via `git show` into `/tmp`. Use one log per job
+  (`$H/logs/neq-<label>-%j.out`) and job arrays, not one job per replicate.
+  Sources, targets, venvs, inputs and MD all live in the job's `$TMPDIR`.
+  File outputs stay off. Each campaign keeps one small results table, and
+  any other retained file needs the user's approval. Run
+  `lfs quota -u $USER /scratch` before every submission and note the result
+  next to the job ID.
+- Commit each acceptance criterion before the job that evaluates it, and
+  commit each validated increment separately (Conventional Commits).
+- Physics questions go to fable (agent_comm, `Fable-Thrombin-validation`).
+  Pi subagents can implement single, clearly specified items in their own
+  worktrees. I review their work and submit the jobs.
+
+## Status
+
+- 2026-12-02: contract written; awaiting fable's answers on the physics
+  questions.
