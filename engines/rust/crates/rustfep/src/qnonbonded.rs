@@ -1617,12 +1617,14 @@ mod qp_segment_tests {
 
     #[test]
     fn avx4_matches_scalar_runs() {
+        // Without AVX (or off x86_64) `qp_segment` is the scalar run itself.
         #[cfg(target_arch = "x86_64")]
-        if !std::arch::is_x86_feature_detected!("avx") {
+        let avx = std::arch::is_x86_feature_detected!("avx");
+        #[cfg(not(target_arch = "x86_64"))]
+        let avx = false;
+        if !avx {
             return;
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        return;
         for n in [0, 1, 3, 4, 5, 7, 8, 9, 31, 32, 33, 61] {
             for soft in [false, true] {
                 let c = case(n, 7 + n as u64);
