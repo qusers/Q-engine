@@ -108,3 +108,14 @@ after every context reset, and keep its Status section and
   ARM, not an NEQ regression. Consequence: on Linux, NEQ changes are checked
   against rustFEP's own log (`sphere_neq_work_reported`) and analytic/physics
   tests; Q bit-identity is re-checked on macOS (CI) when available.
+- 2026-12-03: `sphere_neq_work_reported` passes at 1 and 8 threads (job
+  35191270, `d7a37cd`). Driver `scripts/neq/` (`e9fd36a`): QligFEP NEQ²
+  in memory; endpoint inputs = the campaign's midpoint window at endpoint
+  λ (production keeps `constrain_solute off`, QligFEP's NEQ files use
+  `on`: a protocol variant, and it would expose the fixed-SHAKE-length
+  issue). Pilot 35191393 (quota 613,677 files): FEP_6e_1b, protein and
+  water rep 1, default protocol, 8 CPUs each (prep 8 threads, switches
+  1 thread, two waves). Equilibrium reference for that edge (PR B,
+  8 threads): protein 1562–1862 s, water 1010–1098 s per replicate.
+- Open question for fable: `crg_q_tot` (md/mod.rs) is weighted by the
+  input λ at construction and not updated during a switch.
