@@ -24,11 +24,13 @@
 //! - **Water.** The Q–water kernel takes the LJ code from the Q atom's
 //!   topology type, the Q atom's LJ set 1 and the water's set of that code.
 
+pub(crate) mod exterior;
 mod fast;
+pub(crate) mod qw_replay;
 
 use crate::fep::{Fep, SoftcoreMethod};
 use crate::nonbonded::SolutePairs;
-use crate::qnonbonded::QPairs;
+use crate::qnonbonded::{QEnergies, QPPair, QPairs};
 
 /// `SOFTCORE_SIGMA_FALLBACK` (Å).
 const SIGMA_FALLBACK: f64 = 3.0;
@@ -386,6 +388,8 @@ pub struct Nonlinear {
     lj_rsc: Vec<f64>,
     /// `softcore_q_lambda_factor(q, state)`.
     q_factor: Vec<f64>,
+    /// Weights used to construct the startup radii (including signed zero).
+    source: Option<[u64; 2]>,
     /// `sqrt(coulomb_constant)`.
     sqrt_cc: f64,
     natyps: usize,
@@ -417,6 +421,31 @@ struct ForeignCache {
     water_params: Vec<[WaterSite; 2]>,
     core2: Vec<[f64; 2]>,
     qw_bound2: Vec<f64>,
+}
+
+#[inline]
+fn qp_delta(x: &[[f64; 3]], i: usize, j: usize) -> [f64; 3] {
+    let (xi, xj) = (x[i], x[j]);
+    [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]]
+}
+
+#[inline]
+fn add_qp_state(
+    [dv, vel, va]: [f64; 3],
+    dx: [f64; 3],
+    i: usize,
+    j: usize,
+    d: &mut [[f64; 3]],
+    e: &mut QEnergies,
+) {
+    for k in 0..3 {
+        d[i][k] -= dv * dx[k];
+    }
+    for k in 0..3 {
+        d[j][k] += dv * dx[k];
+    }
+    e.qp_el += vel;
+    e.qp_vdw += va;
 }
 
 impl Nonlinear {
@@ -481,6 +510,10 @@ impl Nonlinear {
             enabled,
             lj_rsc,
             q_factor,
+            source: match lambdas {
+                &[a, b] => Some([a.to_bits(), b.to_bits()]),
+                _ => None,
+            },
             sqrt_cc: cc.sqrt(),
             natyps,
             nstates,
@@ -627,61 +660,106 @@ impl Nonlinear {
         self.qp_pairs[((iq * self.natyps + jt) * self.nstates + s) * 2 + slot]
     }
 
+    #[inline]
+    fn qp_terms(
+        &self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        p: &QPPair,
+        lambdas: &[f64],
+        dx: [f64; 3],
+        mut emit: impl FnMut(usize, [f64; 3]),
+    ) {
+        assert!(
+            p.ljcod != 2,
+            "nonlinear softcore does not support exponential Q-protein pairs"
+        );
+        let r2 = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
+        let crg_j = sp.atoms[p.j].crg;
+        let qj_e = f64::from(crg_j) / self.sqrt_cc;
+        let (jt, code) = (sp.iac[p.j], p.ljcod);
+        for (s, &lambda) in lambdas[..self.nstates].iter().enumerate() {
+            let (c12, c6, sigma) = self.qp_pair(p.iq, jt, s, code);
+            let qcrg = qp.qcrg[p.iq][s];
+            let (rsc_lj, rsc_q) = if self.enabled[p.iq][s] {
+                let qi_e = f64::from(qcrg) / self.sqrt_cc;
+                self.radii(p.iq, jt, s, code, sigma, qi_e, qj_e, lambda)
+            } else {
+                (0.0, 0.0)
+            };
+            let mut qq = f64::from(qcrg * crg_j);
+            if code == 3 {
+                qq *= sp.el14_scale;
+            }
+            let (va, dv_lj, ov_lj) = self.method.eval_lj(c12, c6, rsc_lj, r2);
+            let (vel, dv_el, ov_q) = self.method.eval_coulomb(qq, rsc_q, r2);
+            if (ov_lj || ov_q) && lambda > 1.0e-12 && (c12 != 0.0 || c6 != 0.0 || qq != 0.0) {
+                overlap_die("Q-protein");
+            }
+            let dv = (dv_lj + dv_el) * lambda;
+            emit(s, [dv, vel, va]);
+        }
+    }
+
     /// `nonbon2_qp_nonlinear` (sphere, both rules).
+    // Scalar dispatch and whole-call exterior fallback must execute the same
+    // compiled loop: separate inlined copies can propagate NaN bits differently.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn qp_energy(
         &self,
         qp: &QPairs,
         sp: &SolutePairs,
-        list: &[crate::qnonbonded::QPPair],
+        list: &[QPPair],
         lambdas: &[f64],
         x: &[f64],
         d: &mut [f64],
-        eq: &mut [crate::qnonbonded::QEnergies],
+        eq: &mut [QEnergies],
     ) {
         let x = x.as_chunks::<3>().0;
         let d = d.as_chunks_mut::<3>().0;
         for p in list {
-            let code = p.ljcod;
-            assert!(
-                code != 2,
-                "nonlinear softcore does not support exponential Q-protein pairs"
-            );
             let i = qp.iqseq[p.iq];
-            let jt = sp.iac[p.j];
-            let (xi, xj) = (x[i], x[p.j]);
-            let dx = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
-            let r2 = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
-            let crg_j = sp.atoms[p.j].crg;
-            let qj_e = f64::from(crg_j) / self.sqrt_cc;
-            for s in 0..self.nstates {
-                let (c12, c6, sigma) = self.qp_pair(p.iq, jt, s, code);
-                let qcrg = qp.qcrg[p.iq][s];
-                let (rsc_lj, rsc_q) = if self.enabled[p.iq][s] {
-                    let qi_e = f64::from(qcrg) / self.sqrt_cc;
-                    self.radii(p.iq, jt, s, code, sigma, qi_e, qj_e, lambdas[s])
-                } else {
-                    (0.0, 0.0)
-                };
-                let mut qq = f64::from(qcrg * crg_j);
-                if code == 3 {
-                    qq *= sp.el14_scale;
-                }
-                let (va, dv_lj, ov_lj) = self.method.eval_lj(c12, c6, rsc_lj, r2);
-                let (vel, dv_el, ov_q) = self.method.eval_coulomb(qq, rsc_q, r2);
-                if (ov_lj || ov_q) && lambdas[s] > 1.0e-12 && (c12 != 0.0 || c6 != 0.0 || qq != 0.0)
-                {
-                    overlap_die("Q-protein");
-                }
-                let dv = (dv_lj + dv_el) * lambdas[s];
-                for k in 0..3 {
-                    d[i][k] -= dv * dx[k];
-                }
-                for k in 0..3 {
-                    d[p.j][k] += dv * dx[k];
-                }
-                eq[s].qp_el += vel;
-                eq[s].qp_vdw += va;
+            let dx = qp_delta(x, i, p.j);
+            self.qp_terms(qp, sp, p, lambdas, dx, |s, t| {
+                add_qp_state(t, dx, i, p.j, d, &mut eq[s]);
+            });
+        }
+    }
+
+    /// Evaluate independent pairs on the pool, then replay the pair/state
+    /// rows in serial order. In particular the Q atom gets a subtraction,
+    /// not an addition with reversed displacement (signed zero matters).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qp_energy_parallel(
+        &self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        list: &[QPPair],
+        lambdas: &[f64],
+        x: &[f64],
+        d: &mut [f64],
+        eq: &mut [QEnergies],
+        terms: &mut Vec<[f64; 3]>,
+    ) {
+        use rayon::prelude::*;
+        let x = x.as_chunks::<3>().0;
+        let ns = self.nstates;
+        terms.resize(list.len() * ns, [0.0; 3]);
+        terms
+            .par_chunks_mut(ns)
+            .zip(list.par_iter())
+            .with_min_len(128)
+            .for_each(|(row, p)| {
+                let dx = qp_delta(x, qp.iqseq[p.iq], p.j);
+                self.qp_terms(qp, sp, p, lambdas, dx, |s, t| row[s] = t);
+            });
+        let d = d.as_chunks_mut::<3>().0;
+        for (row, p) in terms.chunks_exact(ns).zip(list) {
+            let i = qp.iqseq[p.iq];
+            let dx = qp_delta(x, i, p.j);
+            for (&t, energy) in row.iter().zip(&mut eq[..ns]) {
+                add_qp_state(t, dx, i, p.j, d, energy);
             }
         }
     }
@@ -742,6 +820,9 @@ impl Nonlinear {
 
     /// `nonbon2_qw_softcore` (SPC and three-atom solvent, both rules):
     /// per-state `(el, vdw)`.
+    // The exceptional fallback and its oracle must run the same compiled
+    // scalar loop; distinct inlined copies need not propagate NaNs alike.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn qw_energy(
         &self,
@@ -1201,4 +1282,91 @@ struct WaterSite {
     rq: f64,
     on: bool,
     qfactor: f64,
+}
+
+#[cfg(test)]
+mod parallel_pair_tests {
+    use super::*;
+    use crate::reference::fixture;
+
+    #[test]
+    fn nonlinear_pair_replay_matches_scalar_bits() {
+        let _ = crate::par::threads();
+        for (method, rule, driver) in [
+            ("gapsys", "arithmetic", "correction"),
+            ("beutler", "arithmetic", "validate"),
+            ("gapsys", "geometric", "direct"),
+            ("beutler", "geometric", "correction"),
+        ] {
+            let top =
+                crate::topology::read(&fixture(&format!("softcore/na_benzene_water_{rule}.top")))
+                    .unwrap();
+            let text = std::fs::read_to_string(fixture(&format!(
+                "softcore/drv_{method}_{rule}_{driver}.fep"
+            )))
+            .unwrap();
+            let fep = crate::fep::load(&text, &top).unwrap();
+            let q: Vec<_> = fep.iqseq.iter().map(|&i| i as usize - 1).collect();
+            let sp = SolutePairs::new(&top, &q);
+            let qp = QPairs::new(&top, &fep, &sp);
+            let pairs = qp.qp_list(&sp, &top.xtop, 99.0);
+            let mut first = *pairs.iter().find(|p| p.iq == 0).unwrap();
+            let i = qp.iqseq[first.iq];
+            let mut list: Vec<_> = pairs.iter().cycle().take(2051).copied().collect();
+            first.ljcod = 3;
+            list[17] = first; // general LJ-14 radius path
+            for distance in [0.4, 6.0] {
+                let mut x = top.xtop.clone();
+                x[3 * first.j] = x[3 * i] + distance;
+                x[3 * first.j + 1] = x[3 * i + 1]; // exercise exact zero displacement components
+                x[3 * first.j + 2] = x[3 * i + 2];
+                for l in [[1.0, 0.0], [0.375, 0.625], [0.0, 1.0]] {
+                    let mut nl = Nonlinear::new(&fep, &qp, &sp, &l, top.coulomb_constant);
+                    for general in [false, true] {
+                        nl.general = general;
+                        let mut a: Vec<_> = (0..x.len())
+                            .map(|k| {
+                                if k % 3 == 1 {
+                                    -0.0
+                                } else {
+                                    (k + 1) as f64 / 13.0
+                                }
+                            })
+                            .collect();
+                        let mut b = a.clone();
+                        let mut ea = [QEnergies {
+                            qp_el: 0.123,
+                            qp_vdw: -0.456,
+                            ..QEnergies::default()
+                        }; 2];
+                        let mut eb = ea;
+                        nl.qp_energy(&qp, &sp, &list, &l, &x, &mut a, &mut ea);
+                        nl.qp_energy_parallel(
+                            &qp,
+                            &sp,
+                            &list,
+                            &l,
+                            &x,
+                            &mut b,
+                            &mut eb,
+                            &mut Vec::new(),
+                        );
+                        assert!(a.iter().all(|v| v.is_finite()));
+                        assert!(
+                            a.iter()
+                                .map(|v| v.to_bits())
+                                .eq(b.iter().map(|v| v.to_bits()))
+                        );
+                        for (old, new) in ea.iter().zip(&eb) {
+                            assert!(old.qp_el.is_finite() && old.qp_vdw.is_finite());
+                            assert_eq!(
+                                [old.qp_el, old.qp_vdw].map(f64::to_bits),
+                                [new.qp_el, new.qp_vdw].map(f64::to_bits)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

@@ -1016,17 +1016,31 @@ impl QPairs {
         x: &[f64],
         d: &mut [f64],
     ) {
+        self.qp_forces_with::<true>(sp, list, rows, buf, lambdas, x, d);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qp_forces_with<const RECORD: bool>(
+        &self,
+        sp: &SolutePairs,
+        list: &[QPPair],
+        rows: &Rows,
+        buf: &mut Buffers<[f64; 3]>,
+        lambdas: &[f64],
+        x: &[f64],
+        d: &mut [f64],
+    ) {
         if sp.geometric && !self.qvdw_flag {
-            self.qp_forces_at::<0>(sp, list, rows, buf, lambdas, x, d)
+            self.qp_forces_at::<0, RECORD>(sp, list, rows, buf, lambdas, x, d)
         } else if sp.geometric {
-            self.qp_forces_at::<1>(sp, list, rows, buf, lambdas, x, d)
+            self.qp_forces_at::<1, RECORD>(sp, list, rows, buf, lambdas, x, d)
         } else {
-            self.qp_forces_at::<2>(sp, list, rows, buf, lambdas, x, d)
+            self.qp_forces_at::<2, RECORD>(sp, list, rows, buf, lambdas, x, d)
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn qp_forces_at<const VARIANT: u8>(
+    fn qp_forces_at<const VARIANT: u8, const RECORD: bool>(
         &self,
         sp: &SolutePairs,
         list: &[QPPair],
@@ -1039,7 +1053,7 @@ impl QPairs {
         // One task per pair: its distance once, then every state (as the
         // serial loop), into the units `pair · nstates + s`.
         let ns = self.nstates;
-        rows.compute_groups(ns, &mut buf.terms, &mut buf.dv, |k, terms, dv| {
+        let compute = |k: usize, terms: &mut [[f64; 3]], dv: &mut [f64]| {
             let p = &list[k];
             let i = self.iqseq[p.iq];
             let x = x.as_chunks::<3>().0;
@@ -1049,11 +1063,19 @@ impl QPairs {
             for s in 0..ns {
                 let (v, vel, va, vb) = self.qp_terms::<VARIANT>(sp, p, rr, s, lambdas);
                 dv[s] = v;
-                terms[s] = [vel, va, vb];
+                if RECORD {
+                    terms[s] = [vel, va, vb];
+                }
             }
-        });
+        };
+        if RECORD {
+            rows.compute_groups(ns, &mut buf.terms, &mut buf.dv, compute);
+        } else {
+            rows.compute_groups(ns, &mut Vec::<()>::new(), &mut buf.dv, |k, _, dv| {
+                compute(k, &mut [], dv);
+            });
+        }
         rows.apply(&buf.dv, x, d);
-        buf.terms.truncate(rows.units());
     }
 
     /// Per state `(EQ(s)%qp%el, %vdw)` in Q's order in one pass, from

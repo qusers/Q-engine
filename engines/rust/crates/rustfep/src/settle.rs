@@ -16,6 +16,11 @@ const TOL: f64 = 1.0e-12;
 /// Waters from which the threaded path is used (with threads > 1).
 const PARALLEL_MIN: usize = 256;
 
+/// Tasks of the parallel SETTLE loop (waters are independent; one task per
+/// water cost more than the work, docs/perf-throughput.md T2.6). Scheduling
+/// only.
+const TASKS: usize = 8;
+
 #[derive(Debug, Clone)]
 pub struct Settle {
     pub mass_o: f64,
@@ -130,8 +135,10 @@ impl Settle {
                 rest = tail;
                 start = o + 3;
             }
+            let ml = parts.len().div_ceil(TASKS).max(1);
             let failed = parts
                 .into_par_iter()
+                .with_min_len(ml)
                 .filter_map(|(o, water)| self.water(x_old, o, water).err().map(|_| o))
                 .min();
             return match failed {
@@ -150,7 +157,7 @@ impl Settle {
 
     /// One water: `new` holds O, H1, H2 of the unconstrained update.
     #[allow(clippy::many_single_char_names)]
-    fn water(&self, x_old: &[f64], o: usize, new: &mut [f64]) -> Result<(), ()> {
+    pub(crate) fn water(&self, x_old: &[f64], o: usize, new: &mut [f64]) -> Result<(), ()> {
         let at = |a: usize| [x_old[3 * a], x_old[3 * a + 1], x_old[3 * a + 2]];
         let old_o = at(o);
         let old_h1 = at(o + 1);

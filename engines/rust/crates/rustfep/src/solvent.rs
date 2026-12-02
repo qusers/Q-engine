@@ -974,6 +974,17 @@ impl Solvent {
         x: &[f64],
         d: &mut [f64],
     ) {
+        Self::pair_forces_with::<true>(sp, pairs, rows, buf, x, d);
+    }
+
+    pub(crate) fn pair_forces_with<const RECORD: bool>(
+        sp: &SolutePairs,
+        pairs: &[Pair],
+        rows: &Rows,
+        buf: &mut Buffers<[f64; 3]>,
+        x: &[f64],
+        d: &mut [f64],
+    ) {
         let one = |k: usize| {
             let p = &pairs[k];
             let (_, dv, vel, va, vb) =
@@ -989,9 +1000,12 @@ impl Solvent {
                 Self::pair2_terms::<false>(sp, pb.i(), pb.j(), pb.ljcod, [0.0; 3], x);
             ([dva, dvb], [[vela, vaa, vba], [velb, vab, vbb]])
         };
-        rows.compute2(&mut buf.terms, &mut buf.dv, one, two);
+        if RECORD {
+            rows.compute2(&mut buf.terms, &mut buf.dv, one, two);
+        } else {
+            rows.compute2_dv(&mut buf.dv, one, two);
+        }
         rows.apply(&buf.dv, x, d);
-        buf.terms.truncate(rows.units());
     }
 
     /// `(el, vdw)` of [`Self::pair_forces`] in Q's order in one pass.
@@ -1756,24 +1770,50 @@ impl Solvent {
         x: &[f64],
         d: &mut [f64],
     ) {
+        self.qw_forces_with::<true>(qp, list, rows, buf, lambdas, x, d);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qw_forces_with<const RECORD: bool>(
+        &self,
+        qp: &QPairs,
+        list: &[usize],
+        rows: &Rows,
+        buf: &mut Buffers<[f64; 9]>,
+        lambdas: &[f64],
+        x: &[f64],
+        d: &mut [f64],
+    ) {
         use rayon::prelude::*;
         let (nq, ns) = (qp.iqseq.len(), lambdas.len());
         let npairs = nq * list.len();
-        buf.terms.resize(npairs * ns, [0.0; 9]);
         buf.dv.resize(3 * npairs, 0.0);
         let x3 = x.as_chunks::<3>().0;
-        buf.terms[..npairs * ns]
-            .par_chunks_mut(ns)
-            .zip(buf.dv[..3 * npairs].par_chunks_mut(3))
-            .enumerate()
-            .with_min_len(512)
-            .for_each(|(pair, (out, dv))| {
-                let (l, iq) = (pair / nq, pair % nq);
-                let dx = Self::qw_vectors(x3, qp.iqseq[iq], list[l], [0.0; 3]);
-                dv.copy_from_slice(&self.qw_terms(qp, iq, lambdas, &dx, |s, t| out[s] = t));
-            });
+        let compute = |pair: usize, out: &mut [[f64; 9]], dv: &mut [f64]| {
+            let (l, iq) = (pair / nq, pair % nq);
+            let dx = Self::qw_vectors(x3, qp.iqseq[iq], list[l], [0.0; 3]);
+            dv.copy_from_slice(&self.qw_terms(qp, iq, lambdas, &dx, |s, t| {
+                if RECORD {
+                    out[s] = t;
+                }
+            }));
+        };
+        if RECORD {
+            buf.terms.resize(npairs * ns, [0.0; 9]);
+            buf.terms
+                .par_chunks_mut(ns)
+                .zip(buf.dv.par_chunks_mut(3))
+                .enumerate()
+                .with_min_len(512)
+                .for_each(|(pair, (out, dv))| compute(pair, out, dv));
+        } else {
+            buf.dv
+                .par_chunks_mut(3)
+                .enumerate()
+                .with_min_len(512)
+                .for_each(|(pair, dv)| compute(pair, &mut [], dv));
+        }
         rows.apply(&buf.dv, x, d);
-        buf.terms.truncate(npairs * ns);
     }
 
     /// Q–solvent pairs, or with `qbox` their `_box` forms: per-state

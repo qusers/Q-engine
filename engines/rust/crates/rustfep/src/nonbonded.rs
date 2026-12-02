@@ -641,14 +641,25 @@ impl SolutePairs {
         x: &[f64],
         d: &mut [f64],
     ) {
+        self.forces_par_with::<true>(pairs, rows, buf, x, d);
+    }
+
+    pub(crate) fn forces_par_with<const RECORD: bool>(
+        &self,
+        pairs: &[Pair],
+        rows: &Rows,
+        buf: &mut Buffers<[f64; 3]>,
+        x: &[f64],
+        d: &mut [f64],
+    ) {
         if self.geometric {
-            self.forces_par_at::<true>(pairs, rows, buf, x, d)
+            self.forces_par_at::<true, RECORD>(pairs, rows, buf, x, d)
         } else {
-            self.forces_par_at::<false>(pairs, rows, buf, x, d)
+            self.forces_par_at::<false, RECORD>(pairs, rows, buf, x, d)
         }
     }
 
-    fn forces_par_at<const GEOMETRIC: bool>(
+    fn forces_par_at<const GEOMETRIC: bool, const RECORD: bool>(
         &self,
         pairs: &[Pair],
         rows: &Rows,
@@ -666,9 +677,12 @@ impl SolutePairs {
             let (_, velb, vab, vbb, dvb) = self.pair_at::<GEOMETRIC, false>(&pairs[k + 1], x, &[]);
             ([dva, dvb], [[vela, vaa, vba], [velb, vab, vbb]])
         };
-        rows.compute2(&mut buf.terms, &mut buf.dv, one, two);
+        if RECORD {
+            rows.compute2(&mut buf.terms, &mut buf.dv, one, two);
+        } else {
+            rows.compute2_dv(&mut buf.dv, one, two);
+        }
         rows.apply(&buf.dv, x, d);
-        buf.terms.truncate(rows.units());
     }
 
     /// `(E%pp%el, E%pp%vdw)` in Q's order in one pass (two independent
@@ -738,16 +752,21 @@ impl SolutePairs {
         (el, vdw)
     }
 
-    /// Fast-mode pair kernel over compact `i`-runs ([`FastPairs`]): keeps
-    /// `x[i]`, `atoms[i]`, atom `i`'s LJ row and `d[i]` in registers across
-    /// all partners of `i`, and processes two partners per iteration so LLVM
-    /// emits packed 2-lane `f64` NEON (`fdiv.2d` / `fsqrt.2d`).
+    /// Fast sphere pp (`HAS_14`) or general pw over compact `i`-runs.
+    /// Only CPU pp uses the four-lane AVX reduction. Elsewhere keep the
+    /// original two-partner kernel (including the packed f64 NEON path).
     pub(crate) fn energy_fast<const HAS_14: bool>(
         &self,
         fp: &FastPairs,
         x: &[f64],
         d: &mut [f64],
     ) -> (f64, f64) {
+        #[cfg(target_arch = "x86_64")]
+        if HAS_14 && std::arch::is_x86_feature_detected!("avx") {
+            // SAFETY: the CPU and OS support AVX at this call site.
+            #[allow(unsafe_code)]
+            return unsafe { self.energy_fast_pp_avx4(fp, x, d) };
+        }
         let x3 = x.as_chunks::<3>().0;
         let d3 = d.as_chunks_mut::<3>().0;
         let atoms = &self.atoms;
@@ -861,6 +880,121 @@ impl SolutePairs {
             start = end;
         }
         (el2[0] + el2[1] + el_rem, vdw2[0] + vdw2[1] + vdw_rem)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx")]
+    #[inline(never)] // Keep the candidate identifiable in the release disassembly.
+    fn energy_fast_pp_avx4(&self, fp: &FastPairs, x: &[f64], d: &mut [f64]) -> (f64, f64) {
+        use std::arch::x86_64::*;
+
+        let pack = |v: [f64; 4]| _mm256_setr_pd(v[0], v[1], v[2], v[3]);
+        let unpack = |v: __m256d| {
+            let mut out = [0.0; 4];
+            // SAFETY: exactly four initialized, writable f64 slots. The
+            // unaligned store has no alignment requirement beyond f64's.
+            #[allow(unsafe_code)]
+            unsafe {
+                _mm256_storeu_pd(out.as_mut_ptr(), v);
+            }
+            out
+        };
+        let reduce = |[a, b, c, d]: [f64; 4]| (a + b) + (c + d);
+        let x = x.as_chunks::<3>().0;
+        let d = d.as_chunks_mut::<3>().0;
+        let stride = self.avdw.len() * 3;
+        let zero = _mm256_setzero_pd();
+        let mut el = zero;
+        let mut vdw = zero;
+        let mut start = 0;
+        for &(i, end) in &fp.rows {
+            let (i, end) = (i as usize, end as usize);
+            let xi = x[i];
+            let pi = self.atoms[i];
+            let base = pi.typ as usize * stride;
+            let mixed = &self.mixed[base..base + stride];
+            let mut di = [zero; 3];
+            let (tiles, tail) = fp.entries[start..end].as_chunks::<4>();
+            for tile in tiles {
+                let js = tile.map(|e| (e >> 2) as usize);
+                let xj = js.map(|j| x[j]);
+                let pj = js.map(|j| self.atoms[j]);
+                let code = tile.map(|e| (e & 3) as usize);
+                let lj: [_; 4] = std::array::from_fn(|k| mixed[pj[k].typ as usize * 3 + code[k]]);
+                let qq = pack(std::array::from_fn(|k| {
+                    let q = f64::from(pi.crg * pj[k].crg);
+                    if code[k] == 2 { q * self.el14_scale } else { q }
+                }));
+                let delta: [_; 3] = std::array::from_fn(|c| {
+                    _mm256_sub_pd(pack(xj.map(|v| v[c])), _mm256_set1_pd(xi[c]))
+                });
+                let [xx, yy, zz] = delta.map(|v| _mm256_mul_pd(v, v));
+                let rr = _mm256_add_pd(_mm256_add_pd(xx, yy), zz);
+                let r2 = _mm256_div_pd(_mm256_set1_pd(1.0), rr);
+                let r6 = _mm256_mul_pd(_mm256_mul_pd(r2, r2), r2);
+                let vel = _mm256_mul_pd(qq, _mm256_sqrt_pd(r2));
+                let va = _mm256_mul_pd(_mm256_mul_pd(pack(lj.map(|v| v[0])), r6), r6);
+                let vb = _mm256_mul_pd(pack(lj.map(|v| v[1])), r6);
+                // Unary minus, including the sign bit of zero; no contraction.
+                let neg_vel = _mm256_xor_pd(vel, _mm256_set1_pd(-0.0));
+                let rep = _mm256_sub_pd(neg_vel, _mm256_mul_pd(_mm256_set1_pd(12.0), va));
+                let attr = _mm256_mul_pd(_mm256_set1_pd(6.0), vb);
+                let dv = _mm256_mul_pd(r2, _mm256_add_pd(rep, attr));
+                el = _mm256_add_pd(el, vel);
+                vdw = _mm256_add_pd(vdw, _mm256_sub_pd(va, vb));
+                // Each atom/component still sees every addition in list
+                // order, including multiple occurrences in the same tile.
+                for c in 0..3 {
+                    let f = _mm256_mul_pd(dv, delta[c]);
+                    di[c] = _mm256_sub_pd(di[c], f);
+                    let f = unpack(f);
+                    for k in 0..4 {
+                        d[js[k]][c] += f[k];
+                    }
+                }
+            }
+            let mut centre = di.map(unpack);
+            if !tail.is_empty() {
+                let (mut e, mut v) = (unpack(el), unpack(vdw));
+                for (k, &entry) in tail.iter().enumerate() {
+                    let j = (entry >> 2) as usize;
+                    let code = (entry & 3) as usize;
+                    let pj = self.atoms[j];
+                    let [a, b] = mixed[pj.typ as usize * 3 + code];
+                    let dx = [x[j][0] - xi[0], x[j][1] - xi[1], x[j][2] - xi[2]];
+                    let r2 = 1.0 / (dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2]);
+                    let r6 = r2 * r2 * r2;
+                    let q = f64::from(pi.crg * pj.crg);
+                    let r = r2.sqrt();
+                    // The old kernel scales q before multiplying by r in
+                    // pairs, but scales vel afterwards for its lone partner.
+                    let vel = if code != 2 {
+                        q * r
+                    } else if tail.len() % 2 == 1 && k + 1 == tail.len() {
+                        (q * r) * self.el14_scale
+                    } else {
+                        (q * self.el14_scale) * r
+                    };
+                    let va = a * r6 * r6;
+                    let vb = b * r6;
+                    let dv = r2 * (-vel - 12.0 * va + 6.0 * vb);
+                    e[k] += vel;
+                    v[k] += va - vb;
+                    for c in 0..3 {
+                        let f = dv * dx[c];
+                        centre[c][k] -= f;
+                        d[j][c] += f;
+                    }
+                }
+                el = pack(e);
+                vdw = pack(v);
+            }
+            for (dc, lanes) in d[i].iter_mut().zip(centre) {
+                *dc += reduce(lanes);
+            }
+            start = end;
+        }
+        (reduce(unpack(el)), reduce(unpack(vdw)))
     }
 }
 
@@ -1165,5 +1299,254 @@ impl PpShells {
         } else {
             ranges.into_iter().map(build_block).collect()
         }
+    }
+}
+
+#[cfg(test)]
+mod fast_pp_lanes {
+    use super::*;
+
+    // Small, non-collinear sphere rows; no external Q fixtures needed.
+    const X: [[f64; 3]; 7] = [
+        [0.31, -0.12, 0.47],
+        [1.74, 1.28, -0.36],
+        [-1.70, 0.41, 1.83],
+        [1.03, -2.12, 0.13],
+        [0.23, 1.64, -2.08],
+        [-2.31, -1.11, -0.63],
+        [2.15, -1.62, 1.70],
+    ];
+
+    fn model(geometric: bool) -> SolutePairs {
+        let avdw = vec![[0.81, 0.64, 0.59], [0.72, 0.89, 0.54]];
+        let bvdw = vec![[0.41, 0.53, 0.39], [0.31, 0.62, 0.47]];
+        let crg = vec![1.234567, -2.345678, -0.654321, 0.479, -0.231, 1.21, 0.67];
+        let iac = vec![0, 1, 1, 0, 1, 0, 0];
+        let atoms = crg
+            .iter()
+            .zip(&iac)
+            .map(|(&crg, &t)| AtomParams { crg, typ: t as u32 })
+            .collect();
+        let mut mixed = Vec::new();
+        let mut factors = Vec::new();
+        for ti in 0..avdw.len() {
+            for tj in 0..avdw.len() {
+                for code in 0..3 {
+                    let (ai, aj) = (avdw[ti][code], avdw[tj][code]);
+                    let (bi, bj) = (bvdw[ti][code], bvdw[tj][code]);
+                    mixed.push(mixed_lj(geometric, ai, aj, bi, bj));
+                    factors.push([ai, aj, bi, bj]);
+                }
+            }
+        }
+        SolutePairs {
+            crg,
+            iac,
+            avdw,
+            bvdw,
+            ljcod: vec![vec![1, 2], vec![2, 1]],
+            el14_scale: 0.713,
+            geometric,
+            switch_atoms: true,
+            nat_solute: X.len(),
+            groups: vec![],
+            ncgp_solute: 0,
+            excl: vec![false; X.len()],
+            is_q: vec![false; X.len()],
+            atoms,
+            mixed,
+            factors,
+            list14: vec![],
+            listex: vec![],
+            list14long: LongPairs::default(),
+            listexlong: LongPairs::default(),
+        }
+    }
+
+    // Repeats within/across tiles and between rows. The other row's centre
+    // also occurs as a partner. Changing the length rotates all tail cases.
+    const PARTNERS: [usize; 11] = [2, 3, 2, 2, 5, 4, 0, 5, 2, 4, 3];
+
+    fn ordered_pairs(n0: usize, n1: usize) -> Vec<Pair> {
+        let mut pairs = Vec::new();
+        for (i, n) in [n0, n1].into_iter().enumerate() {
+            for (k, &j) in PARTNERS[..n].iter().enumerate() {
+                let j = if j == 0 { 1 - i } else { j };
+                let code = 1 + ((k + i + 2) % 3) as u8;
+                pairs.push(Pair::new(i, j, code, 0));
+            }
+        }
+        pairs
+    }
+
+    fn policy_a(actual: f64, exact: f64, n: usize, abs_sum: f64, label: std::fmt::Arguments<'_>) {
+        let bound = (2 * n + 16) as f64 * f64::EPSILON * abs_sum;
+        assert!(
+            actual.is_finite()
+                && exact.is_finite()
+                && bound.is_finite()
+                && (actual - exact).abs() <= bound,
+            "{label}: {actual:e} vs scalar {exact:e}, bound {bound:e}"
+        );
+    }
+
+    #[test]
+    fn mixed_rows_match_scalar_policy_a() {
+        let x = X.as_flattened();
+        let incoming: Vec<_> = (0..x.len())
+            .map(|c| (1 + c) as f64 * if c % 2 == 0 { -0.13 } else { 0.21 })
+            .collect();
+        for geometric in [false, true] {
+            let sp = model(geometric);
+            for n0 in 0..=PARTNERS.len() {
+                for n1 in 0..=PARTNERS.len() {
+                    let pairs = ordered_pairs(n0, n1);
+                    let mut fp = FastPairs::from_slice(&pairs);
+                    if !pairs.is_empty() {
+                        fp.rows.insert(0, (6, 0)); // explicit empty row, too
+                    }
+                    let mut exact = incoming.clone();
+                    let mut actual = incoming.clone();
+                    let (ee, ve) = sp.energy(&pairs, None, x, &mut exact);
+                    let (ea, va) = sp.energy_fast::<true>(&fp, x, &mut actual);
+                    let (mut abs_el, mut abs_vdw) = (0.0, 0.0);
+                    for p in &pairs {
+                        let (_, el, rep, att, _) = if geometric {
+                            sp.pair_at::<true, false>(p, x, &[])
+                        } else {
+                            sp.pair_at::<false, false>(p, x, &[])
+                        };
+                        abs_el += el.abs();
+                        abs_vdw += rep.abs() + att.abs();
+                    }
+                    let case = format!("geometric={geometric}, row lengths {n0}/{n1}");
+                    policy_a(ea, ee, pairs.len(), abs_el, format_args!("{case} pp_el"));
+                    policy_a(
+                        va,
+                        ve,
+                        2 * pairs.len(),
+                        abs_vdw,
+                        format_args!("{case} pp_vdw"),
+                    );
+                    let (abs, count) = sp.gradient_magnitudes(&pairs, x);
+                    for c in 0..x.len() {
+                        policy_a(
+                            actual[c],
+                            exact[c],
+                            count[c] + 1,
+                            abs[c] + incoming[c].abs(),
+                            format_args!("{case} gradient[{c}]"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_rows_pass_five_point_fd() {
+        const H: f64 = 1e-4;
+        let x = X.as_flattened();
+        let fp = FastPairs::from_slice(&ordered_pairs(11, 6));
+        for geometric in [false, true] {
+            let sp = model(geometric);
+            let mut g = vec![0.0; x.len()];
+            sp.energy_fast::<true>(&fp, x, &mut g);
+            for (c, &g) in g.iter().enumerate() {
+                let energy = |shift: f64| {
+                    let mut y = x.to_vec();
+                    y[c] += shift * H;
+                    let (el, vdw) = sp.energy_fast::<true>(&fp, &y, &mut vec![0.0; y.len()]);
+                    el + vdw
+                };
+                let fd = (energy(-2.0) - 8.0 * energy(-1.0) + 8.0 * energy(1.0) - energy(2.0))
+                    / (12.0 * H);
+                assert!(
+                    fd.is_finite() && g.is_finite() && (fd - g).abs() <= 1e-6 + 1e-6 * g.abs(),
+                    "geometric={geometric} gradient[{c}]: FD {fd:e} vs analytic {g:e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn one_four_tail_scaling_order() {
+        let mut sp = model(false);
+        sp.atoms[0].crg = 1.0;
+        sp.atoms[1].crg = 3.0;
+        sp.atoms[2].crg = 0.0;
+        sp.el14_scale = 1.0 + f64::EPSILON;
+        let x = [0.0, 0.0, 0.0, 1.0 / 3.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let paired = (3.0 * sp.el14_scale) * 3.0;
+        let lone = 9.0 * sp.el14_scale;
+        assert_ne!(paired, lone);
+        for n in 1..=11 {
+            for active in 0..n {
+                let mut pairs = vec![Pair::new(0, 2, 1, 0); n];
+                pairs[active] = Pair::new(0, 1, 3, 0);
+                let fp = FastPairs::from_slice(&pairs);
+                let (el, _) = sp.energy_fast::<true>(&fp, &x, &mut [0.0; 9]);
+                let is_lone = n % 2 == 1 && active + 1 == n;
+                let expected = if is_lone { lone } else { paired };
+                assert_eq!(el, expected, "row length {n}, 1-4 at {active}");
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_dispatch_uses_four_independent_lanes() {
+        #[cfg(target_arch = "x86_64")]
+        let avx = std::arch::is_x86_feature_detected!("avx");
+        #[cfg(not(target_arch = "x86_64"))]
+        let avx = false;
+        assert!(
+            avx || std::env::var_os("RUSTFEP_REQUIRE_AVX_TEST").is_none(),
+            "the Slurm candidate gate requires runtime AVX on x86-64"
+        );
+
+        // Contributions A,0,1,0,-A,0,1,0 at unit distance: two chains
+        // lose the first 1; four chains cancel A before reducing 1 + 1.
+        let expected = if avx { 2.0 } else { 1.0 };
+        let a = (1_u64 << 60) as f64;
+        let mut sp = model(false);
+        sp.el14_scale = 1.0;
+        sp.mixed.fill([0.0; 2]);
+        for (p, q) in sp.atoms.iter_mut().zip([1.0, a, 0.0, 1.0, -a]) {
+            *p = AtomParams {
+                crg: q as f32,
+                typ: u32::from(q == 0.0),
+            };
+        }
+        let entries = [
+            (1, 1),
+            (2, 1),
+            (3, 2),
+            (2, 1),
+            (4, 3),
+            (2, 1),
+            (3, 2),
+            (2, 1),
+        ];
+        let pairs = entries.map(|(j, code)| Pair::new(0, j, code, 0));
+        let fp = FastPairs::from_slice(&pairs);
+        for axis in 0..3 {
+            let mut x = [[0.0; 3]; 5];
+            for partner in &mut x[1..] {
+                partner[axis] = 1.0;
+            }
+            let mut d = [0.0; 15];
+            let (el, _) = sp.energy_fast::<true>(&fp, x.as_flattened(), &mut d);
+            assert_eq!(el, expected);
+            assert_eq!(d[axis], expected);
+            // The same list in the general pw specialization stays two-lane.
+            let (el, _) = sp.energy_fast::<false>(&fp, x.as_flattened(), &mut [0.0; 15]);
+            assert_eq!(el, 1.0);
+        }
+        // Give the LJ codes the same cancellation pattern independently.
+        sp.mixed[..3].copy_from_slice(&[[a, 0.0], [1.0, 0.0], [0.0, a]]);
+        let mut x = [[1.0, 0.0, 0.0]; 5];
+        x[0] = [0.0; 3];
+        let (_, vdw) = sp.energy_fast::<true>(&fp, x.as_flattened(), &mut [0.0; 15]);
+        assert_eq!(vdw, expected);
     }
 }
