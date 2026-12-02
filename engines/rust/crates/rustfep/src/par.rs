@@ -133,6 +133,7 @@ pub fn block_range(n: usize, b: usize) -> std::ops::Range<usize> {
 /// Fast mode: task `k` runs `f(k, buffer_k)` with its private (zeroed)
 /// gradient buffer; tasks run on the pool (or in turn with one thread).
 /// Each task's result depends only on `k`, so the schedule does not matter.
+#[allow(clippy::type_complexity)]
 pub fn run_blocks<R, F>(bufs: &mut [Vec<f64>], f: F) -> Vec<R>
 where
     R: Send,
@@ -147,12 +148,53 @@ where
         r
     };
     if threads() > 1 {
-        // One task per job: coarser pieces leave threads idle at the end.
-        bufs.par_iter_mut()
-            .enumerate()
-            .with_max_len(1)
-            .map(task)
-            .collect()
+        // Longest-first: the blocks are started in decreasing order of their
+        // time at the previous call (index order the first time), and each
+        // worker takes the next block from a shared counter. Which thread
+        // runs a block, and when, does not change its result.
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COST: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        let n = bufs.len();
+        let order: Vec<usize> = {
+            let cost = COST.lock().unwrap_or_else(|e| e.into_inner());
+            let mut order: Vec<usize> = (0..n).collect();
+            if cost.len() == n {
+                order.sort_by_key(|&k| std::cmp::Reverse(cost[k]));
+            }
+            order
+        };
+        let slots: Vec<Mutex<(&mut Vec<f64>, Option<R>, u64)>> =
+            bufs.iter_mut().map(|b| Mutex::new((b, None, 0))).collect();
+        let next = AtomicUsize::new(0);
+        let work = || {
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&k) = order.get(i) else { break };
+                let mut slot = slots[k].lock().unwrap_or_else(|e| e.into_inner());
+                let t = std::time::Instant::now();
+                let r = task((k, &mut *slot.0));
+                slot.2 = t.elapsed().as_nanos() as u64;
+                slot.1 = Some(r);
+            }
+        };
+        rayon::scope(|s| {
+            for _ in 1..threads().min(n) {
+                s.spawn(|_| work());
+            }
+            work();
+        });
+        let mut cost = Vec::with_capacity(n);
+        let out = slots
+            .into_iter()
+            .map(|m| {
+                let (_, r, ns) = m.into_inner().unwrap_or_else(|e| e.into_inner());
+                cost.push(ns);
+                r.expect("every block ran")
+            })
+            .collect();
+        *COST.lock().unwrap_or_else(|e| e.into_inner()) = cost;
+        out
     } else {
         bufs.iter_mut().enumerate().map(task).collect()
     }
