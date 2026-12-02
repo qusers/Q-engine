@@ -1320,7 +1320,15 @@ impl Solvent {
                 // SAFETY: the CPU and OS support AVX, checked above.
                 #[allow(unsafe_code)]
                 let (ee, vv) = unsafe {
-                    ww_avx::row(&xi, &mut di, waters, gradients, tiles, charges, [a_oo, b_oo])
+                    ww_avx::row(
+                        &xi,
+                        &mut di,
+                        waters,
+                        gradients,
+                        tiles,
+                        charges,
+                        [a_oo, b_oo],
+                    )
                 };
                 el += ee;
                 vdw += vv;
