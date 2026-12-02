@@ -29,7 +29,7 @@ fn store(a: &mut [f64; 4], v: V) {
 }
 
 #[target_feature(enable = "avx")]
-fn lanes(v: V) -> [f64; 4] {
+pub(super) fn lanes(v: V) -> [f64; 4] {
     let mut a = [0.; 4];
     store(&mut a, v);
     a
@@ -45,6 +45,36 @@ fn transpose([a, b, c, d]: [V; 4]) -> [V; 4] {
         _mm256_permute2f128_pd::<0x31>(ab0, cd0),
         _mm256_permute2f128_pd::<0x31>(ab1, cd1),
     ]
+}
+
+#[target_feature(enable = "avx")]
+#[inline]
+pub(super) fn water_sites(x: &[f64], offsets: [usize; 4]) -> [[V; 3]; 3] {
+    let rows = offsets.map(|j| x[j..].first_chunk::<9>().unwrap());
+    let [x0, y0, z0, x1] = transpose(rows.map(|r| load(r.first_chunk().unwrap())));
+    let [y1, z1, x2, y2] = transpose(rows.map(|r| load(r[4..].first_chunk().unwrap())));
+    let z2 = _mm256_setr_pd(rows[0][8], rows[1][8], rows[2][8], rows[3][8]);
+    [[x0, y0, z0], [x1, y1, z1], [x2, y2, z2]]
+}
+
+#[target_feature(enable = "avx")]
+#[inline]
+pub(super) fn add_water_gradients(d: &mut [f64], offsets: [usize; 4], forces: [[V; 3]; 3]) {
+    let [[x0, y0, z0], [x1, y1, z1], [x2, y2, z2]] = forces;
+    let first = transpose([x0, y0, z0, x1]);
+    let next = transpose([y1, z1, x2, y2]);
+    let last = lanes(z2);
+    // Update one entire water before loading the next gradient, so repeated
+    // oxygen indices are additive even within a tile.
+    for (k, j) in offsets.into_iter().enumerate() {
+        let g = d[j..].first_chunk_mut::<9>().unwrap();
+        let (chunks, rest) = g.as_chunks_mut::<4>();
+        let v0 = add(load(&chunks[0]), first[k]);
+        let v1 = add(load(&chunks[1]), next[k]);
+        store(&mut chunks[0], v0);
+        store(&mut chunks[1], v1);
+        rest[0] += last[k];
+    }
 }
 
 #[target_feature(enable = "avx")]
@@ -72,12 +102,8 @@ pub(super) fn energy(
         let mut di = [zero; 3];
         for tile in tiles {
             let offsets = tile.map(|o| 3 * o as usize);
-            let rows = offsets.map(|j| x[j..].first_chunk::<9>().unwrap());
-            let [x0, y0, z0, x1] = transpose(rows.map(|r| load(r.first_chunk().unwrap())));
-            let [y1, z1, x2, y2] = transpose(rows.map(|r| load(r[4..].first_chunk().unwrap())));
-            let z2 = _mm256_setr_pd(rows[0][8], rows[1][8], rows[2][8], rows[3][8]);
+            let sites = water_sites(x, offsets);
             let mut forces = [[zero; 3]; 3];
-            let sites = [[x0, y0, z0], [x1, y1, z1], [x2, y2, z2]];
             for (s, xyz) in sites.into_iter().enumerate() {
                 let delta: [_; 3] = std::array::from_fn(|c| sub(xyz[c], centre[c]));
                 let [xx, yy, zz] = delta.map(|v| mul(v, v));
@@ -99,21 +125,7 @@ pub(super) fn energy(
                 }
                 forces[s] = f;
             }
-            let [[x0, y0, z0], [x1, y1, z1], [x2, y2, z2]] = forces;
-            let first = transpose([x0, y0, z0, x1]);
-            let next = transpose([y1, z1, x2, y2]);
-            let last = lanes(z2);
-            // Update one entire water before loading the next gradient, so repeated
-            // oxygen indices are additive even within a tile.
-            for (k, j) in offsets.into_iter().enumerate() {
-                let g = d[j..].first_chunk_mut::<9>().unwrap();
-                let (chunks, rest) = g.as_chunks_mut::<4>();
-                let v0 = add(load(&chunks[0]), first[k]);
-                let v1 = add(load(&chunks[1]), next[k]);
-                store(&mut chunks[0], v0);
-                store(&mut chunks[1], v1);
-                rest[0] += last[k];
-            }
+            add_water_gradients(d, offsets, forces);
         }
         let mut di = di.map(reduce);
         for &o in tail {

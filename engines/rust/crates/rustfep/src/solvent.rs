@@ -34,6 +34,8 @@ use crate::topology::Topology;
 
 #[cfg(target_arch = "x86_64")]
 mod pw_avx;
+#[cfg(target_arch = "x86_64")]
+mod ww_avx;
 
 /// Bounds for a solute charge group in a sphere without switching atoms.
 /// Each component gap is bounded by that component of every finite atom
@@ -1287,6 +1289,19 @@ impl Solvent {
 
         let waters = x.as_chunks::<3>().0[ns..].as_chunks::<3>().0;
         let gradients = d.as_chunks_mut::<3>().0[ns..].as_chunks_mut::<3>().0;
+        Self::ww_compact_block::<true>(fw, block_idx, waters, gradients, charges, [a_oo, b_oo])
+    }
+
+    fn ww_compact_block<const SIMD: bool>(
+        fw: &FastWw,
+        block_idx: usize,
+        waters: &[[[f64; 3]; 3]],
+        gradients: &mut [[[f64; 3]; 3]],
+        charges: [[f64; 3]; 3],
+        [a_oo, b_oo]: [f64; 2],
+    ) -> (f64, f64) {
+        #[cfg(target_arch = "x86_64")]
+        let avx = SIMD && std::arch::is_x86_feature_detected!("avx");
         let (mut el, mut vdw) = (0.0, 0.0);
         let (iw_start, iw_end) = fw.blocks[block_idx];
         let mut start = if iw_start == 0 {
@@ -1299,6 +1314,20 @@ impl Solvent {
             let xi = waters[iw];
             let mut di = gradients[iw];
             let slice = &fw.partners[start..end];
+            #[cfg(target_arch = "x86_64")]
+            let slice = if avx && slice.len() >= 4 {
+                let (tiles, tail) = slice.as_chunks::<4>();
+                // SAFETY: the CPU and OS support AVX, checked above.
+                #[allow(unsafe_code)]
+                let (ee, vv) = unsafe {
+                    ww_avx::row(&xi, &mut di, waters, gradients, tiles, charges, [a_oo, b_oo])
+                };
+                el += ee;
+                vdw += vv;
+                tail
+            } else {
+                slice
+            };
             let (chunks, rem) = slice.as_chunks::<2>();
             for &[jw0_u32, jw1_u32] in chunks {
                 let jw0 = jw0_u32 as usize;
