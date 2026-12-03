@@ -573,3 +573,21 @@ evaluated.
 - ddG NEQ −1.24 ± 0.41 vs equilibrium Gapsys −0.76 ± 0.52 kcal/mol,
   z −0.72: **pass**.
 - Wall per replicate: water 764–802 s, protein 1395–1456 s (10 CPUs).
+
+## Screen 5 result (arrays 35195698 and 35196367; base = T14 campaign rows)
+
+Same 3 edges × 2 legs × 5 reps; last attempt per replicate (60 of the
+first array's tasks were refused by the 1e-6 charge tolerance, fixed in
+`510ba06` and rerun). All 90 replicates ok, 0 switches lost, 3
+correction-SE failures per arm (as the base).
+
+| arm | pooled var | wall w/p (s) | switch w/p (s) | merit vs base | max \|z\| | verdict |
+|---|---|---|---|---|---|---|
+| base (T14 rows) | 0.318 | 655 / 1214 | 492 / 942 | 1.00 | 2.23 | default |
+| (i) L = 4 | 0.364 | 680 / 1280 | 506 / 982 | 0.83 | 1.33 | rejected |
+| (j) linear schedule | 0.554 | 662 / 1236 | 502 / 968 | 0.57 | 1.80 | rejected |
+| (k) 5 threads per switch | 0.305 | 887 / 1332 | 720 / 1058 | 0.88 | 1.55 | rejected |
+
+(k): two 5-thread switches at a time are slower than ten 1-thread
+switches side by side on the same 10 CPUs (switch phase 720 vs 492 s
+water, 1058 vs 942 s protein): side by side stays the default.
