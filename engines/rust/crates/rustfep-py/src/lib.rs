@@ -57,11 +57,12 @@ impl Frames {
     }
 
     /// `{steps, time_ps, lambdas, energy_and_temperature, system, q,
-    /// foreign_lambdas, foreign_work}` as float64 bytes, frame-major (`q`:
-    /// frame, state, term; the foreign arrays are empty without foreign
-    /// targets), and `n_states`, `n_targets`.
+    /// foreign_lambdas, foreign_work, neq}` as float64 bytes, frame-major
+    /// (`q`: frame, state, term; the foreign arrays are empty without
+    /// foreign targets; `neq`: frame, (λ, dU/dλ, work), empty without
+    /// `[lambda_scaling]`), and `n_states`, `n_targets`, `has_neq`.
     fn arrays<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let mut cols: [Vec<f64>; 8] = Default::default();
+        let mut cols: [Vec<f64>; 9] = Default::default();
         for f in &self.frames {
             cols[0].push(f.step as f64);
             cols[1].push(f.time_ps);
@@ -75,6 +76,9 @@ impl Frames {
                 cols[6].extend(&fw.targets);
                 cols[7].extend(&fw.work);
             }
+            if let Some(n) = &f.neq {
+                cols[8].extend([n.lambda, n.du_dlambda, n.work]);
+            }
         }
         let d = PyDict::new(py);
         for (name, col) in [
@@ -86,6 +90,7 @@ impl Frames {
             "q",
             "foreign_lambdas",
             "foreign_work",
+            "neq",
         ]
         .iter()
         .zip(&cols)
@@ -100,6 +105,8 @@ impl Frames {
             "n_targets",
             self.frames.first().map_or(0, energy_table::Frame::ntargets),
         )?;
+        let has_neq = self.frames.first().is_some_and(|f| f.neq.is_some());
+        d.set_item("has_neq", has_neq)?;
         Ok(d)
     }
 
@@ -374,6 +381,7 @@ impl NativeEngine {
         d.set_item("log", String::from_utf8_lossy(&log).into_owned())?;
         d.set_item("n_steps", fin.summary.steps)?;
         d.set_item("volume_moves", fin.summary.volume_moves.len())?;
+        d.set_item("neq_work", fin.summary.neq_work)?;
         Ok(d)
     }
 
@@ -468,11 +476,11 @@ fn read_energy_file<'py>(
 }
 
 /// The energy table's header line for `n_states` states and `n_targets`
-/// foreign targets (with newline).
+/// foreign targets, with the NEQ columns if `neq` (with newline).
 #[pyfunction]
-#[pyo3(signature = (n_states, n_targets = 0))]
-fn table_header(n_states: usize, n_targets: usize) -> String {
-    energy_table::header(n_states, n_targets)
+#[pyo3(signature = (n_states, n_targets = 0, neq = false))]
+fn table_header(n_states: usize, n_targets: usize, neq: bool) -> String {
+    energy_table::header_with(n_states, n_targets, neq)
 }
 
 /// `rustfep::foreign_bar` on energy tables `(name, text)`: the result as

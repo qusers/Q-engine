@@ -362,6 +362,7 @@ fn method_thread_mode_source_and_foreign_exclusions() {
             sigmoidal: false,
             l_sigmoid: 1.0,
             nsteps: 10,
+            q_compat: false,
         });
         excluded(&sys, &x);
         sys.neq = None;

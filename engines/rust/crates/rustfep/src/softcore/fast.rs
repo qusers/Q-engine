@@ -73,6 +73,8 @@ struct Partner {
 #[derive(Debug, Clone, Default)]
 pub(super) struct QpState {
     atoms: Vec<QpAtom>,
+    /// Q-atom index (`iq`) of each entry of `atoms` (NEQ refresh only).
+    active: Vec<usize>,
     lj: Vec<[f64; 4]>,
     /// The same, four Q atoms per entry, lanes contiguous (quartets of
     /// `atoms`, without the tail), indexed `jt * (n / 4) + c`.
@@ -156,12 +158,52 @@ impl FastQp {
                     lj4.push(Lj4::new(tile));
                 }
             }
-            states.push(QpState { atoms, lj, lj4 });
+            states.push(QpState {
+                atoms,
+                active,
+                lj,
+                lj4,
+            });
         }
         let type_ok = (0..natyps)
             .map(|jt| (0..nqat).all(|iq| sp.ljcod[jt][sp.iac[qp.iqseq[iq]]] == 1))
             .collect();
         FastQp { states, type_ok }
+    }
+}
+
+impl FastQp {
+    /// NEQ: the radii (`qf`, `r_lj`, `aux`) from `nl`'s current tables, in
+    /// place; the rest (atoms, `c12`, `c6`, layout) does not depend on λ.
+    /// The values equal those [`FastQp::new`] would build from the same
+    /// tables.
+    pub(super) fn refresh(&mut self, nl: &Nonlinear) {
+        let beutler = nl.method.beutler();
+        let natyps = nl.natyps;
+        for (s, st) in self.states.iter_mut().enumerate() {
+            let n = st.atoms.len();
+            for (p, &iq) in st.active.iter().enumerate() {
+                let on = nl.enabled[iq][s];
+                st.atoms[p].qf = if on { nl.q_factor(iq, s) } else { 0.0 };
+                for jt in 0..natyps {
+                    let rlj = if on { nl.rsc_table(iq, jt, s) } else { 0.0 };
+                    let e = &mut st.lj[jt * n + p];
+                    e[2] = rlj;
+                    e[3] = if beutler { pow6(rlj) } else { rlj * rlj };
+                }
+            }
+            let nc = n / 4;
+            for jt in 0..natyps {
+                for (c, tile) in st.lj[jt * n..(jt + 1) * n]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .enumerate()
+                {
+                    st.lj4[jt * nc + c] = Lj4::new(tile);
+                }
+            }
+        }
     }
 }
 

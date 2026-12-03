@@ -315,7 +315,15 @@ pub struct System {
     /// last call's λ step and dU/dλ and the accumulated work.
     pub neq: Option<Neq>,
     pub dlambda: f64,
+    /// dU/dλ of the last call: Q's `EQ(2) − EQ(1)` form (negated) for
+    /// linear Hamiltonians; with Gapsys soft-core the slope `dwork/dλ`.
     pub du_dlambda: f64,
+    /// Q's linear `−(EQ(2) − EQ(1))` of the last call (equal to
+    /// `du_dlambda` for linear Hamiltonians; validation for Gapsys).
+    pub du_dlambda_linear: f64,
+    /// The last call's work increment `H(λ_{i+1}, x_i) − H(λ_i, x_i)`
+    /// (linear Hamiltonians: `du_dlambda · dlambda`, as Q).
+    pub dwork: f64,
     pub work: f64,
     /// RMS of the last step's gradient (`force_rms`).
     pub last_grms: f64,
@@ -396,26 +404,55 @@ pub fn grms(d: &[f64]) -> f64 {
     (dot / d.len() as f64).sqrt()
 }
 
-/// Q main's `[lambda_scaling]` schedule (two states).
+/// `[lambda_scaling]` schedule (two states).
+///
+/// Default (docs/neq.md, repairs): the schedule in binary64 and the work
+/// summed over every step, `W = Σ_{i=0}^{n−1} dU/dλ(λ_i, x_i)·(λ_{i+1} − λ_i)`,
+/// so the increments telescope to the whole path. `q_compat` restores Q
+/// main's single-precision `REAL` ratio and sigmoid and its window
+/// (steps 2 to n − 2), for bit-identity with unpatched Q.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Neq {
     pub sigmoidal: bool,
     pub l_sigmoid: f64,
     pub nsteps: usize,
+    pub q_compat: bool,
 }
 
 impl Neq {
-    /// `schedule_lambda(step, endpoint1)`: `ratio = real(step)/real(nsteps)`
-    /// (default `REAL`), optionally `sigmoid_rescale`d; state 1 moves from
-    /// its endpoint to the other end, state 2 is the complement.
+    /// `schedule_lambda(step, endpoint1)`: state 1 moves from its endpoint
+    /// to the other end, state 2 is the complement.
     pub fn schedule(&self, step: usize, endpoint1: f64) -> [f64; 2] {
-        let mut ratio = step as f32 / self.nsteps as f32;
-        if self.sigmoidal {
-            ratio = sigmoid_rescale(ratio, self.l_sigmoid);
+        if self.q_compat {
+            let mut ratio = step as f32 / self.nsteps as f32;
+            if self.sigmoidal {
+                ratio = sigmoid_rescale(ratio, self.l_sigmoid);
+            }
+            let lam1 = endpoint1 * f64::from(1.0f32 - ratio) + (1.0 - endpoint1) * f64::from(ratio);
+            return [lam1, 1.0 - lam1];
         }
-        let lam1 = endpoint1 * f64::from(1.0f32 - ratio) + (1.0 - endpoint1) * f64::from(ratio);
+        let mut ratio = step as f64 / self.nsteps as f64;
+        if self.sigmoidal {
+            ratio = sigmoid_rescale_f64(ratio, self.l_sigmoid);
+        }
+        let lam1 = endpoint1 * (1.0 - ratio) + (1.0 - endpoint1) * ratio;
         [lam1, 1.0 - lam1]
     }
+
+    /// Whether step `istep`'s increment enters the work.
+    pub fn in_window(&self, istep: usize) -> bool {
+        if self.q_compat {
+            istep >= 2 && (istep as i64) <= self.nsteps as i64 - 2
+        } else {
+            istep < self.nsteps
+        }
+    }
+}
+
+/// [`sigmoid_rescale`] in binary64 (rustFEP's default schedule).
+pub fn sigmoid_rescale_f64(u: f64, l: f64) -> f64 {
+    let s = |a: f64| 1.0 / (1.0 + (-(a * l)).exp());
+    (s(2.0 * u - 1.0) - s(-1.0)) / (s(1.0) - s(-1.0))
 }
 
 /// Q main's `sigmoid_rescale` (default `REAL` result and sigmoid values,
@@ -626,6 +663,7 @@ impl System {
                 sigmoidal: l.sigmoidal(),
                 l_sigmoid: l.l_sigmoid,
                 nsteps: inp.nsteps.max(0) as usize,
+                q_compat: l.q_compat,
             }),
             born,
             foreign: (!inp.foreign_lambdas.is_empty()).then(|| Foreign {
@@ -635,6 +673,8 @@ impl System {
             }),
             dlambda: 0.0,
             du_dlambda: 0.0,
+            du_dlambda_linear: 0.0,
+            dwork: 0.0,
             work: 0.0,
             last_grms: 0.0,
             npt: (inp.periodic && inp.constant_pressure).then(|| Npt {
@@ -868,12 +908,12 @@ impl System {
             e.foreign = Some(self.foreign_row(istep, x, &e)?);
             profile::add(profile::FOREIGN, tf);
         }
-        // Q main NEQ work integral over steps 2 to nsteps − 2.
+        // NEQ work increment (docs/neq.md: every step by default, Q main's
+        // steps 2 to nsteps − 2 with q_compat).
         if let Some(neq) = self.neq
-            && istep >= 2
-            && (istep as i64) <= neq.nsteps as i64 - 2
+            && neq.in_window(istep)
         {
-            self.work += self.du_dlambda * self.dlambda;
+            self.work += self.dwork;
         }
         e.offd = self.offdiag(x);
         self.last_grms = grms(&d);

@@ -499,6 +499,7 @@ fn method_mode_and_source_dispatch() {
             sigmoidal: false,
             l_sigmoid: 1.0,
             nsteps: 10,
+            q_compat: false,
         });
         none(&mut sys); // even step 0 at the identical midpoint
         sys.neq = None;

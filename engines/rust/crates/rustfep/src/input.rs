@@ -118,6 +118,10 @@ pub enum ConstraintAlgorithm {
 pub struct LambdaScaling {
     pub scaling_parameter: String,
     pub l_sigmoid: f64,
+    /// rustFEP key `q_compat on`: Q's work window (steps 2 to nsteps − 2)
+    /// and its single-precision schedule, for bit-identity tests against
+    /// unpatched Q only (docs/neq.md, repairs). Off by default.
+    pub q_compat: bool,
 }
 
 impl LambdaScaling {
@@ -380,6 +384,9 @@ pub fn parse(text: &str) -> R<QdynInput> {
                 .string_by_key("scaling_parameter", 80)
                 .unwrap_or_else(|| "sigmoidal".into()),
             l_sigmoid: prm.real8_by_key("L_sigmoid").unwrap_or(8.0),
+            q_compat: prm.string_by_key("q_compat", 80).is_some_and(|v| {
+                matches!(v.to_ascii_lowercase().as_str(), "on" | "yes" | "true" | "1")
+            }),
         });
     }
 
