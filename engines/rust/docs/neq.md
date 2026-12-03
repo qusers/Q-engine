@@ -166,4 +166,5 @@ protocol. Lost switches are reported per arm.
   replicate variance: the spread is between replicates (starting
   structures after eq1–5; FEP_6e_1b protein dominates, as in equilibrium),
   not between switches. Equilibrium's pooled variance on the same legs is
-  0.39, so screen 1 merit vs equilibrium (pooled) is ≈ 1.13.
+  0.285 (kcal/mol)², so screen 1 merit vs equilibrium (pooled over the
+  six legs, cost 1.17× in NEQ's favour) is ≈ 0.83.
