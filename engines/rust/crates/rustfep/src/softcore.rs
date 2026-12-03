@@ -426,13 +426,16 @@ pub struct Nonlinear {
 /// soft-core radius until the next pair-list update, so the per-step work
 /// increment ([`Nonlinear::correction_work`]) scans these instead of the whole
 /// Q lists. Built from the lists at coordinates `x0` with the largest radii
-/// (unit decoupling) plus [`WORK_NEAR_SKIN`]; valid while no atom has moved more
-/// than half the skin from `x0`. The entries keep list order per block, and a
+/// (unit decoupling) plus [`WORK_NEAR_SKIN`]; valid while no watched atom
+/// (solute atoms and water oxygens: the atoms the scan's distance tests use)
+/// has moved more than half the skin from `x0`. The entries keep list order per block, and a
 /// pair left out fails the full scan's own radius test, so the result is the
 /// full scan's bit for bit.
 #[derive(Debug, Clone)]
 pub struct WorkNear {
     x0: Vec<f64>,
+    /// The atoms whose displacement decides validity.
+    watch: Vec<u32>,
     blocks: bool,
     n_qp: usize,
     n_qw: usize,
@@ -447,7 +450,7 @@ pub struct WorkNear {
 
 /// Å. A pair enters the NEQ near list if it is closer than its largest
 /// soft-core radius plus this.
-const WORK_NEAR_SKIN: f64 = 2.0;
+const WORK_NEAR_SKIN: f64 = 3.0;
 
 #[derive(Debug, Clone)]
 struct ForeignCache {
@@ -1128,8 +1131,18 @@ impl Nonlinear {
         } else {
             (0..nb).map(build).unzip()
         };
+        // The scan tests solute-atom and water-oxygen distances only (the
+        // hydrogens of an accepted water are read afterwards), so the fast
+        // water hydrogens need not be watched when the solvent is 3-site.
+        let natom = x3.len();
+        let three_site = natom - sv.nat_solute == 3 * sv.nwat;
+        let watch = (0..natom)
+            .filter(|&i| i < sv.nat_solute || !three_site || (i - sv.nat_solute) % 3 == 0)
+            .map(|i| i as u32)
+            .collect();
         Some(WorkNear {
             x0: x.to_vec(),
+            watch,
             blocks,
             n_qp: qp_list.len(),
             n_qw: qw_list.len(),
@@ -1356,8 +1369,10 @@ impl Nonlinear {
                 && n.qw_bound2.len() == cache.qw_bound2.len()
                 && (n.qw_bound2.iter().zip(&cache.qw_bound2)).all(|(u, b)| b <= u)
                 && {
-                    let moved2 = (x3.iter().zip(n.x0.as_chunks::<3>().0))
-                        .map(|(a, b)| {
+                    let x0 = n.x0.as_chunks::<3>().0;
+                    let moved2 = (n.watch.iter())
+                        .map(|&i| {
+                            let (a, b) = (x3[i as usize], x0[i as usize]);
                             let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
                             d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
                         })
@@ -1418,74 +1433,82 @@ impl Nonlinear {
         } else {
             Vec::new()
         };
-        let qw_pair = |corr: &mut [f64], j: usize, (iq, xq, b2): (usize, [f64; 3], f64)| {
-            let params = &cache.water_params;
-            let core2 = &cache.core2;
-            let xwo = x3[j];
-            let dx = xwo[0] - xq[0];
-            let dy = xwo[1] - xq[1];
-            let dz = xwo[2] - xq[2];
-            let r2o = dx * dx + dy * dy + dz * dz;
-            if gapsys && r2o >= b2 {
-                return;
-            }
-            let xh1 = x3[j + 1];
-            let xh2 = x3[j + 2];
-            let r2h1 =
-                (xh1[0] - xq[0]).powi(2) + (xh1[1] - xq[1]).powi(2) + (xh1[2] - xq[2]).powi(2);
-            let r2h2 =
-                (xh2[0] - xq[0]).powi(2) + (xh2[1] - xq[1]).powi(2) + (xh2[2] - xq[2]).powi(2);
-            let r2 = [r2o, r2h1, r2h2];
-            for s in 0..ns {
-                let w = &params[iq * ns + s];
-                let c2 = &core2[iq * ns + s];
-                if w[0].on && (!gapsys || r2[0] < c2[0]) {
-                    let o = &w[0];
-                    accumulate(
-                        corr,
-                        s,
-                        o.c12,
-                        o.c6,
-                        o.qq,
-                        o.sigma,
-                        o.qfactor,
-                        &r2[..1],
-                        "Q-water oxygen",
-                    );
+        // One (water, Q atom) pair of foreign_shape_qw, expanded inside both
+        // scans' loops (the full scan stays one inlined loop nest).
+        macro_rules! qw_pair {
+            ($corr:expr, $j:expr, $atom:expr) => {{
+                let corr: &mut [f64] = $corr;
+                let j: usize = $j;
+                let (iq, xq, b2): (usize, [f64; 3], f64) = $atom;
+                let params = &cache.water_params;
+                let core2 = &cache.core2;
+                let xwo = x3[j];
+                let dx = xwo[0] - xq[0];
+                let dy = xwo[1] - xq[1];
+                let dz = xwo[2] - xq[2];
+                let r2o = dx * dx + dy * dy + dz * dz;
+                if gapsys && r2o >= b2 {
+                    continue;
                 }
-                if w[1].on && (!gapsys || r2[1] < c2[1] || r2[2] < c2[1]) {
-                    let h = &w[1];
-                    accumulate(
-                        corr,
-                        s,
-                        h.c12,
-                        h.c6,
-                        h.qq,
-                        h.sigma,
-                        h.qfactor,
-                        &r2[1..],
-                        "Q-water hydrogen",
-                    );
+                let xh1 = x3[j + 1];
+                let xh2 = x3[j + 2];
+                let r2h1 =
+                    (xh1[0] - xq[0]).powi(2) + (xh1[1] - xq[1]).powi(2) + (xh1[2] - xq[2]).powi(2);
+                let r2h2 =
+                    (xh2[0] - xq[0]).powi(2) + (xh2[1] - xq[1]).powi(2) + (xh2[2] - xq[2]).powi(2);
+                let r2 = [r2o, r2h1, r2h2];
+                for s in 0..ns {
+                    let w = &params[iq * ns + s];
+                    let c2 = &core2[iq * ns + s];
+                    if w[0].on && (!gapsys || r2[0] < c2[0]) {
+                        let o = &w[0];
+                        accumulate(
+                            corr,
+                            s,
+                            o.c12,
+                            o.c6,
+                            o.qq,
+                            o.sigma,
+                            o.qfactor,
+                            &r2[..1],
+                            "Q-water oxygen",
+                        );
+                    }
+                    if w[1].on && (!gapsys || r2[1] < c2[1] || r2[2] < c2[1]) {
+                        let h = &w[1];
+                        accumulate(
+                            corr,
+                            s,
+                            h.c12,
+                            h.c6,
+                            h.qq,
+                            h.sigma,
+                            h.qfactor,
+                            &r2[1..],
+                            "Q-water hydrogen",
+                        );
+                    }
                 }
-            }
-        };
+            }};
+        }
         let qw_part = |corr: &mut [f64], list: &[usize]| {
             if !has_wat || qw_atoms.is_empty() {
                 return;
             }
             for &j in list {
                 for &a in &qw_atoms {
-                    qw_pair(corr, j, a);
+                    qw_pair!(corr, j, a);
                 }
             }
         };
         // The near lists' (water, Q atom) pairs, in the full scan's order.
         let qw_near = |corr: &mut [f64], list: &[(usize, u32)]| {
             for &(j, k) in list {
-                qw_pair(corr, j, qw_atoms[k as usize]);
+                qw_pair!(corr, j, qw_atoms[k as usize]);
             }
         };
 
+        crate::par::profile::count(usize::from(near.is_none()));
         if let Some(n) = near.filter(|_| !blocks) {
             qp_part(&mut corr, &n.qp[0]);
             qw_near(&mut corr, &n.qw[0]);
