@@ -168,3 +168,11 @@ protocol. Lost switches are reported per arm.
   not between switches. Equilibrium's pooled variance on the same legs is
   0.285 (kcal/mol)², so screen 1 merit vs equilibrium (pooled over the
   six legs, cost 1.17× in NEQ's favour) is ≈ 0.83.
+- Screen 2 arm (c), 12 500 × 10 (array 35191663, 20 CPUs): 30/30 rows,
+  17 switches lost of 600. Wall 306 s water, 517 s protein; pooled
+  variance 0.48 → merit 0.93 vs screen 1 (≈ 0.77 vs equilibrium):
+  **not advancing**. ddG 3a_5 0.65±0.33, 6e_1b −0.52±0.47, 1a_1c
+  −2.27±0.50. Accounting note for screen 3: eq1–5 and the endpoint chains
+  run on 8 threads while the replicate holds all its CPUs (10 or 20), so
+  12 of 20 CPUs idle for ~150–260 s per replicate; with short switches
+  that idle setup is now most of the bill.
