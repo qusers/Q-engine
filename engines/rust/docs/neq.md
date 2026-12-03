@@ -210,3 +210,14 @@ protocol. Lost switches are reported per arm.
   decision): relax/space at λ = ε and correct the ends; endpoint FIRE
   (arm d still lost 9/300, so not sufficient); a short reduced-dt start.
   Fable's session is not running (agent_comm send refused 2026-12-03).
+- Lost-switch diagnosis, array 35192477 (quota 637,416): for all 4 lost
+  switches, plain endpoint MD from the same start runs fine, while plain
+  MD (no switching) with the vanished state at weight 1e-6 fails at
+  step 0. So the switching code and the restart hand-over are not at
+  fault: giving any weight to the state that sat at zero breaks
+  LINCS/SETTLE. The FEP file caps the vanished ligand's LJ at 20 kcal/mol
+  (`softcore_use_max_potential on`, [softcore] 0/20), so the spike must
+  come from an uncapped term (likely the vanished state's own Q bonded
+  terms or electrostatics, or a constraint target). Array 35192614
+  (quota 638,929) prints per-state Q terms and the atoms with the
+  largest force difference between the two pure states.
