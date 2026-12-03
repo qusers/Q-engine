@@ -279,3 +279,13 @@ none yet measured: ε = 1e-4 (smaller corrections; may reintroduce
 losses), removing idle CPUs during the 8-thread setup (≈ 10 % cost),
 and a proper T14-size measurement (the 3-edge screens cannot separate
 0.9 from 1.2). Reported to the user for a decision.
+
+### Screen 4 criteria (committed before job submission)
+
+Same 3 edges, legs, seeds, 10 CPUs, default switch protocol. Arms:
+(g) ε = 1e-4; (h) ε = 1e-4 and `prep_threads` 10 (eq1–5 and endpoint
+chains on all 10 CPUs; one variable against (g)). Gate per arm: zero lost
+switches in 300; |corr| < 0.5 kcal/mol for every replicate; no edge
+|z| > 3 against equilibrium. Merit as before (vs screen 1 and vs
+equilibrium). The passing arm with the larger merit is the T14 campaign
+protocol; the campaign, not this screen, decides the 1.2× target.
