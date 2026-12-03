@@ -503,3 +503,22 @@ difference, every commit since 13dc4db, see above) and three older
 fixtures absent on Hábrók. rustfmt's patch applied; clippy and pytest
 did not run (the job stopped on the clippy pipeline under `set -e`;
 fixed).
+
+## Gapsys NEQ on T15 (criteria committed before submission)
+
+Driver: `nonlinear: true` makes the ε endpoint chains carry the exact
+endpoint as a foreign target, so the end correction is
+−kT ln⟨exp(−β W_foreign)⟩_ε with W = H(endpoint) − H(ε) of the nonlinear
+Hamiltonian (the linear ε·(U₁ − U₂) form is wrong for Gapsys). Switches
+accumulate the exact increment `H(λ_{i+1}, x_i) − H(λ_i, x_i)` (engine).
+Edge: FEP_6e_1b of the stored T15 Gapsys campaign
+(`docs/results/thrombin_t15_softcore.json`, rustFEP arm: −0.76 ± 0.52
+kcal/mol, 5 reps per leg), both legs, 5 replicates, same seeds, the T14
+campaign protocol otherwise, inputs from the T15 campaign tree.
+Gates: (1) every replicate finishes, 0 lost switches; (2) |z| ≤ 3 for
+ddG against the stored rustFEP equilibrium Gapsys result; (3) Crooks
+consistency per leg: BAR from forward/reverse works pooled over the
+replicates agrees with the intersection estimate of Gaussian fits to
+P_F(W) and P_R(−W) within 3 combined SE, and the mean dissipation
+(⟨W_F⟩ + ⟨W_R⟩)/2 ≥ 0 (second law) for every replicate; (4) every end
+correction SE < 0.15 kcal/mol, as in T14 (failures documented).
