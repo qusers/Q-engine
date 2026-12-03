@@ -591,3 +591,29 @@ correction-SE failures per arm (as the base).
 (k): two 5-thread switches at a time are slower than ten 1-thread
 switches side by side on the same 10 CPUs (switch phase 720 vs 492 s
 water, 1058 vs 942 s protein): side by side stays the default.
+
+## BAR cross-check against QligFEP (job 35197083, `ab3cc0c`)
+
+QligFEP's own `analyze_neq.bar_delta_f` (Q-production-fep-io 2219c536,
+default beta = 1/(kB·298 K)) on the stored works reproduces the driver's
+`dG_eps_kcal` to 4.4e-13 (T14, 140 replicates) and 2.4e-13 kcal/mol (T15,
+10): **pass**. Per-replicate bootstrap SE of BAR (switches resampled):
+median 0.23 kcal/mol T14, 0.40 T15; the edge SEs use the between-replicate
+spread (median per-leg SD 0.33 T14), as `qligfep_neq_analyze` does.
+
+## Endpoint minimisation with SD: rejected by construction
+
+QligFEP's thrombin inputs constrain bonds with LINCS/SETTLE; rustFEP (as
+Q dev) refuses steepest descent with LINCS-held solute bonds
+(`qdyn.rs`, docs/minimise-constraints.md: SD applies no constraint
+solver). Only FIRE can minimise these systems; FIRE was screened (arm d,
+with dropped switches, and arm f, loss-free, merit 0.80 vs equilibrium
+pooled): rejected.
+
+### Screen 6 criteria (committed before job submission): relaxation and spacing lengths
+
+Base: the T14 campaign rows (relax 5000, spacing 1000). Same 3 edges ×
+2 legs × 5 reps, seeds and 10 CPUs. One variable per arm: (l) relax 2000;
+(m) spacing 500; (n) spacing 2000. Gates and the acceptance rule as
+screen 5 (merit > 1.1 × base, no extra correction-SE failures, 0 lost
+switches, |z| ≤ 3).
