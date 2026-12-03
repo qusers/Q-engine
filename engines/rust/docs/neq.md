@@ -221,3 +221,27 @@ protocol. Lost switches are reported per arm.
   terms or electrostatics, or a constraint target). Array 35192614
   (quota 638,929) prints per-state Q terms and the atoms with the
   largest force difference between the two pure states.
+- **Cause found** (array 35192614, quota 638,929): at the start of a lost
+  switch the zero-weight state's **intra-Q vdW** (`qq_Uvdw`) is 8.5e7 to
+  6.2e8 kcal/mol (the other terms are normal; qw_Uvdw is capped by
+  `softcore_use_max_potential`, Q–Q is not). Largest force differences
+  are on atom pairs within the vanished ligand (8/49, 32/48): with zero
+  weight its own nonbonded repulsion is off and it collapses onto
+  itself. Equilibrium never switches out of an exact endpoint, so it is
+  unaffected.
+- **Fix (decided without fable, offline):** the endpoint chains and
+  switches run at λ = ε from each endpoint (the vanished state keeps
+  weight ε, so its repulsion keeps it intact), and the end pieces are
+  added exactly: F(E) − F(ε) = −kT ln⟨exp(−β ε·(±)(U₁ − U₂))⟩_ε from the
+  ε chain's energy frames (every 10 steps; first half of the relaxation
+  skipped). dG = corr₀ + BAR_ε − corr₁. This is a protocol deviation from
+  QligFEP; the table keeps `dG_eps_kcal` and both corrections.
+
+### Screen 3 criteria (committed before job submission)
+
+ε = 0.001, same 3 edges, legs, seeds, 10 CPUs. Arms: (e) default + ε;
+(f) arm (d) (endpoint FIRE) + ε. Gate for each arm: **zero lost
+switches** in 300; |corr| < 0.5 kcal/mol for every replicate (else ε is
+too large for the exponential average); no edge |z| > 3 against
+equilibrium. Among passing arms, the larger merit (as screen 2) is the
+campaign protocol, which still needs merit > 1.2 vs screen 1.
