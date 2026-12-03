@@ -450,6 +450,7 @@ fn sphere_neq_work_reported() {
                     sigmoidal: ls.sigmoidal(),
                     l_sigmoid: ls.l_sigmoid,
                     nsteps: inp.nsteps as usize,
+                    q_compat: ls.q_compat,
                 };
                 for f in frames {
                     let n = f.neq.unwrap_or_else(|| panic!("{case}: frame without NEQ"));

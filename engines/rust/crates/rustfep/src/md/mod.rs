@@ -315,7 +315,15 @@ pub struct System {
     /// last call's λ step and dU/dλ and the accumulated work.
     pub neq: Option<Neq>,
     pub dlambda: f64,
+    /// dU/dλ of the last call: Q's `EQ(2) − EQ(1)` form (negated) for
+    /// linear Hamiltonians; with Gapsys soft-core the slope `dwork/dλ`.
     pub du_dlambda: f64,
+    /// Q's linear `−(EQ(2) − EQ(1))` of the last call (equal to
+    /// `du_dlambda` for linear Hamiltonians; validation for Gapsys).
+    pub du_dlambda_linear: f64,
+    /// The last call's work increment `H(λ_{i+1}, x_i) − H(λ_i, x_i)`
+    /// (linear Hamiltonians: `du_dlambda · dlambda`, as Q).
+    pub dwork: f64,
     pub work: f64,
     /// RMS of the last step's gradient (`force_rms`).
     pub last_grms: f64,
@@ -666,6 +674,8 @@ impl System {
             }),
             dlambda: 0.0,
             du_dlambda: 0.0,
+            du_dlambda_linear: 0.0,
+            dwork: 0.0,
             work: 0.0,
             last_grms: 0.0,
             npt: (inp.periodic && inp.constant_pressure).then(|| Npt {
@@ -904,7 +914,7 @@ impl System {
         if let Some(neq) = self.neq
             && neq.in_window(istep)
         {
-            self.work += self.du_dlambda * self.dlambda;
+            self.work += self.dwork;
         }
         e.offd = self.offdiag(x);
         self.last_grms = grms(&d);

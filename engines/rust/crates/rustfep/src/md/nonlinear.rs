@@ -64,8 +64,23 @@ pub(super) fn check(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> Resul
     if periodic {
         return Err("nonlinear softcore does not yet support periodic boundaries".into());
     }
-    if inp.lambda_scaling.is_some() {
-        return Err("nonlinear softcore does not yet support NEQ lambda scaling".into());
+    // rustFEP (docs/neq.md, "Gapsys NEQ"): Gapsys with NEQ accumulates
+    // the exact work increment H(λ_{i+1}, x_i) − H(λ_i, x_i); the branch
+    // refuses any nonlinear NEQ. Beutler is not implemented.
+    let neq = inp.lambda_scaling.is_some();
+    if neq && matches!(f.softcore_method, crate::fep::SoftcoreMethod::Beutler { .. }) {
+        return Err(
+            "nonlinear softcore NEQ lambda scaling is implemented for GAPSYS only \
+             (BEUTLER is not supported)"
+                .into(),
+        );
+    }
+    if neq && !inp.foreign_lambdas.is_empty() {
+        return Err(
+            "nonlinear softcore NEQ lambda scaling does not support [foreign_lambdas] \
+             (the source lambda moves every step)"
+                .into(),
+        );
     }
     if !f.off_diagonals.is_empty() {
         return Err("nonlinear softcore does not yet support EVB off-diagonal elements".into());
@@ -85,7 +100,7 @@ pub(super) fn check(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> Resul
             );
         }
     }
-    if inp.iene_cycle > 0 && inp.foreign_lambdas.is_empty() {
+    if inp.iene_cycle > 0 && inp.foreign_lambdas.is_empty() && !neq {
         return Err(
             "nonlinear softcore production energy output requires [foreign_lambdas] \
                     direct-H targets"
@@ -317,6 +332,59 @@ impl System {
         self.set_foreign_evaluation(false);
         self.lambdas = saved;
         work
+    }
+
+    /// Validation: the potential `H(λ, x)` at state-2 weight `target`
+    /// (state 1 `1 − target`) through the direct foreign evaluation (the
+    /// general radius path, frozen polarisation statistics), with the
+    /// current lists. λ, the NEQ schedule and the radius tables are left
+    /// as they were.
+    pub fn hamiltonian_at(&mut self, istep: usize, x: &[f64], target: f64) -> f64 {
+        let saved = self.lambdas.clone();
+        self.set_foreign_evaluation(true);
+        self.lambdas = vec![1.0 - target, target];
+        let (e, _) = self.pot_energy_at(istep, x, false);
+        let h = e.totals(&self.lambdas).potential;
+        self.set_foreign_evaluation(false);
+        self.lambdas = saved;
+        h
+    }
+
+    /// Gapsys NEQ: moves the nonlinear radius tables to `lambdas` (no-op
+    /// without nonlinear soft-core).
+    pub(super) fn neq_tables(&mut self, lambdas: &[f64]) {
+        if let Some((qp, _)) = &mut self.q
+            && let Some(nl) = &mut qp.nonlinear
+        {
+            nl.set_lambdas(lambdas);
+        }
+    }
+
+    /// Gapsys NEQ: the exact work increment `H(λ_next, x) − H(λ, x)` from
+    /// this call's energies `e` at `self.lambdas` = λ, through the
+    /// foreign-correction machinery (the linear part from the state totals
+    /// plus the soft-core energy differences of the pairs inside a soft
+    /// radius); `None` without nonlinear soft-core.
+    pub(super) fn neq_work_increment(&self, x: &[f64], e: &Energies, next2: f64) -> Option<f64> {
+        let (qp, _) = self.q.as_ref()?;
+        let nl = qp.nonlinear.as_ref()?;
+        let totals: Vec<f64> = crate::energy_file::q_state_energies(e, &self.lambdas)
+            .iter()
+            .map(|s| s.total)
+            .collect();
+        let w = nl.correction_work(
+            qp,
+            &self.sp,
+            &self.sv,
+            &self.qp_list,
+            &self.qw_list,
+            &self.lambdas,
+            &totals,
+            &[next2],
+            x,
+            self.fast(),
+        );
+        Some(w[0])
     }
 
     fn set_foreign_evaluation(&mut self, on: bool) {

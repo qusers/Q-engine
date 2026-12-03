@@ -402,3 +402,90 @@ Evaluation: `scripts/neq/t14_eval.py` (`1cb62f2`), output verbatim below.
   the end corrections and BAR are unaffected in kind, and the effect of
   the missing three increments of a 50 000-step sigmoidal switch is
   O(1e-6) kcal/mol (s'(0) ≈ 0 for L = 8). Not rerun.
+
+## Gapsys NEQ (work item 4; branch `feat/neq-gapsys`)
+
+`[lambda_scaling]` is allowed with `softcore_method GAPSYS` (two states).
+Beutler stays refused ("implemented for GAPSYS only"), and so does
+`[foreign_lambdas]` with NEQ (its source λ would move every step). NEQ
+waives the nonlinear rule that energy output needs `[foreign_lambdas]`.
+
+**Work: exact increment, not dU/dλ.** The Gapsys Hamiltonian is not
+linear in λ (the soft radii scale as (1−λ_s)^{1/6}), so Q's
+`dU/dλ = EQ(1) − EQ(2)` is not its derivative. Each NEQ force call adds
+`ΔW_i = H(λ_{i+1}, x_i) − H(λ_i, x_i)` (`System::dwork`; the window stays
+Q's steps 2 … n−2). That is exact for any Hamiltonian, so the Crooks and
+Jarzynski relations hold by construction, and as Δλ → 0 it becomes the
+integral of ∂H/∂λ. It is computed with the existing foreign-correction
+machinery (`Nonlinear::correction_work`, source λ_i, one target λ_{i+1}):
+`Σ_s (λ'_s − λ_s)·EQ_s.total` plus the soft-core energy differences of the
+pairs inside a soft radius. Q's validate mode checks this path against a
+direct re-evaluation of H to 1e-7·(1+|W|). Its cost is a scan of the Q
+lists that skips pairs outside the radii. It needs no second `pot_energy`.
+An analytic ∂H/∂λ was not used: it would need new derivative kernels for
+every pair type and path, plus their own FD gates. The reported
+`du_dlambda` is the slope `dwork/dlambda`, and `du_dlambda_linear` keeps
+Q's linear form. Linear (STANDARD) NEQ still adds
+`du_dlambda·dlambda`, so its results and the Q oracle are unchanged.
+
+**λ-dependent tables.** The ordinary force call reads its soft radii from
+start-up tables (exact mode `lj_rsc`, `q_factor`; fast mode `FastQp`,
+`QwTables`). Under NEQ, `Nonlinear::set_lambdas` moves them to each
+call's λ:
+
+- LJ radii become `r(1)·(1−λ_s)^{1/6}`, from an extra unit-decoupling table
+  stored at start-up.
+- The Coulomb factor becomes `α_Q (1−λ_s)^{1/6}`.
+- `FastQp` radii are refreshed in place.
+- `QwTables` is dropped and rebuilt, at O(nqat), at the next fast call.
+
+The update costs O(nqat·(natyps+nqat)) multiplications and two sixth roots
+per step. Equilibrium runs never call it, so their tables and results are
+bitwise unchanged. After an NEQ call the tables keep that step's λ.
+The `correction_work` cache (`foreign_cache`) keeps the first
+(source, targets) pair. Under NEQ its bounds are rebuilt per call in
+O(nqat·natyps), now without a clone. The exterior and Q–water replay
+optimisations already exclude NEQ.
+
+**Other λ-dependent state.** The per-state Born energies are constant per
+state and enter `EQ_s.total`, so they are exact in the increment.
+`crg_q_tot` is used only with `charge_correction`, which charge-changing
+Gapsys refuses. It stays at the input λ, as in linear NEQ (open question
+above). SHAKE lengths are fixed at the input λ, as in linear NEQ.
+
+**Tests** (`crates/rustfep/tests/softcore_neq.rs`, written, not yet run;
+run with `cargo test --release -p rustfep --test softcore_neq`):
+
+- (a) At fixed x and a 10⁶-step schedule, the increment equals the direct
+  H(λ_{i+1}) − H(λ_i) within 1e-7·(1+|W|). Its slope equals a central
+  difference of H in λ (h = 1e-4) within 1e-4·max(1,|dH/dλ|) at
+  λ₂ = 0.25, 0.5 and 0.75, for both combination rules. The test also
+  checks that the frame exercises the nonlinearity.
+- (b) A 1000-step linear switch from Q's frame 0: the increments summed
+  over λ₂ ∈ [0.05, 0.95] equal the midpoint integral of central-difference
+  dH/dλ within 1e-4·(1+Σ|ΔW|). The accumulated work equals the sum of the
+  increments over the work window (all steps by default).
+- (c) With α_LJ = α_Q = 0, H is linear. Every increment and the total work
+  then equal Q's dU/dλ·Δλ from the same energies within rounding, for both
+  rules, on a sigmoidal 50-step switch.
+- (d) The refusals above.
+
+`System::hamiltonian_at(istep, x, λ₂)` is the direct-H validation entry
+point.
+
+**Driver note for the Crooks check on Hábrók (not yet run).** On one T15
+Gapsys edge, run the NEQ² protocol (`scripts/neq/neq.py`) and check:
+
+- The forward and reverse work histograms cross at ΔG_BAR within its SE.
+- `⟨exp(−βW_f)⟩` and `⟨exp(βW_r)⟩` give consistent ΔG within SE.
+- ΔG is within 3 SE of the equilibrium Gapsys result (Acceptance).
+
+First, fix one thing in the driver. Its ε end correction uses
+`ε·(U₁ − U₂)`, which is exact only for linear H. With Gapsys,
+H(endpoint) − H(ε) also changes the coupled state's soft radius, which is
+nonzero at λ = 1−ε. That correction must instead come from the ε chain's
+foreign works to the exact endpoint: `[foreign_lambdas]` holding ε-source
+and endpoint targets, read from the energy table's `W_k` column. Those
+chains are equilibrium runs, so foreign works are allowed there. As a
+quasi-static check, run one long switch (≥ 10⁶ steps, both directions) and
+compare W_f ≈ −W_r ≈ ΔG.

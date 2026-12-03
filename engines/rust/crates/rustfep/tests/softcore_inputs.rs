@@ -239,17 +239,30 @@ fn get_fep_refusals() {
         e.contains("does not yet support periodic boundaries"),
         "{e}"
     );
+    // NEQ: Gapsys is a rustFEP extension (docs/neq.md, "Gapsys NEQ");
+    // Beutler and foreign targets stay refused.
+    let neq = |i: &mut QdynInput| {
+        i.lambda_scaling = Some(LambdaScaling {
+            scaling_parameter: "linear".into(),
+            l_sigmoid: 1.0,
+            ..LambdaScaling::default()
+        })
+    };
+    let beutler = fep.replace("softcore_method gapsys", "softcore_method beutler");
+    sys_err(
+        top,
+        &beutler,
+        &with(&|i| neq(i)),
+        "NEQ lambda scaling is implemented for GAPSYS only",
+    );
     sys_err(
         top,
         fep,
         &with(&|i| {
-            i.lambda_scaling = Some(LambdaScaling {
-                scaling_parameter: "linear".into(),
-                l_sigmoid: 1.0,
-                ..LambdaScaling::default()
-            })
+            neq(i);
+            i.foreign_lambdas = vec![i.lambdas[1]];
         }),
-        "does not yet support NEQ lambda scaling",
+        "NEQ lambda scaling does not support [foreign_lambdas]",
     );
     let offd = format!("{fep}[off_diagonals]\n1 2 1 2 1.0 0.5\n");
     sys_err(
