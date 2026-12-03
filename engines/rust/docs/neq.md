@@ -130,3 +130,26 @@ after every context reset, and keep its Status section and
   dissipation (⟨W_f⟩ + ⟨W_r⟩)/2 ≈ 0.9 kcal/mol water, 1.1 protein; the
   distributions overlap. Next: 10 CPUs per replicate (one wave) and the
   per-replicate SD on 3 edges × 5 reps (job below).
+- Screen 1 (array 35191517, quota 619,128 → 624,298 files after),
+  default protocol, 10 CPUs per replicate (one wave), 3 edges × 2 legs ×
+  5 reps: 30/30 rows, 0 failed replicates; 6 of 300 switches lost
+  (`ok:lost`, all water; logged, to be diagnosed). Median wall 640 s water,
+  1200 s protein (equilibrium 8 CPUs: 1050 s, 1640 s) → core-hour ratio
+  eq/NEQ = 1.17. ddG (kcal/mol) NEQ vs eq: 3a_5 0.77±0.23 vs 0.33±0.30
+  (z 1.2); 6e_1b −0.76±0.54 vs −0.22±0.44 (z −0.8); 1a_1c −2.49±0.37 vs
+  −2.23±0.24 (z −0.6). Efficiency ratio per edge 1.97, 0.76, 0.52
+  (median 0.76; with 5 reps each SE² is uncertain by ~±70%, so this is a
+  screen, not a verdict). Dissipation is ~1 kcal/mol per switch: 50 k
+  steps are longer than BAR needs.
+
+### Screen 2 criteria (committed before job submission)
+
+Same 3 edges, legs, seeds and 10 CPUs. One variable changed per arm:
+(a) switch 25 000 steps, reps 5; (b) switch 25 000, reps 10;
+(c) switch 12 500, reps 10; (d) default + FIRE endpoint minimisation
+before the relaxation. For screening, an arm's figure of merit is
+1 / (median core-hours per replicate × pooled replicate variance), the
+variance pooled over the 6 legs (30 replicates), relative to screen 1.
+An arm advances to the T14 campaign if that ratio is > 1.2 and no edge
+has |z| > 3 against equilibrium; the best advancing arm is the campaign
+protocol. Lost switches are reported per arm.
