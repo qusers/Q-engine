@@ -522,3 +522,21 @@ replicates agrees with the intersection estimate of Gaussian fits to
 P_F(W) and P_R(−W) within 3 combined SE, and the mean dissipation
 (⟨W_F⟩ + ⟨W_R⟩)/2 ≥ 0 (second law) for every replicate; (4) every end
 correction SE < 0.15 kcal/mol, as in T14 (failures documented).
+
+### Screen 5 criteria (committed before job submission): schedule and L, threads per switch
+
+Base: the T14 campaign protocol (`105605c` defaults, ε = 1e-4). Same 3
+edges (6e_1b, 1a_1c, 3a_5) × 2 legs × 5 reps, same seeds, 10 CPUs.
+One variable per arm:
+(i) `L` = 4 (sigmoidal); (j) `schedule` = linear;
+(k) threads per switch: `switch_threads` = 5, i.e. 2 switches at a time
+on 5 threads each instead of 10 side by side on 1 thread (same CPUs).
+Each arm is compared with the T14 campaign's rows for the same 30
+replicates (same code path and seeds; arm k changes only scheduling).
+Gates: 0 lost switches; |z| ≤ 3 per edge against equilibrium; merit
+(1 / (median core-h × pooled replicate variance)) relative to the base
+rows. An arm replaces the default only if merit > 1.1 × base (a 3-edge
+screen cannot resolve less) and its correction-SE failures are no more
+frequent than the base's; otherwise it is documented as rejected. For
+(k) the switch wall time is reported separately: threading a switch is
+accepted only if it shortens the replicate's wall time at equal CPUs.
