@@ -207,10 +207,14 @@ fn gapsys_neq_linear_limit_equals_linear_path() {
 #[test]
 fn nonlinear_neq_refusals() {
     let c = case("beutler", "arithmetic", 10, "linear");
-    let err = System::try_new(&c.top, Some(&c.fep), &c.inp).unwrap_err();
+    let Err(err) = System::try_new(&c.top, Some(&c.fep), &c.inp) else {
+        panic!("NEQ input accepted")
+    };
     assert!(err.contains("GAPSYS only"), "{err}");
     let mut c = case("gapsys", "arithmetic", 10, "linear");
     c.inp.foreign_lambdas = vec![0.0, 1.0];
-    let err = System::try_new(&c.top, Some(&c.fep), &c.inp).unwrap_err();
+    let Err(err) = System::try_new(&c.top, Some(&c.fep), &c.inp) else {
+        panic!("NEQ input accepted")
+    };
     assert!(err.contains("[foreign_lambdas]"), "{err}");
 }
