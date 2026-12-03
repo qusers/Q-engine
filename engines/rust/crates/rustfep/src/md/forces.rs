@@ -181,6 +181,7 @@ pub(super) struct ParState {
 impl System {
     /// `make_pair_lists` (sphere).
     pub fn make_pair_lists(&mut self, x: &[f64]) {
+        self.work_near = None;
         if let Some(b) = self.pbc {
             (self.pairs, self.pp_refs) = self.sp.list_pbc(x, self.rcpp, Some(&b));
             self.par.pp = self.par.on.then(|| self.sp.rows(&self.pairs));
@@ -764,6 +765,7 @@ impl System {
         // dU/dλ·Δλ (unchanged). Gapsys: H is not linear in λ, so the exact
         // H(λ_{i+1}, x_i) − H(λ_i, x_i), and dU/dλ reported as its slope.
         let t = profile::start();
+        self.neq_work_near(x);
         let increment = self.neq_work_increment(x, &e, next[1]);
         profile::lap(profile::NEQ_WORK, t);
         match increment {

@@ -283,6 +283,7 @@ impl System {
                 &fw.targets,
                 x,
                 self.fast(),
+                None,
             )
         };
         let (work, max_difference) = match fw.mode {
@@ -365,6 +366,29 @@ impl System {
         }
     }
 
+    /// Gapsys NEQ: builds the work increment's near lists after a pair-list
+    /// update (sphere only; the periodic lists keep the full scan).
+    pub(super) fn neq_work_near(&mut self, x: &[f64]) {
+        if self.work_near.is_some() || self.pbc.is_some() {
+            return;
+        }
+        let Some((qp, _)) = self.q.as_ref() else {
+            return;
+        };
+        let Some(nl) = qp.nonlinear.as_ref() else {
+            return;
+        };
+        self.work_near = nl.work_near(
+            qp,
+            &self.sp,
+            &self.sv,
+            &self.qp_list,
+            &self.qw_list,
+            x,
+            self.fast(),
+        );
+    }
+
     /// Gapsys NEQ: the exact work increment `H(λ_next, x) − H(λ, x)` from
     /// this call's energies `e` at `self.lambdas` = λ, through the
     /// foreign-correction machinery (the linear part from the state totals
@@ -388,6 +412,7 @@ impl System {
             &[next2],
             x,
             self.fast(),
+            self.work_near.as_ref(),
         );
         Some(w[0])
     }

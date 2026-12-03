@@ -140,6 +140,7 @@ fn beutler_work_matches_exact() {
                     &targets,
                     &x,
                     blocks,
+                    None,
                 )
             };
             let slow = work(false);
@@ -177,6 +178,7 @@ fn beutler_work_overlap_threshold() {
                 &[t],
                 &x,
                 blocks,
+                None,
             )[0]
         };
         for t in [0.0, 1e-12] {

@@ -324,6 +324,9 @@ pub struct System {
     /// The last call's work increment `H(λ_{i+1}, x_i) − H(λ_i, x_i)`
     /// (linear Hamiltonians: `du_dlambda · dlambda`, as Q).
     pub dwork: f64,
+    /// Gapsys NEQ: the work increment's near lists for the current pair
+    /// lists (`softcore::WorkNear`); dropped by every pair-list update.
+    pub(crate) work_near: Option<crate::softcore::WorkNear>,
     pub work: f64,
     /// RMS of the last step's gradient (`force_rms`).
     pub last_grms: f64,
@@ -675,6 +678,7 @@ impl System {
             du_dlambda: 0.0,
             du_dlambda_linear: 0.0,
             dwork: 0.0,
+            work_near: None,
             work: 0.0,
             last_grms: 0.0,
             npt: (inp.periodic && inp.constant_pressure).then(|| Npt {
