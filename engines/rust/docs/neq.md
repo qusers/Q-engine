@@ -330,3 +330,47 @@ reported; per-edge |z| ≤ 3 against equilibrium; MAE and RMSE against
 experiment with 95 % bootstrap CIs, NEQ no worse than equilibrium beyond
 the CIs; Kendall τ reported. NEQ BAR per replicate is cross-checked
 against `qligfep_neq_analyze.bar_delta_f` on the same works.
+
+## T14 campaign result (array 35193982, evaluation job 35194678)
+
+Code `105605c` (driver defaults), quota 654,588 before submission.
+Data: `docs/results/neq_t14.tsv` (sha256 9a42328557385751…, as evaluated).
+Evaluation: `scripts/neq/t14_eval.py` (`1cb62f2`), output verbatim below.
+
+- Completeness: 140/140 replicates ok, 0 of 1400 switches lost.
+- BAR cross-check: an independent bisection of the equal-weight BAR on
+  the stored works reproduces `dG_eps_kcal` exactly (max |diff| 0).
+- End-correction gate (SE < 0.15): **14 of 140 replicates fail**
+  (SE 0.15–0.52; all with |corr| ≥ 0.4). They are documented failures of
+  the method and are listed in the log; they are *included* in the
+  per-edge figures below (excluding them is a post-hoc choice not in the
+  criteria).
+
+| edge | exp | equilibrium | NEQ | z | core-h eq | core-h NEQ | efficiency NEQ/eq |
+|---|---|---|---|---|---|---|---|
+| 6a_6e | 0.27 | 0.45 ± 0.46 | -0.03 ± 0.16 | -0.99 | 30.08 | 26.48 | 9.38 |
+| 6a_6b | 0.29 | 0.72 ± 0.50 | 0.71 ± 0.27 | -0.03 | 31.31 | 27.27 | 3.84 |
+| 3a_5 | 0.74 | 0.33 ± 0.30 | 0.61 ± 0.18 | +0.79 | 28.34 | 26.18 | 2.98 |
+| 3a_3b | 0.46 | 2.18 ± 0.33 | 2.07 ± 0.50 | -0.19 | 30.79 | 25.37 | 0.54 |
+| 1d_1b | -0.21 | -0.68 ± 0.36 | -0.90 ± 0.61 | -0.31 | 30.64 | 25.67 | 0.42 |
+| 1d_1c | -0.31 | -0.58 ± 0.33 | -0.81 ± 0.24 | -0.55 | 29.88 | 25.92 | 2.22 |
+| 6e_1b | 0.45 | -0.22 ± 0.44 | -0.16 ± 0.57 | +0.08 | 31.54 | 25.91 | 0.72 |
+| 6e_7a | 0.69 | 3.43 ± 0.38 | 3.34 ± 0.56 | -0.13 | 33.24 | 26.73 | 0.58 |
+| 6b_1b | 0.43 | -0.82 ± 0.55 | -0.96 ± 0.44 | -0.20 | 33.00 | 26.46 | 1.94 |
+| 6b_7a | 0.67 | 2.67 ± 0.56 | 2.57 ± 0.31 | -0.15 | 34.71 | 27.45 | 4.12 |
+| 1b_1a | 0.98 | 1.09 ± 0.29 | 1.74 ± 0.30 | +1.55 | 31.28 | 25.81 | 1.11 |
+| 1a_1c | -1.08 | -2.23 ± 0.24 | -1.59 ± 0.15 | +2.23 | 30.43 | 26.19 | 3.02 |
+| 1a_3b | -0.38 | 1.33 ± 0.38 | 1.70 ± 0.27 | +0.80 | 30.49 | 25.46 | 2.40 |
+| 1a_5 | -0.10 | 0.83 ± 0.48 | 1.02 ± 0.28 | +0.34 | 27.77 | 25.23 | 3.25 |
+
+- **Efficiency gate: PASS.** Median ratio 2.31, 95 % bootstrap CI over
+  edges [0.72, 3.25] (the lower bound is below 1: on this set the gain
+  is not certain edge by edge). Core-hours eq/NEQ 1.18; mean SE 0.40 →
+  0.35 kcal/mol.
+- **Agreement gate: PASS.** Max |z| 2.23 (1a_1c), none > 3.
+- **Accuracy gate: PASS.** MAE eq 1.00 [0.62, 1.42], NEQ 1.05
+  [0.68, 1.46]; RMSE 1.26 [0.80, 1.66] vs 1.28 [0.83, 1.68]; paired MAE
+  difference +0.04 [−0.11, +0.19]. Kendall τ 0.36 → 0.41.
+- Caveat: the equilibrium arm ran on 8 CPUs, NEQ on 10, both on the
+  shared regularshort pool (EPYC 7763 nodes); core-hours are wall × CPUs
+  as reserved, so NEQ is charged for its 10th CPU.
