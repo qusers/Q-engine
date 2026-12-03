@@ -428,8 +428,7 @@ impl Neq {
             if self.sigmoidal {
                 ratio = sigmoid_rescale(ratio, self.l_sigmoid);
             }
-            let lam1 =
-                endpoint1 * f64::from(1.0f32 - ratio) + (1.0 - endpoint1) * f64::from(ratio);
+            let lam1 = endpoint1 * f64::from(1.0f32 - ratio) + (1.0 - endpoint1) * f64::from(ratio);
             return [lam1, 1.0 - lam1];
         }
         let mut ratio = step as f64 / self.nsteps as f64;

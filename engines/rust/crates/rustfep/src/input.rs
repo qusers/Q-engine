@@ -384,9 +384,9 @@ pub fn parse(text: &str) -> R<QdynInput> {
                 .string_by_key("scaling_parameter", 80)
                 .unwrap_or_else(|| "sigmoidal".into()),
             l_sigmoid: prm.real8_by_key("L_sigmoid").unwrap_or(8.0),
-            q_compat: prm
-                .string_by_key("q_compat", 80)
-                .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "on" | "yes" | "true" | "1")),
+            q_compat: prm.string_by_key("q_compat", 80).is_some_and(|v| {
+                matches!(v.to_ascii_lowercase().as_str(), "on" | "yes" | "true" | "1")
+            }),
         });
     }
 

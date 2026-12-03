@@ -506,8 +506,7 @@ impl Writer {
         }
         if width > have && !text.is_empty() {
             let base = rewrite.take().unwrap_or(text);
-            rewrite =
-                Some(widen(&base, nstates, have, width, neq).map_err(|e| io_err(path, e))?);
+            rewrite = Some(widen(&base, nstates, have, width, neq).map_err(|e| io_err(path, e))?);
         }
         if let Some(content) = rewrite {
             // Write beside the table, then rename over it: the table is

@@ -195,7 +195,10 @@ fn sum_line(
 /// An MD-step error with the step (and, for NEQ, the switched λ of state 1).
 fn at_step(istep: usize, sys: &System, e: String) -> String {
     match sys.neq {
-        Some(n) => format!("step {istep} (NEQ lambda {}): {e}", n.schedule(istep, sys.lambdas[0])[0]),
+        Some(n) => format!(
+            "step {istep} (NEQ lambda {}): {e}",
+            n.schedule(istep, sys.lambdas[0])[0]
+        ),
         None => format!("step {istep}: {e}"),
     }
 }
@@ -247,14 +250,7 @@ pub fn run_input_with(
     let neq = inp.lambda_scaling.is_some();
     if let Some(t) = &opts.table {
         // Refuse an existing label or another header before the run.
-        crate::energy_table::Writer::check(
-            &t.path,
-            &t.run,
-            nstates,
-            ntargets,
-            neq,
-            t.if_exists,
-        )?;
+        crate::energy_table::Writer::check(&t.path, &t.run, nstates, ntargets, neq, t.if_exists)?;
     }
     // Opened at the first frame; each row is written and flushed at its
     // energy step, so a failed run keeps the rows written so far.
@@ -580,18 +576,25 @@ pub fn run_loaded(
         // be wrong during a switch. Refused (with no workflow using them)
         // rather than silently held at the starting λ.
         if let Some(f) = loaded.fep.as_ref() {
-            if f.shake.iter().any(|(_, _, d)| d.windows(2).any(|w| w[0] != w[1])) {
-                return Err("lambda_scaling (NEQ) with a constrained bond whose length differs \
+            if f.shake
+                .iter()
+                .any(|(_, _, d)| d.windows(2).any(|w| w[0] != w[1]))
+            {
+                return Err(
+                    "lambda_scaling (NEQ) with a constrained bond whose length differs \
                             between the states ([change_bonds]) is not supported: the constraint \
                             length is fixed at the input lambda"
-                    .into());
+                        .into(),
+                );
             }
             let q = |s: usize| f.qcrg.iter().map(|r| f64::from(r[s])).sum::<f64>();
             if inp.wpol_born && (q(0) - q(1)).abs() > 1e-6 {
-                return Err("lambda_scaling (NEQ) with the water-polarisation charge correction \
+                return Err(
+                    "lambda_scaling (NEQ) with the water-polarisation charge correction \
                             and a net charge change is not supported: the correction is fixed \
                             at the input lambda"
-                    .into());
+                        .into(),
+                );
             }
         }
     }
@@ -655,11 +658,14 @@ pub fn run_loaded(
         let volume = sys.volume_step(istep);
         let mut observed = None;
         t = if log_block || sample || volume {
-            let (e, t) = sys.step(istep, &mut x, &mut v).map_err(|e| at_step(istep, &sys, e))?;
+            let (e, t) = sys
+                .step(istep, &mut x, &mut v)
+                .map_err(|e| at_step(istep, &sys, e))?;
             observed = Some(e);
             t
         } else {
-            sys.step_unobserved(istep, &mut x, &mut v).map_err(|e| at_step(istep, &sys, e))?
+            sys.step_unobserved(istep, &mut x, &mut v)
+                .map_err(|e| at_step(istep, &sys, e))?
         };
         qgpu_log::temperature(log, &sys, &v, &t).map_err(logerr)?;
         let frame = if let Some(mut e) = observed {

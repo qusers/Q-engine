@@ -519,13 +519,25 @@ fn sphere_neq_default_work_is_the_full_integral() {
             sys.step(istep, &mut x, &mut v).unwrap();
             sum += sys.du_dlambda * sys.dlambda;
             dl += sys.dlambda;
-            assert!((sys.work - sum).abs() <= 1e-12 * (1.0 + sum.abs()), "{case} step {istep}");
+            assert!(
+                (sys.work - sum).abs() <= 1e-12 * (1.0 + sum.abs()),
+                "{case} step {istep}"
+            );
         }
         // Σ Δλ telescopes to the whole switch: from the start to its complement.
         let end = n.schedule(nsteps, start)[0];
-        assert!((end - (1.0 - start)).abs() < 1e-15, "{case}: schedule end {end}");
-        assert!((dl - (end - start)).abs() < 1e-12, "{case}: sum dlambda {dl}");
-        println!("{case}: default work {:e} over all {nsteps} steps", sys.work);
+        assert!(
+            (end - (1.0 - start)).abs() < 1e-15,
+            "{case}: schedule end {end}"
+        );
+        assert!(
+            (dl - (end - start)).abs() < 1e-12,
+            "{case}: sum dlambda {dl}"
+        );
+        println!(
+            "{case}: default work {:e} over all {nsteps} steps",
+            sys.work
+        );
     }
 }
 
@@ -533,12 +545,22 @@ fn sphere_neq_default_work_is_the_full_integral() {
 fn neq_schedule_default_is_binary64_and_q_compat_is_q() {
     use rustfep::md::{Neq, sigmoid_rescale, sigmoid_rescale_f64};
     for sigmoidal in [false, true] {
-        let mut n = Neq { sigmoidal, l_sigmoid: 8.0, nsteps: 50_000, q_compat: false };
+        let mut n = Neq {
+            sigmoidal,
+            l_sigmoid: 8.0,
+            nsteps: 50_000,
+            q_compat: false,
+        };
         assert_eq!(n.schedule(0, 1.0), [1.0, 0.0]);
         assert_eq!(n.schedule(50_000, 1.0)[0].abs(), 0.0);
         let mid = n.schedule(12_345, 1.0)[0];
         let r = 12_345.0 / 50_000.0;
-        let want = 1.0 - if sigmoidal { sigmoid_rescale_f64(r, 8.0) } else { r };
+        let want = 1.0
+            - if sigmoidal {
+                sigmoid_rescale_f64(r, 8.0)
+            } else {
+                r
+            };
         assert!((mid - want).abs() < 1e-15);
         assert!(n.in_window(0) && n.in_window(49_999) && !n.in_window(50_000));
         n.q_compat = true;
@@ -553,7 +575,9 @@ fn neq_schedule_default_is_binary64_and_q_compat_is_q() {
     // The binary64 sigmoid agrees with Q's to single precision.
     for k in 0..=100 {
         let u = k as f64 / 100.0;
-        assert!((sigmoid_rescale_f64(u, 8.0) - f64::from(sigmoid_rescale(u as f32, 8.0))).abs() < 1e-6);
+        assert!(
+            (sigmoid_rescale_f64(u, 8.0) - f64::from(sigmoid_rescale(u as f32, 8.0))).abs() < 1e-6
+        );
     }
 }
 

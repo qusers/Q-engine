@@ -489,3 +489,17 @@ and endpoint targets, read from the energy table's `W_k` column. Those
 chains are equilibrium runs, so foreign works are allowed there. As a
 quasi-static check, run one long switch (≥ 10⁶ steps, both directions) and
 compare W_f ≈ −W_r ≈ ΔG.
+
+## Test status on Hábrók (job 35195158, `9ba0cd3`, spreeuw33)
+
+At 1 and 8 threads: `sphere_neq_default_work_is_the_full_integral`,
+`sphere_neq_work_reported` (table frames = log work and dU/dλ) and the
+4 Gapsys tests of `softcore_neq` (increment = direct ΔH and the central
+FD slope; whole switch = ∫dH/dλ, 0.191834 vs 0.191834; linear limit;
+refusals) pass; `energy_table` unit tests pass. Expected failures, not
+caused by this branch: `sphere_neq_matches_q` (last-bit Linux/macOS
+difference, every commit since 13dc4db, see above) and three older
+`softcore_inputs` tests that need Q-generated `softcore/*_l050.json`
+fixtures absent on Hábrók. rustfmt's patch applied; clippy and pytest
+did not run (the job stopped on the clippy pipeline under `set -e`;
+fixed).

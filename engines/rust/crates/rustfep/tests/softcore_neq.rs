@@ -105,9 +105,15 @@ fn gapsys_neq_increment_matches_finite_difference() {
             );
             let linear = sys.du_dlambda_linear * sys.dlambda;
             nonlinear |= (dw - linear).abs() > 1.0e-6 * dw.abs().max(1.0e-12);
-            println!("{tag}: dH/dlambda2 {slope:e}, FD {fd:e}, linear {:e}", linear / dt);
+            println!(
+                "{tag}: dH/dlambda2 {slope:e}, FD {fd:e}, linear {:e}",
+                linear / dt
+            );
         }
-        assert!(nonlinear, "{rule}: the frame exercises no soft-core λ-dependence");
+        assert!(
+            nonlinear,
+            "{rule}: the frame exercises no soft-core λ-dependence"
+        );
     }
 }
 

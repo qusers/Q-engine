@@ -68,7 +68,12 @@ pub(super) fn check(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> Resul
     // the exact work increment H(λ_{i+1}, x_i) − H(λ_i, x_i); the branch
     // refuses any nonlinear NEQ. Beutler is not implemented.
     let neq = inp.lambda_scaling.is_some();
-    if neq && matches!(f.softcore_method, crate::fep::SoftcoreMethod::Beutler { .. }) {
+    if neq
+        && matches!(
+            f.softcore_method,
+            crate::fep::SoftcoreMethod::Beutler { .. }
+        )
+    {
         return Err(
             "nonlinear softcore NEQ lambda scaling is implemented for GAPSYS only \
              (BEUTLER is not supported)"
