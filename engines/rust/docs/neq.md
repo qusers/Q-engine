@@ -394,6 +394,13 @@ Evaluation: `scripts/neq/t14_eval.py` (`1cb62f2`), output verbatim below.
    would change the Hamiltonian's λ-dependence and the work; until that is
    implemented with its own dU/dλ term, NEQ **refuses** these inputs
    (`qdyn.rs`) instead of silently holding them at the start.
+   Amendment (screen 5, array 35195698): T14's library charges are
+   rounded, so its edges change the net charge by up to 0.005 e, and a
+   1e-6 tolerance refused 60 of 90 tasks (1a_1c, 3a_5). Edges with
+   |ΔQ| ≤ 0.01 e count as charge-conserving: the correction is held at
+   the input λ, exactly as Q's NEQ and as equilibrium FEP treat it (the
+   correction is not in the per-state Q energies qfep uses), so NEQ and
+   equilibrium stay like-for-like. Real charge changes stay refused.
 - Compatibility: `[lambda_scaling] q_compat on` restores Q's window and
   f32 schedule, used only by the Q bit-identity oracle
   (`tests/sphere_oracle.rs`). Tests: `sphere_neq_default_work_is_the_full_integral`,

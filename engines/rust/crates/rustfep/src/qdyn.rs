@@ -192,6 +192,10 @@ fn sum_line(
     )
 }
 
+/// Net-charge change (e) below which an edge counts as charge-conserving
+/// for NEQ (docs/neq.md, repairs).
+const NEQ_CHARGE_ROUNDING: f64 = 0.01;
+
 /// An MD-step error with the step (and, for NEQ, the switched λ of state 1).
 fn at_step(istep: usize, sys: &System, e: String) -> String {
     match sys.neq {
@@ -588,7 +592,12 @@ pub fn run_loaded(
                 );
             }
             let q = |s: usize| f.qcrg.iter().map(|r| f64::from(r[s])).sum::<f64>();
-            if inp.wpol_born && (q(0) - q(1)).abs() > 1e-6 {
+            // Rounded library charges change the net charge by a few 1e-3 e on
+            // charge-conserving edges (T14: up to 0.005 e); the correction is
+            // then held at the input λ, as Q and equilibrium FEP treat it
+            // (qfep sees only the per-state Q energies). Real charge changes
+            // are refused (docs/neq.md, repairs).
+            if inp.wpol_born && (q(0) - q(1)).abs() > NEQ_CHARGE_ROUNDING {
                 return Err(
                     "lambda_scaling (NEQ) with the water-polarisation charge correction \
                             and a net charge change is not supported: the correction is fixed \
