@@ -374,3 +374,31 @@ Evaluation: `scripts/neq/t14_eval.py` (`1cb62f2`), output verbatim below.
 - Caveat: the equilibrium arm ran on 8 CPUs, NEQ on 10, both on the
   shared regularshort pool (EPYC 7763 nodes); core-hours are wall × CPUs
   as reserved, so NEQ is charged for its 10th CPU.
+
+## Repairs of Q's NEQ (work item 2; decided 2026-12-03, fable offline)
+
+1. **Work window.** Q sums dU/dλ·Δλ over steps 2 … n−2 only (its own
+   comment calls this unresolved), so Σ Δλ is not the whole path and the
+   work misses the first two and the last increment. rustFEP's default
+   sums every step 0 … n−1: the increments telescope from the start λ to
+   its complement, as the Crooks work definition requires (left Riemann
+   sum with λ advanced after the force call; exact for Q's linear
+   Hamiltonian, where U(λ_{i+1},x) − U(λ_i,x) = dU/dλ·Δλ).
+2. **Schedule precision.** Q forms step/nsteps and the sigmoid in default
+   REAL (f32): for 50 000 steps each Δλ carries ≈ 1e-7 relative rounding
+   and the endpoints are hit only to f32. The default is binary64.
+3. **Quantities fixed at the input λ.** (a) SHAKE/LINCS target lengths of
+   [change_bonds] constraints; (b) `crg_q_tot` of the water-polarisation
+   charge correction. Neither occurs in T14/T15 (no [change_bonds] in the
+   56 FEP files; charge-conserving edges). Interpolating them per step
+   would change the Hamiltonian's λ-dependence and the work; until that is
+   implemented with its own dU/dλ term, NEQ **refuses** these inputs
+   (`qdyn.rs`) instead of silently holding them at the start.
+- Compatibility: `[lambda_scaling] q_compat on` restores Q's window and
+  f32 schedule, used only by the Q bit-identity oracle
+  (`tests/sphere_oracle.rs`). Tests: `sphere_neq_default_work_is_the_full_integral`,
+  `neq_schedule_default_is_binary64_and_q_compat_is_q`.
+- The T14 campaign above ran with Q's convention (before this change);
+  the end corrections and BAR are unaffected in kind, and the effect of
+  the missing three increments of a 50 000-step sigmoidal switch is
+  O(1e-6) kcal/mol (s'(0) ≈ 0 for L = 8). Not rerun.

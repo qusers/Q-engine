@@ -555,6 +555,24 @@ pub fn run_loaded(
         if inp.minimize {
             return Err("lambda_scaling (NEQ) does not support energy minimization".into());
         }
+        // docs/neq.md, repairs: quantities built once at the input λ would
+        // be wrong during a switch. Refused (with no workflow using them)
+        // rather than silently held at the starting λ.
+        if let Some(f) = loaded.fep.as_ref() {
+            if f.shake.iter().any(|(_, _, d)| d.windows(2).any(|w| w[0] != w[1])) {
+                return Err("lambda_scaling (NEQ) with a constrained bond whose length differs \
+                            between the states ([change_bonds]) is not supported: the constraint \
+                            length is fixed at the input lambda"
+                    .into());
+            }
+            let q = |s: usize| f.qcrg.iter().map(|r| f64::from(r[s])).sum::<f64>();
+            if inp.wpol_born && (q(0) - q(1)).abs() > 1e-6 {
+                return Err("lambda_scaling (NEQ) with the water-polarisation charge correction \
+                            and a net charge change is not supported: the correction is fixed \
+                            at the input lambda"
+                    .into());
+            }
+        }
     }
     sys.begin_md_run(&mut v);
     let mut t = sys.temperature(&mut v);

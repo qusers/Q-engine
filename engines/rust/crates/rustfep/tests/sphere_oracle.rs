@@ -124,7 +124,11 @@ fn load(case: &str) -> Case {
         .map(|c| f64::from_le_bytes(*c))
         .collect();
     let mut top = topology::read(&fixture(&format!("sphere/{case}.top"))).unwrap();
-    let inp = input::parse(meta["input"].as_str().unwrap()).unwrap();
+    let mut inp = input::parse(meta["input"].as_str().unwrap()).unwrap();
+    // The Q oracle compares against unpatched Q: its NEQ window and schedule.
+    if let Some(l) = &mut inp.lambda_scaling {
+        l.q_compat = true;
+    }
     if inp.implicit_rstr_from_file {
         // qdyn: the restraint file's coordinates replace the topology's.
         let name = inp.exrstr_file.clone().unwrap();
@@ -324,6 +328,12 @@ fn minimization(case: &str) {
     assert!(worst <= 1e-9, "{case}: trajectory diverges: {worst:e}");
 }
 
+/// The input with `q_compat on` in its `[lambda_scaling]` section.
+fn q_compat(text: &str) -> String {
+    assert_eq!(text.matches("[lambda_scaling]").count(), 1);
+    text.replace("[lambda_scaling]", "[lambda_scaling]\nq_compat on")
+}
+
 fn driver(case: &str) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("sphere_{case}"));
     std::fs::create_dir_all(&dir).unwrap();
@@ -342,7 +352,10 @@ fn driver(case: &str) {
         let name = f.as_str().unwrap();
         std::fs::copy(fixture(&format!("sphere/{case}.{name}")), dir.join(name)).unwrap();
     }
-    let text = std::fs::read_to_string(fixture(&format!("sphere/{case}_driver.inp"))).unwrap();
+    let mut text = std::fs::read_to_string(fixture(&format!("sphere/{case}_driver.inp"))).unwrap();
+    if meta["driver_work_lines"].is_array() {
+        text = q_compat(&text);
+    }
     let mut log = Vec::new();
     let summary = qdyn::run(&text, &dir, &mut log).unwrap();
     if let Some(want) = meta["driver_work_lines"].as_array() {
@@ -421,6 +434,66 @@ fn sphere_neq_work_reported() {
             }
             None => assert!(summary.neq_work.is_none(), "{case}: neq_work without NEQ"),
         }
+    }
+}
+
+/// docs/neq.md repairs: by default the work sums dU/dλ·Δλ over every step
+/// (Σ Δλ is the whole path) with a binary64 schedule; `q_compat` keeps Q's
+/// window. Checked step by step on the NEQ fixtures (platform-independent).
+#[test]
+#[ignore = "needs the sphere fixtures: cargo test --release --test sphere_oracle -- --ignored"]
+fn sphere_neq_default_work_is_the_full_integral() {
+    for case in NEQ_CASES {
+        let mut c = load(case);
+        c.inp.lambda_scaling.as_mut().unwrap().q_compat = false;
+        let mut sys = System::new(&c.top, Some(&c.fep), &c.inp);
+        let mut x = block(&c, 0, 0).to_vec();
+        let mut v = block(&c, 0, 1).to_vec();
+        sys.temperature(&mut v);
+        let n = sys.neq.unwrap();
+        assert!(!n.q_compat);
+        let nsteps = c.inp.nsteps as usize;
+        let (mut sum, mut dl) = (0.0, 0.0);
+        let start = sys.lambdas[0];
+        for istep in 0..nsteps {
+            sys.step(istep, &mut x, &mut v).unwrap();
+            sum += sys.du_dlambda * sys.dlambda;
+            dl += sys.dlambda;
+            assert!((sys.work - sum).abs() <= 1e-12 * (1.0 + sum.abs()), "{case} step {istep}");
+        }
+        // Σ Δλ telescopes to the whole switch: from the start to its complement.
+        let end = n.schedule(nsteps, start)[0];
+        assert!((end - (1.0 - start)).abs() < 1e-15, "{case}: schedule end {end}");
+        assert!((dl - (end - start)).abs() < 1e-12, "{case}: sum dlambda {dl}");
+        println!("{case}: default work {:e} over all {nsteps} steps", sys.work);
+    }
+}
+
+#[test]
+fn neq_schedule_default_is_binary64_and_q_compat_is_q() {
+    use rustfep::md::{Neq, sigmoid_rescale, sigmoid_rescale_f64};
+    for sigmoidal in [false, true] {
+        let mut n = Neq { sigmoidal, l_sigmoid: 8.0, nsteps: 50_000, q_compat: false };
+        assert_eq!(n.schedule(0, 1.0), [1.0, 0.0]);
+        assert_eq!(n.schedule(50_000, 1.0)[0].abs(), 0.0);
+        let mid = n.schedule(12_345, 1.0)[0];
+        let r = 12_345.0 / 50_000.0;
+        let want = 1.0 - if sigmoidal { sigmoid_rescale_f64(r, 8.0) } else { r };
+        assert!((mid - want).abs() < 1e-15);
+        assert!(n.in_window(0) && n.in_window(49_999) && !n.in_window(50_000));
+        n.q_compat = true;
+        let q = n.schedule(12_345, 1.0)[0];
+        let mut rq = 12_345f32 / 50_000f32;
+        if sigmoidal {
+            rq = sigmoid_rescale(rq, 8.0);
+        }
+        assert_eq!(q, f64::from(1.0f32 - rq));
+        assert!(!n.in_window(1) && n.in_window(2) && n.in_window(49_998) && !n.in_window(49_999));
+    }
+    // The binary64 sigmoid agrees with Q's to single precision.
+    for k in 0..=100 {
+        let u = k as f64 / 100.0;
+        assert!((sigmoid_rescale_f64(u, 8.0) - f64::from(sigmoid_rescale(u as f32, 8.0))).abs() < 1e-6);
     }
 }
 
