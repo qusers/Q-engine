@@ -1006,10 +1006,9 @@ impl Nonlinear {
                 .map(|iq| {
                     let mut b = 0.0f64;
                     for s in 0..ns {
-                        let qfactor = self.method.charge_factor(
-                            (f64::from(qp.qcrg[iq][s]) / self.sqrt_cc).abs(),
-                            qmax,
-                        );
+                        let qfactor = self
+                            .method
+                            .charge_factor((f64::from(qp.qcrg[iq][s]) / self.sqrt_cc).abs(), qmax);
                         for jt in 0..self.natyps {
                             for code in [1, 3] {
                                 let sigma = self.qp_pair(iq, jt, s, code).2;
@@ -1432,12 +1431,10 @@ impl Nonlinear {
             }
             let xh1 = x3[j + 1];
             let xh2 = x3[j + 2];
-            let r2h1 = (xh1[0] - xq[0]).powi(2)
-                + (xh1[1] - xq[1]).powi(2)
-                + (xh1[2] - xq[2]).powi(2);
-            let r2h2 = (xh2[0] - xq[0]).powi(2)
-                + (xh2[1] - xq[1]).powi(2)
-                + (xh2[2] - xq[2]).powi(2);
+            let r2h1 =
+                (xh1[0] - xq[0]).powi(2) + (xh1[1] - xq[1]).powi(2) + (xh1[2] - xq[2]).powi(2);
+            let r2h2 =
+                (xh2[0] - xq[0]).powi(2) + (xh2[1] - xq[1]).powi(2) + (xh2[2] - xq[2]).powi(2);
             let r2 = [r2o, r2h1, r2h2];
             for s in 0..ns {
                 let w = &params[iq * ns + s];
