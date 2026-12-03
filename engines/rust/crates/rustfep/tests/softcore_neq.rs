@@ -12,7 +12,6 @@ use rustfep::input::{LambdaScaling, QdynInput};
 use rustfep::md::System;
 use rustfep::reference::fixture;
 use rustfep::{fep, input, topology};
-use serde_json::Value;
 
 struct Case {
     top: topology::Topology,
@@ -23,21 +22,24 @@ struct Case {
     v: Vec<f64>,
 }
 
-/// A static soft-core case as an NEQ switch of `nsteps` steps from state
-/// 1 (λ = 1, 0) to state 2, without energy output or foreign targets.
+/// A soft-core case as an NEQ switch of `nsteps` steps from state 1
+/// (λ = 1, 0) to state 2, without energy output or foreign targets. Built
+/// from the renderable driver inputs of `reference/system/softcore/`
+/// (`scripts/bench/render_softcore_test_inputs.py`: Q's topology, pinned
+/// FEP and input text; no Q run needed), starting from the topology
+/// coordinates at rest.
 fn case(method: &str, rule: &str, nsteps: i32, schedule: &str) -> Case {
-    let name = format!("{method}_{rule}_l050");
-    let meta: Value = serde_json::from_str(
-        &std::fs::read_to_string(fixture(&format!("softcore/{name}.json"))).unwrap(),
-    )
-    .unwrap();
-    let top = topology::read(&fixture(&format!(
-        "softcore/{}",
-        meta["topology"].as_str().unwrap()
-    )))
-    .unwrap();
-    let fep = fep::load(meta["fep"].as_str().unwrap(), &top).unwrap();
-    let mut inp = input::parse(meta["input"].as_str().unwrap()).unwrap();
+    let driver = match (method, rule) {
+        ("gapsys", "arithmetic") => "drv_gapsys_arithmetic_correction",
+        ("gapsys", "geometric") => "drv_gapsys_geometric_direct",
+        ("beutler", "arithmetic") => "drv_beutler_arithmetic_validate",
+        _ => panic!("no driver input for {method} {rule}"),
+    };
+    let top = topology::read(&fixture(&format!("softcore/na_benzene_water_{rule}.top"))).unwrap();
+    let fep_text = std::fs::read_to_string(fixture(&format!("softcore/{driver}.fep"))).unwrap();
+    let fep = fep::load(&fep_text, &top).unwrap();
+    let text = std::fs::read_to_string(fixture(&format!("softcore/{driver}.inp"))).unwrap();
+    let mut inp = input::parse(&text).unwrap();
     inp.lambdas = vec![1.0, 0.0];
     inp.nsteps = nsteps;
     inp.iene_cycle = 0;
@@ -47,17 +49,10 @@ fn case(method: &str, rule: &str, nsteps: i32, schedule: &str) -> Case {
         l_sigmoid: 8.0,
         ..LambdaScaling::default()
     });
-    let raw = std::fs::read(fixture(&format!("softcore/{name}.f64"))).unwrap();
-    let all: Vec<f64> = raw
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|c| f64::from_le_bytes(*c))
-        .collect();
     let n = 3 * top.nat_pro;
     Case {
-        x: all[..n].to_vec(),
-        v: all[n..2 * n].to_vec(),
+        x: top.xtop[..n].to_vec(),
+        v: vec![0.0; n],
         top,
         fep,
         inp,
