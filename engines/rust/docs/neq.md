@@ -299,3 +299,34 @@ protocol; the campaign, not this screen, decides the 1.2× target.
   dominated by the 6e_1b protein leg (excluding it: NEQ 0.073 vs
   equilibrium 0.196). ddG vs eq: 3a_5 0.61±0.18 (z 0.8), 6e_1b
   −0.16±0.57 (z 0.1), 1a_1c −1.59±0.15 (z 2.2).
+- Screen 4 arm (h), ε = 1e-4 + setup on 10 threads (array 35193497):
+  identical dG and corrections to (g) for every replicate (fast mode does
+  not depend on the thread count), 0 switches lost; median prep 165 s
+  water / 249 s protein (g: 180 / 294), wall 679 / 1164 s (g: 681 /
+  1241). **Accepted** over (g): same results, ≈ 4 % cheaper. The
+  |corr| < 0.5 gate fails for 4 of 60 corrections as in (g); recorded as
+  failed, not loosened.
+
+### Decision and T14 campaign criteria (committed before submission)
+
+Protocol (driver defaults from this commit): QligFEP NEQ² with ε = 1e-4
+endpoints and exact end corrections, 5 × (forward + reverse) 50 000-step
+sigmoidal (L = 8) switches, 5000-step relaxation, 1000-step spacing,
+setup on 10 threads, switches 1 thread each, 10 CPUs per replicate.
+Each end correction now carries a moving-block bootstrap SE
+(`corr_se0/1`). Replacement for the failed |corr| gate, decided before
+the campaign: every correction SE < 0.15 kcal/mol (the correction is
+then a measured quantity, not a tail estimate); otherwise the replicate
+is reported as a documented failure of the method.
+
+Campaign: T14, 14 edges × 2 legs × 5 reps (seeds as fep-two-pr),
+one array, `$H/neq/t14.tsv`. Equilibrium arm: the stored PR B campaign
+(`docs/results/fep2pr_pr_B.tsv`, `a7d338a`, now in main; 8 CPUs on the
+same shared regularshort node pool). Per edge: ddG mean ± SE over
+replicates (SE = √(SE_w² + SE_p²)), core-hours = Σ (wall × CPUs) over
+the edge's 10 replicates. Gates: efficiency ratio per edge
+(1/(core-h × SE²)) with median ≥ 1.2 and a 95 % bootstrap CI over edges
+reported; per-edge |z| ≤ 3 against equilibrium; MAE and RMSE against
+experiment with 95 % bootstrap CIs, NEQ no worse than equilibrium beyond
+the CIs; Kendall τ reported. NEQ BAR per replicate is cross-checked
+against `qligfep_neq_analyze.bar_delta_f` on the same works.
