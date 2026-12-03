@@ -246,6 +246,7 @@ fn get_fep_refusals() {
             i.lambda_scaling = Some(LambdaScaling {
                 scaling_parameter: "linear".into(),
                 l_sigmoid: 1.0,
+                ..LambdaScaling::default()
             })
         }),
         "does not yet support NEQ lambda scaling",
