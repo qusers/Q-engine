@@ -226,4 +226,4 @@ soft-core untested; the "explicit solvent" Born refusal has no test.
 | Q branch `feature/softcore-charge-changing` (`998f7498a4`): Gapsys/Beutler soft-core (sphere, both rules, SPC and three-atom solvent), per-state Born term, zero/frozen polarisation offsets, foreign-work `.fhe` (correction/direct/validate) | done: bit-identical to the branch's patched qdyn (static terms, trajectories, energy and `.fhe` files); FD-checked; `docs/softcore-nonlinear.md` |
 | STANDARD soft-core Q-solute offset indexing (`26befc72`) | both revisions: Q main default, `softcore_qsolute_offset atom_type` for the branch |
 | Foreign-work BAR analysis | in Python tooling (QligFEP), by decision |
-| Nonlinear soft-core in a periodic box, NEQ, EVB, library charges | refused, as in the branch |
+| Nonlinear soft-core in a periodic box, EVB, library charges; Beutler with NEQ | refused, as in the branch (Gapsys NEQ: rustFEP extension, docs/neq.md "Gapsys NEQ") |

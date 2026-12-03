@@ -732,6 +732,9 @@ impl System {
         let next = neq.schedule(istep + 1, old[0]);
         self.lambdas = lam.to_vec();
         self.dlambda = next[0] - lam[0];
+        // Gapsys NEQ: the radius tables follow the schedule (they stay at
+        // this λ after the call; docs/neq.md, "Gapsys NEQ").
+        self.neq_tables(&lam);
         let (e, d) = self.pot_energy_at(istep, x, false);
         let state = |s: usize| {
             let q = e.q_bonded.get(s).copied().unwrap_or([0.0; 4]);
@@ -754,7 +757,24 @@ impl System {
         } else {
             du
         };
-        self.du_dlambda = -du;
+        self.du_dlambda_linear = -du;
+        // The work increment of this step. Linear Hamiltonians: Q's
+        // dU/dλ·Δλ (unchanged). Gapsys: H is not linear in λ, so the exact
+        // H(λ_{i+1}, x_i) − H(λ_i, x_i), and dU/dλ reported as its slope.
+        match self.neq_work_increment(x, &e, next[1]) {
+            Some(dw) => {
+                self.dwork = dw;
+                self.du_dlambda = if self.dlambda != 0.0 {
+                    dw / self.dlambda
+                } else {
+                    -du
+                };
+            }
+            None => {
+                self.du_dlambda = -du;
+                self.dwork = self.du_dlambda * self.dlambda;
+            }
+        }
         self.lambdas = old;
         (e, d)
     }

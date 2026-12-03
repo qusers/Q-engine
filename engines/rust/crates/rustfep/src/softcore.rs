@@ -392,6 +392,13 @@ pub struct Nonlinear {
     lj_rsc: Vec<f64>,
     /// `softcore_q_lambda_factor(q, state)`.
     q_factor: Vec<f64>,
+    /// `lj_rsc` at unit decoupling (`lj_radius(sigma, 1)`), so NEQ can
+    /// rescale the table per step ([`Nonlinear::set_lambdas`], Gapsys:
+    /// `r(λ) = r(1)·(1−λ)^{1/6}`). Not used by equilibrium runs.
+    lj_unit: Vec<f64>,
+    /// The bits of the λ the radius tables (`lj_rsc`, `q_factor`,
+    /// `fast_qp`) hold: the start-up λ, or the last NEQ λ.
+    table_lambdas: Vec<u64>,
     /// Weights used to construct the startup radii (including signed zero).
     source: Option<[u64; 2]>,
     /// `sqrt(coulomb_constant)`.
@@ -462,6 +469,7 @@ impl Nonlinear {
         let geometric = sp.geometric;
         let width = natyps + nqat;
         let mut lj_rsc = vec![0.0; nqat * width * nstates];
+        let mut lj_unit = vec![0.0; nqat * width * nstates];
         let mut q_factor = vec![0.0; nqat * nstates];
         let method = fep.softcore_method;
         let pair_enabled = |iq: usize, col: usize, s: usize| {
@@ -489,6 +497,7 @@ impl Nonlinear {
                     let (_, _, sigma) =
                         lj_pair(geometric, qp.qavdw[ti][0], qp.qbvdw[ti][0], aj, bj);
                     lj_rsc[(iq * width + col) * nstates + s] = method.lj_radius(sigma, decoupling);
+                    lj_unit[(iq * width + col) * nstates + s] = method.lj_radius(sigma, 1.0);
                 }
             }
         }
@@ -514,6 +523,8 @@ impl Nonlinear {
             enabled,
             lj_rsc,
             q_factor,
+            lj_unit,
+            table_lambdas: lambdas.iter().map(|l| l.to_bits()).collect(),
             source: match lambdas {
                 &[a, b] => Some([a.to_bits(), b.to_bits()]),
                 _ => None,
@@ -530,6 +541,51 @@ impl Nonlinear {
         };
         nl.fast_qp = fast::FastQp::new(&nl, qp, sp);
         nl
+    }
+
+    /// NEQ (`[lambda_scaling]`, Gapsys only): moves the λ-dependent radius
+    /// tables of the ordinary force call to `lambdas` — the LJ table as
+    /// `r(1)·(1−λ_s)^{1/6}`, the Coulomb factor `α_Q (1−λ_s)^{1/6}`, the
+    /// fast-mode Q–ordinary tables in place, and the fast-mode Q–water
+    /// tables dropped (rebuilt, O(nqat), at the next fast call). O(nqat ×
+    /// (natyps + nqat)) multiplications and two sixth roots per call; a
+    /// no-op when the tables already hold `lambdas`. Equilibrium runs never
+    /// call it, so their tables (and results) are unchanged. The radii
+    /// equal the start-up table's up to rounding (`r(1)·d^{1/6}` instead of
+    /// `α (26/7 σ⁶ d)^{1/6}`).
+    pub fn set_lambdas(&mut self, lambdas: &[f64]) {
+        assert!(
+            !self.method.beutler(),
+            "NEQ radius rescaling is implemented for Gapsys only"
+        );
+        if lambdas.len() == self.table_lambdas.len()
+            && lambdas
+                .iter()
+                .zip(&self.table_lambdas)
+                .all(|(l, &b)| l.to_bits() == b)
+        {
+            return;
+        }
+        let ns = self.nstates;
+        let nqat = self.enabled.len();
+        let width = self.natyps + nqat;
+        for (s, &lambda) in lambdas[..ns].iter().enumerate() {
+            let decoupling = (1.0f64 - lambda).max(0.0);
+            let scale = sixth_root(decoupling);
+            let qf = self.method.coulomb_radius(0.0, 0.0, decoupling);
+            for iq in 0..nqat {
+                self.q_factor[iq * ns + s] = qf;
+                for col in 0..width {
+                    let k = (iq * width + col) * ns + s;
+                    self.lj_rsc[k] = self.lj_unit[k] * scale;
+                }
+            }
+        }
+        let mut fq = std::mem::take(&mut self.fast_qp);
+        fq.refresh(self);
+        self.fast_qp = fq;
+        self.fast_qw = std::sync::OnceLock::new();
+        self.table_lambdas = lambdas.iter().map(|l| l.to_bits()).collect();
     }
 
     fn rsc_table(&self, iq: usize, col: usize, s: usize) -> f64 {
@@ -1154,7 +1210,12 @@ impl Nonlinear {
                     core2,
                     qw_bound2,
                 };
-                let _ = self.foreign_cache.set(built_cache.clone());
+                // Only the first (source, targets) is kept; NEQ moves the
+                // source every step and rebuilds this (O(nqat·natyps)) per
+                // call without cloning it.
+                if self.foreign_cache.get().is_none() {
+                    let _ = self.foreign_cache.set(built_cache.clone());
+                }
                 &built_cache
             }
         };
