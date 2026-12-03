@@ -198,3 +198,15 @@ protocol. Lost switches are reported per arm.
   dropping them biases BAR. Not acceptable for the campaign. Next: the
   error now names the step and NEQ λ (`qdyn::at_step`); rerun the same
   (deterministic) tasks to see where along λ they fail.
+- Rerun of the affected replicates (array 35192275, quota 634,320): 10/10
+  losses reproduce, and **every one fails at step 1–5 of the switch**,
+  λ within 2e-6 of the endpoint, right after 5000 + spacing steps at the
+  exact endpoint. Hypothesis: at the exact endpoint the decoupled state
+  has zero weight, so its atoms drift into solvent; the first 4e-7 of
+  weight then gives r⁻¹² force spikes (`[softcore]` has α = 0 for one
+  state on every Q atom). The equilibrium chain never leaves an exact
+  endpoint, so it does not see this. QligFEP's analysis silently drops
+  such switches; we want zero losses. Candidate fixes (need a physics
+  decision): relax/space at λ = ε and correct the ends; endpoint FIRE
+  (arm d still lost 9/300, so not sufficient); a short reduced-dt start.
+  Fable's session is not running (agent_comm send refused 2026-12-03).
