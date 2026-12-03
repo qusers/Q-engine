@@ -1137,7 +1137,7 @@ impl Nonlinear {
         let natom = x3.len();
         let three_site = natom - sv.nat_solute == 3 * sv.nwat;
         let watch = (0..natom)
-            .filter(|&i| i < sv.nat_solute || !three_site || (i - sv.nat_solute) % 3 == 0)
+            .filter(|&i| i < sv.nat_solute || !three_site || (i - sv.nat_solute).is_multiple_of(3))
             .map(|i| i as u32)
             .collect();
         Some(WorkNear {
