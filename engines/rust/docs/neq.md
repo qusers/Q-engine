@@ -153,3 +153,9 @@ variance pooled over the 6 legs (30 replicates), relative to screen 1.
 An arm advances to the T14 campaign if that ratio is > 1.2 and no edge
 has |z| > 3 against equilibrium; the best advancing arm is the campaign
 protocol. Lost switches are reported per arm.
+- Screen 2 arm (a), 25 000-step switches × 5 (array 35191661): 30/30 rows,
+  6 switches lost (5 water, 1 protein). Median wall 420 s water, 740 s
+  protein (cost 1.59× cheaper than screen 1), but pooled replicate
+  variance 0.66 vs 0.40 kcal²/mol² → merit 0.96 × screen 1: **not
+  advancing** (criterion > 1.2). ddG 3a_5 1.16±0.43, 6e_1b −0.42±0.69,
+  1a_1c −2.66±0.37.
