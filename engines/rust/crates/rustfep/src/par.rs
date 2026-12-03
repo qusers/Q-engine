@@ -540,8 +540,10 @@ pub mod profile {
     pub const BONDED_KERNEL: usize = 26;
     pub const TORSION_KERNEL: usize = 27;
     pub const LRF_KERNEL: usize = 28;
+    pub const NEQ_TABLES: usize = 29;
+    pub const NEQ_WORK: usize = 30;
 
-    pub const NAMES: [&str; 29] = [
+    pub const NAMES: [&str; 31] = [
         "pair lists and LRF fields",
         "  of which LRF fields",
         "nonbonded forces",
@@ -571,6 +573,8 @@ pub mod profile {
         "  of kernels: bonded, task sum",
         "    of bonded: torsions",
         "  of kernels: LRF energy, task sum",
+        "NEQ: soft-core tables to lambda",
+        "NEQ: work increment",
     ];
     static NS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
 
