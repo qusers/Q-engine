@@ -159,3 +159,11 @@ protocol. Lost switches are reported per arm.
   variance 0.66 vs 0.40 kcal²/mol² → merit 0.96 × screen 1: **not
   advancing** (criterion > 1.2). ddG 3a_5 1.16±0.43, 6e_1b −0.42±0.69,
   1a_1c −2.66±0.37.
+- Screen 2 arm (b), 25 000 × 10 (array 35191662, 20 CPUs): 30/30 rows,
+  13 switches lost of 600. Wall 437 s water, 778 s protein (0.76× the
+  cost of screen 1), pooled variance 0.41 (screen 1: 0.40) → merit 0.74:
+  **not advancing**. Doubling the switches per replicate did not lower the
+  replicate variance: the spread is between replicates (starting
+  structures after eq1–5; FEP_6e_1b protein dominates, as in equilibrium),
+  not between switches. Equilibrium's pooled variance on the same legs is
+  0.39, so screen 1 merit vs equilibrium (pooled) is ≈ 1.13.
