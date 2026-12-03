@@ -553,3 +553,23 @@ accepted only if it shortens the replicate's wall time at equal CPUs.
   passed** (RunResult NEQ arrays = log, CLI table = Python table byte
   for byte, NEQ and plain tables refuse to mix). Only the three known
   `softcore_inputs` fixture-gap failures remain.
+
+## T15 Gapsys edge result (array 35196049, evaluation job 35196669)
+
+Code `566be9c`; evaluation `scripts/neq/t15_eval.py` (`d217ff9`), table
+`$H/neq/t15.tsv` sha256 0d4272535c6e7dcc…. 20 earlier attempts failed in
+setup on driver bugs, before any MD (commits f19133a, 270daaa:
+T15 working directory, eq1 seed placeholder, foreign-target rule) and are
+documented failures; the last attempt of each of the 10 replicates is
+evaluated.
+
+- Completeness: 10/10 replicates ok, **0 of 100 switches lost**.
+- End corrections −0.001 … −0.005 kcal/mol, all SE < 0.001: **pass**
+  (Gapsys keeps the vanished state intact, so ε = 1e-4 is almost exact).
+- Second law: mean dissipation 1.8–4.8 kcal/mol ≥ 0 for every replicate:
+  **pass**.
+- Crooks: pooled BAR vs Gaussian crossing — water 13.813 vs 13.923
+  (|diff| 0.11 ≤ 1.32), protein 12.527 vs 12.459 (0.07 ≤ 1.16): **pass**.
+- ddG NEQ −1.24 ± 0.41 vs equilibrium Gapsys −0.76 ± 0.52 kcal/mol,
+  z −0.72: **pass**.
+- Wall per replicate: water 764–802 s, protein 1395–1456 s (10 CPUs).
