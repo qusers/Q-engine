@@ -176,3 +176,17 @@ protocol. Lost switches are reported per arm.
   run on 8 threads while the replicate holds all its CPUs (10 or 20), so
   12 of 20 CPUs idle for ~150–260 s per replicate; with short switches
   that idle setup is now most of the bill.
+- Screen 2 arm (d), default + FIRE endpoint minimisation (array
+  35191664): 30/30 rows, 9 switches lost of 300. Wall 686 s water,
+  1228 s protein (≈ screen 1); pooled variance 0.26 (screen 1 0.40,
+  equilibrium 0.285) → merit **1.49 vs screen 1, ≈ 1.24 vs equilibrium:
+  advances** (criterion > 1.2; no |z| > 3). ddG vs equilibrium: 3a_5
+  0.91±0.32 vs 0.33±0.30 (z 1.3), 6e_1b −0.14±0.40 vs −0.22±0.44
+  (z 0.1), 1a_1c −1.65±0.23 vs −2.23±0.24 (z 1.7). Caveat: 5 reps per
+  leg, so the variance ratio is uncertain (roughly ×/÷ 2); the T14
+  campaign decides. Arm (d) is the campaign protocol candidate.
+- Next: (1) diagnose the lost switches (≈ 2–3 %, mostly water; the
+  driver only prints stderr for failed replicates — print it for lost
+  switches too); (2) T14 campaign with arm (d), 14 edges × 2 legs ×
+  5 reps, criteria as in Acceptance; (3) physics repairs after fable's
+  answers; (4) Gapsys NEQ.
