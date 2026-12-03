@@ -119,3 +119,14 @@ after every context reset, and keep its Status section and
   8 threads): protein 1562–1862 s, water 1010–1098 s per replicate.
 - Open question for fable: `crg_q_tot` (md/mod.rs) is weighted by the
   input λ at construction and not updated during a switch.
+- Pilot 35191393 (spreeuw43, EPYC 7763), FEP_6e_1b rep 1, 8 CPUs each:
+  all 10 switches per leg finished. dG water 13.32, protein 11.94 kcal/mol
+  (equilibrium PR B reps: water 12.7–13.8, protein 11.9–14.2). Wall: water
+  1090 s (eq 154 s, endpoints 41 s, switches 896 s), protein 2132 s (230,
+  56, 1846 s); equilibrium 1010–1098 s and 1562–1862 s. A 1-thread 50k
+  switch takes ~450 s (water) / ~920 s (protein). 10 switches on 8 CPUs
+  run in two waves and the second wave idles 6 of 8 cores, so the cost
+  ratio at this packing is ≈ 1.0 (water) and ≈ 0.8 (protein). Work
+  dissipation (⟨W_f⟩ + ⟨W_r⟩)/2 ≈ 0.9 kcal/mol water, 1.1 protein; the
+  distributions overlap. Next: 10 CPUs per replicate (one wave) and the
+  per-replicate SD on 3 edges × 5 reps (job below).
