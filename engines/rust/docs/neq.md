@@ -258,3 +258,24 @@ campaign protocol, which still needs merit > 1.2 vs screen 1.
   (z 0.8). Note: arm (d)'s merit 1.24 was measured with 9 dropped
   high-work switches, so it is biased upward; the loss-free arm with the
   same minimisation gives 0.80.
+- Screen 3 arm (e), ε = 0.001, no minimisation (array 35192946, quota
+  643,257): 30/30 rows, **0 of 300 switches lost**. End corrections
+  −0.34 … −2.90 kcal/mol: gate |corr| < 0.5 **fails**. Merit 1.06 vs
+  screen 1, ≈ 0.88 vs equilibrium (pooled variance 0.37): **not
+  advancing**. ddG vs eq: 3a_5 0.53±0.25 (z 0.5), 6e_1b −0.70±0.55
+  (z −0.7), 1a_1c −2.17±0.28 (z 0.2).
+
+### Where the 1.2× target stands (2026-12-03)
+
+Every loss-free NEQ protocol measured so far sits at 0.6–0.9× the
+equilibrium efficiency (screens 1–3, 3 edges × 2 legs × 5 reps; each
+figure uncertain by roughly ×/÷ 2). Arm (d)'s 1.24 was inflated by
+dropped high-work switches. The arithmetic: NEQ's pooled replicate
+variance is ≈ 1.3–1.4× equilibrium's (0.37–0.41 vs 0.285), so 1.2×
+efficiency needs NEQ ≈ 1.6× cheaper per replicate; it is 1.17× now.
+Shorter or more switches did not help, because the variance is between
+replicates (their eq1–5 start), not between switches. Remaining levers,
+none yet measured: ε = 1e-4 (smaller corrections; may reintroduce
+losses), removing idle CPUs during the 8-thread setup (≈ 10 % cost),
+and a proper T14-size measurement (the 3-edge screens cannot separate
+0.9 from 1.2). Reported to the user for a decision.
