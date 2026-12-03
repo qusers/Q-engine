@@ -540,3 +540,9 @@ screen cannot resolve less) and its correction-SE failures are no more
 frequent than the base's; otherwise it is documented as rejected. For
 (k) the switch wall time is reported separately: threading a switch is
 accepted only if it shortens the replicate's wall time at equal CPUs.
+- Job 35195828 (`270daaa`, 8 threads): `sphere_neq_work_reported` ok;
+  4/4 Gapsys `softcore_neq` ok; `energy_table` unit tests ok; **rustfmt
+  ok, clippy (`-D warnings`, all targets) ok; Python `test_neq.py` 3/3
+  passed** (RunResult NEQ arrays = log, CLI table = Python table byte
+  for byte, NEQ and plain tables refuse to mix). Only the three known
+  `softcore_inputs` fixture-gap failures remain.
