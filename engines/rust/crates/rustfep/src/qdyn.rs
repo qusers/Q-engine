@@ -244,9 +244,17 @@ pub fn run_input_with(
     };
     let mut table = Vec::new();
     let (nstates, ntargets) = (inp.lambdas.len(), table_targets(inp));
+    let neq = inp.lambda_scaling.is_some();
     if let Some(t) = &opts.table {
         // Refuse an existing label or another header before the run.
-        crate::energy_table::Writer::check(&t.path, &t.run, nstates, ntargets, t.if_exists)?;
+        crate::energy_table::Writer::check(
+            &t.path,
+            &t.run,
+            nstates,
+            ntargets,
+            neq,
+            t.if_exists,
+        )?;
     }
     // Opened at the first frame; each row is written and flushed at its
     // energy step, so a failed run keeps the rows written so far.
@@ -262,6 +270,7 @@ pub fn run_input_with(
                     &t.run,
                     nstates,
                     ntargets,
+                    neq,
                     t.if_exists,
                 ),
             };
@@ -290,7 +299,8 @@ pub fn writes_table_only(inp: &QdynInput) -> bool {
 }
 
 /// The energy-table record of an energy frame (docs/energy-table.md),
-/// with the foreign works of nonlinear soft-core runs.
+/// with the foreign works of nonlinear soft-core runs and the switching
+/// state of NEQ runs.
 pub fn table_frame(inp: &QdynInput, f: &Frame<'_>) -> crate::energy_table::Frame {
     let time_ps = f.istep as f64 * (inp.dt / input::time_unit()) / 1000.0;
     let mut frame = crate::energy_table::Frame::new(
@@ -301,6 +311,17 @@ pub fn table_frame(inp: &QdynInput, f: &Frame<'_>) -> crate::energy_table::Frame
         f.q,
         f.temperatures,
     );
+    // NEQ: `on_frame` runs right after the step, so `du_dlambda` is the
+    // one of the step's own `pot_energy` call (`mc_volume` does not touch
+    // it) and `work` includes this step's increment, as the log's NEQ line
+    // at this step; `lambdas` is the input λ again (restored after the
+    // call), which the schedule takes as its start.
+    let sys = f.system;
+    frame.neq = sys.neq.map(|n| crate::energy_table::NeqFrame {
+        lambda: n.schedule(f.istep, sys.lambdas[0])[0],
+        du_dlambda: sys.du_dlambda,
+        work: sys.work,
+    });
     if let (Some(fw), Some(row)) = (&f.system.foreign, &f.energies.foreign) {
         let method = f
             .system
