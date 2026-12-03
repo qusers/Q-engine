@@ -190,3 +190,11 @@ protocol. Lost switches are reported per arm.
   switches too); (2) T14 campaign with arm (d), 14 edges × 2 legs ×
   5 reps, criteria as in Acceptance; (3) physics repairs after fable's
   answers; (4) Gapsys NEQ.
+- Lost switches diagnosed (array 35192183, water, 12 500 × 10, quota
+  632,344): 10 of 300 lost, every one a constraint failure in the engine
+  (9 × `LINCS failed for constraint N`, 1 × `SETTLE failed for HOH`), in
+  both directions, never a crash of the harness. A constraint failure
+  means a force spike, so lost switches are probably the high-work tail:
+  dropping them biases BAR. Not acceptable for the campaign. Next: the
+  error now names the step and NEQ λ (`qdyn::at_step`); rerun the same
+  (deterministic) tasks to see where along λ they fail.

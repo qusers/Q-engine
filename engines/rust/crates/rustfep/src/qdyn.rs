@@ -192,6 +192,14 @@ fn sum_line(
     )
 }
 
+/// An MD-step error with the step (and, for NEQ, the switched λ of state 1).
+fn at_step(istep: usize, sys: &System, e: String) -> String {
+    match sys.neq {
+        Some(n) => format!("step {istep} (NEQ lambda {}): {e}", n.schedule(istep, sys.lambdas[0])[0]),
+        None => format!("step {istep}: {e}"),
+    }
+}
+
 /// Q main's NEQ line in `write_out` (at output steps and after the run).
 fn work_line(log: &mut impl Write, istep: usize, sys: &System) -> std::io::Result<()> {
     use crate::fortran::e_edit;
@@ -608,11 +616,11 @@ pub fn run_loaded(
         let volume = sys.volume_step(istep);
         let mut observed = None;
         t = if log_block || sample || volume {
-            let (e, t) = sys.step(istep, &mut x, &mut v)?;
+            let (e, t) = sys.step(istep, &mut x, &mut v).map_err(|e| at_step(istep, &sys, e))?;
             observed = Some(e);
             t
         } else {
-            sys.step_unobserved(istep, &mut x, &mut v)?
+            sys.step_unobserved(istep, &mut x, &mut v).map_err(|e| at_step(istep, &sys, e))?
         };
         qgpu_log::temperature(log, &sys, &v, &t).map_err(logerr)?;
         let frame = if let Some(mut e) = observed {
