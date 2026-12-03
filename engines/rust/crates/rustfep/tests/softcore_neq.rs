@@ -45,6 +45,7 @@ fn case(method: &str, rule: &str, nsteps: i32, schedule: &str) -> Case {
     inp.lambda_scaling = Some(LambdaScaling {
         scaling_parameter: schedule.into(),
         l_sigmoid: 8.0,
+        ..LambdaScaling::default()
     });
     let raw = std::fs::read(fixture(&format!("softcore/{name}.f64"))).unwrap();
     let all: Vec<f64> = raw
