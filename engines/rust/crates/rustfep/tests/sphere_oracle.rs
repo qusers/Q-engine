@@ -391,9 +391,13 @@ fn sphere_static_terms_match_q() {
 }
 
 /// `Summary::neq_work` is the work of the run's own final NEQ log line,
-/// and absent without `[lambda_scaling]`. Platform-independent (the Q
-/// bit-identity tests above hold only on the fixtures' platform, macOS ARM;
-/// on Linux x86 they differ in the last bit, docs/neq.md).
+/// and absent without `[lambda_scaling]`. The energy table's NEQ columns
+/// (docs/energy-table.md) at every frame equal the log's NEQ line at the
+/// same step (work and dU/dλ), the last frame's work included, and the λ
+/// is the schedule's at that step; without NEQ the frames carry none.
+/// Platform-independent (the Q bit-identity tests above hold only on the
+/// fixtures' platform, macOS ARM; on Linux x86 they differ in the last
+/// bit, docs/neq.md).
 #[test]
 #[ignore = "needs the sphere fixtures: cargo test --release --test sphere_oracle -- --ignored"]
 fn sphere_neq_work_reported() {
@@ -410,16 +414,71 @@ fn sphere_neq_work_reported() {
         }
         let text = std::fs::read_to_string(fixture(&format!("sphere/{case}_driver.inp"))).unwrap();
         let mut log = Vec::new();
-        let summary = qdyn::run(&text, &dir, &mut log).unwrap();
+        let opts = qdyn::Options {
+            energy_table: true,
+            table: None,
+        };
+        let summary = qdyn::run_with(&text, &dir, &mut log, opts).unwrap();
         let log = String::from_utf8(log).unwrap();
+        let frames = &summary.energy_table;
+        assert!(!frames.is_empty(), "{case}: no energy frames");
         match log.lines().filter(|l| l.starts_with("At step ")).last() {
             Some(last) => {
                 let work = summary.neq_work.expect("NEQ run reports its work");
                 let fin = rustfep::fortran::e_edit(24, 16, work);
                 assert!(last.contains(fin.as_str()), "{case}: {fin} not in {last}");
                 println!("{case}: neq_work {work:e} equals the final work line");
+                // The table's NEQ columns against the log line of each
+                // frame's step ("At step S, work accumulated was W and dU
+                // and dlambda were D DL", E24.16 edits).
+                let inp = input::parse(&text).unwrap();
+                let ls = inp.lambda_scaling.as_ref().expect("NEQ input");
+                let schedule = rustfep::md::Neq {
+                    sigmoidal: ls.sigmoidal(),
+                    l_sigmoid: ls.l_sigmoid,
+                    nsteps: inp.nsteps as usize,
+                };
+                for f in frames {
+                    let n = f.neq.unwrap_or_else(|| panic!("{case}: frame without NEQ"));
+                    let head = format!("At step {}, ", f.step);
+                    let line = log
+                        .lines()
+                        .find(|l| l.starts_with(&head))
+                        .unwrap_or_else(|| panic!("{case}: no work line at step {}", f.step));
+                    let want = format!(
+                        "{head}work accumulated was {} and dU and dlambda were {}",
+                        rustfep::fortran::e_edit(24, 16, n.work),
+                        rustfep::fortran::e_edit(24, 16, n.du_dlambda)
+                    );
+                    assert!(
+                        line.starts_with(&want),
+                        "{case} step {}: table {want:?} vs log {line:?}",
+                        f.step
+                    );
+                    let lam = schedule.schedule(f.step, inp.lambdas[0])[0];
+                    assert_eq!(n.lambda, lam, "{case} step {}: neq_lambda", f.step);
+                    // The table's lambda_k columns stay the input λ.
+                    assert_eq!(f.lambdas, inp.lambdas, "{case}: lambda columns");
+                }
+                // The last frame's work is the work of the log line at its
+                // step, and no frame after the run's last step exists.
+                let lastf = frames.last().unwrap();
+                assert!(lastf.step < inp.nsteps as usize);
+                println!(
+                    "{case}: {} table frames carry the log's work and dU/dλ; last work {:e} \
+                     at step {}",
+                    frames.len(),
+                    lastf.neq.unwrap().work,
+                    lastf.step
+                );
             }
-            None => assert!(summary.neq_work.is_none(), "{case}: neq_work without NEQ"),
+            None => {
+                assert!(summary.neq_work.is_none(), "{case}: neq_work without NEQ");
+                assert!(
+                    frames.iter().all(|f| f.neq.is_none()),
+                    "{case}: NEQ columns without NEQ"
+                );
+            }
         }
     }
 }

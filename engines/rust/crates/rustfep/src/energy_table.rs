@@ -4,9 +4,11 @@
 //! the step and the λ vector, with the system terms of QGPU's run log, Q's
 //! temperatures and every per-state Q-atom term unweighted as in the `.en`
 //! file. Runs of the nonlinear soft-core methods with `[foreign_lambdas]`
-//! add the foreign targets and works (docs/foreign-work-table.md). Many
-//! runs append to one file; reals use Rust's shortest round-trip form, so
-//! each value reads back exactly.
+//! add the foreign targets and works (docs/foreign-work-table.md); runs
+//! with `[lambda_scaling]` (NEQ switching) add the switched λ, dU/dλ and
+//! the accumulated work (docs/energy-table.md). Many runs append to one
+//! file; reals use Rust's shortest round-trip form, so each value reads
+//! back exactly.
 
 use crate::energy_file::QStateEnergies;
 use crate::md::{Energies, Temperatures};
@@ -77,6 +79,22 @@ pub struct ForeignWork {
 /// Soft-core parameter columns (`softcore_param_1..3`).
 pub const SOFTCORE_PARAMETERS: usize = 3;
 
+/// The NEQ columns, last in the row (runs with `[lambda_scaling]` only).
+pub const NEQ_COLUMNS: [&str; 3] = ["neq_lambda", "neq_dUdl", "neq_work"];
+
+/// The non-equilibrium switching state of a frame (Q main's
+/// `[lambda_scaling]`), from the step's own `pot_energy` call.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NeqFrame {
+    /// The switched λ of state 1 at this step (state 2 is `1 - lambda`).
+    pub lambda: f64,
+    /// dU/dλ at this step (Q's `dU_dlambda`, kcal/mol).
+    pub du_dlambda: f64,
+    /// The work accumulated after this step (Q's `work_accumulated`,
+    /// kcal/mol), as the log's NEQ line at this step prints it.
+    pub work: f64,
+}
+
 /// One energy frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Frame {
@@ -91,6 +109,8 @@ pub struct Frame {
     pub q: Vec<[f64; 14]>,
     /// Foreign works (runs with `[foreign_lambdas]` only).
     pub foreign: Option<ForeignWork>,
+    /// NEQ switching (runs with `[lambda_scaling]` only).
+    pub neq: Option<NeqFrame>,
 }
 
 impl Frame {
@@ -172,6 +192,7 @@ impl Frame {
             system,
             q,
             foreign: None,
+            neq: None,
         }
     }
 
@@ -182,8 +203,13 @@ impl Frame {
 }
 
 /// The header line for `nstates` states and `ntargets` foreign targets
-/// (with its newline).
+/// (with its newline), without NEQ columns.
 pub fn header(nstates: usize, ntargets: usize) -> String {
+    header_with(nstates, ntargets, false)
+}
+
+/// [`header`], with the [`NEQ_COLUMNS`] at the end when `neq`.
+pub fn header_with(nstates: usize, ntargets: usize, neq: bool) -> String {
     let mut cols: Vec<String> = ["run", "part", "step", "time_ps"]
         .map(String::from)
         .to_vec();
@@ -199,6 +225,9 @@ pub fn header(nstates: usize, ntargets: usize) -> String {
     }
     cols.extend((1..=ntargets).map(|k| format!("foreign_lambda_{k}")));
     cols.extend((1..=ntargets).map(|k| format!("W_{k}")));
+    if neq {
+        cols.extend(NEQ_COLUMNS.map(String::from));
+    }
     cols.join(",") + "\n"
 }
 
@@ -301,6 +330,11 @@ fn rows_in(run: &str, part: usize, frames: &[Frame], width: usize) -> String {
             }
             out.push_str(&",".repeat(pad));
         }
+        if let Some(n) = &f.neq {
+            for v in [n.lambda, n.du_dlambda, n.work] {
+                num(&mut out, v);
+            }
+        }
         out.push('\n');
     }
     out
@@ -344,6 +378,8 @@ pub struct Writer {
     ntargets: usize,
     /// The table's foreign target columns (at least `ntargets`).
     width: usize,
+    /// Whether the rows carry the NEQ columns.
+    neq: bool,
 }
 
 fn io_err(path: &Path, e: impl std::fmt::Display) -> String {
@@ -351,19 +387,21 @@ fn io_err(path: &Path, e: impl std::fmt::Display) -> String {
 }
 
 impl Writer {
-    /// Opens the table at `path` for run `run` with `nstates` states and
-    /// `ntargets` foreign targets: writes the header to a new or empty
-    /// file, refuses a file whose header differs, and handles rows that
-    /// already carry the label as `if_exists` says. On an error the file is
-    /// unchanged.
+    /// Opens the table at `path` for run `run` with `nstates` states,
+    /// `ntargets` foreign targets and NEQ columns if `neq`: writes the
+    /// header to a new or empty file, refuses a file whose header differs
+    /// (NEQ and non-NEQ runs do not mix, as foreign-work and linear runs
+    /// do not), and handles rows that already carry the label as
+    /// `if_exists` says. On an error the file is unchanged.
     pub fn open(
         path: &Path,
         run: &str,
         nstates: usize,
         ntargets: usize,
+        neq: bool,
         if_exists: IfExists,
     ) -> Result<Writer, String> {
-        Self::open_or_check(path, run, nstates, ntargets, if_exists, false)
+        Self::open_or_check(path, run, nstates, ntargets, neq, if_exists, false)
             .map(|w| w.expect("opened"))
     }
 
@@ -374,9 +412,10 @@ impl Writer {
         run: &str,
         nstates: usize,
         ntargets: usize,
+        neq: bool,
         if_exists: IfExists,
     ) -> Result<(), String> {
-        Self::open_or_check(path, run, nstates, ntargets, if_exists, true).map(|_| ())
+        Self::open_or_check(path, run, nstates, ntargets, neq, if_exists, true).map(|_| ())
     }
 
     fn open_or_check(
@@ -384,6 +423,7 @@ impl Writer {
         run: &str,
         nstates: usize,
         ntargets: usize,
+        neq: bool,
         if_exists: IfExists,
         check_only: bool,
     ) -> Result<Option<Writer>, String> {
@@ -401,24 +441,22 @@ impl Writer {
         // to this run's if it has more (docs/foreign-work-table.md,
         // amendment 1).
         let first = text.split_inclusive('\n').next().unwrap_or("");
-        let have = first
-            .trim_end_matches(['\n', '\r'])
-            .split(',')
-            .filter(|c| c.starts_with("W_"))
-            .count();
-        let head = header(nstates, have);
+        let names = || first.trim_end_matches(['\n', '\r']).split(',');
+        let have = names().filter(|c| c.starts_with("W_")).count();
+        let have_neq = names().any(|c| c == NEQ_COLUMNS[2]);
+        let head = header_with(nstates, have, have_neq);
         let mut part = 1;
         let mut rewrite = None;
         let width;
         if text.is_empty() {
             width = ntargets;
-            rewrite = Some(header(nstates, ntargets));
+            rewrite = Some(header_with(nstates, ntargets, neq));
         } else {
-            if first != head || (have == 0) != (ntargets == 0) {
+            if first != head || (have == 0) != (ntargets == 0) || have_neq != neq {
                 return Err(io_err(
                     path,
                     "its header differs (other columns, number of states, or foreign \
-                     work in one run and not the other)",
+                     work or NEQ switching in one run and not the other)",
                 ));
             }
             width = have.max(ntargets);
@@ -468,7 +506,8 @@ impl Writer {
         }
         if width > have && !text.is_empty() {
             let base = rewrite.take().unwrap_or(text);
-            rewrite = Some(widen(&base, nstates, have, width).map_err(|e| io_err(path, e))?);
+            rewrite =
+                Some(widen(&base, nstates, have, width, neq).map_err(|e| io_err(path, e))?);
         }
         if let Some(content) = rewrite {
             // Write beside the table, then rename over it: the table is
@@ -492,6 +531,7 @@ impl Writer {
             nstates,
             ntargets,
             width,
+            neq,
         }))
     }
 
@@ -516,6 +556,16 @@ impl Writer {
         }) {
             return Err(io_err(&self.path, "a frame with other foreign targets"));
         }
+        if frames.iter().any(|f| f.neq.is_some() != self.neq) {
+            return Err(io_err(
+                &self.path,
+                if self.neq {
+                    "a frame without NEQ switching in a run with it"
+                } else {
+                    "a frame with NEQ switching in a run without it"
+                },
+            ));
+        }
         self.file
             .write_all(rows_in(&self.run, self.part, frames, self.width).as_bytes())
             .and_then(|()| self.file.flush())
@@ -523,12 +573,19 @@ impl Writer {
     }
 }
 
-/// `text` (a table with `have` foreign target columns) with `width`
-/// columns: the wider header, and each row with empty cells after its
-/// `foreign_lambda_k` and after its `W_k` cells.
-fn widen(text: &str, nstates: usize, have: usize, width: usize) -> Result<String, String> {
-    let mut out = header(nstates, width);
-    let ncols = header(nstates, have).split(',').count();
+/// `text` (a table with `have` foreign target columns, and the NEQ columns
+/// if `neq`) with `width` columns: the wider header, and each row with
+/// empty cells after its `foreign_lambda_k` and after its `W_k` cells.
+fn widen(
+    text: &str,
+    nstates: usize,
+    have: usize,
+    width: usize,
+    neq: bool,
+) -> Result<String, String> {
+    let mut out = header_with(nstates, width, neq);
+    let ncols = header_with(nstates, have, neq).split(',').count();
+    let tail = if neq { NEQ_COLUMNS.len() } else { 0 };
     let pad = width - have;
     for (i, rec) in records(text)?.into_iter().enumerate().skip(1) {
         if rec.len() != ncols {
@@ -538,11 +595,13 @@ fn widen(text: &str, nstates: usize, have: usize, width: usize) -> Result<String
                 rec.len()
             ));
         }
-        let (front, works) = rec.split_at(ncols - have);
+        let (front, rest) = rec.split_at(ncols - have - tail);
+        let (works, neq_cells) = rest.split_at(have);
         let mut fields: Vec<String> = front.iter().map(|f| field(f)).collect();
         fields.extend(std::iter::repeat_n(String::new(), pad));
         fields.extend(works.iter().map(|f| field(f)));
         fields.extend(std::iter::repeat_n(String::new(), pad));
+        fields.extend(neq_cells.iter().map(|f| field(f)));
         out.push_str(&fields.join(","));
         out.push('\n');
     }
@@ -557,7 +616,15 @@ pub fn append(path: &Path, run: &str, frames: &[Frame], if_exists: IfExists) -> 
     let Some(first) = frames.first() else {
         return Ok(());
     };
-    Writer::open(path, run, first.lambdas.len(), first.ntargets(), if_exists)?.write(frames)
+    Writer::open(
+        path,
+        run,
+        first.lambdas.len(),
+        first.ntargets(),
+        first.neq.is_some(),
+        if_exists,
+    )?
+    .write(frames)
 }
 
 #[cfg(test)]
@@ -605,7 +672,90 @@ mod tests {
                     .map(|t| (t - src) * (10.0 + step as f64))
                     .collect(),
             }),
+            neq: None,
         }
+    }
+
+    /// A two-state NEQ frame (no foreign works).
+    fn neq_frame(step: usize) -> Frame {
+        let lambda = 1.0 - step as f64 / 100.0;
+        Frame {
+            neq: Some(NeqFrame {
+                lambda,
+                du_dlambda: -56.33678572953225 + step as f64,
+                work: 0.1 * step as f64 + 1e-3,
+            }),
+            ..frame(step, &[])
+        }
+    }
+
+    /// NEQ columns: last in the header and the rows, only for NEQ runs;
+    /// values read back exactly; NEQ and non-NEQ runs do not mix.
+    #[test]
+    fn neq_columns() {
+        assert_eq!(header_with(2, 0, false), header(2, 0));
+        let h = header_with(2, 0, true);
+        assert_eq!(
+            h,
+            header(2, 0).trim_end().to_string() + ",neq_lambda,neq_dUdl,neq_work\n"
+        );
+        // Rows: the plain row plus the three values in `{:?}` form.
+        let f = neq_frame(10);
+        let nf = f.neq.unwrap();
+        let plain = Frame {
+            neq: None,
+            ..f.clone()
+        };
+        let row = rows("r", 1, std::slice::from_ref(&f));
+        let want = rows("r", 1, std::slice::from_ref(&plain))
+            .trim_end()
+            .to_string()
+            + &format!(",{:?},{:?},{:?}\n", nf.lambda, nf.du_dlambda, nf.work);
+        assert_eq!(row, want);
+        let rec = records(&row).unwrap().remove(0);
+        let n = rec.len();
+        assert_eq!(n, h.trim_end().split(',').count());
+        let back: Vec<f64> = rec[n - 3..].iter().map(|v| v.parse().unwrap()).collect();
+        assert_eq!(back, [nf.lambda, nf.du_dlambda, nf.work]);
+        // A NEQ table: header once, rows appended; a non-NEQ run is
+        // refused and leaves the file unchanged.
+        let path = scratch("neq");
+        let frames = [neq_frame(5), neq_frame(10)];
+        append(&path, "fwd", &frames, IfExists::Error).unwrap();
+        append(&path, "rev", &frames[..1], IfExists::Error).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let want = h.clone() + &rows("fwd", 1, &frames) + &rows("rev", 1, &frames[..1]);
+        assert_eq!(text, want);
+        let linear = [frame(5, &[])];
+        let err = append(&path, "lin", &linear, IfExists::Error).unwrap_err();
+        assert!(err.contains("header differs"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        // --continue-run and --replace-run keep the NEQ header.
+        append(&path, "fwd", &frames[..1], IfExists::Continue).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with(&rows("fwd", 2, &frames[..1])));
+        append(&path, "rev", &frames, IfExists::Replace).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with(&h));
+        assert!(text.ends_with(&rows("rev", 1, &frames)));
+        // A linear table refuses a NEQ run, unchanged.
+        let path = scratch("linear_then_neq");
+        append(&path, "lin", &linear, IfExists::Error).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(before, header(2, 0) + &rows("lin", 1, &linear));
+        let err = append(&path, "fwd", &frames, IfExists::Error).unwrap_err();
+        assert!(err.contains("header differs"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        // One writer refuses frames of the other kind.
+        let path = scratch("neq_writer");
+        let mut w = Writer::open(&path, "fwd", 2, 0, true, IfExists::Error).unwrap();
+        let err = w.write(&linear).unwrap_err();
+        assert!(err.contains("without NEQ"), "{err}");
+        w.write(&frames).unwrap();
+        let path = scratch("plain_writer");
+        let mut w = Writer::open(&path, "lin", 2, 0, false, IfExists::Error).unwrap();
+        let err = w.write(&frames).unwrap_err();
+        assert!(err.contains("with NEQ"), "{err}");
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {

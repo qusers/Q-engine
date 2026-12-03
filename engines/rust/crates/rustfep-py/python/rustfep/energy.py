@@ -29,8 +29,13 @@ def _arrays(frames):
     """numpy arrays of a native Frames object (rustfep::energy_table::Frame records)."""
     d = frames.arrays()
     n, s, m = len(frames), d["n_states"], d["n_targets"]
+    neq = _f64(d["neq"], (n, 3)) if d["has_neq"] else None
     return {
         "n_targets": m,
+        "has_neq": bool(d["has_neq"]),
+        "neq_lambda": neq[:, 0].copy() if neq is not None else None,
+        "neq_dudl": neq[:, 1].copy() if neq is not None else None,
+        "neq_work": neq[:, 2].copy() if neq is not None else None,
         "softcore_method": d["softcore_method"],
         "softcore_parameters": d["softcore_parameters"],
         "foreign_lambdas": _f64(d["foreign_lambdas"], (n, m)) if m else None,
@@ -91,6 +96,10 @@ class RunResult:
     _energy_file: bytes = field(repr=False)
     _frames: object = field(repr=False)
     neq_work: object = None      # NEQ ([lambda_scaling]) runs: accumulated work, kcal/mol
+    # NEQ runs, per frame (the table's neq_* columns; else None):
+    neq_lambda: object = None       # (n_frames,) switched lambda of state 1 at the step
+    neq_dudl: object = None         # (n_frames,) dU/dlambda at the step, kcal/mol
+    neq_work_frames: object = None  # (n_frames,) work accumulated after the step, kcal/mol
     q_term_names: tuple = Q_TERM_NAMES
     system_term_names: tuple = SYSTEM_TERM_NAMES
 
@@ -113,6 +122,9 @@ class RunResult:
     @classmethod
     def _from_native(cls, d, stepsize):
         a, f = _arrays(d["frames"]), _arrays(d["final"])
+        if d.get("neq_work") is not None and a["neq_lambda"] is None:
+            # A NEQ run without energy frames: empty per-frame arrays.
+            a.update(neq_lambda=np.empty(0), neq_dudl=np.empty(0), neq_work=np.empty(0))
         et, fet = a["et"], f["et"][0]
         return cls(
             lambdas=f["lambdas"][0],
@@ -135,6 +147,9 @@ class RunResult:
                                  if a["softcore_parameters"] is not None else None),
             n_steps=int(d["n_steps"]),
             neq_work=(float(d["neq_work"]) if d.get("neq_work") is not None else None),
+            neq_lambda=a["neq_lambda"],
+            neq_dudl=a["neq_dudl"],
+            neq_work_frames=a["neq_work"],
             stepsize=float(stepsize),
             log=d["log"],
             _energy_file=bytes(d["energy_file_bytes"]),
@@ -149,7 +164,7 @@ class RunResult:
 
     def table_columns(self):
         """The energy table's column names (rustfep::energy_table::header)."""
-        return table_columns(self.n_states, self.n_targets)
+        return table_columns(self.n_states, self.n_targets, neq=self.neq_lambda is not None)
 
     def append_csv(self, path, run, if_exists="error"):
         """Appends this run's frames to the energy table at `path`, with the library's
@@ -182,9 +197,10 @@ class RunResult:
         return pd.DataFrame.from_records(self.to_records(run, part), columns=self.table_columns())
 
 
-def table_columns(n_states, n_targets=0):
-    """The energy table's columns for n_states states and n_targets foreign targets."""
-    return _native.table_header(n_states, n_targets).rstrip("\n").split(",")
+def table_columns(n_states, n_targets=0, neq=False):
+    """The energy table's columns for n_states states and n_targets foreign targets,
+    with neq_lambda, neq_dUdl, neq_work last for NEQ ([lambda_scaling]) runs."""
+    return _native.table_header(n_states, n_targets, bool(neq)).rstrip("\n").split(",")
 
 
 def foreign_bar(tables, temperature=298.0, skip=None, stride=1):

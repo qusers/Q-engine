@@ -96,6 +96,30 @@ failed run adds nothing; its `.en` keeps the frames written so far); the
 EVB off-diagonal elements of the `.en` file are not in the table;
 minimisation steps are not recorded (as in the `.en` file).
 
+## NEQ switching columns (docs/neq.md, work item 1; 2026-12-03)
+
+Runs with `[lambda_scaling]` add three columns after all others:
+`neq_lambda` (the switched λ of state 1 at the step; state 2 is
+1 − λ), `neq_dUdl` (dU/dλ of that step's `pot_energy` call, kcal/mol) and
+`neq_work` (the work accumulated after that step, kcal/mol: the values the
+log's `At step S, work accumulated was … and dU and dlambda were …` line
+prints at the same step). The `lambda_k` columns stay the input λ, as in
+the `.en` file. Tables without NEQ runs are byte-identical to before. As
+with foreign works, NEQ and non-NEQ runs do not mix in one table (the
+header differs; refused before the run, file untouched).
+
+Python: `RunResult.neq_lambda`, `neq_dudl` and `neq_work_frames`
+(`(n_frames,)`, `None` without NEQ; empty for a NEQ run without energy
+frames), next to `neq_work` (the run's final work);
+`rustfep.table_columns(n_states, n_targets, neq=True)`.
+
+Tests: `energy_table::tests::neq_columns` (header, rows, refusal both
+ways), `sphere_oracle::sphere_neq_work_reported` (every frame's work and
+dU/dλ equal the log's NEQ line at its step, λ equals the schedule; no NEQ
+values without `[lambda_scaling]`), `crates/rustfep-py/tests/test_neq.py`
+(Engine arrays against the log, Q's REAL schedule, CLI table byte-identical
+to `append_csv`, refusal of a plain run).
+
 ## Proposed goal.md row
 
 | Energy table (`--energy-table`, user request 2026-11-21) | done | `energy_table` test |
