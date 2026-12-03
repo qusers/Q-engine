@@ -245,3 +245,16 @@ switches** in 300; |corr| < 0.5 kcal/mol for every replicate (else ε is
 too large for the exponential average); no edge |z| > 3 against
 equilibrium. Among passing arms, the larger merit (as screen 2) is the
 campaign protocol, which still needs merit > 1.2 vs screen 1.
+- Screen 3 arm (f), ε = 0.001 + endpoint FIRE (array 35192947, quota
+  643,257; first submission 35192738/35192737 failed on a frame-count
+  assertion in the driver, fixed in `f19fabe`): 30/30 rows, **0 of 300
+  switches lost** (the ε fix works). But the end corrections are
+  −0.38 … −1.30 kcal/mol (typically −0.6), so the committed gate
+  |corr| < 0.5 **fails** for most replicates; they cancel largely
+  between legs (same ligand), yet a one-sided exponential average of
+  that size is not trustworthy. Merit 0.96 vs screen 1, ≈ 0.80 vs
+  equilibrium (pooled variance 0.41): **not advancing**. ddG vs eq:
+  3a_5 0.64±0.19 (z 0.9), 6e_1b −0.14±0.62 (z 0.1), 1a_1c −1.94±0.25
+  (z 0.8). Note: arm (d)'s merit 1.24 was measured with 9 dropped
+  high-work switches, so it is biased upward; the loss-free arm with the
+  same minimisation gives 0.80.
