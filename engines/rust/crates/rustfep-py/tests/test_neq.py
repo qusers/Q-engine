@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 import rustfep
-from conftest import REFERENCE, case_text, read, run_cli, set_value, setup_case
+from conftest import REFERENCE, read, run_cli
 
 SPHERE = REFERENCE / "sphere"
 CASE = "na_water_neq_linear"            # lambdas (1, 0), linear schedule
@@ -62,9 +62,9 @@ def test_run_result_neq_arrays(neq_run):
     assert n > 0
     for a in (r.neq_lambda, r.neq_dudl, r.neq_work_frames):
         assert a is not None and a.shape == (n,) and a.dtype == np.float64
-    # Linear schedule from lambda_1 = 1: Q's REAL ratio step/nsteps.
-    ratio = (r.steps.astype(np.float32) / np.float32(r.n_steps)).astype(np.float32)
-    want = (np.float32(1.0) - ratio).astype(np.float64)
+    # Linear schedule from lambda_1 = 1: rustFEP's binary64 ratio step/nsteps
+    # (docs/neq.md, repairs; Q's REAL ratio only with q_compat).
+    want = 1.0 * (1.0 - r.steps.astype(np.float64) / float(r.n_steps))
     assert r.neq_lambda.tolist() == want.tolist()
     assert np.all(np.diff(r.neq_lambda) < 0)
     # The table's lambda columns stay the input lambdas.
@@ -104,8 +104,14 @@ def test_table_columns_and_cli_table(neq_run, tmp_path):
 def test_neq_and_plain_runs_do_not_mix(neq_run, tmp_path):
     _, r, _ = neq_run
     plain_dir = tmp_path / "plain"
-    engine = rustfep.Engine(setup_case(plain_dir, "vacuum_seed",
-                                       set_value(case_text("vacuum_seed"), "steps", 50)))
+    # The same sphere case without [lambda_scaling]: plain MD.
+    inp = stage_case(plain_dir)
+    text = inp.read_text()
+    assert text.count("[lambda_scaling]") == 1
+    head, _, rest = text.partition("[lambda_scaling]")
+    tail = rest[rest.find("\n["):] if "\n[" in rest else "\n"
+    inp.write_text(head + tail.lstrip("\n"))
+    engine = rustfep.Engine(inp)
     plain = engine.run()
     assert plain.neq_lambda is None and plain.neq_dudl is None
     assert plain.neq_work_frames is None and plain.neq_work is None
