@@ -435,7 +435,7 @@ fn sphere_neq_work_reported() {
         let log = String::from_utf8(log).unwrap();
         let frames = &summary.energy_table;
         assert!(!frames.is_empty(), "{case}: no energy frames");
-        match log.lines().filter(|l| l.starts_with("At step ")).last() {
+        match log.lines().rfind(|l| l.starts_with("At step ")) {
             Some(last) => {
                 let work = summary.neq_work.expect("NEQ run reports its work");
                 let fin = rustfep::fortran::e_edit(24, 16, work);

@@ -847,7 +847,7 @@ mod tests {
             alone.extend(crate::foreign_bar::read_table(&t, "t").unwrap());
         }
         assert_eq!(runs, alone);
-        let last = text4.lines().last().unwrap();
+        let last = text4.lines().next_back().unwrap();
         let mut f = records(last).unwrap().remove(0);
         let n = f.len();
         f[n - 3] = String::new(); // W_1 of a row whose foreign_lambda_1 is set
