@@ -289,3 +289,13 @@ switches in 300; |corr| < 0.5 kcal/mol for every replicate; no edge
 |z| > 3 against equilibrium. Merit as before (vs screen 1 and vs
 equilibrium). The passing arm with the larger merit is the T14 campaign
 protocol; the campaign, not this screen, decides the 1.2× target.
+- Screen 4 arm (g), ε = 1e-4 (array 35193496, quota 649,018): 30/30
+  rows, **0 of 300 switches lost**; corrections −0.08 … −0.68, all but
+  three below 0.5 in magnitude (2 water at −0.58/−0.65/−0.68, protein
+  3a_5 rep 1 −1.05): gate |corr| < 0.5 **narrowly fails** for 4 of 60
+  corrections. Merit 1.20 vs screen 1; pooled ≈ 0.99 vs equilibrium.
+  Per-edge efficiency ratio vs equilibrium (the goal's metric): 3a_5
+  3.05, 6e_1b 0.65, 1a_1c 2.88 → **median 2.88**. Pooled variance is
+  dominated by the 6e_1b protein leg (excluding it: NEQ 0.073 vs
+  equilibrium 0.196). ddG vs eq: 3a_5 0.61±0.18 (z 0.8), 6e_1b
+  −0.16±0.57 (z 0.1), 1a_1c −1.59±0.15 (z 2.2).
