@@ -21,7 +21,7 @@ CASE = "na_water_neq_linear"            # lambdas (1, 0), linear schedule
 NEQ_COLUMNS = ["neq_lambda", "neq_dUdl", "neq_work"]
 
 
-def setup(directory):
+def stage_case(directory):
     directory.mkdir(parents=True, exist_ok=True)
     shutil.copy(SPHERE / f"{CASE}.top", directory / "system.top")
     shutil.copy(SPHERE / f"{CASE}.fep", directory / "system.fep")
@@ -52,7 +52,7 @@ def neq_run(tmp_path_factory):
     if not (SPHERE / f"{CASE}_driver.inp").is_file():
         pytest.skip(f"sphere NEQ fixtures not found in {SPHERE}")
     d = tmp_path_factory.mktemp("neq")
-    engine = rustfep.Engine(setup(d))
+    engine = rustfep.Engine(stage_case(d))
     return engine, engine.run(), d
 
 
@@ -96,7 +96,7 @@ def test_table_columns_and_cli_table(neq_run, tmp_path):
     assert [rec["neq_work"] for rec in recs] == r.neq_work_frames.tolist()
     # The CLI writes the same table (same mode and inputs: same bits).
     cli = tmp_path / "cli"
-    setup(cli)
+    stage_case(cli)
     run_cli(cli, args=("--energy-table", "table.csv", "--run", "fwd"))
     assert read(cli / "table.csv") == read(path)
 
