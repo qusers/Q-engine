@@ -16,6 +16,7 @@ rustfep::bonded::trig_tests::signed_dihedrals_and_angles_match_libm
 rustfep::energy_file::tests::round_trip
 rustfep::energy_table::tests::header_counts_columns
 rustfep::energy_table::tests::labels_are_quoted_when_needed
+rustfep::energy_table::tests::neq_columns
 rustfep::energy_table::tests::tables_hold_runs_with_different_target_counts
 rustfep::foreign_bar::tests::bar_of_constant_works
 rustfep::foreign_bar::tests::bar_of_symmetric_gaussian_works_is_zero
@@ -90,3 +91,4 @@ rustfep::solvent::group_box_tests::pruning_preserves_inclusive_atom_cutoff
 rustfep::trajectory::tests::list_directed_integers
 rustfep::trajectory::tests::mask_rows_follow_q
 send::system_is_send_in_every_build
+sphere_oracle::neq_schedule_default_is_binary64_and_q_compat_is_q
