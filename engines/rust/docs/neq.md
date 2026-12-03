@@ -617,3 +617,17 @@ Base: the T14 campaign rows (relax 5000, spacing 1000). Same 3 edges ×
 (m) spacing 500; (n) spacing 2000. Gates and the acceptance rule as
 screen 5 (merit > 1.1 × base, no extra correction-SE failures, 0 lost
 switches, |z| ≤ 3).
+
+## Screen 6 result (array 35197141, quota 682,309; base = T14 campaign rows)
+
+| arm | replicates | not ok | lost switches | corr-SE failures | pooled var | wall w/p (s) | merit vs base | max \|z\| | verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| base (relax 5000, spacing 1000) | 30 | 0 | 0 | 3 | 0.318 | 655 / 1214 | 1.00 | 2.23 | — |
+| (l) relax 2000 | 30 | 0 | 0 | 1 | 0.394 | 658 / 1178 | 0.82 | 0.82 | rejected |
+| (m) spacing 500 | 30 | 0 | 0 | 5 | 0.653 | 690 / 1190 | 0.48 | 0.88 | rejected |
+| (n) spacing 2000 | 30 | 0 | 0 | 1 | 0.267 | 673 / 1225 | 1.17 | 0.71 | **accepted** |
+
+(n) meets the committed rule (merit > 1.1, fewer correction-SE failures,
+0 lost, |z| ≤ 3): the driver default becomes spacing 2000. The T14
+campaign verdict was measured with spacing 1000; the new default is not
+separately campaign-validated (3-edge screen, merit uncertain ×/÷ ~2).
