@@ -980,6 +980,7 @@ impl Nonlinear {
         let tables = match self.fast_qw.get() {
             Some(t) if t.lambdas == lambdas => t,
             _ => {
+                crate::par::profile::count(2);
                 built = QwTables::new(self, qp, &self.water_params(qp, sp, sv, lambdas), lambdas);
                 // The first λ seen is cached (the run's); others are built
                 // per call (validation helpers).

@@ -605,9 +605,10 @@ pub mod profile {
     }
 
     /// Event counters shown after the phase table (when enabled).
-    pub const COUNT_NAMES: [&str; 2] = [
+    pub const COUNT_NAMES: [&str; 3] = [
         "NEQ work increments from the near lists",
         "NEQ work increments by the full scan",
+        "fast Q-water soft-core tables built",
     ];
     static COUNTS: [AtomicU64; COUNT_NAMES.len()] =
         [const { AtomicU64::new(0) }; COUNT_NAMES.len()];
