@@ -359,10 +359,15 @@ impl System {
     /// Gapsys NEQ: moves the nonlinear radius tables to `lambdas` (no-op
     /// without nonlinear soft-core).
     pub(super) fn neq_tables(&mut self, lambdas: &[f64]) {
+        let fast = self.fast();
         if let Some((qp, _)) = &mut self.q
-            && let Some(nl) = &mut qp.nonlinear
+            && let Some(mut nl) = qp.nonlinear.take()
         {
             nl.set_lambdas(lambdas);
+            if fast {
+                nl.prepare_fast_qw(qp, &self.sp, &self.sv, lambdas);
+            }
+            qp.nonlinear = Some(nl);
         }
     }
 
