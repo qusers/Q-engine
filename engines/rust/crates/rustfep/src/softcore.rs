@@ -396,6 +396,9 @@ pub struct Nonlinear {
     /// rescale the table per step ([`Nonlinear::set_lambdas`], Gapsys:
     /// `r(λ) = r(1)·(1−λ)^{1/6}`). Not used by equilibrium runs.
     lj_unit: Vec<f64>,
+    /// The topology atom types some atom has: the only type columns of the
+    /// radius tables a pair can read, so the only ones NEQ moves per step.
+    used_types: Vec<usize>,
     /// The bits of the λ the radius tables (`lj_rsc`, `q_factor`,
     /// `fast_qp`) hold: the start-up λ, or the last NEQ λ.
     table_lambdas: Vec<u64>,
@@ -607,8 +610,16 @@ impl Nonlinear {
                 }
             }
         }
+        let mut seen = vec![false; natyps];
+        for &t in &sp.iac {
+            if t < natyps {
+                seen[t] = true;
+            }
+        }
+        let used_types = (0..natyps).filter(|&t| seen[t]).collect();
         let mut nl = Nonlinear {
             method,
+            used_types,
             enabled,
             lj_rsc,
             q_factor,
@@ -636,8 +647,9 @@ impl Nonlinear {
     /// tables of the ordinary force call to `lambdas` — the LJ table as
     /// `r(1)·(1−λ_s)^{1/6}`, the Coulomb factor `α_Q (1−λ_s)^{1/6}`, the
     /// fast-mode Q–ordinary tables in place, and the fast-mode Q–water
-    /// tables dropped (rebuilt, O(nqat), at the next fast call). O(nqat ×
-    /// (natyps + nqat)) multiplications and two sixth roots per call; a
+    /// tables dropped (rebuilt, O(nqat), at the next fast call). Only the
+    /// type columns of types present in the topology move. O(nqat ×
+    /// (types present + nqat)) multiplications and two sixth roots per call; a
     /// no-op when the tables already hold `lambdas`. Equilibrium runs never
     /// call it, so their tables (and results) are unchanged. The radii
     /// equal the start-up table's up to rounding (`r(1)·d^{1/6}` instead of
@@ -664,7 +676,9 @@ impl Nonlinear {
             let qf = self.method.coulomb_radius(0.0, 0.0, decoupling);
             for iq in 0..nqat {
                 self.q_factor[iq * ns + s] = qf;
-                for col in 0..width {
+                // Type columns no atom has are never read: they keep the
+                // start-up radii.
+                for col in (self.used_types.iter().copied()).chain(self.natyps..width) {
                     let k = (iq * width + col) * ns + s;
                     self.lj_rsc[k] = self.lj_unit[k] * scale;
                 }

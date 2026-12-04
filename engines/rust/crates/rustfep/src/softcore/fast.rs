@@ -179,28 +179,35 @@ impl FastQp {
     /// tables.
     pub(super) fn refresh(&mut self, nl: &Nonlinear) {
         let beutler = nl.method.beutler();
-        let natyps = nl.natyps;
         for (s, st) in self.states.iter_mut().enumerate() {
             let n = st.atoms.len();
+            let nc = n / 4;
             for (p, &iq) in st.active.iter().enumerate() {
-                let on = nl.enabled[iq][s];
-                st.atoms[p].qf = if on { nl.q_factor(iq, s) } else { 0.0 };
-                for jt in 0..natyps {
-                    let rlj = if on { nl.rsc_table(iq, jt, s) } else { 0.0 };
+                st.atoms[p].qf = if nl.enabled[iq][s] {
+                    nl.q_factor(iq, s)
+                } else {
+                    0.0
+                };
+            }
+            // Partner types no atom has are never looked up (their entries
+            // keep the start-up radii); the others are written once, to the
+            // per-atom table and to their lane of the four-wide one.
+            for &jt in &nl.used_types {
+                for (p, &iq) in st.active.iter().enumerate() {
+                    let rlj = if nl.enabled[iq][s] {
+                        nl.rsc_table(iq, jt, s)
+                    } else {
+                        0.0
+                    };
+                    let aux = if beutler { pow6(rlj) } else { rlj * rlj };
                     let e = &mut st.lj[jt * n + p];
                     e[2] = rlj;
-                    e[3] = if beutler { pow6(rlj) } else { rlj * rlj };
-                }
-            }
-            let nc = n / 4;
-            for jt in 0..natyps {
-                for (c, tile) in st.lj[jt * n..(jt + 1) * n]
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .enumerate()
-                {
-                    st.lj4[jt * nc + c] = Lj4::new(tile);
+                    e[3] = aux;
+                    if p / 4 < nc {
+                        let tile = &mut st.lj4[jt * nc + p / 4];
+                        tile.rlj[p % 4] = rlj;
+                        tile.aux[p % 4] = aux;
+                    }
                 }
             }
         }
