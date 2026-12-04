@@ -188,16 +188,7 @@ fn gapsys_near_lists_match_full_scan() {
                 y[6] += shift;
                 let work = |near: Option<&WorkNear>| {
                     nl.correction_work(
-                        &qp,
-                        &sp,
-                        &sv,
-                        &pairs,
-                        &waters,
-                        &SOURCE,
-                        &[0.0; 2],
-                        &targets,
-                        &y,
-                        blocks,
+                        &qp, &sp, &sv, &pairs, &waters, &SOURCE, &[0.0; 2], &targets, &y, blocks,
                         near,
                     )
                 };
