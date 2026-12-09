@@ -58,6 +58,20 @@ cargo run --release -p rustfep-cli -- qdyn md.inp --energy-table all.csv [--run 
 cargo run --release -p rustfep-cli -- bar energy_table.csv -T 298 [--skip 100] [--stride 1] [-o foreign_bar]
 ```
 
+### Modes: exact, fast, Metal
+
+| Mode | Selected by | What it is for |
+| --- | --- | --- |
+| exact | `RUSTFEP_FAST=0` (the library and test default) | Sums in serial Q's order: **bit-identical to the Fortran** on any thread count. It is the oracle that development is checked against, not a production mode. |
+| fast | the default of `rustfep qdyn` | The CPU production mode: block-ordered sums and vectorised kernels, the same result on any thread count, differing from exact mode in rounding only. |
+| Metal | `RUSTFEP_METAL=1` on a build with `--features metal` (macOS) | Fast mode with work moved to the GPU in mixed precision (f32 pair terms, wider sums); energies that enter the free energy stay f64 on the CPU. |
+
+A change to a kernel is validated in that order: exact mode against Q's
+fixtures byte for byte, fast mode against exact mode at the same positions,
+Metal against the f64 CPU kernels on the same positions and lists within a
+bound written beforehand ([docs/metal.md](docs/metal.md),
+[docs/metal-12x.md](docs/metal-12x.md)).
+
 Threads and modes (environment variables of `rustfep qdyn`):
 
 ```sh
