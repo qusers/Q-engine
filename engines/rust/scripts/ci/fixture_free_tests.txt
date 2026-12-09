@@ -7,6 +7,10 @@ constraints_input::dev_rejections
 constraints_input::rules_and_algorithms
 fire_fix::exact_projection_c2
 fire_fix::velocity_projection_c3
+hmr::consumers_all_use_hmr_masses
+hmr::hmr_runs_with_fire_and_pbc
+hmr::input_parsing_and_rejections
+hmr::n0_hmr_off_is_byte_identical_and_silent
 qgpu_log_oracle::split_masks_numbers_only
 rustfep::bonded::trig_tests::mixed_multiplicities_and_torsion_finite_difference
 rustfep::bonded::trig_tests::near_linear_angles_use_energy_cosine_for_sine
@@ -30,6 +34,11 @@ rustfep::fortran::tests::fortran_integers
 rustfep::fortran::tests::fortran_reals
 rustfep::fortran::tests::list_reads_span_records_and_discard_the_rest
 rustfep::fortran::tests::separators_repeats_and_terminator
+rustfep::hmr::tests::hybrid_ch3_to_cn_and_one_state_methyl
+rustfep::hmr::tests::hydrogen_bonded_to_two_heavy_atoms_is_error
+rustfep::hmr::tests::methane_non_fep_and_water_untouched
+rustfep::hmr::tests::non_positive_heavy_atom_mass_is_error
+rustfep::hmr::tests::total_mass_conservation_without_fep_and_symmetric_fep
 rustfep::lincs::tests::adaptive_rotation_refinement
 rustfep::lincs::tests::coupled_chain_agrees_with_shake
 rustfep::lincs::tests::es12_4_matches_gfortran

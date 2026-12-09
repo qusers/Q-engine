@@ -199,6 +199,8 @@ impl NativeEngine {
                  states are fixed for an engine; create a new Engine to change them",
             ));
         }
+        rustfep::hmr::atom_masses(&self.loaded.top, self.loaded.fep.as_ref(), &inp)
+            .map_err(invalid)?;
         self.inp = inp;
         Ok(())
     }

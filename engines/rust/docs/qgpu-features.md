@@ -91,6 +91,35 @@ the unmodified masses do now.
   is the control.
 - **N0** holds (`hmr off`).
 
+*Design note (G2).* Input keys in `[MD]`: `hmr` (`off` by default; accepts
+`on`/`off`/`1`/`0`/`true`/`false`/`yes`/`no`, case-insensitive) and
+`hmr_target_mass` or `hmr-target-mass` (3.024 amu by default; specifying
+both is an error, as is a non-finite or non-positive value). Atomic masses
+are computed once in `rustfep::hmr::atom_masses` (`crates/rustfep/src/hmr.rs`)
+in `f64` from the topology's atom-type masses and passed to every consumer:
+`System::mass` (temperature, Maxwell initial velocities, centre-of-mass
+velocity removal), `Shake::winv` (leap-frog integrator, SHAKE, steepest
+descent, FIRE and its constraint projector), `Constraints` (LINCS and
+SETTLE), `InputRestraints` (sequence restraints), `SphereRestraints` and
+periodic-box `mol_mass` (`put_back_in_box` / `MC_volume`). HMR applies to
+solute atoms only (solvent / SETTLE water is untouched) and uses the
+topology's `heavy` flag (`mass >= 4.0`) computed from the raw masses. In
+two-state hybrid topologies with `[softcore]`, QGPU #153's rule applies: a
+one-state atom (`|alpha| > 1e-6` in one state only) gives mass for its own
+state's hydrogens, and a two-state heavy atom gives `min(given_1, given_2)`.
+Total mass conservation holds without FEP, for one-state groups, and for
+each state whose two-state heavy atoms have `given_s <= given_other`; a
+two-state heavy atom with `given_1 != given_2` makes the state with more
+one-state hydrogens heavier by `|given_1 - given_2|` by design of #153.
+Run-log lines (`HMR: atom ...` and `HMR enabled! ...`) are emitted only
+when `hmr on` (preserving N0). Python `Engine.update_config(hmr=...,
+hmr_target_mass=...)` is supported (rebuilding masses on each `run()` and
+validating immediately in `set_input`). Deviations from QGPU: (1) a target
+mass that leaves any solute heavy atom with mass `<= 0` is rejected with an
+error (QGPU does not check this); (2) `watpol`'s 100-step polarisation
+averaging window is not halved by `hmr on`, because QGPU #126 hard-coded
+`itdis_update / 2` regardless of `stepsize`.
+
 ### G3 FEP SHAKE constraints and improper forms (#146)
 
 rustFEP follows Q6, which QGPU's #146 copies. This item is an audit.

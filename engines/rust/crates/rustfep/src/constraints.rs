@@ -73,12 +73,25 @@ impl Constraints {
     }
 
     /// `init_constraints` (Q `dev`) or `init_shake` (Q main), from the
-    /// input's rules. `winv` is Q's default-`REAL` inverse mass per atom.
+    /// input's rules (applying HMR when `inp.hmr` is on). `winv` is Q's
+    /// default-`REAL` inverse mass per atom.
     pub fn build(
         top: &Topology,
         fep: Option<&Fep>,
         inp: &QdynInput,
         excl: &[bool],
+    ) -> Result<Built, String> {
+        let (masses, _) = crate::hmr::atom_masses(top, fep, inp)?;
+        Self::build_with_masses(top, fep, inp, excl, &masses)
+    }
+
+    /// [`Self::build`] with precomputed per-atom `masses` (raw or HMR).
+    pub fn build_with_masses(
+        top: &Topology,
+        fep: Option<&Fep>,
+        inp: &QdynInput,
+        excl: &[bool],
+        masses: &[f64],
     ) -> Result<Built, String> {
         let flags = ShakeFlags {
             solvent: inp.shake_solvent,
@@ -86,7 +99,15 @@ impl Constraints {
             hydrogens: inp.shake_hydrogens,
         };
         if inp.constraint_rules == ConstraintRules::Main {
-            let shake = Shake::new(top, fep, &inp.lambdas, flags, excl);
+            let shake = Shake::with_owners_and_masses(
+                top,
+                fep,
+                &inp.lambdas,
+                flags,
+                excl,
+                ShakeOwners::main(),
+                masses,
+            );
             let detail_temps = shake.ndegfree_solvent * shake.ndegfree_solute != 0;
             return Ok(Built {
                 constraints: Constraints::none(),
@@ -97,11 +118,7 @@ impl Constraints {
         let (solute_alg, solvent_alg) = (inp.solute_constraint, inp.solvent_constraint);
         let ns = top.nat_solute;
         let nwat = (top.nat_pro - ns) / 3;
-        let winv: Vec<f32> = top
-            .iac
-            .iter()
-            .map(|&t| (1.0 / top.atom_types[t as usize - 1].mass) as f32)
-            .collect();
+        let winv: Vec<f32> = masses.iter().map(|&m| (1.0 / m) as f32).collect();
         let nqshake = fep.map_or(0, |f| f.shake.len());
         let mut cod = fep_bond_codes(top, fep);
         let mut c = Constraints::none();
@@ -123,7 +140,7 @@ impl Constraints {
             excluded += c.init_settle(top, excl, &winv, &mut cod, &mut cleared)?;
         }
         let claimed: Vec<bool> = cod.iter().map(|&k| k < 0).collect();
-        let mut shake = Shake::with_owners(
+        let mut shake = Shake::with_owners_and_masses(
             top,
             fep,
             &inp.lambdas,
@@ -135,6 +152,7 @@ impl Constraints {
                 claimed: &claimed,
                 strict: true,
             },
+            masses,
         );
         let detail_temps = shake.ndegfree_solvent * shake.ndegfree_solute != 0;
         let (lincs, settle) = (c.lincs_constraints() as i64, c.settle_constraints as i64);

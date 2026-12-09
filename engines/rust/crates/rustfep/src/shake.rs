@@ -122,7 +122,8 @@ impl Shake {
         Self::with_owners(top, fep, lambdas, flags, excl, ShakeOwners::main())
     }
 
-    /// `init_shake` with Q `dev`'s solver ownership (see [`ShakeOwners`]).
+    /// `init_shake` with Q `dev`'s solver ownership (see [`ShakeOwners`]),
+    /// using the topology's unmodified atom-type masses.
     pub fn with_owners(
         top: &Topology,
         fep: Option<&Fep>,
@@ -130,6 +131,21 @@ impl Shake {
         flags: ShakeFlags,
         excl: &[bool],
         owners: ShakeOwners,
+    ) -> Shake {
+        let masses = crate::hmr::raw_masses(top);
+        Self::with_owners_and_masses(top, fep, lambdas, flags, excl, owners, &masses)
+    }
+
+    /// `init_shake` with Q `dev`'s solver ownership and explicit per-atom
+    /// `masses` (raw topology masses or HMR-repartitioned masses).
+    pub fn with_owners_and_masses(
+        top: &Topology,
+        fep: Option<&Fep>,
+        lambdas: &[f64],
+        flags: ShakeFlags,
+        excl: &[bool],
+        owners: ShakeOwners,
+        masses: &[f64],
     ) -> Shake {
         let nmol = top.istart_mol.len();
         let mut start: Vec<usize> = top.istart_mol.iter().map(|&s| s as usize).collect();
@@ -227,11 +243,7 @@ impl Shake {
         Shake {
             molecules: compact,
             nmol,
-            winv: top
-                .iac
-                .iter()
-                .map(|&t| (1.0 / top.atom_types[t as usize - 1].mass) as f32)
-                .collect(),
+            winv: masses.iter().map(|&m| (1.0 / m) as f32).collect(),
             removed_bonds,
             cleared_angles,
             ndegf,

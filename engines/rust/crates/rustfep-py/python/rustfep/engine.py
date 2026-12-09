@@ -42,6 +42,8 @@ _SETTINGS = {
     "shake_solvent": ("MD", "shake_solvent", _inp.onoff),
     "shake_solute": ("MD", "shake_solute", _inp.onoff),
     "shake_hydrogens": ("MD", "shake_hydrogens", _inp.onoff),
+    "hmr": ("MD", "hmr", _inp.onoff),
+    "hmr_target_mass": ("MD", "hmr_target_mass", _inp.real),
     "output": ("intervals", "output", lambda v: str(int(v))),
     "non_bond": ("intervals", "non_bond", lambda v: str(int(v))),
     "energy": ("intervals", "energy", lambda v: str(int(v))),
@@ -128,10 +130,11 @@ class Engine:
         """Change settings for the next run(); those not passed keep their value.
 
         Settings: steps, stepsize, temperature, bath_coupling, seed, initial_temperature,
-        shake_solvent, shake_solute, shake_hydrogens, output, non_bond, energy, trajectory
-        (qdyn's [MD] and [intervals] keys), lambdas, and the output files energy_file,
-        trajectory_file, final_file ("" or None: not written; energies are kept in memory
-        whenever energy > 0). seed=None / initial_temperature=None remove the key.
+        shake_solvent, shake_solute, shake_hydrogens, hmr, hmr_target_mass, output,
+        non_bond, energy, trajectory (qdyn's [MD] and [intervals] keys), lambdas, and the
+        output files energy_file, trajectory_file, final_file ("" or None: not written;
+        energies are kept in memory whenever energy > 0). seed=None /
+        initial_temperature=None / hmr=None / hmr_target_mass=None remove the key.
         Everything is checked (the input is parsed) before the engine changes.
         For any other qdyn setting use set_input().
         """
@@ -143,6 +146,8 @@ class Engine:
         write = dict(self._write)
         for name, value in settings.items():
             section, key, fmt = _SETTINGS[name]
+            if name == "hmr_target_mass":
+                text = _inp.set_key(text, section, "hmr-target-mass", None)
             text = _inp.set_key(text, section, key, None if value is None else fmt(value))
         if lambdas is not _KEEP:
             values = [float(x) for x in lambdas]
