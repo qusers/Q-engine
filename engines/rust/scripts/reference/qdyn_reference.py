@@ -1,16 +1,16 @@
 """Build a patched serial qdyn from pinned Q and freeze full-system references.
 
 The build exports `src/q6` from the pinned QGPU revision with `git archive`
-(the Q checkout is never modified), applies reference/system/q6/qdyn.patch,
+(the Q checkout is never modified), applies reference/q6/qdyn.patch,
 and compiles without fast-math or contraction. The patch only (1) types the
 no-op signal stub so modern gfortran accepts it and (2) adds an opt-in
-full-precision dump (BENDFEP_DUMP) of energies, coordinates, velocities, the
+full-precision dump (BENDFEP_DUMP; historical name) of energies, coordinates, velocities, the
 total gradient, per-component gradients recomputed by Q's own routines, and
 Q's solute pair list.
 
 Usage:
-  python3 scripts/qdyn_reference.py /absolute/path/to/Q            # all but thrombin
-  python3 scripts/qdyn_reference.py /absolute/path/to/Q thrombin   # thrombin only
+  python3 scripts/reference/qdyn_reference.py /absolute/path/to/Q            # all but thrombin
+  python3 scripts/reference/qdyn_reference.py /absolute/path/to/Q thrombin   # thrombin only
 Tests never regenerate fixtures.
 """
 import hashlib
@@ -216,7 +216,7 @@ def na_fep_text(kind):
 RUN_WINDOWS = {"steps": 4000, "stepsize": 1.0, "temperature": 300.0, "tau": 100.0, "seed": 112, "energy": 5}
 WINDOWS = [(1.0, 0.0), (0.75, 0.25), (0.5, 0.5), (0.25, 0.75), (0.0, 1.0)]
 QFEP_KT = 0.596
-# Window cases whose trajectories decorrelate from Bend's: Q's sampled
+# Window cases whose trajectories decorrelate from rustFEP's: Q's sampled
 # configurations are frozen every FRAME_STRIDE steps for re-evaluation.
 FRAME_WINDOWS = {"dualtop_bundled"}
 FRAME_STRIDE = 25
@@ -275,7 +275,7 @@ FEP_CASES = {
     "benzene_softcore_geometric_synthetic": {"base": "benzene_geometric", "fep": "bz_sc_geometric"},
     # Real Q FEP input (QGPU test data): dual-topology 1h1q -> 28 ligand
     # perturbation in vacuum, all 98 atoms Q atoms, explicit softcore (its
-    # max-potential option is misspelled, see docs/softcore.md). Frames are
+    # max-potential option is misspelled; see q_fep.py). Frames are
     # thinned to steps 0-10 and every 10th step.
     "dualtop_bundled": {"base": "dualtop_vacuum", "fep": "bundled_dualtop",
                         "keep_steps": set(range(11)) | set(range(0, 101, 10))},
@@ -573,7 +573,7 @@ def run_case(executable, q, name, case, run=RUN, fep=None, lambdas=None, dump=Tr
 # Solvated static gate (QGPU thrombin test data, arithmetic rule, sphere 25 A,
 # 104 dual-topology Q atoms, 99 A cutoffs). Q ships no thrombin MD input; this
 # one uses MD_INPUT with the bundled FEP file and restraints at lambda 0.5.
-# Full dumps every THROMBIN_STRIDE steps; Bend re-evaluates Q's frames.
+# Full dumps every THROMBIN_STRIDE steps; rustFEP re-evaluates Q's frames.
 THROMBIN = {"topology": "thrombin.top", "variant": None, "restraints": "restraints_thrombin.inp"}
 THROMBIN_FEP = "FEPm_thrombin.fep"
 THROMBIN_RUN = {"steps": 20, "stepsize": 0.1, "temperature": 300.0, "tau": 100.0, "seed": 112}
@@ -1048,7 +1048,7 @@ def relaxed_series(dump, steps):
     """Per-step observables of a light-mode dump, [steps][observable].
     Energies and shell populations are those of the force call of step s;
     temperatures those of the velocities leaving step s (Q's temperature
-    call entering step s + 1), which is what Bend reports with step s."""
+    call entering step s + 1), which is what rustFEP reports with step s."""
     frames = dump["frames"]
     out = []
     for s in range(steps):

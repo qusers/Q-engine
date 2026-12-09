@@ -81,7 +81,7 @@ fn thrombin_sphere_restraints_match_q() {
         let v = &b[..n];
         let ce = &frame["component_energies"];
         let tfree = r.tfree(v);
-        // The fixture's Tfree is bendFEP's exactly rounded sum (math.fsum), not
+        // The fixture's Tfree is the generator's exactly rounded sum (math.fsum), not
         // Q's sequential one (policy A). Q's own Tfree enters the radial
         // restraint energy, which is checked bit for bit below.
         let want = frame["Tfree"].as_f64().unwrap();
