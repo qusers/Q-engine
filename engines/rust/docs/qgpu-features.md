@@ -69,6 +69,34 @@ keys.
   The behaviour of a restart from the CLI is documented.
 - **N0** holds.
 
+**Amendment 1 (2026-12-09, before re-evaluation).** The first L3 run
+(job 35647385, T14 water edge 1a_1c, 2 fs, γ = 10/ps) measured 301.3 K
+for the whole system and 310.8 K for the solute, against a 298 K target.
+L3 as written assumed that the reported kinetic temperature equals the
+bath temperature. For a leap-frog integrator that holds only as dt → 0.
+Q reports the half-step kinetic energy, which overestimates kT by about
+(ωdt/2)² for stiff unconstrained modes; Berendsen hides this by forcing
+the reported value onto the target. L3 stays recorded as failed. Two
+criteria replace it:
+
+- **L3a.** The excess ΔT = T − T0 scales as dt². Runs at 2, 1 and
+  0.5 fs from the same equilibrated state each give ΔT and its blocked
+  SE. The fitted exponent p in ΔT ∝ dt^p has 1.5 ≤ p ≤ 2.5, and the
+  0.5 fs run has |ΔT| ≤ max(3 SE, 0.5 K) for all, solute and solvent.
+  A real error in the noise or in the constraint handling would not
+  vanish as dt².
+- **L3b.** The same runs with Berendsen give |ΔT| ≤ 3 SE at every dt.
+  This is the control.
+
+L5 as first tested (job 35647386) required two `run(100)` calls to
+equal one `run(200)` bitwise. That does not hold for any thermostat,
+because each `run()` restarts per-run state (docs/python-api.md). It is
+replaced by **L5a**. After two runs the counter is at the sum of their
+steps. A second run from the same state with the counter continued
+differs from one with the counter reset. The split-versus-whole
+difference with Langevin is of the same order as with Berendsen
+(within a factor of 10).
+
 ### G2 Hydrogen mass repartitioning (#126 and #153)
 
 Input keys `hmr` (`off` by default) and `hmr-target-mass` (3.024 by
@@ -91,7 +119,11 @@ the unmodified masses do now.
   is the control.
 - **N0** holds (`hmr off`).
 
-### G3 FEP SHAKE constraints and improper forms (#146)
+**Amendment 1 (2026-12-09).** The first H3 run (job 35647166) crashed
+at 4 fs with HMR (LINCS failure at step 11310 of 25000). The 2 fs control
+passed. H3 stays open until the cause is known: which constraint failed,
+whether HMR masses reached that atom, and whether SHAKE or more LINCS
+iterations change the outcome. A fix needs its own criterion. FEP SHAKE constraints and improper forms (#146)
 
 rustFEP follows Q6, which QGPU's #146 copies. This item is an audit.
 
