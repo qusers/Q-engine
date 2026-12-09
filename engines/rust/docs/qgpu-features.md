@@ -161,3 +161,7 @@ from #144 (at `a0e8eb98`) to the `rustfep` package, using the in-memory
 ## Results
 
 (Recorded per item as it is evaluated: job IDs, commits and numbers.)
+
+- **Baseline** `90cf501` (contract only, code as `main`), job 35646152
+  (`gate`): fmt, clippy and the fixture-free roster pass (91 tests pass;
+  every other test fails only on its missing Q fixture).
