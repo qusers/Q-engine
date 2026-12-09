@@ -395,6 +395,7 @@ fn hmr_runs_with_fire_and_pbc() {
     };
     let inp_pbc = input::parse(
         "[PBC]
+rigid_box_center          on
 put_solute_back_in_box    on
 put_solvent_back_in_box   on
 
@@ -426,8 +427,21 @@ final                     final.re
     .unwrap();
     let mut pbc_sys = System::try_new(&pbc_top, None, &inp_pbc).unwrap();
     assert!((pbc_sys.mass[0] - 3.947).abs() <= 1.0e-12);
+    // With rigid_box_center on, the box x-range stays [-12.5, 12.5].
+    // Shift methane to x_C = 12.44 and displace H1 by +0.5 A:
+    //   raw COM_x = 12.44 + 0.5 * 1.008 / 16.043 = 12.4714 < 12.5 (no wrap)
+    //   HMR COM_x = 12.44 + 0.5 * 3.024 / 16.043 = 12.5342 > 12.5 (wraps by -25 A)
+    let mut x_com = pbc_top.xtop.clone();
+    for i in 0..5 {
+        x_com[3 * i] += 12.44;
+    }
+    x_com[3] += 0.5;
+    pbc_sys.put_back_in_box(&mut x_com);
+    let x0 = x_com[0];
+    assert!((x0 - (12.44 - 25.0)).abs() <= 1.0e-12, "x0={x0}");
+
     let mut x = pbc_top.xtop.clone();
-    // Shift methane outside the box to exercise put_back_in_box with HMR mol_mass.
+    // Shift methane outside the rigid box to exercise put_back_in_box inside step(0).
     for i in 0..5 {
         x[3 * i] += 26.0;
     }
