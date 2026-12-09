@@ -88,6 +88,7 @@ cargo test --release --features metal -p rustfep --test metal_gate   # static an
 RUSTFEP_THREADS=4 cargo test --release --features metal -p rustfep --test metal_gate -- --ignored --nocapture   # drift vs CPU spread, relaxed-gate replicas (~25 min)
 RUSTFEP_METAL=1 RUSTFEP_THREADS=4 cargo test --release --features metal -p rustfep --test relaxed_gate -- --ignored --nocapture
 python3 scripts/bench/metal_check.py                     # run-to-run and thread-count identity (feature build)
+python3 scripts/bench/thrombin_bench.py --save base && python3 scripts/bench/metal_identity.py base   # a later build against a saved one, byte for byte (docs/perf-metal.md, C1)
 python3 scripts/bench/thrombin_bench.py --rounds 7 --configs rustfep_f4,rustfep_m4 --label metal   # feature build
 python3 scripts/reference/thrombin_dg.py metal && python3 scripts/reference/thrombin_dg.py metal-report   # ΔG replicas
 python3 scripts/reference/thrombin_dg.py metal --seeds 3001-3040 && python3 scripts/reference/thrombin_dg.py metal-hpc-report   # 40 replicas vs the habrok CPU replicas (~2.5 h); exits 1 if not met

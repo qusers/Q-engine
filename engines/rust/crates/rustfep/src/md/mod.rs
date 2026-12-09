@@ -81,7 +81,13 @@ mod no_metal {
     pub enum MetalPairs {}
 
     impl MetalPairs {
-        pub fn set_lists(&mut self, _: &NeighbourTable, _: std::time::Instant) {
+        pub fn build_lists(
+            &mut self,
+            _: &mut NeighbourTable,
+            _: &[crate::nonbonded::Pair],
+            _: &[crate::nonbonded::Pair],
+            _: &[Option<usize>],
+        ) {
             match *self {}
         }
         pub fn submit(&mut self, _: &[f64]) {

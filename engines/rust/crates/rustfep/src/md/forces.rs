@@ -393,10 +393,7 @@ impl System {
         if let Some(gpu) = &mut self.gpu {
             // After the lists (building it inside the list task, beside the
             // LRF fields, was not faster: docs/metal.md, P1).
-            let table = &mut self.par.gpu_table;
-            let t = std::time::Instant::now();
-            table.build(self.natom, self.nat_solute, &self.pairs, &self.pw, &self.ww);
-            gpu.set_lists(table, t);
+            gpu.build_lists(&mut self.par.gpu_table, &self.pairs, &self.pw, &self.ww);
         }
         (self.par.pw, self.par.ww) = solvent_rows;
         if self.rc_lrf.is_some() {
@@ -1054,6 +1051,11 @@ impl System {
             outs
         };
         profile::lap(profile::REGION, t);
+        // Metal: the CPU buffers are reduced while the GPU still runs; its
+        // buffer is added last, as `reduce_blocks` would add it.
+        let t = profile::start();
+        crate::par::reduce_blocks(&bufs[..nb + 1], d);
+        profile::lap(profile::REDUCE, t);
         let gpu_energies = self.gpu.as_mut().map(|gpu| gpu.finish(&mut bufs[nb + 1]));
         // A nonfinite GPU result (f32 overflow at a very close contact):
         // the same terms on the same lists in f64 with Q's serial kernels.
@@ -1064,9 +1066,13 @@ impl System {
                 self.cpu_pair_terms(x, buf)
             })
         });
-        let t = profile::start();
-        crate::par::reduce_blocks(&bufs, d);
-        profile::lap(profile::REDUCE, t);
+        if on_gpu {
+            let t = profile::start();
+            for (o, v) in d.iter_mut().zip(&bufs[nb + 1]) {
+                *o += v;
+            }
+            profile::lap(profile::REDUCE, t);
+        }
         self.par.fast_bufs = bufs;
         let mut bonded = [0.0f64; 8];
         for o in &outs[..nb] {
@@ -1298,8 +1304,6 @@ impl System {
             // The current lists go to the GPU before it takes over, so a
             // step before the next rebuild has all its pair terms (before
             // the first rebuild the lists are empty, as the table is).
-            let table = &mut self.par.gpu_table;
-            let t = std::time::Instant::now();
             crate::neighbours::NeighbourTable::validate(
                 self.natom,
                 self.nat_solute,
@@ -1307,8 +1311,7 @@ impl System {
                 &self.pw,
                 &self.ww,
             )?;
-            table.build(self.natom, self.nat_solute, &self.pairs, &self.pw, &self.ww);
-            gpu.set_lists(table, t);
+            gpu.build_lists(&mut self.par.gpu_table, &self.pairs, &self.pw, &self.ww);
             self.gpu = Some(gpu);
             self.par.fast = true;
             // The LRF fields in the fast mode's form as well.
