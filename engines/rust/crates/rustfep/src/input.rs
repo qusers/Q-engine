@@ -884,7 +884,11 @@ fn hmr_flag(prm: &mut PrmFile) -> R<bool> {
     let Some(v) = line_by_key(prm, "hmr") else {
         return Ok(false);
     };
-    let word = v.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    let word = v
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     match word.as_str() {
         "on" | "1" | "true" | "yes" => Ok(true),
         "off" | "0" | "false" | "no" => Ok(false),

@@ -71,6 +71,7 @@ epsilon 1-4:
 0 No. of 1-4 neighbours
 00000000000000000000000000000000000000000000000000000000000000000000000000000000
 000000000000000000000000000000000000000000000
+0 No. of long 1-4 neighbours
 10 No. of excluded neighbours
 11110000000000000000000001110000000000000000000000110000000000000000000000010000
 000000000000000000000000000000000000000000000
@@ -382,7 +383,8 @@ fn hmr_runs_with_fire_and_pbc() {
     let mut x = top.xtop.clone();
     let mut v = vec![0.0; x.len()];
     let mut lines = Vec::new();
-    sys.fire_minimize(&mut x, &mut v, &Fire::from_input(&inp_fire), &mut lines).unwrap();
+    sys.fire_minimize(&mut x, &mut v, &Fire::from_input(&inp_fire), &mut lines)
+        .unwrap();
     assert!(!lines.is_empty());
     assert!(x.iter().all(|c| c.is_finite()));
 

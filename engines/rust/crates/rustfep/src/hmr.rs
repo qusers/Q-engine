@@ -78,7 +78,9 @@ pub fn repartition_masses(
     target: f64,
 ) -> Result<(Vec<f64>, HmrReport), String> {
     if !target.is_finite() || target <= 0.0 {
-        return Err(format!("hmr_target_mass must be finite and > 0, got {target}"));
+        return Err(format!(
+            "hmr_target_mass must be finite and > 0, got {target}"
+        ));
     }
     let natom = top.nat_pro;
     let nsol = top.nat_solute;
