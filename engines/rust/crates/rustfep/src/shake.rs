@@ -119,26 +119,13 @@ impl Shake {
         flags: ShakeFlags,
         excl: &[bool],
     ) -> Shake {
-        Self::with_owners(top, fep, lambdas, flags, excl, ShakeOwners::main())
-    }
-
-    /// `init_shake` with Q `dev`'s solver ownership (see [`ShakeOwners`]),
-    /// using the topology's unmodified atom-type masses.
-    pub fn with_owners(
-        top: &Topology,
-        fep: Option<&Fep>,
-        lambdas: &[f64],
-        flags: ShakeFlags,
-        excl: &[bool],
-        owners: ShakeOwners,
-    ) -> Shake {
         let masses = crate::hmr::raw_masses(top);
-        Self::with_owners_and_masses(top, fep, lambdas, flags, excl, owners, &masses)
+        Self::with_owners(top, fep, lambdas, flags, excl, ShakeOwners::main(), &masses)
     }
 
-    /// `init_shake` with Q `dev`'s solver ownership and explicit per-atom
-    /// `masses` (raw topology masses or HMR-repartitioned masses).
-    pub fn with_owners_and_masses(
+    /// `init_shake` with Q `dev`'s solver ownership (see [`ShakeOwners`]) and
+    /// the run's per-atom `masses` (raw or HMR-repartitioned).
+    pub fn with_owners(
         top: &Topology,
         fep: Option<&Fep>,
         lambdas: &[f64],

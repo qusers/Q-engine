@@ -73,20 +73,10 @@ impl Constraints {
     }
 
     /// `init_constraints` (Q `dev`) or `init_shake` (Q main), from the
-    /// input's rules (applying HMR when `inp.hmr` is on). `winv` is Q's
-    /// default-`REAL` inverse mass per atom.
+    /// input's rules, with the run's per-atom `masses` (raw or HMR; see
+    /// [`crate::hmr::atom_masses`]). `winv` is Q's default-`REAL` inverse
+    /// mass per atom.
     pub fn build(
-        top: &Topology,
-        fep: Option<&Fep>,
-        inp: &QdynInput,
-        excl: &[bool],
-    ) -> Result<Built, String> {
-        let (masses, _) = crate::hmr::atom_masses(top, fep, inp)?;
-        Self::build_with_masses(top, fep, inp, excl, &masses)
-    }
-
-    /// [`Self::build`] with precomputed per-atom `masses` (raw or HMR).
-    pub fn build_with_masses(
         top: &Topology,
         fep: Option<&Fep>,
         inp: &QdynInput,
@@ -99,7 +89,7 @@ impl Constraints {
             hydrogens: inp.shake_hydrogens,
         };
         if inp.constraint_rules == ConstraintRules::Main {
-            let shake = Shake::with_owners_and_masses(
+            let shake = Shake::with_owners(
                 top,
                 fep,
                 &inp.lambdas,
@@ -140,7 +130,7 @@ impl Constraints {
             excluded += c.init_settle(top, excl, &winv, &mut cod, &mut cleared)?;
         }
         let claimed: Vec<bool> = cod.iter().map(|&k| k < 0).collect();
-        let mut shake = Shake::with_owners_and_masses(
+        let mut shake = Shake::with_owners(
             top,
             fep,
             &inp.lambdas,

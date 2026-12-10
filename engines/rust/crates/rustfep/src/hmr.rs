@@ -66,11 +66,6 @@ pub fn atom_masses(
     Ok((masses, Some(report)))
 }
 
-/// Repartitioned atomic masses (amu) with HMR enabled.
-pub fn hmr_masses(top: &Topology, fep: Option<&Fep>, target: f64) -> Result<Vec<f64>, String> {
-    repartition_masses(top, fep, target).map(|(m, _)| m)
-}
-
 /// Computes HMR atomic masses and the run-log report (QGPU `Context::init_masses`).
 pub fn repartition_masses(
     top: &Topology,
@@ -388,7 +383,7 @@ mod tests {
         );
 
         // Custom target mass.
-        let custom = hmr_masses(&top, None, 2.5).unwrap();
+        let (custom, _) = repartition_masses(&top, None, 2.5).unwrap();
         assert_close(custom[0], 6.043, "CH4 carbon at target 2.5");
         for &m in &custom[1..5] {
             assert_close(m, 2.5, "CH4 H at target 2.5");

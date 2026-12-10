@@ -61,9 +61,10 @@ fn resolve(top: &Topology, text: &str) -> Result<usize, String> {
 }
 
 impl InputRestraints {
+    /// With the topology's unmodified masses; runs use [`Self::with_masses`]
+    /// with `System`'s (possibly HMR) masses.
     pub fn new(top: &Topology, inp: &QdynInput) -> Result<InputRestraints, String> {
-        let (masses, _) = crate::hmr::atom_masses(top, None, inp)?;
-        Self::with_masses(top, inp, &masses)
+        Self::with_masses(top, inp, &crate::hmr::raw_masses(top))
     }
 
     /// [`Self::new`] with explicit per-atom `masses` (raw or HMR).

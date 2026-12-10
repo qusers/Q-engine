@@ -520,7 +520,7 @@ impl System {
         // Single source of truth for atomic masses (raw or HMR-repartitioned).
         let (mass, hmr_report) = crate::hmr::atom_masses(top, fep, inp)?;
         // init_shake (Q main) or init_constraints (Q dev rules).
-        let built = Constraints::build_with_masses(top, fep, inp, &sp.excl, &mass)?;
+        let built = Constraints::build(top, fep, inp, &sp.excl, &mass)?;
         let (shake, constraints, detail_temps) =
             (built.shake, built.constraints, built.detail_temps);
         let removed: Vec<usize> = shake
