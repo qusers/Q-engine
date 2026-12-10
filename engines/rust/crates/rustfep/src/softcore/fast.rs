@@ -1109,11 +1109,7 @@ impl Nonlinear {
             let mut dj2z = [0.0f64; 2];
 
             for s in 0..ns {
-                let lam = if rest_half == 1.0 {
-                    lambdas[s]
-                } else {
-                    lambdas[s] * rest_half
-                };
+                let lam = lambdas[s];
                 let st = &tables.states[s];
                 let range = offsets[s]..offsets[s + 1];
                 let mut els = el2[s];

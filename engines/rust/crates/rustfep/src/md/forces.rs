@@ -1012,7 +1012,8 @@ impl System {
                 qp.qq_energy_rest(sp, lambdas, rest_scale, x, dd, &mut e.q);
                 profile::lap(profile::QQ_KERNEL, tq);
                 for (s, &l) in lambdas.iter().enumerate() {
-                    e.q_bonded.push(qb.state_rest(s, l, rest_scale.full, x, dd, morse));
+                    e.q_bonded
+                        .push(qb.state_rest(s, l, rest_scale.full, x, dd, morse));
                 }
             }
             profile::lap(profile::REST, t);
@@ -1228,7 +1229,8 @@ impl System {
             }
             let rest_full = self.rest_scale.full;
             for (s, &l) in self.lambdas.iter().enumerate() {
-                e.q_bonded.push(qb.state_rest(s, l, rest_full, x, d, &mut self.morse));
+                e.q_bonded
+                    .push(qb.state_rest(s, l, rest_full, x, d, &mut self.morse));
             }
         }
         crate::par::profile::add(4, t);

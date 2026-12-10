@@ -399,47 +399,6 @@ impl QBonded {
         }
         e
     }
-
-    fn qtorsion_rest(
-        &self,
-        s: usize,
-        lambda: f64,
-        rest_full: f64,
-        x: &[f64],
-        d: &mut [f64],
-        m: &MorseState,
-    ) -> f64 {
-        let mut e = 0.0;
-        let w = lambda * rest_full;
-        for (ip, t) in self.torsions.iter().enumerate() {
-            let ic = t.cod[s];
-            if ic <= 0 {
-                continue;
-            }
-            let p = self.torsion_types[ic as usize - 1];
-            let (gamma, bond) = Self::coupling(&self.torsion_couplings, ip, false, m);
-            let g = Dihedral::new(&t.atoms, x);
-            let arg = p.rmult * g.phi - p.deltor;
-            let (sin, cos) = crate::bonded::sin_cos(arg);
-            let pe = p.fk * (1.0 + cos);
-            e += pe * gamma;
-            let dv = -(p.rmult * p.fk * sin * gamma * w);
-            if self.qgpu_singularity {
-                let sp = g.phi.sin();
-                let dv = if sp.abs() < 1.0e-6 {
-                    let c = if g.scp < 0.0 { -1.0 } else { 1.0 };
-                    p.fk * (p.rmult * p.rmult) * gamma * w * cos / c
-                } else {
-                    -dv / sp
-                };
-                g.apply_unit(&t.atoms, dv, d);
-            } else {
-                g.apply(&t.atoms, dv, d);
-            }
-            self.add_morse(bond, pe * rest_full, d, m);
-        }
-        e
-    }
 }
 
 fn clamp_sin(s: f64) -> f64 {

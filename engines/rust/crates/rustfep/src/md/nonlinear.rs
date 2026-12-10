@@ -48,7 +48,9 @@ pub(super) fn check(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> Resul
     }
     let rest_val = inp.rest_scale_value();
     if !rest_val.is_finite() || rest_val <= 0.0 || rest_val > 1.0 {
-        return Err(format!("rest_scale must be finite and in (0, 1], got {rest_val}"));
+        return Err(format!(
+            "rest_scale must be finite and in (0, 1], got {rest_val}"
+        ));
     }
     if !inp.foreign_rest.is_empty() && inp.foreign_rest.len() != inp.foreign_lambdas.len() {
         return Err(format!(
@@ -62,7 +64,9 @@ pub(super) fn check(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> Resul
         .iter()
         .find(|&&v| !v.is_finite() || v <= 0.0 || v > 1.0)
     {
-        return Err(format!("[foreign_rest] value {bad} must be finite and in (0, 1]"));
+        return Err(format!(
+            "[foreign_rest] value {bad} must be finite and in (0, 1]"
+        ));
     }
     let rest_scaled = rest_val != 1.0 || inp.foreign_rest.iter().any(|&v| v != 1.0);
     if rest_scaled {

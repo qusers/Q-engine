@@ -87,7 +87,14 @@ impl System {
         self.nonbonded_terms(x, &mut d, &mut e);
         e.restraints = self.input_restraints.energy(&self.lambdas, x, &mut d);
         if let Some((qp, _)) = &self.q {
-            qp.qq_energy_rest(&self.sp, &self.lambdas, self.rest_scale, x, &mut d, &mut e.q);
+            qp.qq_energy_rest(
+                &self.sp,
+                &self.lambdas,
+                self.rest_scale,
+                x,
+                &mut d,
+                &mut e.q,
+            );
         }
         let t = e.totals(&self.lambdas);
         let oq = old.totals(&self.lambdas).q;

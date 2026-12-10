@@ -26,8 +26,16 @@ use rustfep::topology::{
 ///   1..3 bonds from Q4 -> near-Q in `QPairs::qq`; 9 is 4 bonds from Q4 -> in `qp_list`)
 /// - atoms 11..=16 (0-based 10..16): 2 SPC water molecules
 fn build_topology(geometric: bool) -> Topology {
-    let (a_c, b_c) = if geometric { (450.0, 17.0) } else { (1.8, 0.12) };
-    let (a_o, b_o) = if geometric { (600.0, 22.0) } else { (1.7, 0.15) };
+    let (a_c, b_c) = if geometric {
+        (450.0, 17.0)
+    } else {
+        (1.8, 0.12)
+    };
+    let (a_o, b_o) = if geometric {
+        (600.0, 22.0)
+    } else {
+        (1.7, 0.15)
+    };
     let atom_type = |name: &str, mass: f64, a: f64, b: f64| AtomType {
         mass,
         avdw: [a, a, 0.5 * a],
@@ -434,7 +442,13 @@ fn make_system(
     let top = build_topology(geometric);
     let fep_text = build_fep(mode, geometric, false);
     let f = fep::load(&fep_text, &top).unwrap();
-    let inp_text = build_input(lambdas, rest_scale, foreign_lambdas, foreign_rest, foreign_mode);
+    let inp_text = build_input(
+        lambdas,
+        rest_scale,
+        foreign_lambdas,
+        foreign_rest,
+        foreign_mode,
+    );
     let inp = input::parse(&inp_text).unwrap();
     let mut sys = System::try_new(&top, Some(&f), &inp).unwrap();
     sys.set_fast(fast);
@@ -460,8 +474,16 @@ fn r1_scale_one_matches_no_rest_bitwise() {
                 Mode::Linear => &[],
                 Mode::Gapsys | Mode::Beutler => &unit_rest,
             };
-            let (top, mut base) =
-                make_system(mode, geometric, [0.6, 0.4], None, fl, &[], "correction", fast);
+            let (top, mut base) = make_system(
+                mode,
+                geometric,
+                [0.6, 0.4],
+                None,
+                fl,
+                &[],
+                "correction",
+                fast,
+            );
             let (_, mut one) = make_system(
                 mode,
                 geometric,
@@ -500,8 +522,16 @@ fn r1_scale_one_matches_no_rest_bitwise() {
                     eb.totals(&one.lambdas).potential.to_bits()
                 );
                 assert_eq!(ta.tfree.to_bits(), tb.tfree.to_bits());
-                assert!(x0.iter().map(|v| v.to_bits()).eq(x1.iter().map(|v| v.to_bits())));
-                assert!(v0.iter().map(|v| v.to_bits()).eq(v1.iter().map(|v| v.to_bits())));
+                assert!(
+                    x0.iter()
+                        .map(|v| v.to_bits())
+                        .eq(x1.iter().map(|v| v.to_bits()))
+                );
+                assert!(
+                    v0.iter()
+                        .map(|v| v.to_bits())
+                        .eq(v1.iter().map(|v| v.to_bits()))
+                );
                 if let (Some(fa), Some(fb)) = (&ea.foreign, &eb.foreign) {
                     assert!(
                         fa.work
@@ -562,21 +592,32 @@ fn r2_scaled_components_match_s_and_sqrt_s() {
                 let ts = es.totals(&lambdas);
 
                 // Ensure scaled components are nonzero so checks are non-vacuous.
-                assert!(es.rest_tor.abs() > 1e-3, "expected nonzero 4-Q topology torsion");
+                assert!(
+                    es.rest_tor.abs() > 1e-3,
+                    "expected nonzero 4-Q topology torsion"
+                );
                 assert!(t1.q[2].abs() > 1e-3, "expected nonzero Q torsion");
                 assert!(
-                    e1.q.iter().any(|q| q.qq_el.abs() > 1e-3 && q.qq_vdw.abs() > 1e-6),
+                    e1.q.iter()
+                        .any(|q| q.qq_el.abs() > 1e-3 && q.qq_vdw.abs() > 1e-6),
                     "expected nonzero Q-Q nonbonded"
                 );
                 assert!(
                     e1.q.iter().any(|q| q.qp_el.abs() > 1e-3),
                     "expected nonzero Q-P nonbonded"
                 );
-                assert!(e1.qw.iter().any(|w| w.0.abs() > 1e-3), "expected nonzero Q-W nonbonded");
+                assert!(
+                    e1.qw.iter().any(|w| w.0.abs() > 1e-3),
+                    "expected nonzero Q-W nonbonded"
+                );
 
                 // 4-Q topology torsion scales by s; mixed and P torsions stay unscaled.
                 let non_rest_tor = e1.torsion - es.rest_tor;
-                check_rel("topology torsion", es.torsion, non_rest_tor + s * es.rest_tor);
+                check_rel(
+                    "topology torsion",
+                    es.torsion,
+                    non_rest_tor + s * es.rest_tor,
+                );
 
                 // Q bonded: bond/angle/improper unscaled, torsion scaled by s.
                 check_rel("q_bond", ts.q[0], t1.q[0]);
@@ -781,20 +822,44 @@ fn r2_input_validation_and_rejections() {
     // Invalid rest_scale values rejected by parser.
     for bad in [0.0, -0.5, 1.01, f64::NAN] {
         let txt = build_input([0.5, 0.5], Some(bad), &[], &[], "correction");
-        assert!(input::parse(&txt).is_err(), "expected error for rest_scale={bad}");
+        assert!(
+            input::parse(&txt).is_err(),
+            "expected error for rest_scale={bad}"
+        );
     }
     // Mismatched [foreign_rest] length rejected by parser.
-    let txt = build_input([0.5, 0.5], Some(0.5), &[0.0, 0.5, 1.0], &[1.0, 0.5], "correction");
-    assert!(input::parse(&txt).is_err(), "expected length mismatch error");
+    let txt = build_input(
+        [0.5, 0.5],
+        Some(0.5),
+        &[0.0, 0.5, 1.0],
+        &[1.0, 0.5],
+        "correction",
+    );
+    assert!(
+        input::parse(&txt).is_err(),
+        "expected length mismatch error"
+    );
 
     // Out-of-range [foreign_rest] value rejected by parser.
-    let txt = build_input([0.5, 0.5], Some(0.5), &[0.0, 1.0], &[1.0, 0.0], "correction");
-    assert!(input::parse(&txt).is_err(), "expected range error for foreign_rest=0");
+    let txt = build_input(
+        [0.5, 0.5],
+        Some(0.5),
+        &[0.0, 1.0],
+        &[1.0, 0.0],
+        "correction",
+    );
+    assert!(
+        input::parse(&txt).is_err(),
+        "expected range error for foreign_rest=0"
+    );
 
     // REST2 with EVB [off_diagonals] rejected by System::try_new.
     let txt = build_input([0.5, 0.5], Some(0.5), &[], &[], "correction");
     let inp = input::parse(&txt).unwrap();
-    assert!(System::try_new(&top, Some(&f_evb), &inp).is_err(), "expected REST2 + EVB rejection");
+    assert!(
+        System::try_new(&top, Some(&f_evb), &inp).is_err(),
+        "expected REST2 + EVB rejection"
+    );
 
     // REST2 with NEQ [lambda_scaling] rejected by System::try_new.
     let txt = format!(
@@ -802,5 +867,8 @@ fn r2_input_validation_and_rejections() {
         build_input([1.0, 0.0], Some(0.5), &[], &[], "correction")
     );
     let inp = input::parse(&txt).unwrap();
-    assert!(System::try_new(&top, Some(&f_ok), &inp).is_err(), "expected REST2 + NEQ rejection");
+    assert!(
+        System::try_new(&top, Some(&f_ok), &inp).is_err(),
+        "expected REST2 + NEQ rejection"
+    );
 }
