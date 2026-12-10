@@ -303,6 +303,13 @@ unchanged.
   0–1 and 10–11 accept 0.000 (inner pairs 0.22–0.70), and their BAR steps
   are +7.5 and −7.9 kcal/mol. Evenly spaced linear-λ windows leave no
   overlap next to the end states; no round trips. See amendment 1 of G5.
+- **G1 B1, B2 gate with leap-frog BAOAB** (job 35713235,
+  `feat/qgpu-baoab-hmr` `c986ec1`): fmt, clippy and the fixture-free
+  roster pass (112 tests); langevin 6/6, including
+  `b1_harmonic_and_constrained_bond_equipartition` (B1: harmonic modes and
+  LINCS/SHAKE-constrained bonds at ωdt 0.5, 0.8 and γdt 0.004, 0.4, within
+  3 SE and 2 %); hmr 5/5. The exact table (`langevin_harmonic.py`) gives
+  T_conf = T_kin = 1.000000 for the new scheme. **B1 and B2 are met.**
 - **G1 B3, first run with leap-frog BAOAB** (job 35712881, `098b523`, T14
   water edge 1a_1c, 2 fs, 22 ps per arm): **fails** on the solvent.
   Langevin 10/ps against Berendsen 10 fs: Tfree all 299.42 ± 0.23 vs
