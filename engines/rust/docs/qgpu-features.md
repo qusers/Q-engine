@@ -353,6 +353,16 @@ runs stay recorded as failed for acceptance.
   ΔG −1.37 ± 0.31 (z −0.65); acceptance 0.025 and 0.050 at the end pairs
   and 0.000 in the middle, as with REST2 on. REST2 is not the cause; the
   window spacing is.
+- **G5 R4 on T15, REST2 on** (job 35715567, rest_min 0.6, otherwise as
+  above, 2503 s): acceptance **fails** at the end pairs (0.000 at λ2 0 →
+  0.053, 0.075 and 0.100 at the last two pairs; inner pairs 0.13–0.63).
+  ΔG 12.88 ± 0.27 (z −1.68) still agrees. Next to the end states the REST2
+  scale changes (1 → 0.945) in the same step as the steepest part of the
+  soft-core λ path, which removes overlap that REST2 off still has.
+  Per amendment 2, R4 is met for the HREX driver by the REST2-off run;
+  REST2 across the whole λ ladder is not useful on this leg. QGPU's later
+  workflow (b539828c) puts REST2 on a separate branch at each end state,
+  which is not part of #144.
 - **G5 R4 on T15, REST2 off** (job 35715566, `feat/qgpu-integration`
   `5ab0c04`, FEP_6e_1b water leg, Gapsys soft-core, 20 even windows,
   80 cycles × 500 steps, 8 threads, 1729 s): **met.** Acceptance 0.125–0.750
