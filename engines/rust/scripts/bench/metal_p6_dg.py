@@ -21,7 +21,8 @@ and SD ratio within [1/3, 3].
   python3 scripts/bench/metal_p6_dg.py run --engine fast
   python3 scripts/bench/metal_p6_dg.py report
 
-Runs in build/p6/<engine>_<seed>/; a replica records the executable's
+Runs in build/p6/<engine>_<seed>/. P6_EXE=<binary> P6_SOURCE=<commit> runs a
+kept copy instead of target/release/rustfep; a replica records the executable's
 digest and commit in done.json and is refused on resume if they differ.
 The fast replicas depend only on the CPU code, which P1/P5 keep in bits,
 so they may be reused across increments while their executable's fast
@@ -44,7 +45,10 @@ import metal_systems as ms  # noqa: E402
 
 ROOT = ms.ROOT
 WORK = ROOT / "build/p6"
-RUSTFEP = ROOT / "target/release/rustfep"
+RUSTFEP = Path(os.environ.get("P6_EXE", ROOT / "target/release/rustfep"))
+# P6_SOURCE: the commit an executable kept under build/ was built from
+# (the checkout may have moved on, or hold another agent's edits).
+SOURCE = os.environ.get("P6_SOURCE")
 RESULT = ROOT / "docs/results/metal_p6_dg.json"
 WINDOWS = [0.0, 0.25, 0.5, 0.75, 1.0]
 STEPS = 5000
@@ -77,7 +81,7 @@ def sha256(path):
 
 def producer():
     git = lambda *a: subprocess.run(["git", "-C", str(ROOT), *a], capture_output=True, text=True).stdout.strip()
-    return {"executable_sha256": sha256(RUSTFEP), "source": git("describe", "--always", "--dirty", "--abbrev=12"),
+    return {"executable_sha256": sha256(RUSTFEP), "source": SOURCE or git("describe", "--always", "--dirty", "--abbrev=12"),
             "protocol_sha256": hashlib.sha256("\0".join(window_input(k, 0) for k in range(5)).encode()).hexdigest(),
             "fep_sha256": hashlib.sha256(ms.fep_text("gapsys").encode()).hexdigest()}
 
