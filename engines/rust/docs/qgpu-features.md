@@ -97,6 +97,34 @@ differs from one with the counter reset. The split-versus-whole
 difference with Langevin is of the same order as with Berendsen
 (within a factor of 10).
 
+**Amendment 2 (2026-12-10, user approved; before implementation).**
+QGPU's Langevin update (noise added to the leap-frog half-step velocity)
+heats stiff modes: the configurational temperature of a harmonic mode is
+7–43 % too high at ωdt = 0.5–0.8 (`scripts/qgpu/langevin_harmonic.py`), and
+HMR at 4 fs ran 22–38 K hot (job 35704607). rustFEP replaces it with a
+splitting that samples configurations correctly, such as BAOAB or its
+leap-frog form, with the constraints applied as RATTLE or as in GROMACS'
+`sd` integrator. The choice is researched and documented in
+`docs/langevin-integrator.md`. This is a repaired QGPU defect: it is the
+default for `thermostat langevin`, with no switch back. The keys, the
+noise stream (L1) and the counter (L5a) stay. The criteria:
+
+- **B1.** A fixture-free test integrates a harmonic oscillator (and one
+  bond under the same constraint code path) with the new update. ⟨ω²x²⟩/kT
+  is 1 within 3 SE and within 2 % at ωdt = 0.5 and 0.8, γdt = 0.004 and 0.4.
+  An exact (stdlib) analysis of the new update in
+  `scripts/qgpu/langevin_harmonic.py` shows the same.
+- **B2.** L1, L2, L4, L5a and N0 still pass: Berendsen is byte-identical.
+- **B3.** On the T14 water edge at 2 fs (L3 setup), Langevin (10/ps)
+  against Berendsen (10 fs, the Q-identical control): Tfree for all,
+  solute and solvent, and the mean potential energy agree within
+  max(3 combined SE, 0.5 K) and 3 combined SE. This replaces L3a/L3b.
+- **H3''.** HMR, Langevin 10/ps, LINCS SETTLE, 4 fs, starting from the HMR
+  state: two seeds × 400 ps on the T14 protein edge 1a_1c with no crash,
+  no hot atoms after 5 ps, Tfree within ±3 K of 298 K, and mean Upot
+  within 3 combined SE of the stable 4 fs Berendsen-100 fs HMR run on
+  the same start.
+
 ### G2 Hydrogen mass repartitioning (#126 and #153)
 
 Input keys `hmr` (`off` by default) and `hmr-target-mass` (3.024 by
