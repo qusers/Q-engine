@@ -393,6 +393,23 @@ impl Lincs {
         )
     }
 
+    /// Formats a LINCS failure with the 1-based atom numbers of the failing
+    /// constraint (`(atoms i j)`), keeping Q's leading wording.
+    pub fn failure_message(&self, failure: LincsFailure) -> String {
+        let c = failure.constraint;
+        let atoms = c
+            .checked_sub(1)
+            .and_then(|k| Some((self.atom_i.get(k)? + 1, self.atom_j.get(k)? + 1)));
+        match (atoms, failure.error) {
+            (Some((i, j)), Some(e)) => format!(
+                "LINCS failed for constraint {c} (atoms {i} {j}); maximum relative error = {}",
+                es12_4(e)
+            ),
+            (Some((i, j)), None) => format!("LINCS failed for constraint {c} (atoms {i} {j})"),
+            (None, _) => failure.message(),
+        }
+    }
+
     fn par(&self) -> bool {
         // The per-constraint loops of one solver run serially by default:
         // forking them per item cost more than the work at every thread count

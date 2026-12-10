@@ -199,3 +199,66 @@ def test_hmr_off_n0_matches_no_hmr_key(tmp_path):
     state_a, state_b = eng_a.get_state(), eng_b.get_state()
     assert np.array_equal(state_a["coords"], state_b["coords"])
     assert np.array_equal(state_a["velocities"], state_b["velocities"])
+
+
+def test_inspect_system_reports_hmr_and_lincs(tmp_path):
+    (tmp_path / "system.top").write_text(METHANE_WATER_TOP)
+    inp = tmp_path / "lincs.inp"
+    inp.write_text(
+        """\
+[MD]
+steps                     5
+stepsize                  4.0
+temperature               300.0
+bath_coupling             100.0
+random_seed               42
+initial_temperature       300.0
+constrain_solvent         on
+constrain_hydrogens       on
+constraint_algorithm      LINCS SETTLE
+hmr                       on
+
+[cut-offs]
+solute_solute             10.0
+solvent_solvent           10.0
+solute_solvent            10.0
+
+[sphere]
+shell_radius              0.85
+shell_force               10.0
+
+[solvent]
+polarization              off
+
+[intervals]
+non_bond                  5
+output                    5
+energy                    2
+
+[files]
+topology                  system.top
+final                     final.re
+energy                    run.en
+"""
+    )
+    eng = rustfep.Engine(inp)
+    info = eng.inspect_system()
+    assert info["n_atoms"] == 8
+    assert info["n_solute"] == 5
+    assert info["hmr_report"] == {
+        "target_mass": 3.024,
+        "repartitioned_hydrogens": 4,
+        "kept_heavier": [],
+    }
+    assert np.isclose(info["raw_masses"][0], 12.011)
+    assert np.isclose(info["masses"][0], 3.947)
+    assert np.allclose(info["masses"][1:5], 3.024)
+    assert len(info["lincs_constraints"]) == 4
+    assert [(i, j) for i, j, _ in info["lincs_constraints"]] == [(1, 2), (1, 3), (1, 4), (1, 5)]
+    assert info["settle_constraints"] == 3
+    assert info["shake_constraints"] == []
+
+    eng.update_config(hmr=False)
+    info_off = eng.inspect_system()
+    assert info_off["hmr_report"] is None
+    assert np.allclose(info_off["masses"], info_off["raw_masses"])

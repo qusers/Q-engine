@@ -13,7 +13,7 @@
 
 use crate::fep::Fep;
 use crate::input::{ConstraintAlgorithm, ConstraintRules, QdynInput};
-use crate::lincs::{Lincs, LincsFailure, es12_4};
+use crate::lincs::{Lincs, es12_4};
 use crate::settle::Settle;
 use crate::shake::{Shake, ShakeFlags, ShakeOwners, fep_bond_codes};
 use crate::topology::Topology;
@@ -362,14 +362,25 @@ impl Constraints {
     /// The initial LINCS projection of the starting coordinates
     /// (`init_constraints`), when LINCS is active.
     pub fn project_initial(&mut self, x: &mut [f64]) -> Result<(), String> {
-        if let Some(l) = &mut self.lincs {
-            l.initialize_positions(x).map_err(|f| {
-                format!(
-                    "Initial LINCS projection failed at constraint {}; maximum relative error = {}",
-                    f.constraint,
-                    es12_4(f.error.unwrap_or(0.0))
-                )
-            })?;
+        if let Some(l) = &mut self.lincs
+            && let Err(f) = l.initialize_positions(x)
+        {
+            let c = f.constraint;
+            let err = es12_4(f.error.unwrap_or(0.0));
+            let atoms = c
+                .checked_sub(1)
+                .and_then(|k| Some((l.atom_i.get(k)? + 1, l.atom_j.get(k)? + 1)));
+            let msg = match atoms {
+                Some((i, j)) => format!(
+                    "Initial LINCS projection failed at constraint {c} (atoms {i} {j}); \
+                     maximum relative error = {err}"
+                ),
+                None => format!(
+                    "Initial LINCS projection failed at constraint {c}; \
+                     maximum relative error = {err}"
+                ),
+            };
+            return Err(msg);
         }
         Ok(())
     }
@@ -378,9 +389,10 @@ impl Constraints {
     /// caller).
     pub fn apply(&mut self, x_reference: &[f64], x: &mut [f64]) -> Result<(), String> {
         if let Some(l) = &mut self.lincs {
-            let error = l
-                .positions(x_reference, x)
-                .map_err(|f: LincsFailure| f.message())?;
+            let error = match l.positions(x_reference, x) {
+                Ok(e) => e,
+                Err(f) => return Err(l.failure_message(f)),
+            };
             if error > crate::lincs::FATAL_ERROR {
                 return Err(format!(
                     "LINCS maximum relative constraint error = {}",

@@ -283,8 +283,10 @@ impl System {
                         crate::lincs::es12_4(lincs_error)
                     ));
                 }
-                if let Some(l) = sys.constraints.lincs.as_mut() {
-                    l.positions(reference, candidate).map_err(|f| f.message())?;
+                if let Some(l) = sys.constraints.lincs.as_mut()
+                    && let Err(f) = l.positions(reference, candidate)
+                {
+                    return Err(l.failure_message(f));
                 }
                 shake_strict(groups(), &winv32, reference, candidate)?;
                 round += 1;

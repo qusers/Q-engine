@@ -226,6 +226,31 @@ class Engine:
         on the system the next run() would build. The state does not change."""
         return FrameEnergies._from_native(self._native.compute(istep), self.n_atoms)
 
+    def inspect_system(self):
+        """Read-only inspection of masses, HMR report, atoms and active constraints."""
+        d = self._native.inspect_system()
+        return {
+            "n_atoms": d["n_atoms"],
+            "n_solute": d["n_solute"],
+            "raw_masses": np.frombuffer(d["raw_masses"], "<f8").astype(np.float64),
+            "masses": np.frombuffer(d["masses"], "<f8").astype(np.float64),
+            "heavy": list(d["heavy"]),
+            "excluded": list(d["excluded"]),
+            "shell": list(d["shell"]),
+            "atom_type_codes": list(d["atom_type_codes"]),
+            "atom_types": list(d["atom_types"]),
+            "residues": list(d["residues"]),
+            "solute_bonds": list(d["solute_bonds"]),
+            "q_atoms": list(d["q_atoms"]),
+            "q_softcore": d["q_softcore"],
+            "q_state_types": list(d["q_state_types"]),
+            "fep_bonds": list(d["fep_bonds"]),
+            "hmr_report": d["hmr_report"],
+            "lincs_constraints": list(d["lincs_constraints"]),
+            "shake_constraints": list(d["shake_constraints"]),
+            "settle_constraints": d["settle_constraints"],
+        }
+
     # ---- state
 
     def get_state(self):

@@ -451,3 +451,35 @@ final                     final.re
     assert!(x.iter().all(|c| c.is_finite()));
     assert!(x[0].abs() < 12.5, "wrapped x[0]={}", x[0]);
 }
+
+/// LINCS failures report both the 1-based constraint index and the 1-based atom
+/// numbers of the failing bond, while remaining silent on success.
+#[test]
+fn lincs_failure_reports_atoms() {
+    let top = methane_water_top();
+    let inp = input::parse(&sphere_inp(
+        "constrain_solvent         on\n\
+         constrain_hydrogens       on\n\
+         hmr                       on\n",
+        "",
+    ))
+    .unwrap();
+    let mut sys = System::try_new(&top, None, &inp).unwrap();
+    let x_old = top.xtop.clone();
+    let mut x_bad = x_old.clone();
+    // Constraint 3 joins atoms 1 (C at origin) and 4 (H at (-0.6293, 0.6293, -0.6293)).
+    // Displacing atom 4 by (+3, +3, 0) is orthogonal to the bond, so the linear step
+    // leaves it unchanged and the rotation step fails on constraint 3.
+    x_bad[9] += 3.0;
+    x_bad[10] += 3.0;
+    let err = sys.apply_constraints(&x_old, &mut x_bad).unwrap_err();
+    assert_eq!(err, "LINCS failed for constraint 3 (atoms 1 4)");
+
+    let lincs = sys.constraints.lincs.as_ref().unwrap();
+    let with_err = lincs.failure_message(rustfep::lincs::LincsFailure {
+        constraint: 2,
+        error: Some(1.25e-3),
+    });
+    assert!(with_err.starts_with("LINCS failed for constraint 2 (atoms 1 3);"));
+    assert!(with_err.contains("maximum relative error ="));
+}

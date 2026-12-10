@@ -1136,7 +1136,7 @@ impl System {
         crate::par::profile::add(8, t_upd);
         let error = match rl {
             Ok(e) => e,
-            Err(f) => return Some(Err(f.message())),
+            Err(f) => return Some(Err(lincs.failure_message(f))),
         };
         if error > crate::lincs::FATAL_ERROR {
             return Some(Err(format!(

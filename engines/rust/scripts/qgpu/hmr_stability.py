@@ -1,4 +1,5 @@
-"""Criterion H3 of docs/qgpu-features.md: HMR stability at 4 fs vs 2 fs control.
+"""Criterion H3 of docs/qgpu-features.md (with G2 Amendment 1 diagnostics):
+HMR stability at 4 fs and diagnostic arms from a shared equilibrated state.
 
 Supports a QligFEP T14 edge directory (e.g. $QGPU_T14_CASES/2.protein/FEP_1d_1c
 containing eq1..eq5.inp, md_0500_0500.inp, dualtop.top, FEP1.fep), a T14 root
@@ -9,14 +10,21 @@ In edge-directory mode:
   1. Replaces literal SEED_VAR in the .inp files with an integer seed (--seed).
   2. Runs eq1..eq5 in memory with rustfep.Engine (chaining state between stages,
      all output files off) starting from the topology.
-  3. Branches from the equilibrated eq5 state and runs md_0500_0500 for 100 ps
-     at 4 fs with hmr=on vs 100 ps at 2 fs with hmr=off, keeping the input's
-     existing constraint keys (e.g. constrain_solvent/constrain_hydrogens and
-     constraint_algorithm LINCS SETTLE; does not force SHAKE).
+  3. Prints the HMR report (repartitioned hydrogen count, every kept-heavier
+     atom, lightest heavy solute atoms, Q-atom audit and constraint counts).
+  4. Branches from the exact same equilibrated eq5 state and runs diagnostic
+     arms (each for --duration-ps or until crash, all output files off):
+       (a) 4 fs, HMR on,  LINCS SETTLE (existing input constraint keys)
+       (b) 4 fs, HMR on,  constraint_algorithm SHAKE SETTLE
+       (c) 4 fs, HMR on,  LINCS with higher order/iterations (reported as N/A:
+           rustFEP has no [MD] keys for LINCS order/rotations)
+       (d) 3 fs, HMR on,  LINCS SETTLE
+       (e) 4 fs, HMR off, LINCS SETTLE (early-crash control)
+       (ctrl) 2 fs, HMR off, LINCS SETTLE (baseline control; --skip-2fs-control)
+  5. On any crash, identifies the failing step, constraint number and atoms
+     (types, residues, raw/HMR masses, Q-atom vs protein, bonded neighbours).
 
-Exits non-zero if any stage crashes, produces non-finite temperatures, exceeds
-the hot-atom warning threshold, or if Tfree leaves [target - 30 K, target + 30 K]
-after the first 5 ps of the production run.
+Exits 0 iff Arm (a) (the H3 target) and the 2 fs control (unless skipped) pass.
 
 Usage (on Habrok via scripts/hpc/qgpu_check_job.sh):
     sbatch scripts/hpc/qgpu_check_job.sh <commit> py \\
@@ -28,6 +36,7 @@ Usage (on Habrok via scripts/hpc/qgpu_check_job.sh):
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
 import os
 from pathlib import Path
 import re
@@ -46,6 +55,10 @@ _TSCALE_RE = re.compile(
     r"Tfree\s*=\s*([-+0-9.eEnaif]+)"
 )
 _EQ_RE = re.compile(r"^eq(\d+)\.inp$", re.IGNORECASE)
+_STEP_RE = re.compile(r"\bstep\s+(\d+)\b")
+_LINCS_RE = re.compile(r"LINCS (?:failed for|projection failed at) constraint\s+(\d+)")
+_ATOMS_RE = re.compile(r"\(atoms\s+(\d+)\s+(\d+)\)")
+_SETTLE_RE = re.compile(r"SETTLE failed for HOH oxygen atom\s+(\d+)")
 
 
 def _strip_comment(line: str) -> str:
@@ -106,11 +119,9 @@ def _resolve_target(raw_path: Path | None) -> tuple[str, Path]:
     if not path.is_dir():
         raise FileNotFoundError(f"Path does not exist: {path}")
 
-    # Already an edge directory?
     if (path / "md_0500_0500.inp").is_file() or (path / "eq1.inp").is_file():
         return ("edge", path)
 
-    # Otherwise search protein leg first, then directly under path.
     search_root = path / "2.protein" if (path / "2.protein").is_dir() else path
     candidates = sorted(
         d
@@ -125,7 +136,6 @@ def _resolve_target(raw_path: Path | None) -> tuple[str, Path]:
     for cand in candidates:
         has_lin, asym, reason = _fep_linear_score(cand)
         scored.append((has_lin, asym, cand.name, cand, reason))
-    # Highest linear score, then highest asymmetric softcore count, then lexicographic name.
     scored.sort(key=lambda t: (-t[0], -t[1], t[2]))
     best = scored[0]
     print(f"Auto-selected edge {best[3]} ({best[4]}) from {len(candidates)} candidates")
@@ -167,8 +177,6 @@ def _switch_stage(engine: rustfep.Engine, stage_text: str, workdir: Path) -> rus
         engine.set_input(stage_text)
         return engine
     except ValueError:
-        # Fallback if a stage changes fep/restraint files: carry state into a fresh Engine
-        # without touching a non-existent on-disk restart file during __init__.
         state = engine.get_state()
         init_text = _inp.set_key(stage_text, "files", "restart", None)
         init_text = _inp.set_key(init_text, "MD", "initial_temperature", "298.0")
@@ -188,13 +196,18 @@ def _configure_md_run(
     n_steps: int,
     sample_steps: int,
     output_steps: int,
+    constraint_algorithm: str | None = None,
 ) -> None:
-    """Applies H3 production settings in memory, keeping existing constraint keys."""
+    """Applies production settings in memory, keeping existing constraint keys
+    unless constraint_algorithm is explicitly overridden."""
+    if constraint_algorithm is not None:
+        text = _inp.set_key(engine.input_text, "MD", "constraint_algorithm", constraint_algorithm)
+        engine.set_input(text)
+
     if not _has_any_constraint_key(engine):
         engine.update_config(shake_solvent=True, shake_hydrogens=True)
 
     extra: dict[str, object] = {}
-    # Keep tau_t >= stepsize.
     bc_raw = engine.get_setting("MD", "bath_coupling")
     if bc_raw is not None:
         try:
@@ -203,7 +216,6 @@ def _configure_md_run(
         except ValueError:
             pass
 
-    # Keep the pair-list rebuild interval constant in physical time when stepsize changes.
     orig_dt_raw = engine.get_setting("MD", "stepsize")
     orig_nb_raw = engine.get_setting("intervals", "non_bond")
     if orig_dt_raw is not None and orig_nb_raw is not None:
@@ -236,12 +248,235 @@ def _configure_md_run(
             raise
 
 
+# ---- System & constraint diagnostics
+
+class _SystemInspector:
+    """Fast lookup helpers over Engine.inspect_system() output."""
+
+    def __init__(self, info: dict[str, object]) -> None:
+        self.info = info
+        self.n_atoms: int = int(info["n_atoms"])
+        self.n_solute: int = int(info["n_solute"])
+        self.raw_masses: np.ndarray = info["raw_masses"]
+        self.hmr_masses: np.ndarray = info["masses"]
+        self.heavy: list[bool] = info["heavy"]
+        self.excluded: list[bool] = info["excluded"]
+        self.shell: list[bool] = info["shell"]
+        self.atom_type_codes: list[int] = info["atom_type_codes"]
+        self.atom_types: list[tuple[str, str, float]] = info["atom_types"]
+        self.residues: list[tuple[int, str]] = info["residues"]
+        self._res_starts: list[int] = [r[0] for r in self.residues]
+        self.solute_bonds: list[tuple[int, int, int]] = info["solute_bonds"]
+        self.q_atoms: list[int] = info["q_atoms"]
+        self.q_map: dict[int, int] = {a: q for q, a in enumerate(self.q_atoms)}
+        self.q_softcore: list[list[float]] | None = info["q_softcore"]
+        self.q_state_types: list[list[str]] = info["q_state_types"]
+        self.fep_bonds: list[tuple[int, int, list[int]]] = info["fep_bonds"]
+        self.hmr_report: dict[str, object] | None = info["hmr_report"]
+        self.lincs: list[tuple[int, int, float]] = info["lincs_constraints"]
+        self.shake: list[tuple[int, int, float]] = info["shake_constraints"]
+        self.settle_count: int = int(info["settle_constraints"])
+
+        self.adj: dict[int, list[tuple[int, int]]] = {}
+        for i, j, cod in self.solute_bonds:
+            self.adj.setdefault(i, []).append((j, cod))
+            self.adj.setdefault(j, []).append((i, cod))
+
+        self.lincs_by_atom: dict[int, list[int]] = {}
+        for idx, (i, j, _) in enumerate(self.lincs, start=1):
+            self.lincs_by_atom.setdefault(i, []).append(idx)
+            self.lincs_by_atom.setdefault(j, []).append(idx)
+
+    def residue_of(self, atom: int) -> tuple[int, str]:
+        idx = bisect_right(self._res_starts, atom) - 1
+        if 0 <= idx < len(self.residues):
+            return (idx + 1, self.residues[idx][1])
+        return (0, "?")
+
+    def role_of(self, atom: int) -> str:
+        if atom in self.q_map:
+            return f"Q-atom #{self.q_map[atom] + 1} (ligand)"
+        if atom <= self.n_solute:
+            return "protein/solute"
+        return "solvent"
+
+    def type_of(self, atom: int) -> tuple[str, str]:
+        iac = self.atom_type_codes[atom - 1]
+        if 1 <= iac <= len(self.atom_types):
+            name, sybyl, _ = self.atom_types[iac - 1]
+            return name, sybyl
+        return ("?", "?")
+
+    def describe_atom(self, atom: int) -> str:
+        idx = atom - 1
+        res_num, res_name = self.residue_of(atom)
+        tname, sybyl = self.type_of(atom)
+        role = self.role_of(atom)
+        raw_m = float(self.raw_masses[idx])
+        hmr_m = float(self.hmr_masses[idx])
+        flags = []
+        flags.append("heavy" if self.heavy[idx] else "H")
+        if idx < len(self.excluded) and self.excluded[idx]:
+            flags.append("EXCL")
+        if idx < len(self.shell) and self.shell[idx]:
+            flags.append("SHELL")
+        q_extra = ""
+        if atom in self.q_map:
+            q = self.q_map[atom]
+            parts = []
+            if self.q_state_types and q < len(self.q_state_types):
+                parts.append(f"qtypes={self.q_state_types[q]}")
+            if self.q_softcore is not None and q < len(self.q_softcore):
+                parts.append(f"softcore={self.q_softcore[q]}")
+            if parts:
+                q_extra = " [" + ", ".join(parts) + "]"
+        return (
+            f"atom {atom} (res {res_num}:{res_name}, {role}, type={tname}/{sybyl}, "
+            f"{','.join(flags)}, mass_raw={raw_m:.4f}, mass_hmr={hmr_m:.4f}{q_extra})"
+        )
+
+    def describe_neighbours(self, atom: int) -> str:
+        nbrs = self.adj.get(atom, [])
+        if not nbrs:
+            return "none"
+        out = []
+        for nb, cod in nbrs:
+            tname, _ = self.type_of(nb)
+            raw_m = float(self.raw_masses[nb - 1])
+            hmr_m = float(self.hmr_masses[nb - 1])
+            qtag = f"Q{self.q_map[nb] + 1}" if nb in self.q_map else "sol"
+            out.append(f"{nb}({tname},{qtag},{raw_m:.3f}->{hmr_m:.3f},cod={cod})")
+        return ", ".join(out)
+
+    def describe_lincs_constraint(self, c_1based: int) -> None:
+        if not (1 <= c_1based <= len(self.lincs)):
+            print(f"    LINCS constraint {c_1based}: out of range (total {len(self.lincs)})")
+            return
+        i, j, target = self.lincs[c_1based - 1]
+        print(f"    LINCS constraint {c_1based}: atoms ({i}, {j}), target={target:.6f} A")
+        for a in (i, j):
+            print(f"      - {self.describe_atom(a)}")
+            print(f"        solute bonds: {self.describe_neighbours(a)}")
+            shared = self.lincs_by_atom.get(a, [])
+            print(f"        LINCS constraints on atom {a}: {shared} (degree={len(shared)})")
+
+    def print_hmr_report(self) -> None:
+        print("\n=== HMR & Constraint Diagnostic Report (before 4 fs runs) ===")
+        print(
+            f"  System: n_atoms={self.n_atoms}, n_solute={self.n_solute}, "
+            f"n_solvent={self.n_atoms - self.n_solute}, n_q_atoms={len(self.q_atoms)}"
+        )
+        print(
+            f"  Active constraints (default input): LINCS={len(self.lincs)}, "
+            f"SETTLE={self.settle_count}, SHAKE={len(self.shake)}"
+        )
+        if self.hmr_report is None:
+            print("  HMR report: NONE (hmr is off)")
+        else:
+            kept = self.hmr_report["kept_heavier"]
+            print(
+                f"  HMR enabled: target_mass={self.hmr_report['target_mass']:.4f} amu, "
+                f"repartitioned_hydrogens={self.hmr_report['repartitioned_hydrogens']}, "
+                f"kept_heavier={len(kept)}"
+            )
+            if kept:
+                print("  Every kept-heavier atom:")
+                for atom, mass, naive_mass in kept:
+                    print(
+                        f"    * {self.describe_atom(atom)} | "
+                        f"hmr_mass={mass:.4f} (naive={naive_mass:.4f}) | "
+                        f"bonds: {self.describe_neighbours(atom)}"
+                    )
+            else:
+                print("  Kept-heavier atoms: none")
+
+        # Lightest heavy solute atoms under HMR (sanity check for over-depleted parents).
+        heavy_sol = [
+            (float(self.hmr_masses[a - 1]), a)
+            for a in range(1, self.n_solute + 1)
+            if self.heavy[a - 1]
+        ]
+        heavy_sol.sort()
+        print("  10 lightest heavy solute atoms under HMR:")
+        for m, a in heavy_sol[:10]:
+            print(f"    - {self.describe_atom(a)} | bonds: {self.describe_neighbours(a)}")
+
+        # Q-atom audit: check softcore flags, dummy state types, masses, and FEP-only bonds.
+        if self.q_atoms:
+            top_pairs = {(min(i, j), max(i, j)) for i, j, _ in self.solute_bonds}
+            fep_only = [
+                (i, j, cod) for i, j, cod in self.fep_bonds if (min(i, j), max(i, j)) not in top_pairs
+            ]
+            dum_mismatch = []
+            print(f"  Q-atom table ({len(self.q_atoms)} atoms):")
+            for q, atom in enumerate(self.q_atoms):
+                print(f"    Q{q + 1:02d}: {self.describe_atom(atom)}")
+                if self.q_state_types and self.q_softcore is not None and q < len(self.q_state_types):
+                    st = self.q_state_types[q]
+                    sc = self.q_softcore[q]
+                    if len(st) == 2 and len(sc) == 2:
+                        d0 = st[0].upper().startswith("DUM")
+                        d1 = st[1].upper().startswith("DUM")
+                        f0 = abs(sc[0]) > 1e-6
+                        f1 = abs(sc[1]) > 1e-6
+                        if (d0 != d1) and (f0 == f1):
+                            dum_mismatch.append((q + 1, atom, st, sc))
+            if dum_mismatch:
+                print(
+                    f"  WARNING: {len(dum_mismatch)} Q-atoms have one-state DUM type but "
+                    f"symmetric [softcore] flags: {dum_mismatch}"
+                )
+            else:
+                print("  Q-atom DUM vs [softcore] consistency: OK (no mismatches)")
+            if fep_only:
+                print(f"  WARNING: {len(fep_only)} [change_bonds] absent from top.bonds: {fep_only}")
+            else:
+                print("  FEP [change_bonds] all present in top.bonds: OK")
+
+        if len(self.lincs) >= 1064:
+            print("  Reference lookup for LINCS constraint 1064:")
+            self.describe_lincs_constraint(1064)
+        print("", flush=True)
+
+
+def _diagnose_crash(error: str, insp: _SystemInspector, arm_lincs: list[tuple[int, int, float]]) -> dict[str, object]:
+    """Parses crash step, constraint and atoms and prints full atom details."""
+    m_step = _STEP_RE.search(error)
+    step = int(m_step.group(1)) if m_step else None
+    m_lincs = _LINCS_RE.search(error)
+    constraint = int(m_lincs.group(1)) if m_lincs else None
+    m_atoms = _ATOMS_RE.search(error)
+    atoms: tuple[int, int] | None = None
+    if m_atoms:
+        atoms = (int(m_atoms.group(1)), int(m_atoms.group(2)))
+    elif constraint is not None and 1 <= constraint <= len(arm_lincs):
+        i, j, _ = arm_lincs[constraint - 1]
+        atoms = (i, j)
+    m_settle = _SETTLE_RE.search(error)
+    settle_o = int(m_settle.group(1)) if m_settle else None
+
+    print("  Crash diagnosis:")
+    print(f"    step={step}, lincs_constraint={constraint}, atoms={atoms}, settle_oxygen={settle_o}")
+    if constraint is not None and 1 <= constraint <= len(arm_lincs):
+        i, j, target = arm_lincs[constraint - 1]
+        print(f"    arm LINCS[{constraint}] = atoms ({i}, {j}), target={target:.6f} A")
+    if atoms is not None:
+        for a in atoms:
+            print(f"      - {insp.describe_atom(a)}")
+            print(f"        solute bonds: {insp.describe_neighbours(a)}")
+            shared = insp.lincs_by_atom.get(a, [])
+            print(f"        default-LINCS constraints on atom {a}: {shared} (degree={len(shared)})")
+    elif settle_o is not None:
+        print(f"      - {insp.describe_atom(settle_o)}")
+    sys.stdout.flush()
+    return {"step": step, "constraint": constraint, "atoms": atoms, "settle_o": settle_o}
+
+
 def _parse_log(log: str, stepsize_fs: float, equil_ps: float) -> dict[str, object]:
     """Extracts HMR lines, hot-atom warning counts and per-step temperatures from log."""
     hmr_lines: list[str] = []
     hot_total = 0
     hot_after_equil = 0
-    # step_idx = 0 before the MD loop, then 1..=n_steps after each step.
     step_idx = 0
     step_times: list[float] = []
     log_temp: list[float] = []
@@ -322,6 +557,7 @@ def _run_production(
     base_state: dict[str, object] | None,
     md_text: str,
     workdir: Path,
+    inspector: _SystemInspector,
     *,
     hmr: bool,
     hmr_target_mass: float,
@@ -332,7 +568,8 @@ def _run_production(
     target_temp: float | None,
     temp_tol: float,
     max_hot_warnings: int,
-) -> tuple[bool, dict[str, object]]:
+    constraint_algorithm: str | None = None,
+) -> tuple[bool, dict[str, object], rustfep.Engine]:
     n_steps = max(1, int(round(duration_ps * 1000.0 / stepsize_fs)))
     sample_steps = max(1, int(round(sample_ps * 1000.0 / stepsize_fs)))
     output_steps = max(1, int(round(1.0 * 1000.0 / stepsize_fs)))
@@ -344,6 +581,7 @@ def _run_production(
     )
 
     t0 = time.perf_counter()
+    arm_lincs: list[tuple[int, int, float]] = []
     try:
         if base_state is not None:
             engine.set_state(base_state)
@@ -364,19 +602,36 @@ def _run_production(
             n_steps=n_steps,
             sample_steps=sample_steps,
             output_steps=output_steps,
+            constraint_algorithm=constraint_algorithm,
         )
+        arm_info = engine.inspect_system()
+        arm_lincs = arm_info["lincs_constraints"]
         print(
             f"  constraints: algorithm={engine.get_setting('MD', 'constraint_algorithm')!r}, "
             f"constrain_hydrogens={engine.get_setting('MD', 'constrain_hydrogens')!r}, "
-            f"shake_hydrogens={engine.get_setting('MD', 'shake_hydrogens')!r}, "
-            f"non_bond={engine.get_setting('intervals', 'non_bond')!r}",
+            f"constrain_solute={engine.get_setting('MD', 'constrain_solute')!r}, "
+            f"non_bond={engine.get_setting('intervals', 'non_bond')!r} | "
+            f"LINCS={len(arm_lincs)}, SETTLE={arm_info['settle_constraints']}, "
+            f"SHAKE={len(arm_info['shake_constraints'])}",
             flush=True,
         )
         res = engine.run()
     except Exception as exc:
         elapsed = time.perf_counter() - t0
-        print(f"FAIL [{label}]: crashed after {elapsed:.2f} s: {exc}", flush=True)
-        return False, {"label": label, "crashed": True, "error": str(exc)}
+        err_str = str(exc)
+        print(f"FAIL [{label}]: crashed after {elapsed:.2f} s: {err_str}", flush=True)
+        diag = _diagnose_crash(err_str, inspector, arm_lincs)
+        return (
+            False,
+            {
+                "label": label,
+                "crashed": True,
+                "wall_s": elapsed,
+                "error": err_str,
+                **diag,
+            },
+            engine,
+        )
 
     elapsed = time.perf_counter() - t0
     ns_per_day = (n_steps * stepsize_fs * 1e-6) / (elapsed / 86400.0) if elapsed > 0 else 0.0
@@ -458,18 +713,22 @@ def _run_production(
     else:
         for msg in failures:
             print(f"FAIL [{label}]: {msg}", flush=True)
-    return ok, {
-        "label": label,
-        "crashed": False,
-        "wall_s": elapsed,
-        "ns_per_day": ns_per_day,
-        "hot_total": parsed["hot_total"],
-        "hot_after_equil": parsed["hot_after_equil"],
-        "tfree_mean": float(np.mean(tfree_eq)) if len(tfree_eq) else float("nan"),
-        "tfree_min": float(np.min(tfree_eq)) if len(tfree_eq) else float("nan"),
-        "tfree_max": float(np.max(tfree_eq)) if len(tfree_eq) else float("nan"),
-        "ok": ok,
-    }
+    return (
+        ok,
+        {
+            "label": label,
+            "crashed": False,
+            "wall_s": elapsed,
+            "ns_per_day": ns_per_day,
+            "hot_total": parsed["hot_total"],
+            "hot_after_equil": parsed["hot_after_equil"],
+            "tfree_mean": float(np.mean(tfree_eq)) if len(tfree_eq) else float("nan"),
+            "tfree_min": float(np.min(tfree_eq)) if len(tfree_eq) else float("nan"),
+            "tfree_max": float(np.max(tfree_eq)) if len(tfree_eq) else float("nan"),
+            "ok": ok,
+        },
+        engine,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -498,6 +757,11 @@ def main(argv: list[str] | None = None) -> int:
         default=20,
         help="Max hot-atom warnings allowed after --equil-ps (default 20)",
     )
+    parser.add_argument(
+        "--skip-2fs-control",
+        action="store_true",
+        help="Skip the 2 fs no-HMR baseline control arm",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -525,54 +789,89 @@ def main(argv: list[str] | None = None) -> int:
         engine = rustfep.Engine(md_text, workdir=workdir)
         eq_state = engine.get_state()
 
-    hmr_ok, hmr_info = _run_production(
-        f"HMR {args.hmr_stepsize:g} fs",
+    # Build HMR inspector on the production input before running any arm.
+    engine = _switch_stage(engine, md_text, workdir)
+    _configure_md_run(
         engine,
-        eq_state,
-        md_text,
-        workdir,
         hmr=True,
         hmr_target_mass=args.hmr_target_mass,
         stepsize_fs=args.hmr_stepsize,
-        duration_ps=args.duration_ps,
-        equil_ps=args.equil_ps,
-        sample_ps=args.sample_ps,
-        target_temp=args.target_temp,
-        temp_tol=args.temp_tol,
-        max_hot_warnings=args.max_hot_warnings,
+        n_steps=1,
+        sample_steps=1,
+        output_steps=1,
     )
-    ctrl_ok, ctrl_info = _run_production(
-        f"Control {args.ctrl_stepsize:g} fs (no HMR)",
-        engine,
-        eq_state,
-        md_text,
-        workdir,
-        hmr=False,
-        hmr_target_mass=args.hmr_target_mass,
-        stepsize_fs=args.ctrl_stepsize,
-        duration_ps=args.duration_ps,
-        equil_ps=args.equil_ps,
-        sample_ps=args.sample_ps,
-        target_temp=args.target_temp,
-        temp_tol=args.temp_tol,
-        max_hot_warnings=args.max_hot_warnings,
-    )
+    inspector = _SystemInspector(engine.inspect_system())
+    inspector.print_hmr_report()
+
+    # Diagnostic arms from the exact same equilibrated state.
+    arms: list[tuple[str, str, bool, float, str | None]] = [
+        ("a", f"(a) {args.hmr_stepsize:g} fs, HMR on, LINCS SETTLE (default)", True, args.hmr_stepsize, None),
+        ("b", f"(b) {args.hmr_stepsize:g} fs, HMR on, SHAKE SETTLE", True, args.hmr_stepsize, "SHAKE SETTLE"),
+        ("d", "(d) 3 fs, HMR on, LINCS SETTLE", True, 3.0, None),
+        ("e", f"(e) {args.hmr_stepsize:g} fs, HMR off, LINCS SETTLE (control)", False, args.hmr_stepsize, None),
+    ]
+    if not args.skip_2fs_control:
+        arms.append(
+            ("ctrl", f"(ctrl) {args.ctrl_stepsize:g} fs, HMR off, LINCS SETTLE", False, args.ctrl_stepsize, None)
+        )
+
+    results: dict[str, tuple[bool, dict[str, object]]] = {}
+    for arm_id, label, hmr_flag, dt_fs, alg in arms:
+        if arm_id == "d":
+            print(
+                "\n=== (c) 4 fs, HMR on, LINCS higher order / rotations ===\n"
+                "SKIPPED: rustFEP has no [MD] input keys for LINCS expansion order or rotation count "
+                "(hardcoded in crates/rustfep/src/lincs.rs: EXPANSION_ORDER=8, ROTATIONS=2, "
+                "MAX_ROTATIONS=8).",
+                flush=True,
+            )
+        ok, info, engine = _run_production(
+            label,
+            engine,
+            eq_state,
+            md_text,
+            workdir,
+            inspector,
+            hmr=hmr_flag,
+            hmr_target_mass=args.hmr_target_mass,
+            stepsize_fs=dt_fs,
+            duration_ps=args.duration_ps,
+            equil_ps=args.equil_ps,
+            sample_ps=args.sample_ps,
+            target_temp=args.target_temp,
+            temp_tol=args.temp_tol,
+            max_hot_warnings=args.max_hot_warnings,
+            constraint_algorithm=alg,
+        )
+        results[arm_id] = (ok, info)
 
     total_s = time.perf_counter() - t_start
-    print(f"\n=== Summary (total wall {total_s:.2f} s) ===")
-    for info in (hmr_info, ctrl_info):
+    print(f"\n=== Diagnostic Summary (total wall {total_s:.2f} s) ===")
+    for arm_id, _, _, _, _ in arms:
+        if arm_id == "d":
+            print(
+                "  (c) 4 fs, HMR on, LINCS higher order/iter: SKIPPED "
+                "(no input keys; hardcoded order=8, rot=2, max_rot=8)"
+            )
+        _, info = results[arm_id]
         if info.get("crashed"):
-            print(f"  {info['label']}: CRASHED ({info['error']})")
+            print(
+                f"  {info['label']}: CRASHED at step={info.get('step')}, "
+                f"constraint={info.get('constraint')}, atoms={info.get('atoms')} "
+                f"({info['wall_s']:.1f} s) | {info['error']}"
+            )
         else:
             status = "PASS" if info["ok"] else "FAIL"
             print(
                 f"  {info['label']}: {status} | "
                 f"Tfree={info['tfree_mean']:.2f} K [{info['tfree_min']:.2f}, {info['tfree_max']:.2f}] | "
                 f"hot_after_equil={info['hot_after_equil']} (total {info['hot_total']}) | "
-                f"{info['ns_per_day']:.2f} ns/day"
+                f"{info['ns_per_day']:.2f} ns/day ({info['wall_s']:.1f} s)"
             )
 
-    return 0 if (hmr_ok and ctrl_ok) else 1
+    arm_a_ok = results["a"][0]
+    ctrl_ok = True if args.skip_2fs_control else results["ctrl"][0]
+    return 0 if (arm_a_ok and ctrl_ok) else 1
 
 
 if __name__ == "__main__":
