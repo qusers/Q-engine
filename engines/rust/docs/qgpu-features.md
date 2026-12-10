@@ -243,6 +243,17 @@ result for that leg.
   update as rustFEP. This is the same problem as the failed L3a (warm
   water at 2 fs), much larger here. H3' is not met: a 30 K error is not
   acceptable for FEP even where it stays inside ±30 K.
+- **Cause of the Langevin heating (analysis, no job).** For a harmonic mode
+  the stationary temperatures of QGPU's scheme (`v' = c1(v − dt F/m) +
+  c2 ξ`, `x' = x + dt v'`) can be computed exactly
+  (`scripts/qgpu/langevin_harmonic.py`). Its configurational temperature is
+  too high by a factor that grows with ωdt and with γdt: at ωdt = 0.8,
+  +19 % (γdt = 0.004) to +43 % (γdt = 0.4); at ωdt = 0.5, +7 % to +31 %.
+  HMR at 4 fs pushes the fastest unconstrained modes (aromatic ring
+  bends, lightened carbons) to ωdt ≈ 0.5–1, which explains +22 to +38 K and
+  the higher potential energy. BAOAB (Leimkuhler–Matthews) gives exactly
+  the right configurational temperature for every ωdt and γdt. This is a
+  defect of QGPU's integrator, ported as is.
 - **G5 R4, first run** (job 35704902, `9137a86`, T14 water edge 6a_6e,
   12 evenly spaced windows, REST2 ladder 1 → 0.6 → 1, 80 cycles × 500
   steps, 8 threads, fast mode, 1005 s): ΔG = −0.96 ± 0.37 kcal/mol versus
