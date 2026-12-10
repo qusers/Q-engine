@@ -334,6 +334,11 @@ def _block_samples(result, expected_frames: int) -> tuple[np.ndarray, np.ndarray
     """Extract (q_energy, foreign_work) of one block, appending the final frame when
     qdyn sampled steps 1..block-1 inside the loop and step `block` in final_*.
     """
+    if result.final_foreign_work is None:
+        raise RuntimeError(
+            "HREX requires foreign_work / final_foreign_work from the engine; "
+            "ensure [foreign_lambdas] is configured on each window"
+        )
     fw = result.foreign_work
     ffw = np.asarray(result.final_foreign_work, dtype=np.float64)
     q = result.q_energy

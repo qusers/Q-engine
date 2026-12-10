@@ -309,6 +309,125 @@ def test_detailed_balance_and_bar_two_window_toy():
         assert len(lines) == 3
 
 
+def test_nonlinear_foreign_work_and_neighbour_targets():
+    """Swaps and BAR use foreign_work / final_foreign_work, never linear q_energy,
+    and every window receives self + neighbour [foreign_lambdas] / [foreign_rest].
+    """
+
+    class _NonlinearToyEngine:
+        def __init__(self, temperature=300.0, seed=31):
+            self.temperature = float(temperature)
+            self._beta = 1.0 / (hrex.K_B * self.temperature)
+            self._rng = np.random.default_rng(seed)
+            self._x = 0.0
+            self._lambdas = (1.0, 0.0)
+            self._rest = 1.0
+            self._foreign_lambdas = ()
+            self._foreign_rest = ()
+            self._steps = 1
+            self._energy = 1
+            self.configured = []
+
+        @staticmethod
+        def _u(x, lam2, rest):
+            # Explicitly nonlinear in lam2 (middle window is softer by 2*lam2*(1-lam2)).
+            k = 2.0 + 2.0 * lam2 - 1.6 * lam2 * (1.0 - lam2)
+            x0 = 0.5 * lam2
+            de0 = 1.4 * lam2 + 0.6 * lam2 * (1.0 - lam2)
+            return rest * (0.5 * k * (x - x0) ** 2 + de0)
+
+        def get_state(self):
+            return {"coords": np.array([[self._x, 0.0, 0.0]], dtype=np.float64)}
+
+        def set_state(self, state):
+            self._x = float(np.asarray(state["coords"]).reshape(-1)[0])
+
+        def update_config(
+            self,
+            *,
+            steps=None,
+            energy=None,
+            lambdas=None,
+            rest_scale=None,
+            foreign_lambdas=None,
+            foreign_rest=None,
+            **_ignored,
+        ):
+            if steps is not None:
+                self._steps = int(steps)
+            if energy is not None:
+                self._energy = int(energy)
+            if lambdas is not None:
+                self._lambdas = tuple(float(v) for v in lambdas)
+            if rest_scale is not None:
+                self._rest = float(rest_scale)
+            if foreign_lambdas is not None:
+                self._foreign_lambdas = tuple(float(v) for v in foreign_lambdas)
+            if foreign_rest is not None:
+                self._foreign_rest = tuple(float(v) for v in foreign_rest)
+            if foreign_lambdas is not None and len(self._foreign_lambdas) > 0:
+                self.configured.append(
+                    (self._lambdas, self._rest, self._foreign_lambdas, self._foreign_rest)
+                )
+
+        def run(self):
+            lam2 = self._lambdas[1]
+            u = self._u(self._x, lam2, self._rest)
+            fw_frames = []
+            for step in range(1, self._steps + 1):
+                prop = self._x + self._rng.normal(0.0, 0.7)
+                u_prop = self._u(prop, lam2, self._rest)
+                du = u_prop - u
+                if du <= 0.0 or self._rng.random() < np.exp(-self._beta * du):
+                    self._x, u = prop, u_prop
+                if self._energy > 0 and step % self._energy == 0:
+                    fw_frames.append([
+                        self._u(self._x, fl, fr) - u
+                        for fl, fr in zip(self._foreign_lambdas, self._foreign_rest)
+                    ])
+            final_fw = np.array([
+                self._u(self._x, fl, fr) - u
+                for fl, fr in zip(self._foreign_lambdas, self._foreign_rest)
+            ], dtype=np.float64)
+            # Poison linear q_energy / final_q with NaNs to prove swaps and BAR ignore them.
+            return _ToyResult(
+                q_energy=np.full((len(fw_frames), 2), np.nan, dtype=np.float64),
+                final_q=np.full(2, np.nan, dtype=np.float64),
+                foreign_work=np.array(fw_frames, dtype=np.float64),
+                final_foreign_work=final_fw,
+            )
+
+    temp = 300.0
+    beta = 1.0 / (hrex.K_B * temp)
+    wins = hrex.even_windows(3)  # (1,0), (0.5,0.5), (0,1)
+    scales = hrex.rest_ladder(3, 0.6)  # [1.0, 0.6, 1.0]
+    eng = _NonlinearToyEngine(temperature=temp, seed=31)
+    starts = [
+        hrex.Start(w, {"coords": np.zeros((1, 3))}, scale=s)
+        for w, s in zip(wins, scales)
+    ]
+    res = hrex.hrex(
+        eng,
+        starts,
+        cycles=1500,
+        block=8,
+        energy=4,
+        exchange=True,
+        seed=41,
+    )
+    # Check each window's configured [foreign_lambdas] / [foreign_rest] include self + neighbours.
+    first_cycle = eng.configured[:3]
+    assert first_cycle[0] == ((1.0, 0.0), 1.0, (0.0, 0.5), (1.0, 0.6))
+    assert first_cycle[1] == ((0.5, 0.5), 0.6, (0.0, 0.5, 1.0), (1.0, 0.6, 1.0))
+    assert first_cycle[2] == ((0.0, 1.0), 1.0, (0.5, 1.0), (0.6, 1.0))
+
+    # Endpoint free energy difference (both endpoints have rest=1.0, k(0)=2.0, k(1)=4.0, de0(1)=1.4).
+    exact_df = 1.4 - (0.5 / beta) * np.log(2.0 / 4.0)
+    dg, se, _ = hrex.block_free_energy(res, temperature=temp, n_blocks=5, skip_cycles=150)
+    assert np.all(res.acceptance > 0.3), f"low acceptance: {res.acceptance}"
+    assert abs(dg - exact_df) < 0.05, f"nonlinear BAR dG {dg} vs exact {exact_df} (se={se})"
+
+
 def test_round_trips_counting():
     # 3 windows, per-replica end-to-end crossings (QGPU `half // 2` semantics):
     # - replica 0: end 0 (row 0) -> end 2 (row 2) -> end 0 (row 5) -> end 2 (row 7) -> end 0 (row 8): 4 half-trips -> 2
