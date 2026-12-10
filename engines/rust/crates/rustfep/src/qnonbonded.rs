@@ -135,7 +135,7 @@ pub struct QPairs {
     water: Vec<[[f64; 3]; 3]>,
     // Fast-mode pre-classified active Q-atom tables (skipping dummy states
     // where crg == 0 and a == b == 0, and splitting hardcore vs softcore).
-    has_q14: Vec<bool>,
+    pub(crate) has_q14: Vec<bool>,
     fast_qp_hc: Vec<FastQpGroup>,
     fast_qp_sc: Vec<FastQpGroup>,
     pub(crate) fast_qw_hc: Vec<Vec<ActiveQw>>,

@@ -994,15 +994,277 @@ impl System {
         {
             return false;
         }
-        gpu.sync_full_terms(
-            &self.sp,
-            &self.sv,
-            &self.restraints,
-            &self.input_restraints,
-            self.q.as_ref().map(|(qp, _)| qp),
-            &self.lambdas,
-        )
-        .unwrap_or_else(|e| panic!("{e}"))
+        self.gpu
+            .as_mut()
+            .unwrap()
+            .sync_full_terms(
+                &self.sp,
+                &self.sv,
+                &self.restraints,
+                &self.input_restraints,
+                self.q.as_ref().map(|(qp, _)| qp),
+                &self.lambdas,
+            )
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Fast structural pre-check for GPU-resident multi-step batching (does not
+    /// require pair lists to have been built yet).
+    pub fn can_gpu_batch(&self) -> bool {
+        if !self.metal_gpu_resident
+            || self.gpu.is_none()
+            || self.pbc.is_some()
+            || !(self.metal_full_forces && self.metal_q && self.metal_bonded)
+            || self.neq.is_some()
+            || self.min_bonded_only
+            || self.restraints.foreign
+            || self.shake.constraints() != 0
+            || self
+                .foreign
+                .as_ref()
+                .is_some_and(|f| f.mode != crate::input::ForeignMode::Correction)
+        {
+            return false;
+        }
+        let b = &self.bonded;
+        if b.bonds.len() != b.nbonds_solute
+            || b.angles.len() != b.nangles_solute
+            || b.torsions.len() != b.ntors_solute
+            || b.impropers.len() != b.nimps_solute
+        {
+            return false;
+        }
+        if !self.input_restraints.gpu_covered() {
+            return false;
+        }
+        if self.restraints.wpol_restr
+            && self.sv.nwat > 0
+            && (self.restraints.shells.is_empty() || self.restraints.shells.len() > 16)
+        {
+            return false;
+        }
+        if let Some((qp, qb)) = &self.q {
+            if !qb.bonds.is_empty()
+                || !qb.angles.is_empty()
+                || !qb.torsions.is_empty()
+                || !qb.impropers.is_empty()
+                || qp.qq.iter().any(|v| v.iter().any(|p| p.ljcod == 2))
+            {
+                return false;
+            }
+            let gapsys_ok = qp.nonlinear.as_deref().is_some_and(|nl| {
+                matches!(nl.method, crate::fep::SoftcoreMethod::Gapsys { .. })
+                    && !nl.general
+                    && nl.nstates == 2
+                    && self.lambdas.len() == 2
+                    && !qp.iqseq.is_empty()
+            });
+            if !gapsys_ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Syncs static integrator, LINCS connected-component, and SETTLE tables
+    /// onto the GPU. Returns `false` if any parameter or component bound is
+    /// outside the GPU-resident contract.
+    pub(super) fn sync_gpu_integrator(&mut self) -> bool {
+        if self.gpu.is_none() || self.shake.constraints() != 0 {
+            return false;
+        }
+        let split_excl = self.nexats > 0 && self.excluded_thermostat != ExcludedThermostat::Legacy;
+        let params = IntegratorParams {
+            dt: self.dt,
+            tau_t: self.tau_t,
+            temp0: self.temp0,
+            ekinmax: self.ekinmax(),
+            separate_scaling: self.separate_scaling,
+            detail_temps: self.detail_temps,
+            split_excl,
+            excluded_thermostat: self.excluded_thermostat,
+            shake: &self.shake,
+            mass: &self.mass,
+            excl: &self.sp.excl,
+            restraints: &self.restraints,
+            lincs: self.constraints.lincs.as_ref(),
+            settle: self.constraints.settle.as_ref(),
+        };
+        self.gpu
+            .as_mut()
+            .unwrap()
+            .sync_integrator(&params)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Full coverage gate for Increment 7 GPU-resident multi-step batching.
+    fn prepare_gpu_batch(&mut self) -> bool {
+        if !self.metal_gpu_resident
+            || self.shake.constraints() != 0
+            || self
+                .foreign
+                .as_ref()
+                .is_some_and(|f| f.mode != crate::input::ForeignMode::Correction)
+        {
+            return false;
+        }
+        if !self.prepare_full_gpu(false) {
+            return false;
+        }
+        self.sync_gpu_integrator()
+    }
+
+    /// Executes `specs.len()` (`1 <= K <= MAX_GPU_BATCH_STEPS`) consecutive MD
+    /// steps inside ONE GPU-resident Metal command buffer within a single
+    /// pair-list epoch. The caller ensures `make_pair_lists(x)` was already
+    /// called if `start_step % self.nb_cycle == 0` and no interior step crosses
+    /// a list-rebuild boundary.
+    ///
+    /// Returns `Ok(None)` when GPU-resident batching does not cover this system
+    /// (caller runs the single-step path). On any mid-batch error, nonfinite
+    /// value, constraint failure, or hot atom, rolls back cleanly to pre-batch
+    /// state and replays the `K` steps one by one on the single-step path.
+    pub fn step_gpu_batch(
+        &mut self,
+        start_step: usize,
+        specs: &[GpuBatchStepSpec],
+        x: &mut [f64],
+        v: &mut [f64],
+    ) -> Result<Option<Vec<GpuBatchStepOut>>, String> {
+        if specs.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        if specs.len() > MAX_GPU_BATCH_STEPS || !self.prepare_gpu_batch() {
+            return Ok(None);
+        }
+        if crate::par::spin() {
+            crate::par::keep_awake(20);
+        }
+        let saved_x = x.to_vec();
+        let saved_v = v.to_vec();
+        let saved_tscale = self.tscale;
+        let saved_tscale_excl = self.tscale_excl;
+        let saved_last_tfree = self.last_tfree;
+        let saved_shells = self.restraints.shells.clone();
+
+        let requests: Vec<BatchStepRequest> = specs
+            .iter()
+            .enumerate()
+            .map(|(s, sp)| BatchStepRequest {
+                istep: start_step + s,
+                observed: sp.observed || sp.foreign,
+                want_trj: sp.want_trj,
+                want_grms: sp.want_grms,
+            })
+            .collect();
+        let with_q = self.q.is_some();
+
+        let t_gpu = std::time::Instant::now();
+        {
+            let gpu = self.gpu.as_mut().expect("Metal active");
+            gpu.submit_gpu_batch(
+                x,
+                v,
+                self.tscale,
+                self.tscale_excl,
+                self.last_tfree,
+                &self.restraints,
+                with_q,
+                &requests,
+            )?;
+        }
+        let outcome = {
+            let gpu = self.gpu.as_mut().expect("Metal active");
+            gpu.finish_gpu_batch(x, v, &mut self.restraints.shells)
+        };
+        profile::add(2, t_gpu);
+
+        let Some(outcome) = outcome else {
+            // Mid-batch rollback: restore pre-batch state and replay single-step.
+            x.copy_from_slice(&saved_x);
+            v.copy_from_slice(&saved_v);
+            self.tscale = saved_tscale;
+            self.tscale_excl = saved_tscale_excl;
+            self.last_tfree = saved_last_tfree;
+            self.restraints.shells = saved_shells;
+            self.hot_atoms.clear();
+            let mut outs = Vec::with_capacity(specs.len());
+            for (s, sp) in specs.iter().enumerate() {
+                let istep = start_step + s;
+                let obs = sp.observed || sp.foreign;
+                let (e, t) = self.step_impl_inner(istep, x, v, obs, false)?;
+                let trj_x = sp.want_trj.then(|| x.to_vec());
+                let hot_atoms = self.hot_atoms.clone();
+                outs.push(GpuBatchStepOut {
+                    energies: obs.then_some(e),
+                    temperatures: t,
+                    trj_x,
+                    grms: self.last_grms,
+                    hot_atoms,
+                });
+            }
+            return Ok(Some(outs));
+        };
+
+        self.tscale = outcome.tscale;
+        self.tscale_excl = outcome.tscale_excl;
+        self.last_tfree = outcome.last_tfree;
+        self.hot_atoms.clear();
+
+        let ns = self.lambdas.len();
+        let mut outs = Vec::with_capacity(specs.len());
+        for (s, (sp, res)) in specs.iter().zip(outcome.steps).enumerate() {
+            let istep = start_step + s;
+            let obs = sp.observed || sp.foreign;
+            if sp.want_grms {
+                self.last_grms = res.grms;
+            }
+            let energies = if obs {
+                let fe = res.energies.expect("GPU observed energies");
+                let snap_x = res.obs_x.expect("GPU observed snapshot");
+                let mut e = Energies {
+                    pp_el: fe.pairs[0],
+                    pp_vdw: fe.pairs[1],
+                    pw_el: fe.pairs[2],
+                    pw_vdw: fe.pairs[3],
+                    ww_el: fe.pairs[4],
+                    ww_vdw: fe.pairs[5],
+                    bond: fe.bonded[0],
+                    angle: fe.bonded[1],
+                    torsion: fe.bonded[2],
+                    improper: fe.bonded[3],
+                    lrf: fe.lrf,
+                    fix: fe.fix,
+                    shell: fe.shell,
+                    radial: fe.radial,
+                    water_pol: fe.water_pol,
+                    q: vec![QEnergies::default(); ns],
+                    qw: vec![(0.0, 0.0); ns],
+                    born: self.born.clone(),
+                    ..Energies::default()
+                };
+                let t_q = std::time::Instant::now();
+                self.eval_f64_q_and_restraint_energies(&snap_x, &mut e);
+                e.offd = self.offdiag(&snap_x);
+                profile::add(4, t_q);
+                if sp.foreign {
+                    let t_f = std::time::Instant::now();
+                    e.foreign = Some(self.foreign_row(istep, &snap_x, &e)?);
+                    profile::add(profile::FOREIGN, t_f);
+                }
+                Some(e)
+            } else {
+                None
+            };
+            outs.push(GpuBatchStepOut {
+                energies,
+                temperatures: res.temperatures,
+                trj_x: res.trj_x,
+                grms: res.grms,
+                hot_atoms: Vec::new(),
+            });
+        }
+        Ok(Some(outs))
     }
 
     fn poison_unobserved_energies(e: &mut Energies) {
@@ -1033,13 +1295,84 @@ impl System {
     }
 
     /// Evaluates f64 `input_restraints` and Q-atom state energies (`e.q`,
-    /// `e.qw`, `e.q_bonded`) into throwaway buffers in the exact `nb`-block
-    /// fast-mode order (bit-identical to CPU fast mode at the same positions),
-    /// leaving the GPU gradient `d` untouched.
+    /// `e.qw`, `e.q_bonded`) in the exact `nb`-block fast-mode order
+    /// (bit-identical to CPU fast mode at the same positions), leaving the GPU
+    /// gradient `d` untouched. For nonlinear soft-core (`!general`), uses the
+    /// energy-only `qp`/`qw` kernels with zero gradient-buffer zeroing or scatter.
     fn eval_f64_q_and_restraint_energies(&mut self, x: &[f64], e: &mut Energies) {
         let nb = crate::par::blocks();
         let block = crate::par::block_range;
         let ns = self.lambdas.len();
+        let nonlinear_energy_only = self
+            .q
+            .as_ref()
+            .is_some_and(|(qp, _)| qp.nonlinear.as_deref().is_some_and(|nl| !nl.general));
+        if nonlinear_energy_only {
+            use rayon::prelude::*;
+            let mut rest_d = vec![0.0; x.len()];
+            e.restraints = self.input_restraints.energy(&self.lambdas, x, &mut rest_d);
+            let (qp, qb) = self.q.as_ref().expect("Q atoms");
+            let nl = qp.nonlinear.as_deref().expect("nonlinear");
+            let (sp, sv, lambdas, qp_list, qw_list) = (
+                &self.sp,
+                &self.sv,
+                &self.lambdas,
+                &self.qp_list,
+                &self.qw_list,
+            );
+            let eval_block = |k: usize| {
+                let mut o_q = vec![QEnergies::default(); ns];
+                nl.qp_energies_only_fast(
+                    qp,
+                    sp,
+                    &qp_list[block(qp_list.len(), k)],
+                    &qp.has_q14,
+                    lambdas,
+                    x,
+                    &mut o_q,
+                );
+                let o_qw = if sv.nwat > 0 {
+                    nl.qw_energies_only_fast(
+                        qp,
+                        sp,
+                        sv,
+                        &qw_list[block(qw_list.len(), k)],
+                        lambdas,
+                        x,
+                    )
+                } else {
+                    vec![(0.0, 0.0); ns]
+                };
+                (o_q, o_qw)
+            };
+            let outs: Vec<_> = if crate::par::threads() > 1 {
+                (0..nb).into_par_iter().map(eval_block).collect()
+            } else {
+                (0..nb).map(eval_block).collect()
+            };
+            for (o_q, o_qw) in &outs {
+                for (a, v) in e.q.iter_mut().zip(o_q) {
+                    a.qp_el += v.qp_el;
+                    a.qp_vdw += v.qp_vdw;
+                }
+                for (a, v) in e.qw.iter_mut().zip(o_qw) {
+                    a.0 += v.0;
+                    a.1 += v.1;
+                }
+            }
+            let mut er_q = vec![QEnergies::default(); ns];
+            qp.qq_energy(sp, lambdas, x, &mut rest_d, &mut er_q);
+            for (a, v) in e.q.iter_mut().zip(&er_q) {
+                (a.qq_el, a.qq_vdw) = (v.qq_el, v.qq_vdw);
+                a.qp_el += v.qp_el;
+                a.qp_vdw += v.qp_vdw;
+            }
+            for (s, &l) in lambdas.iter().enumerate() {
+                e.q_bonded
+                    .push(qb.state(s, l, x, &mut rest_d, &mut self.morse));
+            }
+            return;
+        }
         let mut bufs = std::mem::take(&mut self.par.fast_bufs);
         if bufs.len() < nb + 1 {
             bufs.resize(nb + 1, Vec::new());
@@ -1849,6 +2182,33 @@ impl System {
         self.metal_full_forces = on;
     }
 
+    /// Whether the Increment 7 GPU-resident multi-step batch path is enabled
+    /// (default `true`).
+    pub fn metal_gpu_resident(&self) -> bool {
+        self.metal_gpu_resident
+    }
+
+    /// Enables or disables the Increment 7 GPU-resident multi-step batch path
+    /// (default `true`). When `false`, Metal reverts to single-step execution.
+    pub fn set_metal_gpu_resident(&mut self, on: bool) {
+        self.metal_gpu_resident = on;
+        if let Some(gpu) = &mut self.gpu {
+            gpu.invalidate_resident_state();
+        }
+    }
+
+    /// Maximum steps per GPU-resident batch (0 = default/unlimited up to
+    /// `nb_cycle` and [`MAX_GPU_BATCH_STEPS`]).
+    pub fn metal_max_batch(&self) -> usize {
+        self.metal_max_batch
+    }
+
+    /// Caps the number of steps per GPU-resident batch (`0` = default/unlimited,
+    /// `1` = 1-step GPU-resident batches for batch-size invariance checks).
+    pub fn set_metal_max_batch(&mut self, max_steps: usize) {
+        self.metal_max_batch = max_steps;
+    }
+
     /// Switches the Metal path (default: `par::metal`), which implies the
     /// fast mode; lists built before the switch are rebuilt from the
     /// coordinates of that build. Fails in a build
@@ -1904,6 +2264,18 @@ impl System {
     /// Name of the GPU and the Metal path's timings (`RUSTFEP_PROFILE`).
     pub fn metal_report(&self) -> Option<(String, String)> {
         self.gpu.as_ref().map(|g| (g.device_name(), g.report()))
+    }
+
+    /// Diagnostic per-kernel GPU timing breakdown (requires an initialized
+    /// GPU-resident state after at least one batch).
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub fn metal_phase_breakdown(&mut self, n_rep: usize) -> Option<String> {
+        self.gpu.as_mut().map(|g| g.phase_breakdown(n_rep))
+    }
+
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    pub fn metal_phase_breakdown(&mut self, _n_rep: usize) -> Option<String> {
+        None
     }
 
     /// The GPU kernels for this system, or why they cannot be had.

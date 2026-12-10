@@ -68,12 +68,41 @@ use periodic::PbcOptions;
 pub use periodic::{Npt, VolumeMove};
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
-use crate::metal::{Finish, MetalPairs};
+use crate::metal::{BatchStepRequest, Finish, IntegratorParams, MetalPairs};
+
+/// Maximum MD steps in one GPU-resident batch (`nb_cycle = 25` fits in one batch).
+pub const MAX_GPU_BATCH_STEPS: usize = 32;
+/// Maximum pre-integration observed + post-integration trajectory snapshots in one batch.
+pub const MAX_GPU_BATCH_SNAPS: usize = 16;
+
+/// Per-step observation specification for [`System::step_gpu_batch`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GpuBatchStepSpec {
+    /// Whether potential energies are needed on this step (log block, energy sample, or foreign row).
+    pub observed: bool,
+    /// Whether a foreign-Hamiltonian work row is evaluated on this step.
+    pub foreign: bool,
+    /// Whether post-integration coordinates must be captured for an intermediate trajectory frame.
+    pub want_trj: bool,
+    /// Whether the RMS gradient (`force_rms`) is needed on this step.
+    pub want_grms: bool,
+}
+
+/// Per-step outcome returned by [`System::step_gpu_batch`].
+#[derive(Debug, Clone)]
+pub struct GpuBatchStepOut {
+    pub energies: Option<Energies>,
+    pub temperatures: Temperatures,
+    pub trj_x: Option<Vec<f64>>,
+    pub grms: f64,
+    pub hot_atoms: Vec<(usize, f64)>,
+}
 
 /// Without the `metal` feature (or off macOS) the GPU path does not exist:
 /// an uninhabited stand-in keeps the call sites free of `cfg`, and
 /// `Option<MetalPairs>` is always `None`.
 #[cfg(not(all(feature = "metal", target_os = "macos")))]
+#[allow(dead_code)]
 mod no_metal {
     use crate::neighbours::NeighbourTable;
 
@@ -94,6 +123,46 @@ mod no_metal {
         pub shell: f64,
         pub radial: f64,
         pub water_pol: f64,
+    }
+
+    pub struct IntegratorParams<'a> {
+        pub dt: f64,
+        pub tau_t: f64,
+        pub temp0: f64,
+        pub ekinmax: f64,
+        pub separate_scaling: bool,
+        pub detail_temps: bool,
+        pub split_excl: bool,
+        pub excluded_thermostat: super::ExcludedThermostat,
+        pub shake: &'a crate::shake::Shake,
+        pub mass: &'a [f64],
+        pub excl: &'a [bool],
+        pub restraints: &'a crate::restraints::SphereRestraints,
+        pub lincs: Option<&'a crate::lincs::Lincs>,
+        pub settle: Option<&'a crate::settle::Settle>,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct BatchStepRequest {
+        pub istep: usize,
+        pub observed: bool,
+        pub want_trj: bool,
+        pub want_grms: bool,
+    }
+
+    pub struct BatchStepResult {
+        pub temperatures: super::Temperatures,
+        pub energies: Option<FullGpuEnergies>,
+        pub obs_x: Option<Vec<f64>>,
+        pub trj_x: Option<Vec<f64>>,
+        pub grms: f64,
+    }
+
+    pub struct BatchOutcome {
+        pub steps: Vec<BatchStepResult>,
+        pub tscale: (f64, f64),
+        pub tscale_excl: f64,
+        pub last_tfree: f64,
     }
 
     impl MetalPairs {
@@ -190,6 +259,34 @@ mod no_metal {
         ) -> Option<Option<FullGpuEnergies>> {
             match *self {}
         }
+        pub fn invalidate_resident_state(&mut self) {
+            match *self {}
+        }
+        pub fn sync_integrator(&mut self, _: &IntegratorParams<'_>) -> Result<bool, String> {
+            match *self {}
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub fn submit_gpu_batch(
+            &mut self,
+            _: &[f64],
+            _: &[f64],
+            _: (f64, f64),
+            _: f64,
+            _: f64,
+            _: &crate::restraints::SphereRestraints,
+            _: bool,
+            _: &[BatchStepRequest],
+        ) -> Result<(), String> {
+            match *self {}
+        }
+        pub fn finish_gpu_batch(
+            &mut self,
+            _: &mut [f64],
+            _: &mut [f64],
+            _: &mut [crate::restraints::Shell],
+        ) -> Option<BatchOutcome> {
+            match *self {}
+        }
         pub fn report(&self) -> String {
             match *self {}
         }
@@ -199,7 +296,7 @@ mod no_metal {
     }
 }
 #[cfg(not(all(feature = "metal", target_os = "macos")))]
-use no_metal::{Finish, MetalPairs};
+use no_metal::{BatchStepRequest, Finish, IntegratorParams, MetalPairs};
 
 /// Q's `boltz` (default `REAL`).
 pub const BOLTZ: f32 = 0.001986;
@@ -438,6 +535,12 @@ pub struct System {
     /// `f_tot` buffer on every covered Gapsys step (default `true`; switchable
     /// via [`Self::set_metal_full_forces`]).
     pub(crate) metal_full_forces: bool,
+    /// Whether the Metal path keeps dynamics state GPU-resident across multi-step
+    /// batches (default `true`; switchable via [`Self::set_metal_gpu_resident`]).
+    pub(crate) metal_gpu_resident: bool,
+    /// Maximum steps per GPU-resident batch (0 = default/unlimited up to `nb_cycle`
+    /// and [`MAX_GPU_BATCH_STEPS`]; switchable via [`Self::set_metal_max_batch`]).
+    pub(crate) metal_max_batch: usize,
 }
 
 /// The Metal path against the CPU kernels on the same positions and lists
@@ -849,6 +952,89 @@ impl System {
             qq_cpu,
         })
     }
+
+    /// Evaluates ONE GPU-resident integrator step (`leap_frog + LINCS + SETTLE +
+    /// velocity + Berendsen temperature`) from `(x, v, f_tot)` against CPU `f64`
+    /// `integrate()` from the exact same `(x, v, f_tot)`, restoring all `System`
+    /// state before returning (`I7.a(1)` validation).
+    pub fn metal_integrate_check(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        f_tot: &[f64],
+    ) -> Option<MetalIntegrateCheck> {
+        let _ = self.gpu.as_ref()?;
+        let saved_tscale = self.tscale;
+        let saved_tscale_excl = self.tscale_excl;
+        let saved_last_tfree = self.last_tfree;
+        let saved_hot = self.hot_atoms.clone();
+        let saved_stats = self.gpu.as_ref().unwrap().stats;
+
+        let active = self.sync_gpu_integrator();
+        if !active {
+            self.gpu.as_mut().unwrap().stats = saved_stats;
+            return Some(MetalIntegrateCheck {
+                gpu_active: false,
+                gpu_x: vec![0.0; x.len()],
+                gpu_v: vec![0.0; v.len()],
+                gpu_temps: Temperatures::default(),
+                cpu_x: vec![0.0; x.len()],
+                cpu_v: vec![0.0; v.len()],
+                cpu_temps: Temperatures::default(),
+            });
+        }
+        let (gpu_x, gpu_v, gpu_temps) = self
+            .gpu
+            .as_mut()
+            .unwrap()
+            .check_integrate_step(
+                x,
+                v,
+                f_tot,
+                saved_tscale,
+                saved_tscale_excl,
+                saved_last_tfree,
+                self.restraints.rwat,
+                self.restraints.fk_wsphere,
+            )
+            .unwrap_or_else(|e| panic!("metal_integrate_check GPU failed: {e}"));
+
+        let mut cpu_x = x.to_vec();
+        let mut cpu_v = v.to_vec();
+        let (_, cpu_temps) = self
+            .integrate(&mut cpu_x, &mut cpu_v, f_tot)
+            .unwrap_or_else(|e| panic!("metal_integrate_check CPU failed: {e}"));
+
+        self.tscale = saved_tscale;
+        self.tscale_excl = saved_tscale_excl;
+        self.last_tfree = saved_last_tfree;
+        self.hot_atoms = saved_hot;
+        self.gpu.as_mut().unwrap().stats = saved_stats;
+
+        Some(MetalIntegrateCheck {
+            gpu_active: true,
+            gpu_x,
+            gpu_v,
+            gpu_temps,
+            cpu_x,
+            cpu_v,
+            cpu_temps,
+        })
+    }
+}
+
+/// GPU-resident integrator vs CPU f64 `integrate()` check report
+/// ([`System::metal_integrate_check`]; Increment 7).
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[derive(Debug, Clone)]
+pub struct MetalIntegrateCheck {
+    pub gpu_active: bool,
+    pub gpu_x: Vec<f64>,
+    pub gpu_v: Vec<f64>,
+    pub gpu_temps: Temperatures,
+    pub cpu_x: Vec<f64>,
+    pub cpu_v: Vec<f64>,
+    pub cpu_temps: Temperatures,
 }
 
 /// Full-GPU force and per-term validation report ([`System::metal_full_force_check`];
@@ -1224,6 +1410,8 @@ impl System {
             metal_bonded: true,
             metal_q: true,
             metal_full_forces: true,
+            metal_gpu_resident: true,
+            metal_max_batch: 0,
             neq: inp.lambda_scaling.as_ref().map(|l| Neq {
                 sigmoidal: l.sigmoidal(),
                 l_sigmoid: l.l_sigmoid,
@@ -1458,12 +1646,23 @@ impl System {
         v: &mut [f64],
         observed: bool,
     ) -> Result<(Energies, Temperatures), String> {
+        self.step_impl_inner(istep, x, v, observed, true)
+    }
+
+    pub(super) fn step_impl_inner(
+        &mut self,
+        istep: usize,
+        x: &mut [f64],
+        v: &mut [f64],
+        observed: bool,
+        rebuild_lists: bool,
+    ) -> Result<(Energies, Temperatures), String> {
         use crate::par::profile;
         if crate::par::spin() {
             crate::par::keep_awake(20);
         }
         let t = std::time::Instant::now();
-        if istep.is_multiple_of(self.nb_cycle) {
+        if rebuild_lists && istep.is_multiple_of(self.nb_cycle) {
             if self.pbc.is_some() && (self.pbc_opts.put_solute || self.pbc_opts.put_solvent) {
                 self.put_back_in_box(x);
             }

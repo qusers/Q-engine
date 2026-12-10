@@ -34,13 +34,16 @@
 
 use crate::bonded::{BondedTerms, FF_AMBER, FF_CHARMM, FF_GROMOS};
 use crate::fep::{PI_F32, SoftcoreMethod};
+use crate::lincs::{FATAL_ERROR as LINCS_FATAL_ERROR, Lincs};
 use crate::lrf::Lrf;
-use crate::md::BOLTZ;
+use crate::md::{BOLTZ, ExcludedThermostat, Temperatures};
 use crate::neighbours::{ATOM_MASK, NeighbourTable};
 use crate::nonbonded::{Pair, SolutePairs};
 use crate::prestrain::InputRestraints;
 use crate::qnonbonded::{QPPair, QPairs};
 use crate::restraints::{Shell, SphereRestraints};
+use crate::settle::Settle;
+use crate::shake::Shake;
 use crate::softcore::lj_pair;
 use crate::solvent::Solvent;
 use objc2::rc::Retained;
@@ -67,6 +70,15 @@ unsafe extern "C" {}
 /// order of every sum depends on it. 4, 8 and 16 gave the same kernel
 /// time on thrombin (docs/perf-metal.md, D1).
 const LANES: usize = 8;
+
+/// Maximum MD steps encoded into one GPU-resident command buffer (covers `nb_cycle = 25`).
+pub const MAX_BATCH_STEPS: usize = 32;
+/// Maximum pre-integration observed + post-integration trajectory snapshots in one batch.
+pub const MAX_BATCH_SNAPS: usize = 16;
+/// Maximum LINCS constraints, atoms, and sparse couplings in one connected component.
+pub const MAX_COMP_CONSTR: usize = 16;
+pub const MAX_COMP_ATOMS: usize = 17;
+pub const MAX_COMP_COUPLINGS: usize = 64;
 
 /// The compute kernel (Metal Shading Language). The arithmetic follows
 /// Q's pair kernels term by term in f32; see the module documentation.
@@ -135,86 +147,116 @@ static inline void pair_term(float3 hi, float3 lo, float qi, Atom aj, float2 cc,
 }
 
 // LANES consecutive threads share one atom: lane w sums the entries w,
-// w + LANES, w + 2 LANES, ... of each of the atom's segments into its own
-// record of `part`; `reduce_lanes` combines the records in lane order.
+// w + LANES, w + 2 LANES, ... of each of the atom's segments, then reduces
+// across the atom's LANES lanes in exact lane order (0..LANES) in registers
+// via `simd_shuffle` and writes directly to `out` (zero `part` DRAM round-trip,
+// bit-identical to `reduce_lanes`).
 kernel void pair_forces(const device Atom *atoms [[buffer(0)]],
                         const device uint *offsets [[buffer(1)]],
                         const device uint *neigh [[buffer(2)]],
                         const device float2 *lj [[buffer(3)]],
-                        device float *part [[buffer(4)]],
+                        device float *out [[buffer(4)]],
                         constant Uniforms &u [[buffer(5)]],
-                        uint t [[thread_position_in_grid]]) {
+                        uint t [[thread_position_in_grid]],
+                        ushort simd_lane [[thread_index_in_simdgroup]]) {
     uint i = t / LANES;
     uint lane = t % LANES;
-    if (i >= u.natom) {
-        return;
-    }
-    Atom ai = atoms[i];
-    float3 hi = float3(ai.hi);
-    float3 lo = float3(ai.lo);
-    uint a0 = offsets[4 * i], a1 = offsets[4 * i + 1];
-    uint b0 = offsets[4 * i + 2], b1 = offsets[4 * i + 3];
     float3 gh = float3(0.0f), gl = float3(0.0f);
 #if WANT_ENERGIES
     float2 e0h = float2(0.0f), e0l = float2(0.0f);
     float2 e1h = float2(0.0f), e1l = float2(0.0f);
 #endif
-    // Segment A: solute partners (atom, LJ code).
-    uint row = ai.typ * u.nt;
-    for (uint k = a0 + lane; k < a1; k += LANES) {
-        uint n = neigh[k];
-        uint c = n >> 30;
-        Atom aj = atoms[n & 0x3fffffffu];
-        float2 cc = lj[(row + aj.typ) * 3 + c];
-        pair_term(hi, lo, ai.q, aj, cc, c == 2 ? u.el14 : 1.0f, gh, gl
-#if WANT_ENERGIES
-                  , e0h, e0l
-#endif
-        );
-    }
-    if (i < u.nat_solute) {
-        // Segment B of a solute atom: water atoms (atom, LJ code).
-        for (uint k = b0 + lane; k < b1; k += LANES) {
+    if (i < u.natom) {
+        Atom ai = atoms[i];
+        float3 hi = float3(ai.hi);
+        float3 lo = float3(ai.lo);
+        uint a0 = offsets[4 * i], a1 = offsets[4 * i + 1];
+        uint b0 = offsets[4 * i + 2], b1 = offsets[4 * i + 3];
+        // Segment A: solute partners (atom, LJ code).
+        uint row = ai.typ * u.nt;
+        for (uint k = a0 + lane; k < a1; k += LANES) {
             uint n = neigh[k];
             uint c = n >> 30;
             Atom aj = atoms[n & 0x3fffffffu];
             float2 cc = lj[(row + aj.typ) * 3 + c];
             pair_term(hi, lo, ai.q, aj, cc, c == 2 ? u.el14 : 1.0f, gh, gl
 #if WANT_ENERGIES
-                      , e1h, e1l
+                      , e0h, e0l
 #endif
             );
         }
-    } else {
-        // Segment B of a water atom: partner waters (first atom); the
-        // water-water parameters are the second half of `atoms`.
-        Atom bi = atoms[u.natom + i];
-        uint base = u.ww_base + bi.typ * u.ww_nt;
-        for (uint k = b0 + lane; k < b1; k += LANES) {
-            uint o = u.natom + neigh[k];
-            for (uint b = 0; b < 3; b++) {
-                Atom aj = atoms[o + b];
-                pair_term(hi, lo, bi.q, aj, lj[base + aj.typ], 1.0f, gh, gl
+        if (i < u.nat_solute) {
+            // Segment B of a solute atom: water atoms (atom, LJ code).
+            for (uint k = b0 + lane; k < b1; k += LANES) {
+                uint n = neigh[k];
+                uint c = n >> 30;
+                Atom aj = atoms[n & 0x3fffffffu];
+                float2 cc = lj[(row + aj.typ) * 3 + c];
+                pair_term(hi, lo, ai.q, aj, cc, c == 2 ? u.el14 : 1.0f, gh, gl
 #if WANT_ENERGIES
                           , e1h, e1l
 #endif
                 );
             }
+        } else {
+            // Segment B of a water atom: partner waters (first atom); the
+            // water-water parameters are the second half of `atoms`.
+            Atom bi = atoms[u.natom + i];
+            uint base = u.ww_base + bi.typ * u.ww_nt;
+            for (uint k = b0 + lane; k < b1; k += LANES) {
+                uint o = u.natom + neigh[k];
+                for (uint b = 0; b < 3; b++) {
+                    Atom aj = atoms[o + b];
+                    pair_term(hi, lo, bi.q, aj, lj[base + aj.typ], 1.0f, gh, gl
+#if WANT_ENERGIES
+                              , e1h, e1l
+#endif
+                    );
+                }
+            }
         }
     }
+    ushort base = (simd_lane / LANES) * LANES;
+    float3 th = gh, tl = gl;
 #if WANT_ENERGIES
-    device float *r = part + 16 * t;
-    r[0] = gh.x; r[1] = gh.y; r[2] = gh.z;
-    r[3] = gl.x; r[4] = gl.y; r[5] = gl.z;
-    r[6] = e0h.x; r[7] = e0h.y; r[8] = e0l.x; r[9] = e0l.y;
-    r[10] = e1h.x; r[11] = e1h.y; r[12] = e1l.x; r[13] = e1l.y;
-    r[14] = 0.0f; r[15] = 0.0f;
-#else
-    device float *r = part + 8 * t;
-    r[0] = gh.x; r[1] = gh.y; r[2] = gh.z;
-    r[3] = gl.x; r[4] = gl.y; r[5] = gl.z;
-    r[6] = 0.0f; r[7] = 0.0f;
+    float2 te0h = e0h, te0l = e0l;
+    float2 te1h = e1h, te1l = e1l;
 #endif
+    for (ushort w = 1u; w < LANES; w++) {
+        float3 oh = simd_shuffle(gh, base + w);
+        float3 ol = simd_shuffle(gl, base + w);
+        if (lane == 0u) {
+            sum3(th, tl, oh);
+            tl += ol;
+        }
+#if WANT_ENERGIES
+        float2 oe0h = simd_shuffle(e0h, base + w);
+        float2 oe0l = simd_shuffle(e0l, base + w);
+        float2 oe1h = simd_shuffle(e1h, base + w);
+        float2 oe1l = simd_shuffle(e1l, base + w);
+        if (lane == 0u) {
+            sum2(te0h, te0l, oe0h);
+            te0l += oe0l;
+            sum2(te1h, te1l, oe1h);
+            te1l += oe1l;
+        }
+#endif
+    }
+    if (lane == 0u && i < u.natom) {
+#if WANT_ENERGIES
+        device float *r = out + 16 * i;
+        r[0] = th.x; r[1] = th.y; r[2] = th.z;
+        r[3] = tl.x; r[4] = tl.y; r[5] = tl.z;
+        r[6] = te0h.x; r[7] = te0h.y; r[8] = te0l.x; r[9] = te0l.y;
+        r[10] = te1h.x; r[11] = te1h.y; r[12] = te1l.x; r[13] = te1l.y;
+        r[14] = 0.0f; r[15] = 0.0f;
+#else
+        device float *r = out + 8 * i;
+        r[0] = th.x; r[1] = th.y; r[2] = th.z;
+        r[3] = tl.x; r[4] = tl.y; r[5] = tl.z;
+        r[6] = 0.0f; r[7] = 0.0f;
+#endif
+    }
 }
 
 // Per atom: the compensated sum of its lanes' compensated sums, in lane
@@ -1117,8 +1159,8 @@ kernel void bonded_reduce(const device uint *atom_offsets [[buffer(0)]],
 
 /// Full-force GPU kernels (Metal Shading Language, Increment 6):
 /// - Phase 1: `aux_terms` (Gapsys Q-Q + input restraints `seq0`/`pos`/`dist`/`angle`/`wall`),
-///   `watpol_orient` (per-water dipole orientation and shell assignment).
-/// - Phase 2: `watpol_shells` (deterministic rank-counting polarisation shells + step-100 update).
+///   `watpol_shells` (fused per-water dipole orientation + deterministic rank-counting
+///   polarisation shells + step-100 update, overlapped with `pair_forces`).
 /// - Phase 3: `combine_forces` (fuses pair lanes, bonded CSR, Q-pair `q_out`, aux CSR,
 ///   inline LRF Taylor, `fix_shell`, double-single `radial`, and `wpol_out` into one
 ///   compensated `f_tot` buffer + GPU `nonfinite_flag` + optional observed non-Q energies).
@@ -1250,11 +1292,27 @@ struct WpolUniforms {
     uint wpol_frozen;
     float fkwpol;
     float pi_f32;
-    uint pad0;
+    float inner;
     packed_float3 xwcent_hi;
     float pad1;
     packed_float3 xwcent_lo;
     float pad2;
+    float rout[16];
+};
+
+struct GpuThermoState {
+    float tscale_solute_hi;
+    float tscale_solute_lo;
+    float tscale_solvent_hi;
+    float tscale_solvent_lo;
+    float tscale_excl_hi;
+    float tscale_excl_lo;
+    float last_tfree_hi;
+    float last_tfree_lo;
+    float r_eff_hi;
+    float r_eff_lo;
+    uint pad0;
+    uint pad1;
 };
 
 struct CombineUniforms {
@@ -1273,7 +1331,7 @@ struct CombineUniforms {
     float fk_wsphere;
     float dwmz;
     float awmz;
-    uint pad0;
+    uint use_thermo_reff;
     packed_float3 xwcent_hi;
     float pad1;
     packed_float3 xwcent_lo;
@@ -1529,68 +1587,15 @@ kernel void aux_terms(const device Atom *atoms [[buffer(0)]],
     }
 }
 
-// Phase 1 water polarisation pass A: orientation and shell assignment.
-kernel void watpol_orient(const device Atom *atoms [[buffer(0)]],
-                          const device FixAtom *fix_atoms [[buffer(1)]],
-                          const device GpuShell *shells [[buffer(2)]],
-                          device float *wpol_theta [[buffer(3)]],
-                          device int *wpol_shell [[buffer(4)]],
-                          device float4 *wpol_out [[buffer(5)]],
-                          device atomic_uint *nonfinite_flag [[buffer(6)]],
-                          constant WpolUniforms &wu [[buffer(7)]],
-                          uint iw [[thread_position_in_grid]]) {
-    if (iw >= wu.nwat) {
-        return;
-    }
-    wpol_out[3u * iw + 0u] = float4(0.0f);
-    wpol_out[3u * iw + 1u] = float4(0.0f);
-    wpol_out[3u * iw + 2u] = float4(0.0f);
-    uint o = wu.nat_solute + 3u * iw;
-    if ((fix_atoms[o].flags & 1u) != 0u) {
-        wpol_shell[iw] = -1;
-        return;
-    }
-    Atom ao = atoms[o];
-    Atom h1 = atoms[o + 1u];
-    Atom h2 = atoms[o + 2u];
-    float3 rmu = (float3(h1.hi) + float3(h2.hi) - 2.0f * float3(ao.hi))
-               + (float3(h1.lo) + float3(h2.lo) - 2.0f * float3(ao.lo));
-    float rm = sqrt(dot3(rmu, rmu));
-    rmu /= rm;
-    float3 rcu = (float3(ao.hi) - float3(wu.xwcent_hi))
-               + (float3(ao.lo) - float3(wu.xwcent_lo));
-    float rc = sqrt(dot3(rcu, rcu));
-    rcu /= rc;
-    float scp = clamp_keep_nan(dot3(rmu, rcu), -1.0f, 1.0f);
-    float th = acos(scp);
-    if (!(isfinite(th) && isfinite(rc) && isfinite(rm))) {
-        atomic_store_explicit(nonfinite_flag, 1u, memory_order_relaxed);
-        wpol_theta[iw] = th;
-        wpol_shell[iw] = -1;
-        return;
-    }
-    wpol_theta[iw] = th;
-    float inner = shells[wu.nsh - 1u].rout - shells[wu.nsh - 1u].dr;
-    if (rc > inner) {
-        uint is = wu.nsh;
-        while (is >= 2u && rc > shells[is - 1u].rout) {
-            is -= 1u;
-        }
-        wpol_shell[iw] = int(is - 1u);
-    } else {
-        wpol_shell[iw] = -1;
-    }
-}
-
-// Phase 2 water polarisation pass B: deterministic rank-counting, step-100
-// `theta_corr` adaptation, and per-water forces (one 256-thread TG per shell).
+// Phase 1 fused water polarisation: inline dipole orientation, deterministic
+// rank-counting, step-100 `theta_corr` adaptation, and per-water forces
+// (one 256-thread TG per shell, overlapped with `pair_forces`).
 kernel void watpol_shells(const device Atom *atoms [[buffer(0)]],
-                          const device float *wpol_theta [[buffer(1)]],
-                          const device int *wpol_shell [[buffer(2)]],
-                          device GpuShell *shells [[buffer(3)]],
-                          device float4 *wpol_out [[buffer(4)]],
-                          device atomic_uint *nonfinite_flag [[buffer(5)]],
-                          constant WpolUniforms &wu [[buffer(6)]],
+                          const device FixAtom *fix_atoms [[buffer(1)]],
+                          device GpuShell *shells [[buffer(2)]],
+                          device float4 *wpol_out [[buffer(3)]],
+                          device atomic_uint *nonfinite_flag [[buffer(4)]],
+                          constant WpolUniforms &wu [[buffer(5)]],
                           uint is [[threadgroup_position_in_grid]],
                           uint tid [[thread_index_in_threadgroup]]) {
     threadgroup uint sh_iw[2048u];
@@ -1606,14 +1611,78 @@ kernel void watpol_shells(const device Atom *atoms [[buffer(0)]],
         return;
     }
 
-    // Step 1: deterministic ascending-iw collection into threadgroup memory.
+    // Step 1: deterministic ascending-iw scan & shell classification.
+    // Threadgroup `is == 0` zeroes `wpol_out` for fixed / inner (`rc <= inner`)
+    // waters and checks their finiteness; each shell `is` owns its own waters,
+    // so writes to `wpol_out` and `shells[is]` are strictly disjoint.
     uint nwat = wu.nwat;
     uint chunk = (nwat + 255u) / 256u;
     uint c0 = min(tid * chunk, nwat);
     uint c1 = min(c0 + chunk, nwat);
+    uint my_iw[16];
+    float my_th[16];
     uint cnt = 0u;
     for (uint iw = c0; iw < c1; iw++) {
-        if (wpol_shell[iw] == int(is)) {
+        uint o = wu.nat_solute + 3u * iw;
+        if ((fix_atoms[o].flags & 1u) != 0u) {
+            if (is == 0u) {
+                wpol_out[3u * iw + 0u] = float4(0.0f);
+                wpol_out[3u * iw + 1u] = float4(0.0f);
+                wpol_out[3u * iw + 2u] = float4(0.0f);
+            }
+            continue;
+        }
+        Atom ao = atoms[o];
+        float3 rcu = (float3(ao.hi) - float3(wu.xwcent_hi))
+                   + (float3(ao.lo) - float3(wu.xwcent_lo));
+        float rc = sqrt(dot3(rcu, rcu));
+        int s_iw = -1;
+        if (rc > wu.inner) {
+            uint s = wu.nsh;
+            while (s >= 2u && rc > wu.rout[s - 1u]) {
+                s -= 1u;
+            }
+            s_iw = int(s - 1u);
+        }
+        if (s_iw < 0) {
+            if (is == 0u) {
+                wpol_out[3u * iw + 0u] = float4(0.0f);
+                wpol_out[3u * iw + 1u] = float4(0.0f);
+                wpol_out[3u * iw + 2u] = float4(0.0f);
+                Atom h1 = atoms[o + 1u];
+                Atom h2 = atoms[o + 2u];
+                float3 rmu = (float3(h1.hi) + float3(h2.hi) - 2.0f * float3(ao.hi))
+                           + (float3(h1.lo) + float3(h2.lo) - 2.0f * float3(ao.lo));
+                float rm = sqrt(dot3(rmu, rmu));
+                float scp = clamp_keep_nan(dot3(rmu / rm, rcu / rc), -1.0f, 1.0f);
+                float th = acos(scp);
+                if (!(isfinite(th) && isfinite(rc) && isfinite(rm))) {
+                    atomic_store_explicit(nonfinite_flag, 1u, memory_order_relaxed);
+                }
+            }
+            continue;
+        }
+        if (s_iw == int(is)) {
+            Atom h1 = atoms[o + 1u];
+            Atom h2 = atoms[o + 2u];
+            float3 rmu = (float3(h1.hi) + float3(h2.hi) - 2.0f * float3(ao.hi))
+                       + (float3(h1.lo) + float3(h2.lo) - 2.0f * float3(ao.lo));
+            float rm = sqrt(dot3(rmu, rmu));
+            rmu /= rm;
+            rcu /= rc;
+            float scp = clamp_keep_nan(dot3(rmu, rcu), -1.0f, 1.0f);
+            float th = acos(scp);
+            if (!(isfinite(th) && isfinite(rc) && isfinite(rm))) {
+                atomic_store_explicit(nonfinite_flag, 1u, memory_order_relaxed);
+                wpol_out[3u * iw + 0u] = float4(0.0f);
+                wpol_out[3u * iw + 1u] = float4(0.0f);
+                wpol_out[3u * iw + 2u] = float4(0.0f);
+                continue;
+            }
+            if (cnt < 16u) {
+                my_iw[cnt] = iw;
+                my_th[cnt] = th;
+            }
             cnt += 1u;
         }
     }
@@ -1638,10 +1707,45 @@ kernel void watpol_shells(const device Atom *atoms [[buffer(0)]],
         return;
     }
     uint pos = sh_counts[tid];
-    for (uint iw = c0; iw < c1; iw++) {
-        if (wpol_shell[iw] == int(is)) {
+    if (cnt <= 16u) {
+        for (uint k = 0u; k < cnt; k++) {
+            sh_iw[pos + k] = my_iw[k];
+            sh_theta[pos + k] = my_th[k];
+        }
+    } else {
+        for (uint iw = c0; iw < c1; iw++) {
+            uint o = wu.nat_solute + 3u * iw;
+            if ((fix_atoms[o].flags & 1u) != 0u) {
+                continue;
+            }
+            Atom ao = atoms[o];
+            float3 rcu = (float3(ao.hi) - float3(wu.xwcent_hi))
+                       + (float3(ao.lo) - float3(wu.xwcent_lo));
+            float rc = sqrt(dot3(rcu, rcu));
+            if (!(rc > wu.inner)) {
+                continue;
+            }
+            uint s = wu.nsh;
+            while (s >= 2u && rc > wu.rout[s - 1u]) {
+                s -= 1u;
+            }
+            if (int(s - 1u) != int(is)) {
+                continue;
+            }
+            Atom h1 = atoms[o + 1u];
+            Atom h2 = atoms[o + 2u];
+            float3 rmu = (float3(h1.hi) + float3(h2.hi) - 2.0f * float3(ao.hi))
+                       + (float3(h1.lo) + float3(h2.lo) - 2.0f * float3(ao.lo));
+            float rm = sqrt(dot3(rmu, rmu));
+            rmu /= rm;
+            rcu /= rc;
+            float scp = clamp_keep_nan(dot3(rmu, rcu), -1.0f, 1.0f);
+            float th = acos(scp);
+            if (!(isfinite(th) && isfinite(rc) && isfinite(rm))) {
+                continue;
+            }
             sh_iw[pos] = iw;
-            sh_theta[pos] = wpol_theta[iw];
+            sh_theta[pos] = th;
             pos += 1u;
         }
     }
@@ -1780,8 +1884,9 @@ kernel void combine_forces(const device Atom *atoms [[buffer(0)]],
                            device float *f_tot [[buffer(14)]],
                            device atomic_uint *nonfinite_flag [[buffer(15)]],
                            constant CombineUniforms &cu [[buffer(16)]],
+                           const device GpuThermoState *thermo [[buffer(17)]],
 #if WANT_ENERGIES
-                           device float *tg_energies [[buffer(17)]],
+                           device float *tg_energies [[buffer(18)]],
                            uint tg_id [[threadgroup_position_in_grid]],
                            uint ltid [[thread_index_in_threadgroup]],
 #endif
@@ -1802,20 +1907,16 @@ kernel void combine_forces(const device Atom *atoms [[buffer(0)]],
         float3 x_lo = float3(ai.lo);
         float3 gh = float3(0.0f), gl = float3(0.0f);
 
-        // 1. Ordinary pair lanes (same arithmetic & order as `reduce_lanes`).
+        // 1. Ordinary pair forces (already reduced across LANES in registers).
         if (cu.pairs_active != 0u) {
 #if WANT_ENERGIES
-            float2 e0h = float2(0.0f), e0l = float2(0.0f);
-            float2 e1h = float2(0.0f), e1l = float2(0.0f);
-            for (uint w = 0u; w < LANES; w++) {
-                const device float *p = part + 16u * (i * LANES + w);
-                sum3(gh, gl, float3(p[0], p[1], p[2]));
-                gl += float3(p[3], p[4], p[5]);
-                sum2(e0h, e0l, float2(p[6], p[7]));
-                e0l += float2(p[8], p[9]);
-                sum2(e1h, e1l, float2(p[10], p[11]));
-                e1l += float2(p[12], p[13]);
-            }
+            const device float *p = part + 16u * i;
+            gh = float3(p[0], p[1], p[2]);
+            gl = float3(p[3], p[4], p[5]);
+            float2 e0h = float2(p[6], p[7]);
+            float2 e0l = float2(p[8], p[9]);
+            float2 e1h = float2(p[10], p[11]);
+            float2 e1l = float2(p[12], p[13]);
             if (i < cu.nat_solute) {
                 e_h[0] = e0h.x; e_l[0] = e0l.x;
                 e_h[1] = e0h.y; e_l[1] = e0l.y;
@@ -1828,11 +1929,9 @@ kernel void combine_forces(const device Atom *atoms [[buffer(0)]],
                 e_h[5] = e1h.y; e_l[5] = e1l.y;
             }
 #else
-            for (uint w = 0u; w < LANES; w++) {
-                const device float *p = part + 8u * (i * LANES + w);
-                sum3(gh, gl, float3(p[0], p[1], p[2]));
-                gl += float3(p[3], p[4], p[5]);
-            }
+            const device float *p = part + 8u * i;
+            gh = float3(p[0], p[1], p[2]);
+            gl = float3(p[3], p[4], p[5]);
 #endif
         }
 
@@ -1922,7 +2021,9 @@ kernel void combine_forces(const device Atom *atoms [[buffer(0)]],
                 Ds dz = ds_sub(Ds{x_hi.z, x_lo.z}, Ds{wh.z, wl.z});
                 Ds r2 = ds_add(ds_add(ds_sqr(dx), ds_sqr(dy)), ds_sqr(dz));
                 Ds b = ds_sqrt(r2);
-                Ds db_ds = ds_sub(b, Ds{cu.r_eff_hi, cu.r_eff_lo});
+                float reff_hi = (cu.use_thermo_reff != 0u) ? thermo[0].r_eff_hi : cu.r_eff_hi;
+                float reff_lo = (cu.use_thermo_reff != 0u) ? thermo[0].r_eff_lo : cu.r_eff_lo;
+                Ds db_ds = ds_sub(b, Ds{reff_hi, reff_lo});
                 float db = db_ds.hi + db_ds.lo;
                 float3 dr = float3(dx.hi + dx.lo, dy.hi + dy.lo, dz.hi + dz.lo);
                 float dv = 0.0f;
@@ -1995,6 +2096,1183 @@ kernel void combine_forces(const device Atom *atoms [[buffer(0)]],
 }
 "#;
 
+/// GPU-resident integrator, constraints (`LINCS`, `SETTLE`), Berendsen
+/// thermostat, and observed-energy reduction kernels (Metal Shading Language,
+/// Increment 7). All integration and constraint arithmetic executes in
+/// double-single (`Ds`, ~48-bit) IEEE-754 precision (`MTLMathMode::Safe`,
+/// `MTLMathFloatingPointFunctions::Precise`, `#pragma clang fp contract(off)`).
+const RESIDENT_SHADER: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+#pragma clang fp contract(off)
+
+struct Atom {
+    packed_float3 hi;
+    float q;
+    packed_float3 lo;
+    uint typ;
+};
+
+struct GpuShell {
+    float rout;
+    float dr;
+    float cstb;
+    float avtheta;
+    float avn_insh;
+    float theta_corr;
+    uint n_insh;
+    float energy;
+};
+
+struct AtomMeta {
+    float winv;
+    float mass_hi;
+    float mass_lo;
+    uint group_flags;
+};
+
+struct GpuThermoState {
+    float tscale_solute_hi;
+    float tscale_solute_lo;
+    float tscale_solvent_hi;
+    float tscale_solvent_lo;
+    float tscale_excl_hi;
+    float tscale_excl_lo;
+    float last_tfree_hi;
+    float last_tfree_lo;
+    float r_eff_hi;
+    float r_eff_lo;
+    uint pad0;
+    uint pad1;
+};
+
+struct IntegratorUniforms {
+    uint natom;
+    uint nat_solute;
+    uint n_tg;
+    uint has_constraints;
+    uint split_excl;
+    uint separate_scaling;
+    uint detail_temps;
+    uint excl_thermo_separate;
+    uint has_excl_dof;
+    uint has_fk_wsphere;
+    uint bonded_active;
+    uint bonded_num_tg;
+    uint combine_num_tg;
+    uint wpol_active;
+    uint nsh;
+    uint pad0;
+    float dt_hi;
+    float dt_lo;
+    float ratio_hi;
+    float ratio_lo;
+    float temp0_hi;
+    float temp0_lo;
+    float ekinmax_hi;
+    float ekinmax_lo;
+    float rwat_hi;
+    float rwat_lo;
+    float fk_wsphere_hi;
+    float fk_wsphere_lo;
+    float boltz;
+    float ndegf;
+    float ndegfree;
+    float ndegfree_solute;
+    float ndegfree_solvent;
+    float ndeg_excl;
+    float inv_dt_hi;
+    float inv_dt_lo;
+};
+
+struct StepIntUniform {
+    uint step_idx;
+    int obs_slot;
+    int trj_slot;
+    uint want_grms;
+    uint pad[60];
+};
+
+struct GpuStepTemp {
+    float temp_hi;
+    float temp_lo;
+    float tfree_hi;
+    float tfree_lo;
+    float tfree_solute_hi;
+    float tfree_solute_lo;
+    float tfree_solvent_hi;
+    float tfree_solvent_lo;
+    float kinetic_hi;
+    float kinetic_lo;
+    float kinetic_free_hi;
+    float kinetic_free_lo;
+    float texcl_hi;
+    float texcl_lo;
+    float tscale_solute_hi;
+    float tscale_solute_lo;
+    float tscale_solvent_hi;
+    float tscale_solvent_lo;
+    float grms_sq_hi;
+    float grms_sq_lo;
+};
+
+struct GpuObsEnergies {
+    float hi[16];
+    float lo[16];
+};
+
+struct GpuLincsComp {
+    uint atom_offset;
+    uint n_atoms;
+    uint constr_offset;
+    uint n_constr;
+    uint coup_offset;
+    uint n_couplings;
+};
+
+struct GpuLincsAtom {
+    uint global_atom;
+    float inv_m_hi;
+    float inv_m_lo;
+    uint pad;
+};
+
+struct GpuLincsConstr {
+    uint local_i;
+    uint local_j;
+    uint coup_start;
+    uint coup_end;
+    float target_hi;
+    float target_lo;
+    float scale_hi;
+    float scale_lo;
+};
+
+struct GpuLincsCoup {
+    uint col_local;
+    uint pad;
+    float pre_hi;
+    float pre_lo;
+};
+
+struct LincsUniforms {
+    uint n_comps;
+    uint expansion_order;
+    uint rotations;
+    uint max_rotations;
+    float tol_hi;
+    float tol_lo;
+    float fatal_hi;
+    float fatal_lo;
+};
+
+struct SettleUniforms {
+    uint n_waters;
+    uint pad0;
+    float mass_o_hi;
+    float mass_o_lo;
+    float mass_h_hi;
+    float mass_h_lo;
+    float inv_total_mass_hi;
+    float inv_total_mass_lo;
+    float ra_hi;
+    float ra_lo;
+    float rb_hi;
+    float rb_lo;
+    float rc_hi;
+    float rc_lo;
+    float d_hh_hi;
+    float d_hh_lo;
+};
+
+// Double-single (~48-bit) IEEE-754 helpers.
+struct Ds {
+    float hi;
+    float lo;
+};
+
+struct Ds3 {
+    Ds x;
+    Ds y;
+    Ds z;
+};
+
+static inline Ds two_sum(float a, float b) {
+    float s = a + b;
+    float v = s - a;
+    float e = (a - (s - v)) + (b - v);
+    return Ds{s, e};
+}
+
+static inline Ds ds_add(Ds a, Ds b) {
+    Ds s = two_sum(a.hi, b.hi);
+    Ds t = two_sum(a.lo, b.lo);
+    s.lo += t.hi;
+    s = two_sum(s.hi, s.lo);
+    s.lo += t.lo;
+    return two_sum(s.hi, s.lo);
+}
+
+static inline Ds ds_neg(Ds a) {
+    return Ds{-a.hi, -a.lo};
+}
+
+static inline Ds ds_sub(Ds a, Ds b) {
+    return ds_add(a, Ds{-b.hi, -b.lo});
+}
+
+static inline Ds two_prod(float a, float b) {
+    float p = a * b;
+    float err = fma(a, b, -p);
+    return Ds{p, err};
+}
+
+static inline Ds ds_mul(Ds a, Ds b) {
+    Ds p = two_prod(a.hi, b.hi);
+    p.lo += a.hi * b.lo + a.lo * b.hi;
+    return two_sum(p.hi, p.lo);
+}
+
+static inline Ds ds_sqr(Ds a) {
+    Ds p = two_prod(a.hi, a.hi);
+    p.lo += 2.0f * a.hi * a.lo;
+    return two_sum(p.hi, p.lo);
+}
+
+static inline Ds ds_div(Ds a, Ds b) {
+    float inv_b = 1.0f / b.hi;
+    float q1 = a.hi * inv_b;
+    Ds r = ds_sub(a, ds_mul(b, Ds{q1, 0.0f}));
+    float q2 = r.hi * inv_b;
+    r = ds_sub(r, ds_mul(b, Ds{q2, 0.0f}));
+    float q3 = r.hi * inv_b;
+    Ds s = two_sum(q1, q2);
+    return ds_add(s, Ds{q3, 0.0f});
+}
+
+static inline bool ds_isfinite(Ds a) {
+    return isfinite(a.hi) && isfinite(a.lo);
+}
+
+static inline bool ds3_isfinite(Ds3 v) {
+    return ds_isfinite(v.x) && ds_isfinite(v.y) && ds_isfinite(v.z);
+}
+
+static inline Ds ds_sqrt(Ds a) {
+    a = two_sum(a.hi, a.lo);
+    if (a.hi <= 0.0f) {
+        return Ds{0.0f, 0.0f};
+    }
+    float x0 = sqrt(a.hi);
+    Ds r1 = ds_sub(a, two_prod(x0, x0));
+    float dx = r1.hi / (2.0f * x0);
+    return two_sum(x0, dx);
+}
+
+static inline Ds ds_rsqrt(Ds a) {
+    a = two_sum(a.hi, a.lo);
+    if (a.hi <= 0.0f) {
+        return Ds{0.0f, 0.0f};
+    }
+    float y0 = 1.0f / sqrt(a.hi);
+    Ds r = ds_sub(Ds{1.0f, 0.0f}, ds_mul(a, two_prod(y0, y0)));
+    float dy = 0.5f * y0 * r.hi;
+    return two_sum(y0, dy);
+}
+
+static inline Ds ds_abs(Ds a) {
+    Ds n = two_sum(a.hi, a.lo);
+    return (n.hi < 0.0f || (n.hi == 0.0f && n.lo < 0.0f)) ? Ds{-n.hi, -n.lo} : n;
+}
+
+static inline bool ds_lt(Ds a, Ds b) {
+    Ds d = ds_sub(a, b);
+    return d.hi < 0.0f || (d.hi == 0.0f && d.lo < 0.0f);
+}
+
+static inline bool ds_le(Ds a, Ds b) {
+    Ds d = ds_sub(a, b);
+    return d.hi < 0.0f || (d.hi == 0.0f && d.lo <= 0.0f);
+}
+
+static inline bool ds_gt(Ds a, Ds b) {
+    Ds d = ds_sub(a, b);
+    return d.hi > 0.0f || (d.hi == 0.0f && d.lo > 0.0f);
+}
+
+static inline Ds ds_max_zero(Ds a) {
+    Ds n = two_sum(a.hi, a.lo);
+    if (n.hi < 0.0f || (n.hi == 0.0f && n.lo < 0.0f)) {
+        return Ds{0.0f, 0.0f};
+    }
+    return n;
+}
+
+static inline Ds ds_clamp_unit(Ds v) {
+    Ds one = Ds{1.0f, 0.0f};
+    Ds neg_one = Ds{-1.0f, 0.0f};
+    if (ds_gt(v, one)) {
+        return one;
+    }
+    if (ds_lt(v, neg_one)) {
+        return neg_one;
+    }
+    return v;
+}
+
+static inline Ds3 ds3_add(Ds3 a, Ds3 b) {
+    return Ds3{ds_add(a.x, b.x), ds_add(a.y, b.y), ds_add(a.z, b.z)};
+}
+
+static inline Ds3 ds3_sub(Ds3 a, Ds3 b) {
+    return Ds3{ds_sub(a.x, b.x), ds_sub(a.y, b.y), ds_sub(a.z, b.z)};
+}
+
+static inline Ds3 ds3_scale(Ds3 v, Ds s) {
+    return Ds3{ds_mul(v.x, s), ds_mul(v.y, s), ds_mul(v.z, s)};
+}
+
+static inline Ds3 ds3_div(Ds3 v, Ds s) {
+    return Ds3{ds_div(v.x, s), ds_div(v.y, s), ds_div(v.z, s)};
+}
+
+static inline Ds ds3_dot(Ds3 a, Ds3 b) {
+    return ds_add(ds_add(ds_mul(a.x, b.x), ds_mul(a.y, b.y)), ds_mul(a.z, b.z));
+}
+
+static inline Ds3 ds3_cross(Ds3 a, Ds3 b) {
+    return Ds3{
+        ds_sub(ds_mul(a.y, b.z), ds_mul(a.z, b.y)),
+        ds_sub(ds_mul(a.z, b.x), ds_mul(a.x, b.z)),
+        ds_sub(ds_mul(a.x, b.y), ds_mul(a.y, b.x))
+    };
+}
+
+static inline Ds3 load_atom_ds3(const device Atom *atoms, uint i) {
+    Atom a = atoms[i];
+    float3 h = float3(a.hi);
+    float3 l = float3(a.lo);
+    return Ds3{Ds{h.x, l.x}, Ds{h.y, l.y}, Ds{h.z, l.z}};
+}
+
+static inline Ds3 load_f4_ds3(const device float4 *hi_buf, const device float4 *lo_buf, uint i) {
+    float4 h = hi_buf[i];
+    float4 l = lo_buf[i];
+    return Ds3{Ds{h.x, l.x}, Ds{h.y, l.y}, Ds{h.z, l.z}};
+}
+
+// Phase 4 (concurrent with `leap_frog_save` on observed steps): reduces GPU
+// non-Q threadgroup energy tables and `wpol_shells` into `snap_energies[obs_slot]`.
+kernel void reduce_obs_energies(const device float *combine_tg [[buffer(0)]],
+                                const device float *bonded_tg [[buffer(1)]],
+                                const device GpuShell *wpol_shells [[buffer(2)]],
+                                device GpuObsEnergies *snap_energies [[buffer(3)]],
+                                device atomic_uint *batch_error_flag [[buffer(4)]],
+                                constant IntegratorUniforms &iu [[buffer(5)]],
+                                constant StepIntUniform &su [[buffer(6)]],
+                                uint ltid [[thread_index_in_threadgroup]]) {
+    if (su.obs_slot < 0 || ltid >= 16u) {
+        return;
+    }
+    uint slot = uint(su.obs_slot);
+    Ds acc = Ds{0.0f, 0.0f};
+    if (ltid < 10u) {
+        for (uint tg = 0u; tg < iu.combine_num_tg; tg++) {
+            const device float *r = combine_tg + 20u * tg;
+            Ds v = two_sum(r[ltid], r[10u + ltid]);
+            acc = ds_add(acc, v);
+        }
+        if (ltid < 6u) {
+            acc = ds_mul(acc, Ds{0.5f, 0.0f});
+        }
+    } else if (ltid < 14u) {
+        if (iu.bonded_active != 0u) {
+            uint c = ltid - 10u;
+            for (uint tg = 0u; tg < iu.bonded_num_tg; tg++) {
+                const device float *r = bonded_tg + 8u * tg;
+                Ds v = two_sum(r[c], r[4u + c]);
+                acc = ds_add(acc, v);
+            }
+        }
+    } else if (ltid == 14u) {
+        if (iu.wpol_active != 0u) {
+            for (uint is = 0u; is < iu.nsh; is++) {
+                acc = ds_add(acc, Ds{wpol_shells[is].energy, 0.0f});
+            }
+        }
+    }
+    if (!ds_isfinite(acc)) {
+        atomic_fetch_or_explicit(batch_error_flag, 1u, memory_order_relaxed);
+    }
+    snap_energies[slot].hi[ltid] = acc.hi;
+    snap_energies[slot].lo[ltid] = acc.lo;
+}
+
+// Phase 4: saves `x_old` (and optional pre-integration `snap_x[obs_slot]`),
+// optional `grms` partial sum, and performs double-single leap-frog update.
+kernel void leap_frog_save(device Atom *atoms [[buffer(0)]],
+                           device float4 *x_old_hi [[buffer(1)]],
+                           device float4 *x_old_lo [[buffer(2)]],
+                           device float4 *v_hi [[buffer(3)]],
+                           device float4 *v_lo [[buffer(4)]],
+                           const device float *f_tot [[buffer(5)]],
+                           const device AtomMeta *atom_meta [[buffer(6)]],
+                           const device GpuThermoState *thermo [[buffer(7)]],
+                           device float4 *snap_x_hi [[buffer(8)]],
+                           device float4 *snap_x_lo [[buffer(9)]],
+                           device float2 *grms_tg [[buffer(10)]],
+                           constant IntegratorUniforms &iu [[buffer(11)]],
+                           constant StepIntUniform &su [[buffer(12)]],
+                           uint tg_id [[threadgroup_position_in_grid]],
+                           uint ltid [[thread_index_in_threadgroup]]) {
+    threadgroup float sh_gh[256u];
+    threadgroup float sh_gl[256u];
+
+    uint i = tg_id * 256u + ltid;
+    Ds f_sq = Ds{0.0f, 0.0f};
+    if (i < iu.natom) {
+        Atom a = atoms[i];
+        float3 xh = float3(a.hi);
+        float3 xl = float3(a.lo);
+        x_old_hi[i] = float4(xh, 0.0f);
+        x_old_lo[i] = float4(xl, 0.0f);
+        if (su.obs_slot >= 0) {
+            uint base = uint(su.obs_slot) * iu.natom + i;
+            snap_x_hi[base] = float4(xh, 0.0f);
+            snap_x_lo[base] = float4(xl, 0.0f);
+        }
+        const device float *fp = f_tot + 8u * i;
+        Ds fx = two_sum(fp[0], fp[3]);
+        Ds fy = two_sum(fp[1], fp[4]);
+        Ds fz = two_sum(fp[2], fp[5]);
+        if (su.want_grms != 0u) {
+            f_sq = ds_add(ds_add(ds_sqr(fx), ds_sqr(fy)), ds_sqr(fz));
+        }
+        AtomMeta m = atom_meta[i];
+        GpuThermoState th = thermo[0];
+        bool is_solvent = (m.group_flags & 1u) != 0u;
+        bool is_excl = (m.group_flags & 2u) != 0u;
+        Ds ts;
+        if (iu.split_excl != 0u && is_excl) {
+            ts = Ds{th.tscale_excl_hi, th.tscale_excl_lo};
+        } else if (is_solvent) {
+            ts = Ds{th.tscale_solvent_hi, th.tscale_solvent_lo};
+        } else {
+            ts = Ds{th.tscale_solute_hi, th.tscale_solute_lo};
+        }
+        Ds dt = Ds{iu.dt_hi, iu.dt_lo};
+        Ds w_dt = ds_mul(Ds{m.winv, 0.0f}, dt);
+        float4 vh4 = v_hi[i];
+        float4 vl4 = v_lo[i];
+        Ds vx = ds_mul(ds_sub(Ds{vh4.x, vl4.x}, ds_mul(fx, w_dt)), ts);
+        Ds vy = ds_mul(ds_sub(Ds{vh4.y, vl4.y}, ds_mul(fy, w_dt)), ts);
+        Ds vz = ds_mul(ds_sub(Ds{vh4.z, vl4.z}, ds_mul(fz, w_dt)), ts);
+        Ds nx = ds_add(Ds{xh.x, xl.x}, ds_mul(vx, dt));
+        Ds ny = ds_add(Ds{xh.y, xl.y}, ds_mul(vy, dt));
+        Ds nz = ds_add(Ds{xh.z, xl.z}, ds_mul(vz, dt));
+        atoms[i].hi = packed_float3(nx.hi, ny.hi, nz.hi);
+        atoms[i].lo = packed_float3(nx.lo, ny.lo, nz.lo);
+        v_hi[i] = float4(vx.hi, vy.hi, vz.hi, 0.0f);
+        v_lo[i] = float4(vx.lo, vy.lo, vz.lo, 0.0f);
+    }
+    if (su.want_grms != 0u) {
+        sh_gh[ltid] = f_sq.hi;
+        sh_gl[ltid] = f_sq.lo;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (ltid == 0u) {
+            Ds acc = Ds{0.0f, 0.0f};
+            for (uint k = 0u; k < 256u; k++) {
+                acc = ds_add(acc, Ds{sh_gh[k], sh_gl[k]});
+            }
+            grms_tg[tg_id] = float2(acc.hi, acc.lo);
+        }
+    }
+}
+
+static inline void lincs_solve_expansion(thread Ds *rhs_a,
+                                         thread Ds *rhs_b,
+                                         thread Ds *sol,
+                                         const thread Ds *coup,
+                                         const device GpuLincsConstr *constrs,
+                                         const device GpuLincsCoup *coups,
+                                         uint c_off,
+                                         uint n_constr,
+                                         uint coup_off,
+                                         uint n_couplings,
+                                         uint expansion_order) {
+    for (uint k = 0u; k < n_constr; k++) {
+        sol[k] = rhs_a[k];
+    }
+    if (n_couplings == 0u) {
+        return;
+    }
+    for (uint order = 1u; order <= expansion_order; order++) {
+        if ((order & 1u) == 1u) {
+            for (uint row = 0u; row < n_constr; row++) {
+                GpuLincsConstr c = constrs[c_off + row];
+                Ds val = Ds{0.0f, 0.0f};
+                for (uint p = c.coup_start; p < c.coup_end; p++) {
+                    val = ds_add(val, ds_mul(coup[p - coup_off], rhs_a[coups[p].col_local]));
+                }
+                rhs_b[row] = val;
+                sol[row] = ds_add(sol[row], val);
+            }
+        } else {
+            for (uint row = 0u; row < n_constr; row++) {
+                GpuLincsConstr c = constrs[c_off + row];
+                Ds val = Ds{0.0f, 0.0f};
+                for (uint p = c.coup_start; p < c.coup_end; p++) {
+                    val = ds_add(val, ds_mul(coup[p - coup_off], rhs_b[coups[p].col_local]));
+                }
+                rhs_a[row] = val;
+                sol[row] = ds_add(sol[row], val);
+            }
+        }
+    }
+}
+
+static inline void lincs_apply_solution(thread Ds3 *x_new,
+                                        const thread Ds *inv_m,
+                                        const thread Ds3 *dir,
+                                        const thread Ds *sol,
+                                        const device GpuLincsConstr *constrs,
+                                        uint c_off,
+                                        uint n_constr) {
+    for (uint k = 0u; k < n_constr; k++) {
+        GpuLincsConstr c = constrs[c_off + k];
+        Ds sf = ds_mul(Ds{c.scale_hi, c.scale_lo}, sol[k]);
+        Ds3 corr = ds3_scale(dir[k], sf);
+        x_new[c.local_i] = ds3_sub(x_new[c.local_i], ds3_scale(corr, inv_m[c.local_i]));
+        x_new[c.local_j] = ds3_add(x_new[c.local_j], ds3_scale(corr, inv_m[c.local_j]));
+    }
+}
+
+static inline bool lincs_within_tol(const thread Ds3 *x_new,
+                                    const device GpuLincsConstr *constrs,
+                                    uint c_off,
+                                    uint n_constr,
+                                    Ds tol,
+                                    thread bool &within) {
+    within = true;
+    Ds zero = Ds{0.0f, 0.0f};
+    for (uint k = 0u; k < n_constr; k++) {
+        GpuLincsConstr c = constrs[c_off + k];
+        Ds3 b = ds3_sub(x_new[c.local_i], x_new[c.local_j]);
+        Ds l2 = ds3_dot(b, b);
+        if (!ds_isfinite(l2) || ds_lt(l2, zero)) {
+            return false;
+        }
+        Ds len = ds_sqrt(l2);
+        Ds target = Ds{c.target_hi, c.target_lo};
+        Ds diff = ds_abs(ds_sub(len, target));
+        if (!ds_isfinite(diff)) {
+            return false;
+        }
+        if (ds_gt(diff, ds_mul(tol, target))) {
+            within = false;
+        }
+    }
+    return true;
+}
+
+// Phase 5a: LINCS connected-component constraint solver in double-single precision.
+// Templated by max component bounds so small H-bond clusters (<= 3 bonds, <= 4 atoms,
+// <= 6 couplings) stay register-resident without spilling 1.8 KB/thread to device memory.
+template <uint MAX_A, uint MAX_C, uint MAX_P>
+static inline void lincs_solve_component(device Atom *atoms,
+                                         const device float4 *x_old_hi,
+                                         const device float4 *x_old_lo,
+                                         const device GpuLincsComp *comps,
+                                         const device GpuLincsAtom *comp_atoms,
+                                         const device GpuLincsConstr *constrs,
+                                         const device GpuLincsCoup *coups,
+                                         device atomic_uint *batch_error_flag,
+                                         constant LincsUniforms &lu,
+                                         uint cid) {
+    if (cid >= lu.n_comps) {
+        return;
+    }
+    GpuLincsComp comp = comps[cid];
+    uint a_off = comp.atom_offset;
+    uint n_atoms = comp.n_atoms;
+    uint c_off = comp.constr_offset;
+    uint n_constr = comp.n_constr;
+    uint coup_off = comp.coup_offset;
+    uint n_couplings = comp.n_couplings;
+    if (n_constr == 0u || n_constr > MAX_C || n_atoms > MAX_A || n_couplings > MAX_P) {
+        atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
+        return;
+    }
+
+    Ds3 x_new[MAX_A];
+    Ds inv_m[MAX_A];
+    Ds3 dir[MAX_C];
+    Ds coup[MAX_P];
+    Ds rhs_a[MAX_C];
+    Ds rhs_b[MAX_C];
+    Ds sol[MAX_C];
+
+    for (uint a = 0u; a < n_atoms; a++) {
+        GpuLincsAtom la = comp_atoms[a_off + a];
+        x_new[a] = load_atom_ds3(atoms, la.global_atom);
+        inv_m[a] = Ds{la.inv_m_hi, la.inv_m_lo};
+    }
+
+    // 1. Linear step: bond directions from x_old, coupling matrix, Neumann solve.
+    Ds min_pos = Ds{1.0e-30f, 0.0f};
+    for (uint k = 0u; k < n_constr; k++) {
+        GpuLincsConstr c = constrs[c_off + k];
+        uint gi = comp_atoms[a_off + c.local_i].global_atom;
+        uint gj = comp_atoms[a_off + c.local_j].global_atom;
+        Ds3 oi = load_f4_ds3(x_old_hi, x_old_lo, gi);
+        Ds3 oj = load_f4_ds3(x_old_hi, x_old_lo, gj);
+        Ds3 b = ds3_sub(oi, oj);
+        Ds l2 = ds3_dot(b, b);
+        if (!ds_isfinite(l2) || ds_le(l2, min_pos)) {
+            atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
+            return;
+        }
+        Ds inv_s = ds_rsqrt(l2);
+        dir[k] = ds3_scale(b, inv_s);
+    }
+    for (uint row = 0u; row < n_constr; row++) {
+        GpuLincsConstr c = constrs[c_off + row];
+        for (uint p = c.coup_start; p < c.coup_end; p++) {
+            GpuLincsCoup cp = coups[p];
+            Ds val = ds_mul(Ds{cp.pre_hi, cp.pre_lo}, ds3_dot(dir[row], dir[cp.col_local]));
+            if (!ds_isfinite(val)) {
+                atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
+                return;
+            }
+            coup[p - coup_off] = val;
+        }
+    }
+    for (uint k = 0u; k < n_constr; k++) {
+        GpuLincsConstr c = constrs[c_off + k];
+        Ds3 b = ds3_sub(x_new[c.local_i], x_new[c.local_j]);
+        Ds proj = ds3_dot(dir[k], b);
+        Ds r = ds_mul(Ds{c.scale_hi, c.scale_lo}, ds_sub(proj, Ds{c.target_hi, c.target_lo}));
+        if (!ds_isfinite(r)) {
+            atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
+            return;
+        }
+        rhs_a[k] = r;
+    }
+    lincs_solve_expansion(rhs_a, rhs_b, sol, coup, constrs, coups,
+                          c_off, n_constr, coup_off, n_couplings, lu.expansion_order);
+    for (uint k = 0u; k < n_constr; k++) {
+        if (!ds_isfinite(sol[k])) {
+            atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
+            return;
+        }
+    }
+    lincs_apply_solution(x_new, inv_m, dir, sol, constrs, c_off, n_constr);
+
+    // 2. Nonlinear rotational corrections.
+    Ds tol = Ds{lu.tol_hi, lu.tol_lo};
+    Ds fatal = Ds{lu.fatal_hi, lu.fatal_lo};
+    Ds final_lim = ds_lt(fatal, tol) ? fatal : tol;
+    Ds dom_tol = Ds{1.0e-12f, 0.0f};
+    Ds two = Ds{2.0f, 0.0f};
+    bool within = false;
+    bool finite = true;
+    for (uint iter = 1u; iter <= lu.max_rotations; iter++) {
+        for (uint k = 0u; k < n_constr; k++) {
+            GpuLincsConstr c = constrs[c_off + k];
+            Ds3 b = ds3_sub(x_new[c.local_i], x_new[c.local_j]);
+            Ds l2 = ds3_dot(b, b);
+            Ds t = Ds{c.target_hi, c.target_lo};
+            Ds t2 = ds_sqr(t);
+            Ds rad = ds_sub(ds_mul(two, t2), l2);
+            Ds neg_lim = ds_neg(ds_mul(dom_tol, t2));
+            if (!ds_isfinite(l2) || !ds_isfinite(rad) || ds_lt(rad, neg_lim)) {
+                atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
+                return;
+            }
+            Ds proj = ds_sqrt(ds_max_zero(rad));
+            rhs_a[k] = ds_mul(Ds{c.scale_hi, c.scale_lo}, ds_sub(t, proj));
+        }
+        lincs_solve_expansion(rhs_a, rhs_b, sol, coup, constrs, coups,
+                              c_off, n_constr, coup_off, n_couplings, lu.expansion_order);
+        for (uint k = 0u; k < n_constr; k++) {
+            if (!ds_isfinite(sol[k])) {
+                atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
+                return;
+            }
+        }
+        lincs_apply_solution(x_new, inv_m, dir, sol, constrs, c_off, n_constr);
+        if (iter >= lu.rotations) {
+            finite = lincs_within_tol(x_new, constrs, c_off, n_constr, tol, within);
+            if (!finite) {
+                atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
+                return;
+            }
+            if (within) {
+                break;
+            }
+        }
+    }
+    if (lu.max_rotations == 0u || ds_lt(fatal, tol)) {
+        finite = lincs_within_tol(x_new, constrs, c_off, n_constr, final_lim, within);
+    }
+    if (!finite || !within) {
+        atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
+        return;
+    }
+    for (uint a = 0u; a < n_atoms; a++) {
+        if (!ds3_isfinite(x_new[a])) {
+            atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
+            return;
+        }
+    }
+    for (uint a = 0u; a < n_atoms; a++) {
+        uint ga = comp_atoms[a_off + a].global_atom;
+        atoms[ga].hi = packed_float3(x_new[a].x.hi, x_new[a].y.hi, x_new[a].z.hi);
+        atoms[ga].lo = packed_float3(x_new[a].x.lo, x_new[a].y.lo, x_new[a].z.lo);
+    }
+}
+
+kernel void lincs_small_components(device Atom *atoms [[buffer(0)]],
+                                   const device float4 *x_old_hi [[buffer(1)]],
+                                   const device float4 *x_old_lo [[buffer(2)]],
+                                   const device GpuLincsComp *comps [[buffer(3)]],
+                                   const device GpuLincsAtom *comp_atoms [[buffer(4)]],
+                                   const device GpuLincsConstr *constrs [[buffer(5)]],
+                                   const device GpuLincsCoup *coups [[buffer(6)]],
+                                   device atomic_uint *batch_error_flag [[buffer(7)]],
+                                   constant LincsUniforms &lu [[buffer(8)]],
+                                   uint cid [[thread_position_in_grid]]) {
+    lincs_solve_component<4u, 3u, 6u>(atoms, x_old_hi, x_old_lo, comps, comp_atoms, constrs,
+                                      coups, batch_error_flag, lu, cid);
+}
+
+kernel void lincs_components(device Atom *atoms [[buffer(0)]],
+                             const device float4 *x_old_hi [[buffer(1)]],
+                             const device float4 *x_old_lo [[buffer(2)]],
+                             const device GpuLincsComp *comps [[buffer(3)]],
+                             const device GpuLincsAtom *comp_atoms [[buffer(4)]],
+                             const device GpuLincsConstr *constrs [[buffer(5)]],
+                             const device GpuLincsCoup *coups [[buffer(6)]],
+                             device atomic_uint *batch_error_flag [[buffer(7)]],
+                             constant LincsUniforms &lu [[buffer(8)]],
+                             uint cid [[thread_position_in_grid]]) {
+    lincs_solve_component<17u, 16u, 64u>(atoms, x_old_hi, x_old_lo, comps, comp_atoms, constrs,
+                                         coups, batch_error_flag, lu, cid);
+}
+
+// Phase 5b: SETTLE rigid three-site water constraint solver in double-single precision.
+kernel void settle_waters(device Atom *atoms [[buffer(0)]],
+                          const device float4 *x_old_hi [[buffer(1)]],
+                          const device float4 *x_old_lo [[buffer(2)]],
+                          const device uint *oxygens [[buffer(3)]],
+                          device atomic_uint *batch_error_flag [[buffer(4)]],
+                          constant SettleUniforms &su [[buffer(5)]],
+                          uint wid [[thread_position_in_grid]]) {
+    if (wid >= su.n_waters) {
+        return;
+    }
+    uint o = oxygens[wid];
+    Ds3 old_o = load_f4_ds3(x_old_hi, x_old_lo, o);
+    Ds3 old_h1 = load_f4_ds3(x_old_hi, x_old_lo, o + 1u);
+    Ds3 old_h2 = load_f4_ds3(x_old_hi, x_old_lo, o + 2u);
+    Ds3 new_o = load_atom_ds3(atoms, o);
+    Ds3 new_h1 = load_atom_ds3(atoms, o + 1u);
+    Ds3 new_h2 = load_atom_ds3(atoms, o + 2u);
+
+    Ds3 d_o = ds3_sub(new_o, old_o);
+    Ds3 d_h1 = ds3_sub(new_h1, old_h1);
+    Ds3 d_h2 = ds3_sub(new_h2, old_h2);
+    Ds3 old_oh1 = ds3_sub(old_h1, old_o);
+    Ds3 old_oh2 = ds3_sub(old_h2, old_o);
+
+    Ds mo = Ds{su.mass_o_hi, su.mass_o_lo};
+    Ds mh = Ds{su.mass_h_hi, su.mass_h_lo};
+    Ds inv = Ds{su.inv_total_mass_hi, su.inv_total_mass_lo};
+    Ds3 s1 = ds3_add(old_oh1, d_h1);
+    Ds3 s2 = ds3_add(old_oh2, d_h2);
+    Ds3 center = ds3_scale(
+        ds3_add(ds3_add(ds3_scale(d_o, mo), ds3_scale(s1, mh)), ds3_scale(s2, mh)),
+        inv);
+
+    Ds3 a1 = ds3_sub(d_o, center);
+    Ds3 b1 = ds3_sub(s1, center);
+    Ds3 c1 = ds3_sub(s2, center);
+
+    Ds3 axis_z = ds3_cross(old_oh1, old_oh2);
+    Ds3 axis_x = ds3_cross(a1, axis_z);
+    Ds3 axis_y = ds3_cross(axis_z, axis_x);
+    Ds l2x = ds3_dot(axis_x, axis_x);
+    Ds l2y = ds3_dot(axis_y, axis_y);
+    Ds l2z = ds3_dot(axis_z, axis_z);
+    Ds min_pos = Ds{1.0e-30f, 0.0f};
+    if (!ds_isfinite(l2x) || !ds_isfinite(l2y) || !ds_isfinite(l2z)
+        || ds_le(l2x, min_pos) || ds_le(l2y, min_pos) || ds_le(l2z, min_pos)) {
+        atomic_fetch_or_explicit(batch_error_flag, 4u, memory_order_relaxed);
+        return;
+    }
+    axis_x = ds3_scale(axis_x, ds_rsqrt(l2x));
+    axis_y = ds3_scale(axis_y, ds_rsqrt(l2y));
+    axis_z = ds3_scale(axis_z, ds_rsqrt(l2z));
+
+    Ds xb0 = ds3_dot(axis_x, old_oh1);
+    Ds yb0 = ds3_dot(axis_y, old_oh1);
+    Ds xc0 = ds3_dot(axis_x, old_oh2);
+    Ds yc0 = ds3_dot(axis_y, old_oh2);
+    Ds za1 = ds3_dot(axis_z, a1);
+    Ds xb1 = ds3_dot(axis_x, b1);
+    Ds yb1 = ds3_dot(axis_y, b1);
+    Ds zb1 = ds3_dot(axis_z, b1);
+    Ds xc1 = ds3_dot(axis_x, c1);
+    Ds yc1 = ds3_dot(axis_y, c1);
+    Ds zc1 = ds3_dot(axis_z, c1);
+
+    Ds ra = Ds{su.ra_hi, su.ra_lo};
+    Ds rb = Ds{su.rb_hi, su.rb_lo};
+    Ds rc = Ds{su.rc_hi, su.rc_lo};
+    Ds dhh = Ds{su.d_hh_hi, su.d_hh_lo};
+    Ds one = Ds{1.0f, 0.0f};
+    Ds two = Ds{2.0f, 0.0f};
+    Ds four = Ds{4.0f, 0.0f};
+    Ds half_v = Ds{0.5f, 0.0f};
+    Ds tol = Ds{1.0e-12f, 0.0f};
+    Ds unit_lim = ds_add(one, tol);
+
+    Ds sin_phi = ds_div(za1, ra);
+    if (!ds_isfinite(sin_phi) || ds_gt(ds_abs(sin_phi), unit_lim)) {
+        atomic_fetch_or_explicit(batch_error_flag, 4u, memory_order_relaxed);
+        return;
+    }
+    sin_phi = ds_clamp_unit(sin_phi);
+    Ds cos_phi = ds_sqrt(ds_max_zero(ds_sub(one, ds_sqr(sin_phi))));
+    if (!ds_isfinite(cos_phi) || ds_le(cos_phi, tol)) {
+        atomic_fetch_or_explicit(batch_error_flag, 4u, memory_order_relaxed);
+        return;
+    }
+    Ds sin_psi = ds_div(ds_sub(zb1, zc1), ds_mul(ds_mul(two, rc), cos_phi));
+    if (!ds_isfinite(sin_psi) || ds_gt(ds_abs(sin_psi), unit_lim)) {
+        atomic_fetch_or_explicit(batch_error_flag, 4u, memory_order_relaxed);
+        return;
+    }
+    sin_psi = ds_clamp_unit(sin_psi);
+    Ds cos_psi = ds_sqrt(ds_max_zero(ds_sub(one, ds_sqr(sin_psi))));
+
+    Ds ya2 = ds_mul(ra, cos_phi);
+    Ds xb2 = ds_neg(ds_mul(rc, cos_psi));
+    Ds neg_rb_cphi = ds_neg(ds_mul(rb, cos_phi));
+    Ds rc_sp_sf = ds_mul(ds_mul(rc, sin_psi), sin_phi);
+    Ds yb2 = ds_sub(neg_rb_cphi, rc_sp_sf);
+    Ds yc2 = ds_add(neg_rb_cphi, rc_sp_sf);
+
+    Ds xb2_4 = ds_mul(four, ds_sqr(xb2));
+    Ds hh2 = ds_add(ds_add(xb2_4, ds_sqr(ds_sub(yb2, yc2))), ds_sqr(ds_sub(zb1, zc1)));
+    Ds dhh2 = ds_sqr(dhh);
+    Ds rad1 = ds_add(ds_sub(xb2_4, hh2), dhh2);
+    if (!ds_isfinite(rad1) || ds_lt(rad1, ds_neg(ds_mul(tol, dhh2)))) {
+        atomic_fetch_or_explicit(batch_error_flag, 4u, memory_order_relaxed);
+        return;
+    }
+    Ds delta_x = ds_add(ds_mul(two, xb2), ds_sqrt(ds_max_zero(rad1)));
+    xb2 = ds_sub(xb2, ds_mul(half_v, delta_x));
+
+    Ds alpha = ds_add(ds_add(ds_mul(xb2, ds_sub(xb0, xc0)), ds_mul(yb0, yb2)), ds_mul(yc0, yc2));
+    Ds beta = ds_add(ds_add(ds_mul(xb2, ds_sub(yc0, yb0)), ds_mul(xb0, yb2)), ds_mul(xc0, yc2));
+    Ds gamma = ds_sub(ds_add(ds_sub(ds_mul(xb0, yb1), ds_mul(xb1, yb0)), ds_mul(xc0, yc1)),
+                      ds_mul(xc1, yc0));
+    Ds ab2 = ds_add(ds_sqr(alpha), ds_sqr(beta));
+    if (!ds_isfinite(ab2) || ds_le(ab2, min_pos)) {
+        atomic_fetch_or_explicit(batch_error_flag, 4u, memory_order_relaxed);
+        return;
+    }
+    Ds rad2 = ds_sub(ab2, ds_sqr(gamma));
+    if (!ds_isfinite(rad2) || ds_lt(rad2, ds_neg(ds_mul(tol, ab2)))) {
+        atomic_fetch_or_explicit(batch_error_flag, 4u, memory_order_relaxed);
+        return;
+    }
+    Ds sin_theta = ds_div(ds_sub(ds_mul(alpha, gamma), ds_mul(beta, ds_sqrt(ds_max_zero(rad2)))),
+                          ab2);
+    if (!ds_isfinite(sin_theta) || ds_gt(ds_abs(sin_theta), unit_lim)) {
+        atomic_fetch_or_explicit(batch_error_flag, 4u, memory_order_relaxed);
+        return;
+    }
+    sin_theta = ds_clamp_unit(sin_theta);
+    Ds cos_theta = ds_sqrt(ds_max_zero(ds_sub(one, ds_sqr(sin_theta))));
+
+    Ds3 base_pos = ds3_add(old_o, center);
+    Ds3 local_pos[3];
+    local_pos[0] = Ds3{ds_neg(ds_mul(ya2, sin_theta)), ds_mul(ya2, cos_theta), za1};
+    local_pos[1] = Ds3{
+        ds_sub(ds_mul(xb2, cos_theta), ds_mul(yb2, sin_theta)),
+        ds_add(ds_mul(xb2, sin_theta), ds_mul(yb2, cos_theta)),
+        zb1
+    };
+    local_pos[2] = Ds3{
+        ds_sub(ds_neg(ds_mul(xb2, cos_theta)), ds_mul(yc2, sin_theta)),
+        ds_add(ds_neg(ds_mul(xb2, sin_theta)), ds_mul(yc2, cos_theta)),
+        zc1
+    };
+
+    Ds3 world_pos[3];
+    for (uint a = 0u; a < 3u; a++) {
+        Ds3 r = ds3_add(
+            ds3_add(ds3_scale(axis_x, local_pos[a].x), ds3_scale(axis_y, local_pos[a].y)),
+            ds3_scale(axis_z, local_pos[a].z));
+        world_pos[a] = ds3_add(base_pos, r);
+        if (!ds3_isfinite(world_pos[a])) {
+            atomic_fetch_or_explicit(batch_error_flag, 4u, memory_order_relaxed);
+            return;
+        }
+    }
+    for (uint a = 0u; a < 3u; a++) {
+        uint ga = o + a;
+        atoms[ga].hi = packed_float3(world_pos[a].x.hi, world_pos[a].y.hi, world_pos[a].z.hi);
+        atoms[ga].lo = packed_float3(world_pos[a].x.lo, world_pos[a].y.lo, world_pos[a].z.lo);
+    }
+}
+
+// Phase 6: mirrors water coordinates to `atoms[natom + i]`, writes optional
+// post-integration trajectory snapshot, updates `v = (x - x_old) / dt` when
+// constraints exist, checks hot atoms (`k > ekinmax`), and reduces 4 kinetic
+// energy channels per threadgroup in double-single precision.
+kernel void vel_and_ekin(device Atom *atoms [[buffer(0)]],
+                         const device float4 *x_old_hi [[buffer(1)]],
+                         const device float4 *x_old_lo [[buffer(2)]],
+                         device float4 *v_hi [[buffer(3)]],
+                         device float4 *v_lo [[buffer(4)]],
+                         const device AtomMeta *atom_meta [[buffer(5)]],
+                         device float4 *snap_x_hi [[buffer(6)]],
+                         device float4 *snap_x_lo [[buffer(7)]],
+                         device float *ke_tg [[buffer(8)]],
+                         device atomic_uint *batch_error_flag [[buffer(9)]],
+                         constant IntegratorUniforms &iu [[buffer(10)]],
+                         constant StepIntUniform &su [[buffer(11)]],
+                         uint tg_id [[threadgroup_position_in_grid]],
+                         uint ltid [[thread_index_in_threadgroup]]) {
+    threadgroup float sh_kh[256u * 4u];
+    threadgroup float sh_kl[256u * 4u];
+
+    uint i = tg_id * 256u + ltid;
+    Ds k_ch[4];
+    for (uint c = 0u; c < 4u; c++) {
+        k_ch[c] = Ds{0.0f, 0.0f};
+    }
+    if (i < iu.natom) {
+        Atom a = atoms[i];
+        if (i >= iu.nat_solute) {
+            atoms[iu.natom + i].hi = a.hi;
+            atoms[iu.natom + i].lo = a.lo;
+        }
+        float3 xh = float3(a.hi);
+        float3 xl = float3(a.lo);
+        if (su.trj_slot >= 0) {
+            uint base = uint(su.trj_slot) * iu.natom + i;
+            snap_x_hi[base] = float4(xh, 0.0f);
+            snap_x_lo[base] = float4(xl, 0.0f);
+        }
+        Ds3 x_new = Ds3{Ds{xh.x, xl.x}, Ds{xh.y, xl.y}, Ds{xh.z, xl.z}};
+        Ds3 v_new;
+        if (iu.has_constraints != 0u) {
+            Ds3 x_old = load_f4_ds3(x_old_hi, x_old_lo, i);
+            Ds inv_dt = Ds{iu.inv_dt_hi, iu.inv_dt_lo};
+            v_new = ds3_scale(ds3_sub(x_new, x_old), inv_dt);
+            v_hi[i] = float4(v_new.x.hi, v_new.y.hi, v_new.z.hi, 0.0f);
+            v_lo[i] = float4(v_new.x.lo, v_new.y.lo, v_new.z.lo, 0.0f);
+        } else {
+            v_new = load_f4_ds3(v_hi, v_lo, i);
+        }
+        AtomMeta m = atom_meta[i];
+        Ds mass = Ds{m.mass_hi, m.mass_lo};
+        Ds v2 = ds3_dot(v_new, v_new);
+        Ds k = ds_mul(ds_mul(Ds{0.5f, 0.0f}, mass), v2);
+        Ds ekinmax = Ds{iu.ekinmax_hi, iu.ekinmax_lo};
+        if (!ds3_isfinite(x_new) || !ds3_isfinite(v_new) || !ds_isfinite(k) || ds_gt(k, ekinmax)) {
+            atomic_fetch_or_explicit(batch_error_flag, 8u, memory_order_relaxed);
+        } else {
+            uint is_solvent = m.group_flags & 1u;
+            uint is_excl = (m.group_flags >> 1u) & 1u;
+            uint ch = (is_excl << 1u) | is_solvent;
+            k_ch[ch] = k;
+        }
+    }
+    for (uint c = 0u; c < 4u; c++) {
+        sh_kh[4u * ltid + c] = k_ch[c].hi;
+        sh_kl[4u * ltid + c] = k_ch[c].lo;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (ltid < stride) {
+            uint a = 4u * ltid;
+            uint b = 4u * (ltid + stride);
+            for (uint c = 0u; c < 4u; c++) {
+                Ds s = ds_add(Ds{sh_kh[a + c], sh_kl[a + c]}, Ds{sh_kh[b + c], sh_kl[b + c]});
+                sh_kh[a + c] = s.hi;
+                sh_kl[a + c] = s.lo;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (ltid < 4u) {
+        device float *dst = ke_tg + 8u * tg_id;
+        dst[2u * ltid] = sh_kh[ltid];
+        dst[2u * ltid + 1u] = sh_kl[ltid];
+    }
+}
+
+static inline Ds ds_sqrt_checked(Ds arg, thread bool &ok) {
+    arg = two_sum(arg.hi, arg.lo);
+    if (!ds_isfinite(arg) || arg.hi < 0.0f) {
+        ok = false;
+        return Ds{0.0f, 0.0f};
+    }
+    return ds_sqrt(arg);
+}
+
+// Phase 7: deterministic 32-lane SIMD kinetic-energy reduction, Berendsen thermostat
+// update, `r_eff` update for step `s + 1`, and per-step `step_temps[step_idx]` write.
+static inline Ds simd_sum_ds(Ds v) {
+    for (ushort off = 16u; off > 0u; off >>= 1u) {
+        float o_hi = simd_shuffle_down(v.hi, off);
+        float o_lo = simd_shuffle_down(v.lo, off);
+        v = ds_add(v, Ds{o_hi, o_lo});
+    }
+    return v;
+}
+
+kernel void temp_update(const device float *ke_tg [[buffer(0)]],
+                        const device float2 *grms_tg [[buffer(1)]],
+                        device GpuThermoState *thermo [[buffer(2)]],
+                        device GpuStepTemp *step_temps [[buffer(3)]],
+                        device atomic_uint *batch_error_flag [[buffer(4)]],
+                        constant IntegratorUniforms &iu [[buffer(5)]],
+                        constant StepIntUniform &su [[buffer(6)]],
+                        uint tid [[thread_index_in_threadgroup]]) {
+    Ds ch0 = Ds{0.0f, 0.0f};
+    Ds ch1 = Ds{0.0f, 0.0f};
+    Ds ch2 = Ds{0.0f, 0.0f};
+    Ds ch3 = Ds{0.0f, 0.0f};
+    Ds grms_sq = Ds{0.0f, 0.0f};
+    for (uint tg = tid; tg < iu.n_tg; tg += 32u) {
+        const device float *p = ke_tg + 8u * tg;
+        ch0 = ds_add(ch0, Ds{p[0], p[1]});
+        ch1 = ds_add(ch1, Ds{p[2], p[3]});
+        ch2 = ds_add(ch2, Ds{p[4], p[5]});
+        ch3 = ds_add(ch3, Ds{p[6], p[7]});
+        if (su.want_grms != 0u) {
+            float2 g = grms_tg[tg];
+            grms_sq = ds_add(grms_sq, Ds{g.x, g.y});
+        }
+    }
+    Ds ke_sol_free = simd_sum_ds(ch0);
+    Ds ke_wat_free = simd_sum_ds(ch1);
+    Ds ke_sol_excl = simd_sum_ds(ch2);
+    Ds ke_wat_excl = simd_sum_ds(ch3);
+    if (su.want_grms != 0u) {
+        grms_sq = simd_sum_ds(grms_sq);
+    }
+    if (tid != 0u) {
+        return;
+    }
+    Ds kinetic_free = ds_add(ke_wat_free, ke_sol_free);
+    Ds kinetic = ds_add(ds_add(ke_sol_free, ke_sol_excl), ds_add(ke_wat_free, ke_wat_excl));
+
+    Ds zero = Ds{0.0f, 0.0f};
+    Ds one = Ds{1.0f, 0.0f};
+    Ds two = Ds{2.0f, 0.0f};
+    Ds boltz = Ds{iu.boltz, 0.0f};
+
+    Ds tfree = ds_div(ds_mul(two, kinetic_free), ds_mul(boltz, Ds{iu.ndegfree, 0.0f}));
+    Ds temp = ds_div(ds_mul(two, kinetic), ds_mul(boltz, Ds{iu.ndegf, 0.0f}));
+    Ds tfs = ke_sol_free;
+    Ds tfw = ke_wat_free;
+    if (iu.detail_temps != 0u) {
+        tfs = ds_div(ds_mul(two, ke_sol_free), ds_mul(boltz, Ds{iu.ndegfree_solute, 0.0f}));
+        tfw = ds_div(ds_mul(two, ke_wat_free), ds_mul(boltz, Ds{iu.ndegfree_solvent, 0.0f}));
+    }
+
+    GpuThermoState th = thermo[0];
+    Ds tsu = Ds{th.tscale_solute_hi, th.tscale_solute_lo};
+    Ds tsw = Ds{th.tscale_solvent_hi, th.tscale_solvent_lo};
+    Ds ratio = Ds{iu.ratio_hi, iu.ratio_lo};
+    Ds temp0 = Ds{iu.temp0_hi, iu.temp0_lo};
+    bool ok = true;
+    if (iu.separate_scaling != 0u) {
+        if (tfw.hi != 0.0f || tfw.lo != 0.0f) {
+            tsw = ds_sub(ds_div(temp0, tfw), one);
+        }
+        tsw = ds_sqrt_checked(ds_add(one, ds_mul(ratio, tsw)), ok);
+        if (tfs.hi != 0.0f || tfs.lo != 0.0f) {
+            tsu = ds_sub(ds_div(temp0, tfs), one);
+        }
+        tsu = ds_sqrt_checked(ds_add(one, ds_mul(ratio, tsu)), ok);
+    } else {
+        if (tfree.hi != 0.0f || tfree.lo != 0.0f) {
+            tsw = ds_sub(ds_div(temp0, tfree), one);
+        }
+        tsw = ds_sqrt_checked(ds_add(one, ds_mul(ratio, tsw)), ok);
+        tsu = tsw;
+    }
+
+    Ds texcl = zero;
+    Ds tscale_excl = one;
+    if (iu.has_excl_dof != 0u) {
+        texcl = ds_div(ds_mul(two, ds_add(ke_sol_excl, ke_wat_excl)),
+                       ds_mul(boltz, Ds{iu.ndeg_excl, 0.0f}));
+        if (iu.excl_thermo_separate != 0u && ds_gt(texcl, zero)) {
+            tscale_excl = ds_sqrt_checked(
+                ds_add(one, ds_mul(ratio, ds_sub(ds_div(temp0, texcl), one))), ok);
+        }
+    }
+
+    Ds r_eff = Ds{iu.rwat_hi, iu.rwat_lo};
+    if (iu.has_fk_wsphere != 0u) {
+        Ds shift = ds_sqrt_checked(
+            ds_div(ds_mul(boltz, tfree), Ds{iu.fk_wsphere_hi, iu.fk_wsphere_lo}), ok);
+        r_eff = ds_sub(r_eff, shift);
+    }
+
+    if (!ok || !ds_isfinite(temp) || !ds_isfinite(tfree) || !ds_isfinite(tfs) || !ds_isfinite(tfw)
+        || !ds_isfinite(kinetic) || !ds_isfinite(kinetic_free) || !ds_isfinite(texcl)
+        || !ds_isfinite(tsu) || !ds_isfinite(tsw) || !ds_isfinite(tscale_excl)
+        || !ds_isfinite(r_eff) || !ds_isfinite(grms_sq)) {
+        atomic_fetch_or_explicit(batch_error_flag, 8u, memory_order_relaxed);
+    }
+
+    thermo[0].tscale_solute_hi = tsu.hi;
+    thermo[0].tscale_solute_lo = tsu.lo;
+    thermo[0].tscale_solvent_hi = tsw.hi;
+    thermo[0].tscale_solvent_lo = tsw.lo;
+    thermo[0].tscale_excl_hi = tscale_excl.hi;
+    thermo[0].tscale_excl_lo = tscale_excl.lo;
+    thermo[0].last_tfree_hi = tfree.hi;
+    thermo[0].last_tfree_lo = tfree.lo;
+    thermo[0].r_eff_hi = r_eff.hi;
+    thermo[0].r_eff_lo = r_eff.lo;
+
+    GpuStepTemp out;
+    out.temp_hi = temp.hi;
+    out.temp_lo = temp.lo;
+    out.tfree_hi = tfree.hi;
+    out.tfree_lo = tfree.lo;
+    out.tfree_solute_hi = tfs.hi;
+    out.tfree_solute_lo = tfs.lo;
+    out.tfree_solvent_hi = tfw.hi;
+    out.tfree_solvent_lo = tfw.lo;
+    out.kinetic_hi = kinetic.hi;
+    out.kinetic_lo = kinetic.lo;
+    out.kinetic_free_hi = kinetic_free.hi;
+    out.kinetic_free_lo = kinetic_free.lo;
+    out.texcl_hi = texcl.hi;
+    out.texcl_lo = texcl.lo;
+    out.tscale_solute_hi = tsu.hi;
+    out.tscale_solute_lo = tsu.lo;
+    out.tscale_solvent_hi = tsw.hi;
+    out.tscale_solvent_lo = tsw.lo;
+    out.grms_sq_hi = grms_sq.hi;
+    out.grms_sq_lo = grms_sq.lo;
+    step_temps[su.step_idx] = out;
+}
+"#;
+
 /// Element types of [`Shared`] buffers: plain `f32`/`u32` data without
 /// padding, valid for every bit pattern (implemented below only for such
 /// types; the trait is private to this module).
@@ -2032,7 +3310,20 @@ impl Plain for AuxWall {}
 impl Plain for AuxUniforms {}
 impl Plain for GpuShell {}
 impl Plain for WpolUniforms {}
+impl Plain for WpolUniformSlot {}
 impl Plain for CombineUniforms {}
+impl Plain for AtomMeta {}
+impl Plain for GpuThermoState {}
+impl Plain for IntegratorUniforms {}
+impl Plain for StepIntUniform {}
+impl Plain for GpuStepTemp {}
+impl Plain for GpuObsEnergies {}
+impl Plain for GpuLincsComp {}
+impl Plain for GpuLincsAtom {}
+impl Plain for GpuLincsConstr {}
+impl Plain for GpuLincsCoup {}
+impl Plain for LincsUniforms {}
+impl Plain for SettleUniforms {}
 
 /// The shader's `Atom`: position words, charge and type (32 bytes).
 #[repr(C)]
@@ -2351,11 +3642,19 @@ struct WpolUniforms {
     wpol_frozen: u32,
     fkwpol: f32,
     pi_f32: f32,
-    pad0: u32,
+    inner: f32,
     xwcent_hi: [f32; 3],
     pad1: f32,
     xwcent_lo: [f32; 3],
     pad2: f32,
+    rout: [f32; 16],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WpolUniformSlot {
+    inner: WpolUniforms,
+    pad: [u32; 32],
 }
 
 #[repr(C)]
@@ -2376,12 +3675,220 @@ struct CombineUniforms {
     fk_wsphere: f32,
     dwmz: f32,
     awmz: f32,
-    pad0: u32,
+    use_thermo_reff: u32,
     xwcent_hi: [f32; 3],
     pad1: f32,
     xwcent_lo: [f32; 3],
     pad2: f32,
 }
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct AtomMeta {
+    winv: f32,
+    mass_hi: f32,
+    mass_lo: f32,
+    group_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct GpuThermoState {
+    tscale_solute_hi: f32,
+    tscale_solute_lo: f32,
+    tscale_solvent_hi: f32,
+    tscale_solvent_lo: f32,
+    tscale_excl_hi: f32,
+    tscale_excl_lo: f32,
+    last_tfree_hi: f32,
+    last_tfree_lo: f32,
+    r_eff_hi: f32,
+    r_eff_lo: f32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct IntegratorUniforms {
+    natom: u32,
+    nat_solute: u32,
+    n_tg: u32,
+    has_constraints: u32,
+    split_excl: u32,
+    separate_scaling: u32,
+    detail_temps: u32,
+    excl_thermo_separate: u32,
+    has_excl_dof: u32,
+    has_fk_wsphere: u32,
+    bonded_active: u32,
+    bonded_num_tg: u32,
+    combine_num_tg: u32,
+    wpol_active: u32,
+    nsh: u32,
+    pad0: u32,
+    dt_hi: f32,
+    dt_lo: f32,
+    ratio_hi: f32,
+    ratio_lo: f32,
+    temp0_hi: f32,
+    temp0_lo: f32,
+    ekinmax_hi: f32,
+    ekinmax_lo: f32,
+    rwat_hi: f32,
+    rwat_lo: f32,
+    fk_wsphere_hi: f32,
+    fk_wsphere_lo: f32,
+    boltz: f32,
+    ndegf: f32,
+    ndegfree: f32,
+    ndegfree_solute: f32,
+    ndegfree_solvent: f32,
+    ndeg_excl: f32,
+    inv_dt_hi: f32,
+    inv_dt_lo: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct StepIntUniform {
+    step_idx: u32,
+    obs_slot: i32,
+    trj_slot: i32,
+    want_grms: u32,
+    pad: [u32; 60],
+}
+
+impl Default for StepIntUniform {
+    fn default() -> Self {
+        Self {
+            step_idx: 0,
+            obs_slot: -1,
+            trj_slot: -1,
+            want_grms: 0,
+            pad: [0; 60],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct GpuStepTemp {
+    temp_hi: f32,
+    temp_lo: f32,
+    tfree_hi: f32,
+    tfree_lo: f32,
+    tfree_solute_hi: f32,
+    tfree_solute_lo: f32,
+    tfree_solvent_hi: f32,
+    tfree_solvent_lo: f32,
+    kinetic_hi: f32,
+    kinetic_lo: f32,
+    kinetic_free_hi: f32,
+    kinetic_free_lo: f32,
+    texcl_hi: f32,
+    texcl_lo: f32,
+    tscale_solute_hi: f32,
+    tscale_solute_lo: f32,
+    tscale_solvent_hi: f32,
+    tscale_solvent_lo: f32,
+    grms_sq_hi: f32,
+    grms_sq_lo: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct GpuObsEnergies {
+    hi: [f32; 16],
+    lo: [f32; 16],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct GpuLincsComp {
+    atom_offset: u32,
+    n_atoms: u32,
+    constr_offset: u32,
+    n_constr: u32,
+    coup_offset: u32,
+    n_couplings: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct GpuLincsAtom {
+    global_atom: u32,
+    inv_m_hi: f32,
+    inv_m_lo: f32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct GpuLincsConstr {
+    local_i: u32,
+    local_j: u32,
+    coup_start: u32,
+    coup_end: u32,
+    target_hi: f32,
+    target_lo: f32,
+    scale_hi: f32,
+    scale_lo: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct GpuLincsCoup {
+    col_local: u32,
+    pad: u32,
+    pre_hi: f32,
+    pre_lo: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct LincsUniforms {
+    n_comps: u32,
+    expansion_order: u32,
+    rotations: u32,
+    max_rotations: u32,
+    tol_hi: f32,
+    tol_lo: f32,
+    fatal_hi: f32,
+    fatal_lo: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct SettleUniforms {
+    n_waters: u32,
+    pad0: u32,
+    mass_o_hi: f32,
+    mass_o_lo: f32,
+    mass_h_hi: f32,
+    mass_h_lo: f32,
+    inv_total_mass_hi: f32,
+    inv_total_mass_lo: f32,
+    ra_hi: f32,
+    ra_lo: f32,
+    rb_hi: f32,
+    rb_lo: f32,
+    rc_hi: f32,
+    rc_lo: f32,
+    d_hh_hi: f32,
+    d_hh_lo: f32,
+}
+
+// Metal constant-buffer offset alignment (256 bytes on macOS) and struct size checks.
+const _: () = assert!(size_of::<WpolUniforms>() == 128);
+const _: () = assert!(size_of::<WpolUniformSlot>() == 256);
+const _: () = assert!(size_of::<StepIntUniform>() == 256);
+const _: () = assert!(size_of::<AtomMeta>() == 16);
+const _: () = assert!(size_of::<GpuThermoState>() == 48);
+const _: () = assert!(size_of::<IntegratorUniforms>() == 144);
+const _: () = assert!(size_of::<GpuStepTemp>() == 80);
+const _: () = assert!(size_of::<GpuObsEnergies>() == 128);
+const _: () = assert!(size_of::<SettleUniforms>() == 64);
 
 /// Non-Q potential energies collected on the GPU during an observed full-GPU step.
 #[derive(Debug, Clone, Copy, Default)]
@@ -2490,6 +3997,16 @@ pub struct Stats {
     pub full_calls_energies: usize,
     /// Full-GPU force calls whose `f_tot` / energy check was nonfinite and fell back to f64.
     pub full_nonfinite: usize,
+    /// Multi-step GPU-resident batches completed (Increment 7).
+    pub resident_batches: usize,
+    /// Total MD steps completed across GPU-resident batches.
+    pub resident_steps: usize,
+    /// GPU kernel execution time across GPU-resident batches (seconds).
+    pub resident_gpu: f64,
+    /// Host commit-to-completion turnaround across GPU-resident batches (seconds).
+    pub resident_turnaround: f64,
+    /// GPU-resident batches rolled back and replayed via single-step path.
+    pub resident_rollbacks: usize,
 }
 
 /// Outcome of [`MetalPairs::finish_step`].
@@ -3104,8 +4621,6 @@ struct AuxState {
 
 struct WpolState {
     shells: Shared<GpuShell>,
-    theta: Shared<f32>,
-    shell_id: Shared<i32>,
     out: Shared<[f32; 4]>,
     uniforms: Shared<WpolUniforms>,
     last_shells: Vec<Shell>,
@@ -3113,7 +4628,6 @@ struct WpolState {
 
 struct FullState {
     aux_pipe: Pipeline,
-    wpol_orient_pipe: Pipeline,
     wpol_shells_pipe: Pipeline,
     combine_pipe_grad: Pipeline,
     combine_pipe_en: Pipeline,
@@ -3129,7 +4643,6 @@ struct FullState {
     wpol: WpolState,
     combine_num_tg: usize,
     aux_width: usize,
-    wpol_orient_width: usize,
     combine_grad_width: usize,
 }
 
@@ -3170,21 +4683,300 @@ fn shells_match(a: &[Shell], b: &[Shell]) -> bool {
         })
 }
 
-/// GPU pair kernels (plus Gapsys Q-pair, solute bonded, and full-force kernels)
-/// for one system. See the module documentation.
+/// Input parameters for [`MetalPairs::sync_integrator`].
+pub struct IntegratorParams<'a> {
+    pub dt: f64,
+    pub tau_t: f64,
+    pub temp0: f64,
+    pub ekinmax: f64,
+    pub separate_scaling: bool,
+    pub detail_temps: bool,
+    pub split_excl: bool,
+    pub excluded_thermostat: ExcludedThermostat,
+    pub shake: &'a Shake,
+    pub mass: &'a [f64],
+    pub excl: &'a [bool],
+    pub restraints: &'a SphereRestraints,
+    pub lincs: Option<&'a Lincs>,
+    pub settle: Option<&'a Settle>,
+}
+
+/// Per-step request passed to [`MetalPairs::submit_gpu_batch`].
+#[derive(Debug, Clone, Copy)]
+pub struct BatchStepRequest {
+    pub istep: usize,
+    pub observed: bool,
+    pub want_trj: bool,
+    pub want_grms: bool,
+}
+
+/// Per-step GPU output returned by [`MetalPairs::finish_gpu_batch`].
+#[derive(Debug, Clone)]
+pub struct BatchStepResult {
+    pub temperatures: Temperatures,
+    pub energies: Option<FullGpuEnergies>,
+    pub obs_x: Option<Vec<f64>>,
+    pub trj_x: Option<Vec<f64>>,
+    pub grms: f64,
+}
+
+/// Result of [`MetalPairs::finish_gpu_batch`].
+pub struct BatchOutcome {
+    pub steps: Vec<BatchStepResult>,
+    pub tscale: (f64, f64),
+    pub tscale_excl: f64,
+    pub last_tfree: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct LincsKey {
+    len: usize,
+    expansion_order: usize,
+    rotations: usize,
+    max_rotations: usize,
+    tolerance: u64,
+    atom_i: Vec<usize>,
+    atom_j: Vec<usize>,
+    target: Vec<u64>,
+    inverse_mass: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct SettleKey {
+    scalars: [u64; 6],
+    oxygens: Vec<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct IntegratorKey {
+    scalars: [u64; 6],
+    flags: [bool; 4],
+    dofs: [i64; 4],
+    mass: Vec<u64>,
+    winv: Vec<u32>,
+    excl: Vec<bool>,
+    lincs: Option<LincsKey>,
+    settle: Option<SettleKey>,
+}
+
+impl IntegratorKey {
+    fn matches(&self, p: &IntegratorParams<'_>) -> bool {
+        let scalars = [
+            p.dt.to_bits(),
+            p.tau_t.to_bits(),
+            p.temp0.to_bits(),
+            p.ekinmax.to_bits(),
+            p.restraints.rwat.to_bits(),
+            p.restraints.fk_wsphere.to_bits(),
+        ];
+        let flags = [
+            p.separate_scaling,
+            p.detail_temps,
+            p.split_excl,
+            p.excluded_thermostat == ExcludedThermostat::Separate,
+        ];
+        let dofs = [
+            p.shake.ndegf,
+            p.shake.ndegfree,
+            p.shake.ndegfree_solute,
+            p.shake.ndegfree_solvent,
+        ];
+        if self.scalars != scalars
+            || self.flags != flags
+            || self.dofs != dofs
+            || self.mass.len() != p.mass.len()
+            || self.winv.len() != p.shake.winv.len()
+            || self.excl != p.excl
+        {
+            return false;
+        }
+        if !self
+            .mass
+            .iter()
+            .zip(p.mass)
+            .all(|(&a, &b)| a == b.to_bits())
+            || !self
+                .winv
+                .iter()
+                .zip(&p.shake.winv)
+                .all(|(&a, &b)| a == b.to_bits())
+        {
+            return false;
+        }
+        match (&self.lincs, p.lincs.filter(|l| !l.is_empty())) {
+            (None, None) => {}
+            (Some(k), Some(l)) => {
+                if k.len != l.len()
+                    || k.expansion_order != l.expansion_order
+                    || k.rotations != l.rotations
+                    || k.max_rotations != l.max_rotations
+                    || k.tolerance != l.tolerance.to_bits()
+                    || k.atom_i != l.atom_i
+                    || k.atom_j != l.atom_j
+                    || k.target.len() != l.target.len()
+                    || k.inverse_mass.len() != l.inverse_mass.len()
+                    || !k
+                        .target
+                        .iter()
+                        .zip(&l.target)
+                        .all(|(&a, &b)| a == b.to_bits())
+                    || !k
+                        .inverse_mass
+                        .iter()
+                        .zip(&l.inverse_mass)
+                        .all(|(&a, &b)| a == b.to_bits())
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        match (&self.settle, p.settle.filter(|s| !s.oxygens.is_empty())) {
+            (None, None) => {}
+            (Some(k), Some(s)) => {
+                let sc = [
+                    s.mass_o.to_bits(),
+                    s.mass_h.to_bits(),
+                    s.distance_oh.to_bits(),
+                    s.distance_hh.to_bits(),
+                    s.radius_a().to_bits(),
+                    s.radius_b().to_bits(),
+                ];
+                if k.scalars != sc || k.oxygens != s.oxygens {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn new(p: &IntegratorParams<'_>) -> Self {
+        Self {
+            scalars: [
+                p.dt.to_bits(),
+                p.tau_t.to_bits(),
+                p.temp0.to_bits(),
+                p.ekinmax.to_bits(),
+                p.restraints.rwat.to_bits(),
+                p.restraints.fk_wsphere.to_bits(),
+            ],
+            flags: [
+                p.separate_scaling,
+                p.detail_temps,
+                p.split_excl,
+                p.excluded_thermostat == ExcludedThermostat::Separate,
+            ],
+            dofs: [
+                p.shake.ndegf,
+                p.shake.ndegfree,
+                p.shake.ndegfree_solute,
+                p.shake.ndegfree_solvent,
+            ],
+            mass: p.mass.iter().map(|v| v.to_bits()).collect(),
+            winv: p.shake.winv.iter().map(|v| v.to_bits()).collect(),
+            excl: p.excl.to_vec(),
+            lincs: p.lincs.filter(|l| !l.is_empty()).map(|l| LincsKey {
+                len: l.len(),
+                expansion_order: l.expansion_order,
+                rotations: l.rotations,
+                max_rotations: l.max_rotations,
+                tolerance: l.tolerance.to_bits(),
+                atom_i: l.atom_i.clone(),
+                atom_j: l.atom_j.clone(),
+                target: l.target.iter().map(|v| v.to_bits()).collect(),
+                inverse_mass: l.inverse_mass.iter().map(|v| v.to_bits()).collect(),
+            }),
+            settle: p
+                .settle
+                .filter(|s| !s.oxygens.is_empty())
+                .map(|s| SettleKey {
+                    scalars: [
+                        s.mass_o.to_bits(),
+                        s.mass_h.to_bits(),
+                        s.distance_oh.to_bits(),
+                        s.distance_hh.to_bits(),
+                        s.radius_a().to_bits(),
+                        s.radius_b().to_bits(),
+                    ],
+                    oxygens: s.oxygens.clone(),
+                }),
+        }
+    }
+}
+
+struct PendingBatch {
+    command: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    committed: Instant,
+    steps: Vec<(i32, i32, bool)>, // (obs_slot, trj_slot, want_grms)
+    with_bonded: bool,
+    with_q: bool,
+    with_wpol: bool,
+    nsh: usize,
+    rwat_bits: u64,
+    fk_wsphere_bits: u64,
+}
+
+/// GPU-resident integrator, constraint, thermostat, and batch snapshot state (Increment 7).
+struct GpuResident {
+    reduce_obs_pipe: Pipeline,
+    leap_frog_pipe: Pipeline,
+    lincs_pipe: Pipeline,
+    lincs_small_pipe: Pipeline,
+    settle_pipe: Pipeline,
+    vel_ekin_pipe: Pipeline,
+    temp_update_pipe: Pipeline,
+    lincs_width: usize,
+    lincs_small_width: usize,
+    settle_width: usize,
+    atom_meta: Shared<AtomMeta>,
+    x_old_hi: Shared<[f32; 4]>,
+    x_old_lo: Shared<[f32; 4]>,
+    v_hi: Shared<[f32; 4]>,
+    v_lo: Shared<[f32; 4]>,
+    thermo_state: Shared<GpuThermoState>,
+    batch_error_flag: Shared<u32>,
+    int_uniforms: Shared<IntegratorUniforms>,
+    int_uni: IntegratorUniforms,
+    step_wpol_unis: Shared<WpolUniformSlot>,
+    step_int_unis: Shared<StepIntUniform>,
+    ke_tg: Shared<[f32; 8]>,
+    grms_tg: Shared<[f32; 2]>,
+    step_temps: Shared<GpuStepTemp>,
+    snap_x_hi: Option<Shared<[f32; 4]>>,
+    snap_x_lo: Option<Shared<[f32; 4]>>,
+    dummy_f32_4: Shared<[f32; 4]>,
+    dummy_f32_8: Shared<[f32; 8]>,
+    snap_energies: Shared<GpuObsEnergies>,
+    lincs_comps: Shared<GpuLincsComp>,
+    lincs_atoms: Shared<GpuLincsAtom>,
+    lincs_constrs: Shared<GpuLincsConstr>,
+    lincs_coups: Shared<GpuLincsCoup>,
+    lincs_uniforms: Shared<LincsUniforms>,
+    n_lincs_comps: usize,
+    lincs_all_small: bool,
+    settle_oxygens: Shared<u32>,
+    settle_uniforms: Shared<SettleUniforms>,
+    n_settle_waters: usize,
+    key: Option<IntegratorKey>,
+    active: bool,
+    state_resident: bool,
+    last_downloaded_x: Vec<f64>,
+    last_downloaded_v: Vec<f64>,
+    last_downloaded_thermo: Option<[u64; 6]>,
+    pending_batch: Option<PendingBatch>,
+}
+
+/// GPU pair kernels (plus Gapsys Q-pair, solute bonded, full-force, and
+/// GPU-resident integrator kernels) for one system. See the module documentation.
 pub struct MetalPairs {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pipeline: Pipeline,
-    reduce: Pipeline,
     pipeline_grad: Pipeline,
-    reduce_grad: Pipeline,
     bonded_pipeline: Pipeline,
     bonded_pipeline_en: Pipeline,
     bonded_reduce: Pipeline,
-    /// One record of compensated sums per lane (`[f32; 16]` for energy passes,
-    /// first half reused as `[f32; 8]` on the GPU for gradient-only passes).
-    part: Shared<[f32; 16]>,
     atoms: Shared<AtomRecord>,
     offsets: Shared<[u32; 4]>,
     neigh: Shared<u32>,
@@ -3195,6 +4987,7 @@ pub struct MetalPairs {
     q: QState,
     bonded: Option<MetalBonded>,
     full: FullState,
+    resident: GpuResident,
     pending: Option<Pending>,
     natom: usize,
     nat_solute: usize,
@@ -3460,7 +5253,7 @@ impl MetalPairs {
         // of the two evaluations of a pair depend on them.
         options.setMathMode(MTLMathMode::Safe);
         options.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Precise);
-        let compile_variant = |want_energies: bool| -> Result<(Pipeline, Pipeline), String> {
+        let compile_variant = |want_energies: bool| -> Result<Pipeline, String> {
             let source = format!(
                 "#define LANES {LANES}u\n#define WANT_ENERGIES {}\n{SHADER}",
                 usize::from(want_energies)
@@ -3473,23 +5266,20 @@ impl MetalPairs {
                         e.localizedDescription()
                     )
                 })?;
-            let pipeline_of = |name: &str| {
-                let function = library
-                    .newFunctionWithName(&NSString::from_str(name))
-                    .ok_or("Metal: kernel function not found")?;
-                device
-                    .newComputePipelineStateWithFunction_error(&function)
-                    .map_err(|e| {
-                        format!(
-                            "Metal: pipeline creation failed: {}",
-                            e.localizedDescription()
-                        )
-                    })
-            };
-            Ok((pipeline_of("pair_forces")?, pipeline_of("reduce_lanes")?))
+            let function = library
+                .newFunctionWithName(&NSString::from_str("pair_forces"))
+                .ok_or("Metal: kernel function not found")?;
+            device
+                .newComputePipelineStateWithFunction_error(&function)
+                .map_err(|e| {
+                    format!(
+                        "Metal: pipeline creation failed: {}",
+                        e.localizedDescription()
+                    )
+                })
         };
-        let (pipeline, reduce) = compile_variant(true)?;
-        let (pipeline_grad, reduce_grad) = compile_variant(false)?;
+        let pipeline = compile_variant(true)?;
+        let pipeline_grad = compile_variant(false)?;
         let compile_pipe = |library: &ProtocolObject<dyn MTLLibrary>,
                             kind: &str,
                             name: &str|
@@ -3557,7 +5347,6 @@ impl MetalPairs {
                 )
             })?;
         let aux_pipe = compile_pipe(&full_lib_grad, "full", "aux_terms")?;
-        let wpol_orient_pipe = compile_pipe(&full_lib_grad, "full", "watpol_orient")?;
         let wpol_shells_pipe = compile_pipe(&full_lib_grad, "full", "watpol_shells")?;
         let combine_pipe_grad = compile_pipe(&full_lib_grad, "full", "combine_forces")?;
 
@@ -3572,10 +5361,31 @@ impl MetalPairs {
             })?;
         let combine_pipe_en = compile_pipe(&full_lib_en, "full", "combine_forces")?;
 
+        let resident_lib = device
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(RESIDENT_SHADER),
+                Some(&options),
+            )
+            .map_err(|e| {
+                format!(
+                    "Metal: resident integrator shader compilation failed: {}",
+                    e.localizedDescription()
+                )
+            })?;
+        let reduce_obs_pipe = compile_pipe(&resident_lib, "resident", "reduce_obs_energies")?;
+        let leap_frog_pipe = compile_pipe(&resident_lib, "resident", "leap_frog_save")?;
+        let lincs_pipe = compile_pipe(&resident_lib, "resident", "lincs_components")?;
+        let lincs_small_pipe = compile_pipe(&resident_lib, "resident", "lincs_small_components")?;
+        let settle_pipe = compile_pipe(&resident_lib, "resident", "settle_waters")?;
+        let vel_ekin_pipe = compile_pipe(&resident_lib, "resident", "vel_and_ekin")?;
+        let temp_update_pipe = compile_pipe(&resident_lib, "resident", "temp_update")?;
+
         assert!(
             bonded_pipeline_en.maxTotalThreadsPerThreadgroup() >= 256
                 && wpol_shells_pipe.maxTotalThreadsPerThreadgroup() >= 256
-                && combine_pipe_en.maxTotalThreadsPerThreadgroup() >= 256,
+                && combine_pipe_en.maxTotalThreadsPerThreadgroup() >= 256
+                && leap_frog_pipe.maxTotalThreadsPerThreadgroup() >= 256
+                && vel_ekin_pipe.maxTotalThreadsPerThreadgroup() >= 256,
             "Metal: GPU threadgroup limit below 256"
         );
 
@@ -3584,8 +5394,10 @@ impl MetalPairs {
         let bonded_width = bonded_pipeline.threadExecutionWidth().max(1);
         let bonded_reduce_width = bonded_reduce.threadExecutionWidth().max(1);
         let aux_width = aux_pipe.threadExecutionWidth().max(1);
-        let wpol_orient_width = wpol_orient_pipe.threadExecutionWidth().max(1);
         let combine_grad_width = combine_pipe_grad.threadExecutionWidth().max(1);
+        let lincs_width = lincs_pipe.threadExecutionWidth().max(1);
+        let lincs_small_width = lincs_small_pipe.threadExecutionWidth().max(1);
+        let settle_width = settle_pipe.threadExecutionWidth().max(1);
 
         let Tables {
             params,
@@ -3639,7 +5451,6 @@ impl MetalPairs {
         let combine_num_tg = natom.div_ceil(256);
         let full = FullState {
             aux_pipe,
-            wpol_orient_pipe,
             wpol_shells_pipe,
             combine_pipe_grad,
             combine_pipe_en,
@@ -3680,16 +5491,61 @@ impl MetalPairs {
             },
             wpol: WpolState {
                 shells: Shared::new(&device, 16)?,
-                theta: Shared::new(&device, nwat.max(1))?,
-                shell_id: Shared::new(&device, nwat.max(1))?,
                 out: Shared::new(&device, (3 * nwat).max(1))?,
                 uniforms: Shared::new(&device, 1)?,
                 last_shells: Vec::new(),
             },
             combine_num_tg,
             aux_width,
-            wpol_orient_width,
             combine_grad_width,
+        };
+        let resident = GpuResident {
+            reduce_obs_pipe,
+            leap_frog_pipe,
+            lincs_pipe,
+            lincs_small_pipe,
+            settle_pipe,
+            vel_ekin_pipe,
+            temp_update_pipe,
+            lincs_width,
+            lincs_small_width,
+            settle_width,
+            atom_meta: Shared::new(&device, natom)?,
+            x_old_hi: Shared::new(&device, natom)?,
+            x_old_lo: Shared::new(&device, natom)?,
+            v_hi: Shared::new(&device, natom)?,
+            v_lo: Shared::new(&device, natom)?,
+            thermo_state: Shared::new(&device, 1)?,
+            batch_error_flag: Shared::new(&device, 1)?,
+            int_uniforms: Shared::new(&device, 1)?,
+            int_uni: IntegratorUniforms::default(),
+            step_wpol_unis: Shared::new(&device, MAX_BATCH_STEPS)?,
+            step_int_unis: Shared::new(&device, MAX_BATCH_STEPS)?,
+            ke_tg: Shared::new(&device, combine_num_tg.max(1))?,
+            grms_tg: Shared::new(&device, combine_num_tg.max(1))?,
+            step_temps: Shared::new(&device, MAX_BATCH_STEPS)?,
+            snap_x_hi: None,
+            snap_x_lo: None,
+            dummy_f32_4: Shared::new(&device, 1)?,
+            dummy_f32_8: Shared::new(&device, 1)?,
+            snap_energies: Shared::new(&device, MAX_BATCH_SNAPS)?,
+            lincs_comps: Shared::new(&device, 1)?,
+            lincs_atoms: Shared::new(&device, 1)?,
+            lincs_constrs: Shared::new(&device, 1)?,
+            lincs_coups: Shared::new(&device, 1)?,
+            lincs_uniforms: Shared::new(&device, 1)?,
+            n_lincs_comps: 0,
+            lincs_all_small: false,
+            settle_oxygens: Shared::new(&device, 1)?,
+            settle_uniforms: Shared::new(&device, 1)?,
+            n_settle_waters: 0,
+            key: None,
+            active: false,
+            state_resident: false,
+            last_downloaded_x: Vec::new(),
+            last_downloaded_v: Vec::new(),
+            last_downloaded_thermo: None,
+            pending_batch: None,
         };
         let mut pairs = MetalPairs {
             atoms: Shared::new(&device, 2 * natom)?,
@@ -3697,10 +5553,7 @@ impl MetalPairs {
             neigh: Shared::new(&device, 1 << 16)?,
             out: Shared::new(&device, natom)?,
             out_grad: Shared::new(&device, natom)?,
-            part: Shared::new(&device, natom * LANES)?,
-            reduce,
             pipeline_grad,
-            reduce_grad,
             bonded_pipeline,
             bonded_pipeline_en,
             bonded_reduce,
@@ -3709,6 +5562,7 @@ impl MetalPairs {
             q,
             bonded: None,
             full,
+            resident,
             device,
             queue,
             pipeline,
@@ -4769,7 +6623,11 @@ impl MetalPairs {
     ///   `q_reduce_gapsys`, optional `bonded_reduce`.
     #[allow(unsafe_code)]
     pub fn submit_step(&mut self, x: &[f64], energies: bool, with_bonded: bool, with_q: bool) {
-        assert!(self.pending.is_none(), "Metal: force call already pending");
+        assert!(
+            self.pending.is_none() && self.resident.pending_batch.is_none(),
+            "Metal: force call already pending"
+        );
+        self.resident.state_resident = false;
         let t = Instant::now();
         let n = self.natom;
         let run_q = with_q && self.q.active;
@@ -4781,15 +6639,10 @@ impl MetalPairs {
         let encoder = command
             .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
             .expect("Metal: no compute encoder");
-        let (pair_pipe, red_pipe, out_buf, width) = if energies {
-            (&self.pipeline, &self.reduce, &self.out.buf, self.width)
+        let (pair_pipe, out_buf, width) = if energies {
+            (&self.pipeline, &self.out.buf, self.width)
         } else {
-            (
-                &self.pipeline_grad,
-                &self.reduce_grad,
-                &self.out_grad.buf,
-                self.width_grad,
-            )
+            (&self.pipeline_grad, &self.out_grad.buf, self.width_grad)
         };
         let size = |width| MTLSize {
             width,
@@ -4798,37 +6651,30 @@ impl MetalPairs {
         };
 
         // Phase 1: concurrent term dispatches reading `self.atoms` and writing
-        // strictly disjoint scratch/partner buffers.
+        // strictly disjoint output/scratch buffers (`pair_forces` reduces its
+        // `LANES` lanes in registers via `simd_shuffle` directly into `out_buf`).
+        let pair_threads = (n * LANES).div_ceil(width) * width;
         encoder.setComputePipelineState(pair_pipe);
         let buffers = [
             &self.atoms.buf,
             &self.offsets.buf,
             &self.neigh.buf,
             &self.lj.buf,
-            &self.part.buf,
+            out_buf,
             &self.uniforms.buf,
         ];
         for (index, buffer) in buffers.into_iter().enumerate() {
             // SAFETY: `index` is one of the kernel's six buffer bindings
             // and the offset is 0; the buffers are owned by `self` and
             // retained by the command buffer until it completes. The
-            // kernel (thread `t`: atom `t / LANES`, returning at once for
-            // an atom beyond `natom`) reads `atoms[..2·natom]`, `offsets[..natom]`,
-            // `neigh[..]` below the offsets written by `build_lists`, the LJ
-            // table at indices derived from stored types (all below its
-            // length by construction in `new`), and writes `part[..natom·LANES]`
-            // (16 floats per lane with energies, or 8 floats per lane without,
-            // fitting in the first half of `part`; the CPU never reads `part`).
-            // The offsets and entries are written only by
-            // `NeighbourTable::build_into` through `build_lists`, for
-            // this system's atom counts and after its checks: every atom
-            // entry is below `natom` and every water entry is the first
-            // of three atoms below `natom`. Before the first
-            // `build_lists`, and after one that failed, the offsets are
-            // zero (no entries are read).
+            // kernel (thread `t`: atom `t / LANES`) reads `atoms[..2·natom]`,
+            // `offsets[..natom]`, `neigh[..]` below the offsets written by
+            // `build_lists`, the LJ table at indices derived from stored types
+            // (all below its length by construction in `new`), and lane 0 of
+            // each atom `i < natom` writes `out_buf[i]`.
             unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
         }
-        encoder.dispatchThreads_threadsPerThreadgroup(size(n * LANES), size(width));
+        encoder.dispatchThreads_threadsPerThreadgroup(size(pair_threads), size(width));
         if run_q {
             self.encode_q_phase1(&encoder);
         }
@@ -4836,28 +6682,15 @@ impl MetalPairs {
             self.encode_bonded_phase1(&encoder);
         }
 
-        // Single buffer barrier between Phase 1 writes and Phase 2 reductions.
-        encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-
-        // Phase 2: concurrent reduction dispatches writing strictly disjoint
-        // output buffers (`out`/`out_grad`, Q-atom slots of `q_out`, `gb.out`).
-        encoder.setComputePipelineState(red_pipe);
-        for (index, buffer) in [&self.part.buf, out_buf, &self.uniforms.buf]
-            .into_iter()
-            .enumerate()
-        {
-            // SAFETY: the three bindings of `reduce_lanes`, offset 0,
-            // buffers owned by `self`: it reads `part[..natom·LANES]`
-            // (the records `pair_forces` wrote in this command buffer)
-            // and writes `out[..natom]` (or `out_grad[..natom]`).
-            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
-        }
-        encoder.dispatchThreads_threadsPerThreadgroup(size(n), size(width));
-        if run_q {
-            self.encode_q_phase2(&encoder);
-        }
-        if with_bonded {
-            self.encode_bonded_phase2(&encoder);
+        if run_q || with_bonded {
+            // Single buffer barrier between Phase 1 writes and Phase 2 reductions.
+            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            if run_q {
+                self.encode_q_phase2(&encoder);
+            }
+            if with_bonded {
+                self.encode_bonded_phase2(&encoder);
+            }
         }
         encoder.endEncoding();
         command.commit();
@@ -5812,48 +7645,43 @@ impl MetalPairs {
         );
     }
 
-    #[allow(unsafe_code)]
-    fn encode_wpol_orient(
+    fn make_wpol_uniforms(
         &self,
-        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         nwat: usize,
-    ) {
-        if nwat == 0 {
-            return;
+        shells: &[Shell],
+        istep: usize,
+        restraints: &SphereRestraints,
+    ) -> WpolUniforms {
+        let nsh = shells.len();
+        let mut rout = [0.0f32; 16];
+        for (dst, s) in rout.iter_mut().zip(shells) {
+            *dst = s.rout;
         }
-        let size = |width| MTLSize {
-            width,
-            height: 1,
-            depth: 1,
-        };
-        encoder.setComputePipelineState(&self.full.wpol_orient_pipe);
-        for (index, buffer) in [
-            &self.atoms.buf,
-            &self.full.fix.fix_atoms.buf,
-            &self.full.wpol.shells.buf,
-            &self.full.wpol.theta.buf,
-            &self.full.wpol.shell_id.buf,
-            &self.full.wpol.out.buf,
-            &self.full.nonfinite_flag.buf,
-            &self.full.wpol.uniforms.buf,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            // SAFETY: the eight bindings of `watpol_orient`, offset 0, buffers
-            // owned by `self`. `nwat = (natom - nat_solute) / 3`, so `o + 2 < natom`,
-            // `wpol_out` has `3 * nwat` elements, and `shells` has length 16 >= nsh.
-            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        let inner = shells.last().map_or(0.0, |s| s.rout - s.dr);
+        WpolUniforms {
+            nwat: nwat as u32,
+            nat_solute: self.nat_solute as u32,
+            nsh: nsh as u32,
+            istep: istep as u32,
+            wpol_frozen: u32::from(restraints.wpol_frozen),
+            fkwpol: restraints.fkwpol as f32,
+            pi_f32: PI_F32,
+            inner,
+            xwcent_hi: self.full.fix.xwcent_hi,
+            pad1: 0.0,
+            xwcent_lo: self.full.fix.xwcent_lo,
+            pad2: 0.0,
+            rout,
         }
-        encoder
-            .dispatchThreads_threadsPerThreadgroup(size(nwat), size(self.full.wpol_orient_width));
     }
 
     #[allow(unsafe_code)]
-    fn encode_wpol_shells(
+    fn encode_wpol_shells_at(
         &self,
         encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         nsh: usize,
+        wpol_uni_buf: &ProtocolObject<dyn MTLBuffer>,
+        wpol_uni_offset: usize,
     ) {
         if nsh == 0 {
             return;
@@ -5866,23 +7694,33 @@ impl MetalPairs {
         encoder.setComputePipelineState(&self.full.wpol_shells_pipe);
         for (index, buffer) in [
             &self.atoms.buf,
-            &self.full.wpol.theta.buf,
-            &self.full.wpol.shell_id.buf,
+            &self.full.fix.fix_atoms.buf,
             &self.full.wpol.shells.buf,
             &self.full.wpol.out.buf,
             &self.full.nonfinite_flag.buf,
-            &self.full.wpol.uniforms.buf,
         ]
         .into_iter()
         .enumerate()
         {
-            // SAFETY: the seven bindings of `watpol_shells`, offset 0, buffers
+            // SAFETY: bindings 0..5 of `watpol_shells`, offset 0, buffers
             // owned by `self`. Dispatches `nsh` (<= 16) 256-thread threadgroups;
-            // each water belongs to at most one shell so writes to `wpol_out`
-            // and `shells[is]` are disjoint.
+            // each water belongs to at most one shell (and `is == 0` zeroes
+            // fixed/inner waters), so writes to `wpol_out` and `shells[is]`
+            // are strictly disjoint.
             unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
         }
+        // SAFETY: binding 5 of `watpol_shells`, 256-byte aligned offset into a
+        // buffer owned by `self` with at least `wpol_uni_offset + size_of::<WpolUniforms>()` bytes.
+        unsafe { encoder.setBuffer_offset_atIndex(Some(wpol_uni_buf), wpol_uni_offset, 5) };
         encoder.dispatchThreadgroups_threadsPerThreadgroup(size(nsh), size(256));
+    }
+
+    fn encode_wpol_shells(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        nsh: usize,
+    ) {
+        self.encode_wpol_shells_at(encoder, nsh, &self.full.wpol.uniforms.buf, 0);
     }
 
     #[allow(unsafe_code)]
@@ -5910,9 +7748,14 @@ impl MetalPairs {
             &self.full.combine_pipe_grad
         };
         encoder.setComputePipelineState(pipe);
+        let pair_out_buf = if energies {
+            &self.out.buf
+        } else {
+            &self.out_grad.buf
+        };
         let base_buffers = [
             &self.atoms.buf,
-            &self.part.buf,
+            pair_out_buf,
             b_off,
             b_as,
             b_sl,
@@ -5928,20 +7771,21 @@ impl MetalPairs {
             &self.full.f_tot.buf,
             &self.full.nonfinite_flag.buf,
             &self.full.combine_uniforms.buf,
+            &self.resident.thermo_state.buf,
         ];
         for (index, buffer) in base_buffers.into_iter().enumerate() {
-            // SAFETY: bindings 0..17 of `combine_forces`, offset 0, buffers owned
+            // SAFETY: bindings 0..18 of `combine_forces`, offset 0, buffers owned
             // by `self`. Every optional read is gated by its uniform flag and
             // validated bounds; writes go only to `f_tot[0..natom]` and relaxed
             // atomic `nonfinite_flag`.
             unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
         }
         if energies {
-            // SAFETY: binding 17 of `combine_forces` (`WANT_ENERGIES = 1`),
+            // SAFETY: binding 18 of `combine_forces` (`WANT_ENERGIES = 1`),
             // `tg_energies` sized to `combine_num_tg` 20-float records matching
             // `dispatchThreadgroups(combine_num_tg, 256)`.
             unsafe {
-                encoder.setBuffer_offset_atIndex(Some(&self.full.tg_energies.buf), 0, 17);
+                encoder.setBuffer_offset_atIndex(Some(&self.full.tg_energies.buf), 0, 18);
             }
             encoder.dispatchThreadgroups_threadsPerThreadgroup(
                 size(self.full.combine_num_tg),
@@ -5990,7 +7834,11 @@ impl MetalPairs {
         with_bonded: bool,
         with_q: bool,
     ) {
-        assert!(self.pending.is_none(), "Metal: force call already pending");
+        assert!(
+            self.pending.is_none() && self.resident.pending_batch.is_none(),
+            "Metal: force call already pending"
+        );
+        self.resident.state_resident = false;
         let t = Instant::now();
         let n = self.natom;
         let nwat = (self.natom - self.nat_solute) / 3;
@@ -6021,20 +7869,8 @@ impl MetalPairs {
         }
         if run_wpol {
             self.upload_wpol_shells_if_needed(&restraints.shells);
-            self.full.wpol.uniforms.as_mut_slice()[0] = WpolUniforms {
-                nwat: nwat as u32,
-                nat_solute: self.nat_solute as u32,
-                nsh: nsh as u32,
-                istep: istep as u32,
-                wpol_frozen: u32::from(restraints.wpol_frozen),
-                fkwpol: restraints.fkwpol as f32,
-                pi_f32: PI_F32,
-                pad0: 0,
-                xwcent_hi: self.full.fix.xwcent_hi,
-                pad1: 0.0,
-                xwcent_lo: self.full.fix.xwcent_lo,
-                pad2: 0.0,
-            };
+            self.full.wpol.uniforms.as_mut_slice()[0] =
+                self.make_wpol_uniforms(nwat, &restraints.shells, istep, restraints);
         }
         let shift = if restraints.fk_wsphere != 0.0 {
             (f64::from(BOLTZ) * last_tfree / restraints.fk_wsphere).sqrt()
@@ -6058,7 +7894,7 @@ impl MetalPairs {
             fk_wsphere: self.full.fix.fk_wsphere,
             dwmz: self.full.fix.dwmz,
             awmz: self.full.fix.awmz,
-            pad0: 0,
+            use_thermo_reff: 0,
             xwcent_hi: self.full.fix.xwcent_hi,
             pad1: 0.0,
             xwcent_lo: self.full.fix.xwcent_lo,
@@ -6084,13 +7920,19 @@ impl MetalPairs {
         };
 
         // Phase 1: concurrent term dispatches.
+        let pair_out_buf = if energies {
+            &self.out.buf
+        } else {
+            &self.out_grad.buf
+        };
+        let pair_threads = (n * LANES).div_ceil(width) * width;
         encoder.setComputePipelineState(pair_pipe);
         for (index, buffer) in [
             &self.atoms.buf,
             &self.offsets.buf,
             &self.neigh.buf,
             &self.lj.buf,
-            &self.part.buf,
+            pair_out_buf,
             &self.uniforms.buf,
         ]
         .into_iter()
@@ -6100,7 +7942,7 @@ impl MetalPairs {
             // by `self`; indices validated by `NeighbourTable::build_into`.
             unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
         }
-        encoder.dispatchThreads_threadsPerThreadgroup(size(n * LANES), size(width));
+        encoder.dispatchThreads_threadsPerThreadgroup(size(pair_threads), size(width));
         if run_q {
             self.encode_q_phase1(&encoder);
         }
@@ -6110,14 +7952,11 @@ impl MetalPairs {
         if run_aux {
             self.encode_aux_phase1(&encoder);
         }
-        if run_wpol {
-            self.encode_wpol_orient(&encoder, nwat);
-        }
-
         // Barrier 1: Phase 1 writes visible to Phase 2 (and Phase 3).
         encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
 
-        // Phase 2: concurrent Q-atom reduction and water polarisation shells.
+        // Phase 2: concurrent Q-atom reduction and fused water polarisation shells
+        // (kept out of Phase 1 so its 20 KB TG memory does not throttle `pair_forces` occupancy).
         if run_q || run_wpol {
             if run_q {
                 self.encode_q_phase2(&encoder);
@@ -6295,6 +8134,1415 @@ impl MetalPairs {
         Some(fe)
     }
 
+    /// Invalidates GPU-resident dynamics state (positions, velocities,
+    /// thermostat), forcing the next [`Self::submit_gpu_batch`] to upload
+    /// fresh host state.
+    pub fn invalidate_resident_state(&mut self) {
+        self.resident.state_resident = false;
+        self.resident.last_downloaded_thermo = None;
+    }
+
+    /// Validates and uploads static integrator, LINCS connected-component, and
+    /// SETTLE tables onto the GPU when parameters change. Returns `Ok(false)` if
+    /// any parameter or component size is outside the GPU-resident contract.
+    pub fn sync_integrator(&mut self, p: &IntegratorParams<'_>) -> Result<bool, String> {
+        assert!(
+            self.pending.is_none() && self.resident.pending_batch.is_none(),
+            "Metal: integrator parameters changed during a GPU pass"
+        );
+        if let Some(k) = &self.resident.key
+            && k.matches(p)
+        {
+            return Ok(self.resident.active);
+        }
+        let n = self.natom;
+        let ns = self.nat_solute;
+        let fail = |this: &mut Self| -> Result<bool, String> {
+            this.resident.active = false;
+            this.resident.key = Some(IntegratorKey::new(p));
+            Ok(false)
+        };
+        if p.mass.len() != n
+            || p.shake.winv.len() != n
+            || p.excl.len() != n
+            || p.shake.constraints() != 0
+            || !p.dt.is_finite()
+            || p.dt <= 0.0
+            || !p.tau_t.is_finite()
+            || p.tau_t <= 0.0
+            || !(p.dt / p.tau_t).is_finite()
+            || !p.temp0.is_finite()
+            || p.temp0 < 0.0
+            || !p.ekinmax.is_finite()
+            || p.ekinmax < 0.0
+            || p.shake.ndegf <= 0
+            || p.shake.ndegfree <= 0
+            || (p.detail_temps && (p.shake.ndegfree_solute <= 0 || p.shake.ndegfree_solvent <= 0))
+            || !p.restraints.rwat.is_finite()
+            || !p.restraints.fk_wsphere.is_finite()
+        {
+            return fail(self);
+        }
+
+        // Atom metadata (`winv`, `mass` hi+lo, group flags).
+        let mut atom_meta = Vec::with_capacity(n);
+        for i in 0..n {
+            let winv = p.shake.winv[i];
+            let m = p.mass[i];
+            if !winv.is_finite() || winv < 0.0 || !m.is_finite() || m < 0.0 {
+                return fail(self);
+            }
+            let (mass_hi, mass_lo) = split_hi_lo(m);
+            if !mass_hi.is_finite() || !mass_lo.is_finite() {
+                return fail(self);
+            }
+            let group_flags = u32::from(i >= ns) | (u32::from(p.excl[i]) << 1);
+            atom_meta.push(AtomMeta {
+                winv,
+                mass_hi,
+                mass_lo,
+                group_flags,
+            });
+        }
+
+        // Validate disjointness of SETTLE triplets and LINCS atoms.
+        let mut settle_used = vec![false; n];
+        let mut settle_ox_u32: Vec<u32> = Vec::new();
+        let mut settle_uni = SettleUniforms::default();
+        if let Some(s) = p.settle.filter(|s| !s.oxygens.is_empty()) {
+            for &o in &s.oxygens {
+                if o + 2 >= n {
+                    return fail(self);
+                }
+                for a in [o, o + 1, o + 2] {
+                    if settle_used[a] {
+                        return fail(self);
+                    }
+                    settle_used[a] = true;
+                }
+                settle_ox_u32.push(o as u32);
+            }
+            let (mass_o_hi, mass_o_lo) = split_hi_lo(s.mass_o);
+            let (mass_h_hi, mass_h_lo) = split_hi_lo(s.mass_h);
+            let (inv_total_mass_hi, inv_total_mass_lo) = split_hi_lo(s.inverse_total_mass());
+            let (ra_hi, ra_lo) = split_hi_lo(s.radius_a());
+            let (rb_hi, rb_lo) = split_hi_lo(s.radius_b());
+            let (rc_hi, rc_lo) = split_hi_lo(s.radius_c());
+            let (d_hh_hi, d_hh_lo) = split_hi_lo(s.distance_hh);
+            let vals = [
+                mass_o_hi,
+                mass_o_lo,
+                mass_h_hi,
+                mass_h_lo,
+                inv_total_mass_hi,
+                inv_total_mass_lo,
+                ra_hi,
+                ra_lo,
+                rb_hi,
+                rb_lo,
+                rc_hi,
+                rc_lo,
+                d_hh_hi,
+                d_hh_lo,
+            ];
+            if !vals.iter().all(|v| v.is_finite())
+                || s.mass_o <= 0.0
+                || s.mass_h <= 0.0
+                || s.radius_a() <= 0.0
+                || s.radius_c() <= 0.0
+                || s.distance_hh <= 0.0
+            {
+                return fail(self);
+            }
+            settle_uni = SettleUniforms {
+                n_waters: settle_ox_u32.len() as u32,
+                pad0: 0,
+                mass_o_hi,
+                mass_o_lo,
+                mass_h_hi,
+                mass_h_lo,
+                inv_total_mass_hi,
+                inv_total_mass_lo,
+                ra_hi,
+                ra_lo,
+                rb_hi,
+                rb_lo,
+                rc_hi,
+                rc_lo,
+                d_hh_hi,
+                d_hh_lo,
+            };
+        }
+
+        // Validate and pack LINCS connected components.
+        let mut lincs_comps: Vec<GpuLincsComp> = Vec::new();
+        let mut lincs_atoms: Vec<GpuLincsAtom> = Vec::new();
+        let mut lincs_constrs: Vec<GpuLincsConstr> = Vec::new();
+        let mut lincs_coups: Vec<GpuLincsCoup> = Vec::new();
+        let mut lincs_uni = LincsUniforms::default();
+        if let Some(l) = p.lincs.filter(|l| !l.is_empty()) {
+            if l.expansion_order > 16
+                || l.max_rotations > 16
+                || l.rotations > l.max_rotations
+                || !l.tolerance.is_finite()
+                || l.tolerance <= 0.0
+                || l.inverse_mass.len() < n
+            {
+                return fail(self);
+            }
+            for &a in l.atom_i.iter().chain(&l.atom_j) {
+                if a >= n || settle_used[a] {
+                    return fail(self);
+                }
+            }
+            let (tol_hi, tol_lo) = split_hi_lo(l.tolerance);
+            let (fatal_hi, fatal_lo) = split_hi_lo(LINCS_FATAL_ERROR);
+            if ![tol_hi, tol_lo, fatal_hi, fatal_lo]
+                .iter()
+                .all(|v| v.is_finite())
+            {
+                return fail(self);
+            }
+            let scale = l.scale();
+            let cstart = l.coupled_start();
+            let cidx = l.coupled_index();
+            let cpre = l.coupled_prefactor();
+            for ks in l.connected() {
+                if ks.is_empty() || ks.len() > MAX_COMP_CONSTR {
+                    return fail(self);
+                }
+                let mut atoms: Vec<usize> = ks
+                    .iter()
+                    .flat_map(|&k| [l.atom_i[k], l.atom_j[k]])
+                    .collect();
+                atoms.sort_unstable();
+                atoms.dedup();
+                if atoms.len() > MAX_COMP_ATOMS {
+                    return fail(self);
+                }
+                let n_couplings: usize = ks.iter().map(|&k| cstart[k + 1] - cstart[k]).sum();
+                if n_couplings > MAX_COMP_COUPLINGS {
+                    return fail(self);
+                }
+                let atom_offset = lincs_atoms.len() as u32;
+                let constr_offset = lincs_constrs.len() as u32;
+                let coup_offset = lincs_coups.len() as u32;
+                for &a in &atoms {
+                    let (inv_m_hi, inv_m_lo) = split_hi_lo(l.inverse_mass[a]);
+                    if !inv_m_hi.is_finite() || !inv_m_lo.is_finite() || l.inverse_mass[a] < 0.0 {
+                        return fail(self);
+                    }
+                    lincs_atoms.push(GpuLincsAtom {
+                        global_atom: a as u32,
+                        inv_m_hi,
+                        inv_m_lo,
+                        pad: 0,
+                    });
+                }
+                for &k in &ks {
+                    let local_i = atoms.binary_search(&l.atom_i[k]).unwrap() as u32;
+                    let local_j = atoms.binary_search(&l.atom_j[k]).unwrap() as u32;
+                    let coup_start = lincs_coups.len() as u32;
+                    for cp in cstart[k]..cstart[k + 1] {
+                        let Ok(col_local) = ks.binary_search(&cidx[cp]) else {
+                            return fail(self);
+                        };
+                        let (pre_hi, pre_lo) = split_hi_lo(cpre[cp]);
+                        if !pre_hi.is_finite() || !pre_lo.is_finite() {
+                            return fail(self);
+                        }
+                        lincs_coups.push(GpuLincsCoup {
+                            col_local: col_local as u32,
+                            pad: 0,
+                            pre_hi,
+                            pre_lo,
+                        });
+                    }
+                    let coup_end = lincs_coups.len() as u32;
+                    let (target_hi, target_lo) = split_hi_lo(l.target[k]);
+                    let (scale_hi, scale_lo) = split_hi_lo(scale[k]);
+                    if ![target_hi, target_lo, scale_hi, scale_lo]
+                        .iter()
+                        .all(|v| v.is_finite())
+                        || l.target[k] <= 0.0
+                    {
+                        return fail(self);
+                    }
+                    lincs_constrs.push(GpuLincsConstr {
+                        local_i,
+                        local_j,
+                        coup_start,
+                        coup_end,
+                        target_hi,
+                        target_lo,
+                        scale_hi,
+                        scale_lo,
+                    });
+                }
+                lincs_comps.push(GpuLincsComp {
+                    atom_offset,
+                    n_atoms: atoms.len() as u32,
+                    constr_offset,
+                    n_constr: ks.len() as u32,
+                    coup_offset,
+                    n_couplings: n_couplings as u32,
+                });
+            }
+            lincs_uni = LincsUniforms {
+                n_comps: lincs_comps.len() as u32,
+                expansion_order: l.expansion_order as u32,
+                rotations: l.rotations as u32,
+                max_rotations: l.max_rotations as u32,
+                tol_hi,
+                tol_lo,
+                fatal_hi,
+                fatal_lo,
+            };
+        }
+
+        let (dt_hi, dt_lo) = split_hi_lo(p.dt);
+        let (ratio_hi, ratio_lo) = split_hi_lo(p.dt / p.tau_t);
+        let (temp0_hi, temp0_lo) = split_hi_lo(p.temp0);
+        let (ekinmax_hi, ekinmax_lo) = split_hi_lo(p.ekinmax);
+        let (rwat_hi, rwat_lo) = split_hi_lo(p.restraints.rwat);
+        let (fk_wsphere_hi, fk_wsphere_lo) = split_hi_lo(p.restraints.fk_wsphere);
+        let has_excl_dof = p.shake.ndegf > p.shake.ndegfree;
+        let ndeg_excl = if has_excl_dof {
+            (p.shake.ndegf - p.shake.ndegfree) as f32
+        } else {
+            1.0f32
+        };
+        if ![
+            dt_hi,
+            dt_lo,
+            ratio_hi,
+            ratio_lo,
+            temp0_hi,
+            temp0_lo,
+            ekinmax_hi,
+            ekinmax_lo,
+            rwat_hi,
+            rwat_lo,
+            fk_wsphere_hi,
+            fk_wsphere_lo,
+            p.shake.ndegf as f32,
+            p.shake.ndegfree as f32,
+            p.shake.ndegfree_solute as f32,
+            p.shake.ndegfree_solvent as f32,
+            ndeg_excl,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+        {
+            return fail(self);
+        }
+
+        // Upload static buffers to GPU.
+        self.resident
+            .atom_meta
+            .as_mut_slice()
+            .copy_from_slice(&atom_meta);
+        if self.resident.lincs_comps.len < lincs_comps.len() {
+            self.resident.lincs_comps = Shared::new(&self.device, lincs_comps.len().max(1))?;
+        }
+        self.resident.lincs_comps.as_mut_slice()[..lincs_comps.len()].copy_from_slice(&lincs_comps);
+        if self.resident.lincs_atoms.len < lincs_atoms.len() {
+            self.resident.lincs_atoms = Shared::new(&self.device, lincs_atoms.len().max(1))?;
+        }
+        self.resident.lincs_atoms.as_mut_slice()[..lincs_atoms.len()].copy_from_slice(&lincs_atoms);
+        if self.resident.lincs_constrs.len < lincs_constrs.len() {
+            self.resident.lincs_constrs = Shared::new(&self.device, lincs_constrs.len().max(1))?;
+        }
+        self.resident.lincs_constrs.as_mut_slice()[..lincs_constrs.len()]
+            .copy_from_slice(&lincs_constrs);
+        if self.resident.lincs_coups.len < lincs_coups.len() {
+            self.resident.lincs_coups = Shared::new(&self.device, lincs_coups.len().max(1))?;
+        }
+        self.resident.lincs_coups.as_mut_slice()[..lincs_coups.len()].copy_from_slice(&lincs_coups);
+        self.resident.lincs_uniforms.as_mut_slice()[0] = lincs_uni;
+        self.resident.n_lincs_comps = lincs_comps.len();
+        self.resident.lincs_all_small = lincs_comps
+            .iter()
+            .all(|c| c.n_atoms <= 4 && c.n_constr <= 3 && c.n_couplings <= 6);
+
+        if self.resident.settle_oxygens.len < settle_ox_u32.len() {
+            self.resident.settle_oxygens = Shared::new(&self.device, settle_ox_u32.len().max(1))?;
+        }
+        self.resident.settle_oxygens.as_mut_slice()[..settle_ox_u32.len()]
+            .copy_from_slice(&settle_ox_u32);
+        self.resident.settle_uniforms.as_mut_slice()[0] = settle_uni;
+        self.resident.n_settle_waters = settle_ox_u32.len();
+
+        let has_constraints = !lincs_comps.is_empty() || !settle_ox_u32.is_empty();
+        let (inv_dt_hi, inv_dt_lo) = split_hi_lo(1.0 / p.dt);
+        self.resident.int_uni = IntegratorUniforms {
+            natom: n as u32,
+            nat_solute: ns as u32,
+            n_tg: self.full.combine_num_tg as u32,
+            has_constraints: u32::from(has_constraints),
+            split_excl: u32::from(p.split_excl),
+            separate_scaling: u32::from(p.separate_scaling),
+            detail_temps: u32::from(p.detail_temps),
+            excl_thermo_separate: u32::from(p.excluded_thermostat == ExcludedThermostat::Separate),
+            has_excl_dof: u32::from(has_excl_dof),
+            has_fk_wsphere: u32::from(p.restraints.fk_wsphere != 0.0),
+            bonded_active: 0,
+            bonded_num_tg: 0,
+            combine_num_tg: self.full.combine_num_tg as u32,
+            wpol_active: 0,
+            nsh: 0,
+            pad0: 0,
+            dt_hi,
+            dt_lo,
+            ratio_hi,
+            ratio_lo,
+            temp0_hi,
+            temp0_lo,
+            ekinmax_hi,
+            ekinmax_lo,
+            rwat_hi,
+            rwat_lo,
+            fk_wsphere_hi,
+            fk_wsphere_lo,
+            boltz: BOLTZ,
+            ndegf: p.shake.ndegf as f32,
+            ndegfree: p.shake.ndegfree as f32,
+            ndegfree_solute: p.shake.ndegfree_solute as f32,
+            ndegfree_solvent: p.shake.ndegfree_solvent as f32,
+            ndeg_excl,
+            inv_dt_hi,
+            inv_dt_lo,
+        };
+        self.resident.int_uniforms.as_mut_slice()[0] = self.resident.int_uni;
+        self.resident.active = true;
+        self.resident.key = Some(IntegratorKey::new(p));
+        Ok(true)
+    }
+
+    fn ensure_snap_buffers(&mut self) -> Result<(), String> {
+        if self.resident.snap_x_hi.is_none() {
+            let cap = MAX_BATCH_SNAPS * self.natom;
+            self.resident.snap_x_hi = Some(Shared::new(&self.device, cap)?);
+            self.resident.snap_x_lo = Some(Shared::new(&self.device, cap)?);
+        }
+        Ok(())
+    }
+
+    fn upload_velocities(&mut self, v: &[f64]) {
+        assert_eq!(v.len(), 3 * self.natom);
+        let vh = self.resident.v_hi.as_mut_slice();
+        let vl = self.resident.v_lo.as_mut_slice();
+        for (i, vi) in v.as_chunks::<3>().0.iter().enumerate() {
+            let (hx, lx) = split_hi_lo(vi[0]);
+            let (hy, ly) = split_hi_lo(vi[1]);
+            let (hz, lz) = split_hi_lo(vi[2]);
+            vh[i] = [hx, hy, hz, 0.0];
+            vl[i] = [lx, ly, lz, 0.0];
+        }
+    }
+
+    fn upload_thermo_state(
+        &mut self,
+        tscale: (f64, f64),
+        tscale_excl: f64,
+        last_tfree: f64,
+        rwat: f64,
+        fk_wsphere: f64,
+    ) {
+        let shift = if fk_wsphere != 0.0 {
+            (f64::from(BOLTZ) * last_tfree / fk_wsphere).sqrt()
+        } else {
+            0.0
+        };
+        let (tscale_solute_hi, tscale_solute_lo) = split_hi_lo(tscale.0);
+        let (tscale_solvent_hi, tscale_solvent_lo) = split_hi_lo(tscale.1);
+        let (tscale_excl_hi, tscale_excl_lo) = split_hi_lo(tscale_excl);
+        let (last_tfree_hi, last_tfree_lo) = split_hi_lo(last_tfree);
+        let (r_eff_hi, r_eff_lo) = split_hi_lo(rwat - shift);
+        self.resident.thermo_state.as_mut_slice()[0] = GpuThermoState {
+            tscale_solute_hi,
+            tscale_solute_lo,
+            tscale_solvent_hi,
+            tscale_solvent_lo,
+            tscale_excl_hi,
+            tscale_excl_lo,
+            last_tfree_hi,
+            last_tfree_lo,
+            r_eff_hi,
+            r_eff_lo,
+            pad0: 0,
+            pad1: 0,
+        };
+    }
+
+    fn download_positions_from_atoms(&self, x: &mut [f64]) {
+        assert_eq!(x.len(), 3 * self.natom);
+        let origin = self.origin;
+        for (a, out) in self.atoms.as_slice()[..self.natom]
+            .iter()
+            .zip(x.as_chunks_mut::<3>().0)
+        {
+            for c in 0..3 {
+                out[c] = f64::from(a.hi[c]) + f64::from(a.lo[c]) + origin[c];
+            }
+        }
+    }
+
+    fn download_velocities(&self, v: &mut [f64]) {
+        assert_eq!(v.len(), 3 * self.natom);
+        let vh = self.resident.v_hi.as_slice();
+        let vl = self.resident.v_lo.as_slice();
+        for ((h, l), out) in vh.iter().zip(vl).zip(v.as_chunks_mut::<3>().0) {
+            for c in 0..3 {
+                out[c] = f64::from(h[c]) + f64::from(l[c]);
+            }
+        }
+    }
+
+    fn download_snap_x(&self, slot: usize) -> Vec<f64> {
+        let n = self.natom;
+        let origin = self.origin;
+        let sh = self
+            .resident
+            .snap_x_hi
+            .as_ref()
+            .expect("snap_x_hi")
+            .as_slice();
+        let sl = self
+            .resident
+            .snap_x_lo
+            .as_ref()
+            .expect("snap_x_lo")
+            .as_slice();
+        let base = slot * n;
+        let mut out = vec![0.0; 3 * n];
+        for ((h, l), dst) in sh[base..base + n]
+            .iter()
+            .zip(&sl[base..base + n])
+            .zip(out.as_chunks_mut::<3>().0)
+        {
+            for c in 0..3 {
+                dst[c] = f64::from(h[c]) + f64::from(l[c]) + origin[c];
+            }
+        }
+        out
+    }
+
+    #[allow(unsafe_code)]
+    fn encode_reduce_obs_energies(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        step_offset: usize,
+    ) {
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        let bonded_tg = match self.bonded.as_ref().and_then(|mb| mb.gpu.as_ref()) {
+            Some(gb) => &gb.tg_energies.buf,
+            None => &self.resident.dummy_f32_8.buf,
+        };
+        encoder.setComputePipelineState(&self.resident.reduce_obs_pipe);
+        for (index, buffer) in [
+            &self.full.tg_energies.buf,
+            bonded_tg,
+            &self.full.wpol.shells.buf,
+            &self.resident.snap_energies.buf,
+            &self.resident.batch_error_flag.buf,
+            &self.resident.int_uniforms.buf,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // SAFETY: bindings 0..6 of `reduce_obs_energies`, offset 0, buffers owned
+            // by `self`. Writes only to `snap_energies[obs_slot]` (`obs_slot < MAX_BATCH_SNAPS`).
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        // SAFETY: binding 6 (`StepIntUniform`), 256-byte aligned offset into `step_int_unis`.
+        unsafe {
+            encoder.setBuffer_offset_atIndex(
+                Some(&self.resident.step_int_unis.buf),
+                step_offset,
+                6,
+            );
+        }
+        encoder.dispatchThreadgroups_threadsPerThreadgroup(size(1), size(16));
+    }
+
+    #[allow(unsafe_code)]
+    fn encode_leap_frog_save(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        step_offset: usize,
+    ) {
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        let (snap_hi, snap_lo) = match (&self.resident.snap_x_hi, &self.resident.snap_x_lo) {
+            (Some(h), Some(l)) => (&h.buf, &l.buf),
+            _ => (
+                &self.resident.dummy_f32_4.buf,
+                &self.resident.dummy_f32_4.buf,
+            ),
+        };
+        encoder.setComputePipelineState(&self.resident.leap_frog_pipe);
+        for (index, buffer) in [
+            &self.atoms.buf,
+            &self.resident.x_old_hi.buf,
+            &self.resident.x_old_lo.buf,
+            &self.resident.v_hi.buf,
+            &self.resident.v_lo.buf,
+            &self.full.f_tot.buf,
+            &self.resident.atom_meta.buf,
+            &self.resident.thermo_state.buf,
+            snap_hi,
+            snap_lo,
+            &self.resident.grms_tg.buf,
+            &self.resident.int_uniforms.buf,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // SAFETY: bindings 0..12 of `leap_frog_save`, offset 0, buffers owned by
+            // `self`. Per-atom access guarded by `i < natom`; snapshot writes guarded
+            // by `obs_slot >= 0` (only set when `snap_x_hi/lo` are allocated with
+            // `MAX_BATCH_SNAPS * natom` entries).
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        // SAFETY: binding 12 (`StepIntUniform`), 256-byte aligned offset into `step_int_unis`.
+        unsafe {
+            encoder.setBuffer_offset_atIndex(
+                Some(&self.resident.step_int_unis.buf),
+                step_offset,
+                12,
+            );
+        }
+        encoder
+            .dispatchThreadgroups_threadsPerThreadgroup(size(self.full.combine_num_tg), size(256));
+    }
+
+    #[allow(unsafe_code)]
+    fn encode_lincs(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        if self.resident.n_lincs_comps == 0 {
+            return;
+        }
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        let (pipe, tg_w) = if self.resident.lincs_all_small {
+            (
+                &self.resident.lincs_small_pipe,
+                self.resident.lincs_small_width,
+            )
+        } else {
+            (&self.resident.lincs_pipe, self.resident.lincs_width)
+        };
+        encoder.setComputePipelineState(pipe);
+        for (index, buffer) in [
+            &self.atoms.buf,
+            &self.resident.x_old_hi.buf,
+            &self.resident.x_old_lo.buf,
+            &self.resident.lincs_comps.buf,
+            &self.resident.lincs_atoms.buf,
+            &self.resident.lincs_constrs.buf,
+            &self.resident.lincs_coups.buf,
+            &self.resident.batch_error_flag.buf,
+            &self.resident.lincs_uniforms.buf,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // SAFETY: bindings 0..9 of `lincs_components`, offset 0, buffers owned by
+            // `self`. Connected components are disjoint in atom indices and bounded by
+            // `MAX_COMP_CONSTR`/`MAX_COMP_ATOMS`/`MAX_COMP_COUPLINGS` (validated in
+            // `sync_integrator`).
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        encoder
+            .dispatchThreads_threadsPerThreadgroup(size(self.resident.n_lincs_comps), size(tg_w));
+    }
+
+    #[allow(unsafe_code)]
+    fn encode_settle(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        if self.resident.n_settle_waters == 0 {
+            return;
+        }
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        encoder.setComputePipelineState(&self.resident.settle_pipe);
+        for (index, buffer) in [
+            &self.atoms.buf,
+            &self.resident.x_old_hi.buf,
+            &self.resident.x_old_lo.buf,
+            &self.resident.settle_oxygens.buf,
+            &self.resident.batch_error_flag.buf,
+            &self.resident.settle_uniforms.buf,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // SAFETY: bindings 0..6 of `settle_waters`, offset 0, buffers owned by
+            // `self`. Every oxygen `o` satisfies `o + 2 < natom` and all triplets
+            // `{o, o+1, o+2}` are mutually disjoint and disjoint from LINCS atoms.
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        encoder.dispatchThreads_threadsPerThreadgroup(
+            size(self.resident.n_settle_waters),
+            size(self.resident.settle_width),
+        );
+    }
+
+    #[allow(unsafe_code)]
+    fn encode_vel_and_ekin(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        step_offset: usize,
+    ) {
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        let (snap_hi, snap_lo) = match (&self.resident.snap_x_hi, &self.resident.snap_x_lo) {
+            (Some(h), Some(l)) => (&h.buf, &l.buf),
+            _ => (
+                &self.resident.dummy_f32_4.buf,
+                &self.resident.dummy_f32_4.buf,
+            ),
+        };
+        encoder.setComputePipelineState(&self.resident.vel_ekin_pipe);
+        for (index, buffer) in [
+            &self.atoms.buf,
+            &self.resident.x_old_hi.buf,
+            &self.resident.x_old_lo.buf,
+            &self.resident.v_hi.buf,
+            &self.resident.v_lo.buf,
+            &self.resident.atom_meta.buf,
+            snap_hi,
+            snap_lo,
+            &self.resident.ke_tg.buf,
+            &self.resident.batch_error_flag.buf,
+            &self.resident.int_uniforms.buf,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // SAFETY: bindings 0..11 of `vel_and_ekin`, offset 0, buffers owned by
+            // `self`. Mirrors water coordinates to `atoms[natom + i]` (`< 2 * natom`),
+            // writes `ke_tg[0..combine_num_tg]`, and only writes `snap_x` when
+            // `trj_slot >= 0` (`< MAX_BATCH_SNAPS`).
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        // SAFETY: binding 11 (`StepIntUniform`), 256-byte aligned offset into `step_int_unis`.
+        unsafe {
+            encoder.setBuffer_offset_atIndex(
+                Some(&self.resident.step_int_unis.buf),
+                step_offset,
+                11,
+            );
+        }
+        encoder
+            .dispatchThreadgroups_threadsPerThreadgroup(size(self.full.combine_num_tg), size(256));
+    }
+
+    #[allow(unsafe_code)]
+    fn encode_temp_update(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        step_offset: usize,
+    ) {
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        encoder.setComputePipelineState(&self.resident.temp_update_pipe);
+        for (index, buffer) in [
+            &self.resident.ke_tg.buf,
+            &self.resident.grms_tg.buf,
+            &self.resident.thermo_state.buf,
+            &self.resident.step_temps.buf,
+            &self.resident.batch_error_flag.buf,
+            &self.resident.int_uniforms.buf,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // SAFETY: bindings 0..6 of `temp_update`, offset 0, buffers owned by
+            // `self`. Dispatches 1 32-lane SIMD group; reads `ke_tg[0..n_tg]`,
+            // updates `thermo_state[0]`, and writes `step_temps[step_idx]`.
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        // SAFETY: binding 6 (`StepIntUniform`), 256-byte aligned offset into `step_int_unis`.
+        unsafe {
+            encoder.setBuffer_offset_atIndex(
+                Some(&self.resident.step_int_unis.buf),
+                step_offset,
+                6,
+            );
+        }
+        encoder.dispatchThreadgroups_threadsPerThreadgroup(size(1), size(32));
+    }
+
+    /// Encodes `requests.len()` (`1 <= K <= MAX_BATCH_STEPS`) full MD steps
+    /// (forces + `leap_frog` + `LINCS`/`SETTLE` + `vel_and_ekin` + `temp_update`)
+    /// into ONE Metal command buffer and commits it.
+    #[allow(unsafe_code, clippy::too_many_arguments)]
+    pub fn submit_gpu_batch(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        tscale: (f64, f64),
+        tscale_excl: f64,
+        last_tfree: f64,
+        restraints: &SphereRestraints,
+        with_q: bool,
+        requests: &[BatchStepRequest],
+    ) -> Result<(), String> {
+        assert!(
+            self.pending.is_none() && self.resident.pending_batch.is_none(),
+            "Metal: GPU pass already pending"
+        );
+        assert!(
+            !requests.is_empty() && requests.len() <= MAX_BATCH_STEPS,
+            "Metal: batch size {} outside 1..={MAX_BATCH_STEPS}",
+            requests.len()
+        );
+        assert!(
+            self.resident.active,
+            "Metal: sync_integrator must succeed first"
+        );
+        let t = Instant::now();
+        let n = self.natom;
+        let nwat = (self.natom - self.nat_solute) / 3;
+        let run_q = with_q && self.q.active;
+        let (n_bonded_atoms, run_bonded, bonded_num_tg) =
+            match self.bonded.as_ref().and_then(|mb| mb.gpu.as_ref()) {
+                Some(gb) if gb.uni.total_tids > 0 && gb.uni.n_bonded_atoms > 0 => {
+                    (gb.uni.n_bonded_atoms, true, gb.num_tg)
+                }
+                _ => (0, false, 0),
+            };
+        let run_aux = self.full.aux.uni.total_tids > 0;
+        let nsh = restraints.shells.len();
+        let run_wpol = restraints.wpol_restr && nwat > 0 && nsh > 0 && nsh <= 16;
+
+        // Allocate snapshot ring buffers lazily if any step needs a snapshot.
+        let mut next_snap = 0usize;
+        let mut step_slots: Vec<(i32, i32, bool)> = Vec::with_capacity(requests.len());
+        for req in requests {
+            let obs_slot = if req.observed {
+                let s = next_snap;
+                next_snap += 1;
+                s as i32
+            } else {
+                -1
+            };
+            let trj_slot = if req.want_trj {
+                let s = next_snap;
+                next_snap += 1;
+                s as i32
+            } else {
+                -1
+            };
+            step_slots.push((obs_slot, trj_slot, req.want_grms));
+        }
+        assert!(
+            next_snap <= MAX_BATCH_SNAPS,
+            "Metal: batch requested {next_snap} snapshots > MAX_BATCH_SNAPS ({MAX_BATCH_SNAPS})"
+        );
+        if next_snap > 0 {
+            self.ensure_snap_buffers()?;
+        }
+
+        // Resident state continuity check: skip re-uploading `atoms`/`v`/`thermo`
+        // when the host has not modified them since the last GPU batch download,
+        // preserving exact 48-bit `Ds` continuity across batch boundaries.
+        let thermo_key = [
+            tscale.0.to_bits(),
+            tscale.1.to_bits(),
+            tscale_excl.to_bits(),
+            last_tfree.to_bits(),
+            restraints.rwat.to_bits(),
+            restraints.fk_wsphere.to_bits(),
+        ];
+        let xv_resident = self.resident.state_resident
+            && self.resident.last_downloaded_x.len() == x.len()
+            && self.resident.last_downloaded_v.len() == v.len()
+            && self.resident.last_downloaded_x == x
+            && self.resident.last_downloaded_v == v;
+        if !xv_resident {
+            self.upload_positions(x);
+            self.upload_velocities(v);
+        }
+        if !(self.resident.state_resident
+            && self.resident.last_downloaded_thermo == Some(thermo_key))
+        {
+            self.upload_thermo_state(
+                tscale,
+                tscale_excl,
+                last_tfree,
+                restraints.rwat,
+                restraints.fk_wsphere,
+            );
+        }
+        if run_aux && self.full.aux.uni.term_mask != 3 {
+            self.full.aux.uni.term_mask = 3;
+            self.full.aux.uniforms.as_mut_slice()[0] = self.full.aux.uni;
+        }
+        if run_wpol {
+            self.upload_wpol_shells_if_needed(&restraints.shells);
+            let base = self.make_wpol_uniforms(nwat, &restraints.shells, 0, restraints);
+            let dst = self.resident.step_wpol_unis.as_mut_slice();
+            for (s, req) in requests.iter().enumerate() {
+                let mut inner = base;
+                inner.istep = req.istep as u32;
+                dst[s] = WpolUniformSlot {
+                    inner,
+                    pad: [0; 32],
+                };
+            }
+        }
+        {
+            let dst = self.resident.step_int_unis.as_mut_slice();
+            for (s, &(obs_slot, trj_slot, want_grms)) in step_slots.iter().enumerate() {
+                dst[s] = StepIntUniform {
+                    step_idx: s as u32,
+                    obs_slot,
+                    trj_slot,
+                    want_grms: u32::from(want_grms),
+                    pad: [0; 60],
+                };
+            }
+        }
+        self.resident.int_uni.bonded_active = u32::from(run_bonded);
+        self.resident.int_uni.bonded_num_tg = bonded_num_tg as u32;
+        self.resident.int_uni.combine_num_tg = self.full.combine_num_tg as u32;
+        self.resident.int_uni.wpol_active = u32::from(run_wpol);
+        self.resident.int_uni.nsh = nsh as u32;
+        self.resident.int_uniforms.as_mut_slice()[0] = self.resident.int_uni;
+
+        self.full.combine_uniforms.as_mut_slice()[0] = CombineUniforms {
+            natom: n as u32,
+            nat_solute: self.nat_solute as u32,
+            n_bonded_atoms,
+            pairs_active: 1,
+            bonded_active: u32::from(run_bonded),
+            q_active: u32::from(run_q),
+            aux_active: u32::from(run_aux),
+            has_lrf: u32::from(self.full.lrf.has_lrf),
+            fix_active: 1,
+            wpol_active: u32::from(run_wpol),
+            r_eff_hi: 0.0,
+            r_eff_lo: 0.0,
+            fk_wsphere: self.full.fix.fk_wsphere,
+            dwmz: self.full.fix.dwmz,
+            awmz: self.full.fix.awmz,
+            use_thermo_reff: 1,
+            xwcent_hi: self.full.fix.xwcent_hi,
+            pad1: 0.0,
+            xwcent_lo: self.full.fix.xwcent_lo,
+            pad2: 0.0,
+        };
+
+        self.full.nonfinite_flag.as_mut_slice()[0] = 0;
+        self.resident.batch_error_flag.as_mut_slice()[0] = 0;
+
+        let command = self
+            .queue
+            .commandBuffer()
+            .expect("Metal: no command buffer");
+        let encoder = command
+            .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+            .expect("Metal: no compute encoder");
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        let has_constraints = self.resident.n_lincs_comps > 0 || self.resident.n_settle_waters > 0;
+        let n_steps = requests.len();
+
+        for (s, req) in requests.iter().enumerate() {
+            let obs = req.observed;
+            let step_off = s * size_of::<StepIntUniform>();
+            let wpol_off = s * size_of::<WpolUniformSlot>();
+
+            // Phase 1: concurrent force terms.
+            let (pair_pipe, width, pair_out_buf) = if obs {
+                (&self.pipeline, self.width, &self.out.buf)
+            } else {
+                (&self.pipeline_grad, self.width_grad, &self.out_grad.buf)
+            };
+            let pair_threads = (n * LANES).div_ceil(width) * width;
+            encoder.setComputePipelineState(pair_pipe);
+            for (index, buffer) in [
+                &self.atoms.buf,
+                &self.offsets.buf,
+                &self.neigh.buf,
+                &self.lj.buf,
+                pair_out_buf,
+                &self.uniforms.buf,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // SAFETY: the six bindings of `pair_forces`, offset 0, buffers owned
+                // by `self`; indices validated by `NeighbourTable::build_into`.
+                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+            }
+            encoder.dispatchThreads_threadsPerThreadgroup(size(pair_threads), size(width));
+            if run_q {
+                self.encode_q_phase1(&encoder);
+            }
+            if run_bonded {
+                self.encode_bonded_phase1_full(&encoder, obs);
+            }
+            if run_aux {
+                self.encode_aux_phase1(&encoder);
+            }
+            // Barrier 1: Phase 1 -> Phase 2 (or Phase 3).
+            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+
+            // Phase 2: concurrent Q-atom reduction & fused watpol shells
+            // (kept out of Phase 1 so its 20 KB TG memory does not throttle `pair_forces` occupancy).
+            if run_q || run_wpol {
+                if run_q {
+                    self.encode_q_phase2(&encoder);
+                }
+                if run_wpol {
+                    self.encode_wpol_shells_at(
+                        &encoder,
+                        nsh,
+                        &self.resident.step_wpol_unis.buf,
+                        wpol_off,
+                    );
+                }
+                // Barrier 2: Phase 2 -> Phase 3.
+                encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            }
+
+            // Phase 3: fused total force reduction -> `f_tot` (+ `tg_energies` if `obs`).
+            self.encode_combine(&encoder, obs);
+
+            // Barrier 3: Phase 3 -> Phase 4.
+            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+
+            // Phase 4: `leap_frog_save` + concurrent `reduce_obs_energies` if `obs`.
+            self.encode_leap_frog_save(&encoder, step_off);
+            if obs {
+                self.encode_reduce_obs_energies(&encoder, step_off);
+            }
+
+            // Barrier 4: Phase 4 -> Phase 5 (or Phase 6).
+            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+
+            // Phase 5: concurrent `lincs_components` and `settle_waters`.
+            if has_constraints {
+                self.encode_lincs(&encoder);
+                self.encode_settle(&encoder);
+                // Barrier 5: Phase 5 -> Phase 6.
+                encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            }
+
+            // Phase 6: water coordinate mirror, optional trajectory snapshot,
+            // `v = (x - x_old)/dt`, hot-atom check, kinetic-energy TG reduction.
+            self.encode_vel_and_ekin(&encoder, step_off);
+
+            // Barrier 6: Phase 6 -> Phase 7.
+            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+
+            // Phase 7: deterministic kinetic-energy sum, Berendsen thermostat,
+            // `r_eff` update in `thermo_state`, and `step_temps[s]` write.
+            self.encode_temp_update(&encoder, step_off);
+
+            // Barrier 7: Phase 7 -> next step's Phase 1.
+            if s + 1 < n_steps {
+                encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            }
+        }
+
+        encoder.endEncoding();
+        command.commit();
+        self.resident.pending_batch = Some(PendingBatch {
+            command,
+            committed: Instant::now(),
+            steps: step_slots,
+            with_bonded: run_bonded,
+            with_q: run_q,
+            with_wpol: run_wpol,
+            nsh,
+            rwat_bits: restraints.rwat.to_bits(),
+            fk_wsphere_bits: restraints.fk_wsphere.to_bits(),
+        });
+        self.stats.submit += t.elapsed().as_secs_f64();
+        Ok(())
+    }
+
+    /// Waits for [`Self::submit_gpu_batch`], checks GPU error/nonfinite flags,
+    /// downloads final `(x, v, thermo_state, shells)` and per-step temperatures
+    /// / snapshots. Returns `None` on any mid-batch error, nonfinite value,
+    /// constraint failure, or hot atom (invalidating resident state and leaving
+    /// caller's `(x, v, shells)` untouched for clean rollback + single-step replay).
+    pub fn finish_gpu_batch(
+        &mut self,
+        x: &mut [f64],
+        v: &mut [f64],
+        shells: &mut [Shell],
+    ) -> Option<BatchOutcome> {
+        let PendingBatch {
+            command,
+            committed,
+            steps,
+            with_bonded,
+            with_q,
+            with_wpol,
+            nsh,
+            rwat_bits,
+            fk_wsphere_bits,
+        } = self
+            .resident
+            .pending_batch
+            .take()
+            .expect("Metal: submit_gpu_batch first");
+        let t_wait = Instant::now();
+        command.waitUntilCompleted();
+        let wait_s = t_wait.elapsed().as_secs_f64();
+        let turnaround_s = committed.elapsed().as_secs_f64();
+        if command.status() != MTLCommandBufferStatus::Completed {
+            let why = command
+                .error()
+                .map_or_else(String::new, |e| e.localizedDescription().to_string());
+            panic!("Metal: the GPU-resident batch command buffer failed: {why}");
+        }
+        let gpu_s = command.GPUEndTime() - command.GPUStartTime();
+        let t_read = Instant::now();
+
+        let err_flags =
+            self.full.nonfinite_flag.as_slice()[0] | self.resident.batch_error_flag.as_slice()[0];
+        let mut ok = err_flags == 0;
+        let two = |h: f32, l: f32| f64::from(h) + f64::from(l);
+        let n_steps = steps.len();
+        let mut step_outs = Vec::with_capacity(n_steps);
+        let denom_grms = (3 * self.natom) as f64;
+        if ok {
+            let temps_slice = &self.resident.step_temps.as_slice()[..n_steps];
+            let snap_en_slice = self.resident.snap_energies.as_slice();
+            for (s, &(obs_slot, trj_slot, want_grms)) in steps.iter().enumerate() {
+                let gt = temps_slice[s];
+                let temperatures = Temperatures {
+                    temp: two(gt.temp_hi, gt.temp_lo),
+                    tfree: two(gt.tfree_hi, gt.tfree_lo),
+                    tfree_solute: two(gt.tfree_solute_hi, gt.tfree_solute_lo),
+                    tfree_solvent: two(gt.tfree_solvent_hi, gt.tfree_solvent_lo),
+                    kinetic: two(gt.kinetic_hi, gt.kinetic_lo),
+                    kinetic_free: two(gt.kinetic_free_hi, gt.kinetic_free_lo),
+                    texcl: two(gt.texcl_hi, gt.texcl_lo),
+                    tscale_solute: two(gt.tscale_solute_hi, gt.tscale_solute_lo),
+                    tscale_solvent: two(gt.tscale_solvent_hi, gt.tscale_solvent_lo),
+                };
+                if ![
+                    temperatures.temp,
+                    temperatures.tfree,
+                    temperatures.tfree_solute,
+                    temperatures.tfree_solvent,
+                    temperatures.kinetic,
+                    temperatures.kinetic_free,
+                    temperatures.texcl,
+                    temperatures.tscale_solute,
+                    temperatures.tscale_solvent,
+                ]
+                .iter()
+                .all(|u| u.is_finite())
+                {
+                    ok = false;
+                    break;
+                }
+                let grms = if want_grms {
+                    let sq = two(gt.grms_sq_hi, gt.grms_sq_lo);
+                    let g = (sq / denom_grms).sqrt();
+                    if !g.is_finite() {
+                        ok = false;
+                        break;
+                    }
+                    g
+                } else {
+                    0.0
+                };
+                let (energies, obs_x) = if obs_slot >= 0 {
+                    let slot = obs_slot as usize;
+                    let ge = snap_en_slice[slot];
+                    let fe = FullGpuEnergies {
+                        pairs: [
+                            two(ge.hi[0], ge.lo[0]),
+                            two(ge.hi[1], ge.lo[1]),
+                            two(ge.hi[2], ge.lo[2]),
+                            two(ge.hi[3], ge.lo[3]),
+                            two(ge.hi[4], ge.lo[4]),
+                            two(ge.hi[5], ge.lo[5]),
+                        ],
+                        lrf: two(ge.hi[6], ge.lo[6]),
+                        fix: two(ge.hi[7], ge.lo[7]),
+                        shell: two(ge.hi[8], ge.lo[8]),
+                        radial: two(ge.hi[9], ge.lo[9]),
+                        bonded: [
+                            two(ge.hi[10], ge.lo[10]),
+                            two(ge.hi[11], ge.lo[11]),
+                            two(ge.hi[12], ge.lo[12]),
+                            two(ge.hi[13], ge.lo[13]),
+                        ],
+                        water_pol: two(ge.hi[14], ge.lo[14]),
+                    };
+                    let sx = self.download_snap_x(slot);
+                    let all_fin = fe.pairs.iter().all(|u| u.is_finite())
+                        && fe.bonded.iter().all(|u| u.is_finite())
+                        && fe.lrf.is_finite()
+                        && fe.fix.is_finite()
+                        && fe.shell.is_finite()
+                        && fe.radial.is_finite()
+                        && fe.water_pol.is_finite()
+                        && sx.iter().all(|u| u.is_finite());
+                    if !all_fin {
+                        ok = false;
+                        break;
+                    }
+                    (Some(fe), Some(sx))
+                } else {
+                    (None, None)
+                };
+                let trj_x = if trj_slot >= 0 {
+                    let tx = self.download_snap_x(trj_slot as usize);
+                    if !tx.iter().all(|u| u.is_finite()) {
+                        ok = false;
+                        break;
+                    }
+                    Some(tx)
+                } else {
+                    None
+                };
+                step_outs.push(BatchStepResult {
+                    temperatures,
+                    energies,
+                    obs_x,
+                    trj_x,
+                    grms,
+                });
+            }
+        }
+
+        let th = self.resident.thermo_state.as_slice()[0];
+        let tscale = (
+            two(th.tscale_solute_hi, th.tscale_solute_lo),
+            two(th.tscale_solvent_hi, th.tscale_solvent_lo),
+        );
+        let tscale_excl = two(th.tscale_excl_hi, th.tscale_excl_lo);
+        let last_tfree = two(th.last_tfree_hi, th.last_tfree_lo);
+        if ok
+            && ![tscale.0, tscale.1, tscale_excl, last_tfree]
+                .iter()
+                .all(|u| u.is_finite())
+        {
+            ok = false;
+        }
+        if ok && with_wpol {
+            let src = &self.full.wpol.shells.as_slice()[..nsh];
+            if !src.iter().all(|gs| {
+                gs.avtheta.is_finite() && gs.avn_insh.is_finite() && gs.theta_corr.is_finite()
+            }) {
+                ok = false;
+            }
+        }
+
+        if ok {
+            let mut x_tmp = vec![0.0; 3 * self.natom];
+            let mut v_tmp = vec![0.0; 3 * self.natom];
+            self.download_positions_from_atoms(&mut x_tmp);
+            self.download_velocities(&mut v_tmp);
+            if x_tmp.iter().all(|u| u.is_finite()) && v_tmp.iter().all(|u| u.is_finite()) {
+                x.copy_from_slice(&x_tmp);
+                v.copy_from_slice(&v_tmp);
+                self.resident.last_downloaded_x = x_tmp;
+                self.resident.last_downloaded_v = v_tmp;
+                self.resident.last_downloaded_thermo = Some([
+                    tscale.0.to_bits(),
+                    tscale.1.to_bits(),
+                    tscale_excl.to_bits(),
+                    last_tfree.to_bits(),
+                    rwat_bits,
+                    fk_wsphere_bits,
+                ]);
+                self.resident.state_resident = true;
+            } else {
+                ok = false;
+            }
+        }
+
+        if !ok {
+            self.full.nonfinite_flag.as_mut_slice()[0] = 0;
+            self.resident.batch_error_flag.as_mut_slice()[0] = 0;
+            self.q.q_out.as_mut_slice().fill([0.0; 8]);
+            self.full.wpol.last_shells.clear();
+            self.resident.state_resident = false;
+            self.resident.last_downloaded_thermo = None;
+            self.stats.resident_rollbacks += 1;
+            self.stats.wait += wait_s;
+            self.stats.turnaround += turnaround_s;
+            self.stats.gpu += gpu_s;
+            self.stats.read += t_read.elapsed().as_secs_f64();
+            return None;
+        }
+
+        if with_wpol {
+            let src = &self.full.wpol.shells.as_slice()[..nsh];
+            for (dst, gs) in shells[..nsh].iter_mut().zip(src) {
+                dst.avtheta = gs.avtheta;
+                dst.avn_insh = gs.avn_insh;
+                dst.theta_corr = gs.theta_corr;
+                dst.n_insh = gs.n_insh as usize;
+            }
+            self.full.wpol.last_shells.clear();
+            self.full.wpol.last_shells.extend_from_slice(&shells[..nsh]);
+        }
+
+        let n_obs = steps.iter().filter(|&&(o, _, _)| o >= 0).count();
+        self.stats.resident_batches += 1;
+        self.stats.resident_steps += n_steps;
+        self.stats.resident_gpu += gpu_s;
+        self.stats.resident_turnaround += turnaround_s;
+        self.stats.calls += n_steps;
+        self.stats.calls_grad_only += n_steps - n_obs;
+        self.stats.full_calls += n_steps;
+        self.stats.full_calls_energies += n_obs;
+        if with_bonded {
+            self.stats.bonded_calls += n_steps;
+        }
+        if with_q {
+            self.stats.q_calls += n_steps;
+        }
+        self.stats.wait += wait_s;
+        self.stats.turnaround += turnaround_s;
+        self.stats.gpu += gpu_s;
+        self.stats.read += t_read.elapsed().as_secs_f64();
+
+        Some(BatchOutcome {
+            steps: step_outs,
+            tscale,
+            tscale_excl,
+            last_tfree,
+        })
+    }
+
+    /// Diagnostic hook for `I7.a(1)`: runs ONE GPU-resident integrator step
+    /// (`leap_frog_save` + `LINCS` + `SETTLE` + `vel_and_ekin` + `temp_update`)
+    /// from `(x, v, f_tot, thermo)` without touching `self.stats`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_integrate_step(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        f_tot: &[f64],
+        tscale: (f64, f64),
+        tscale_excl: f64,
+        last_tfree: f64,
+        rwat: f64,
+        fk_wsphere: f64,
+    ) -> Result<(Vec<f64>, Vec<f64>, Temperatures), String> {
+        assert!(
+            self.pending.is_none() && self.resident.pending_batch.is_none(),
+            "Metal: check during a GPU pass"
+        );
+        assert_eq!(x.len(), 3 * self.natom);
+        assert_eq!(v.len(), 3 * self.natom);
+        assert_eq!(f_tot.len(), 3 * self.natom);
+        assert!(
+            self.resident.active,
+            "Metal: sync_integrator must succeed first"
+        );
+        self.resident.state_resident = false;
+        self.resident.last_downloaded_thermo = None;
+
+        self.upload_positions(x);
+        self.upload_velocities(v);
+        self.upload_thermo_state(tscale, tscale_excl, last_tfree, rwat, fk_wsphere);
+        {
+            let dst = self.full.f_tot.as_mut_slice();
+            for (i, fi) in f_tot.as_chunks::<3>().0.iter().enumerate() {
+                let (hx, lx) = split_hi_lo(fi[0]);
+                let (hy, ly) = split_hi_lo(fi[1]);
+                let (hz, lz) = split_hi_lo(fi[2]);
+                dst[i] = [hx, hy, hz, lx, ly, lz, 0.0, 0.0];
+            }
+        }
+        self.resident.step_int_unis.as_mut_slice()[0] = StepIntUniform {
+            step_idx: 0,
+            obs_slot: -1,
+            trj_slot: -1,
+            want_grms: 0,
+            pad: [0; 60],
+        };
+        self.resident.batch_error_flag.as_mut_slice()[0] = 0;
+
+        let command = self
+            .queue
+            .commandBuffer()
+            .expect("Metal: no command buffer");
+        let encoder = command
+            .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+            .expect("Metal: no compute encoder");
+        let has_constraints = self.resident.n_lincs_comps > 0 || self.resident.n_settle_waters > 0;
+        self.encode_leap_frog_save(&encoder, 0);
+        encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        if has_constraints {
+            self.encode_lincs(&encoder);
+            self.encode_settle(&encoder);
+            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        }
+        self.encode_vel_and_ekin(&encoder, 0);
+        encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        self.encode_temp_update(&encoder, 0);
+        encoder.endEncoding();
+        command.commit();
+        command.waitUntilCompleted();
+        if command.status() != MTLCommandBufferStatus::Completed {
+            let why = command
+                .error()
+                .map_or_else(String::new, |e| e.localizedDescription().to_string());
+            panic!("Metal: integrate check command buffer failed: {why}");
+        }
+        let err_flag = self.resident.batch_error_flag.as_slice()[0];
+        if err_flag != 0 {
+            return Err(format!(
+                "GPU integrate check flagged error bitmask {err_flag:#x}"
+            ));
+        }
+        let mut x_out = vec![0.0; 3 * self.natom];
+        let mut v_out = vec![0.0; 3 * self.natom];
+        self.download_positions_from_atoms(&mut x_out);
+        self.download_velocities(&mut v_out);
+        let two = |h: f32, l: f32| f64::from(h) + f64::from(l);
+        let gt = self.resident.step_temps.as_slice()[0];
+        let temps = Temperatures {
+            temp: two(gt.temp_hi, gt.temp_lo),
+            tfree: two(gt.tfree_hi, gt.tfree_lo),
+            tfree_solute: two(gt.tfree_solute_hi, gt.tfree_solute_lo),
+            tfree_solvent: two(gt.tfree_solvent_hi, gt.tfree_solvent_lo),
+            kinetic: two(gt.kinetic_hi, gt.kinetic_lo),
+            kinetic_free: two(gt.kinetic_free_hi, gt.kinetic_free_lo),
+            texcl: two(gt.texcl_hi, gt.texcl_lo),
+            tscale_solute: two(gt.tscale_solute_hi, gt.tscale_solute_lo),
+            tscale_solvent: two(gt.tscale_solvent_hi, gt.tscale_solvent_lo),
+        };
+        Ok((x_out, v_out, temps))
+    }
+
     /// Diagnostic hook: runs a single Increment 6 term (`Lrf`, `Restraints`,
     /// `Watpol`, or `Qq`) through the production `aux_terms` / `watpol_*` /
     /// `combine_forces` kernels without touching `self.stats`.
@@ -6309,7 +9557,11 @@ impl MetalPairs {
         d_out: &mut [f64],
         shells_out: &mut [Shell],
     ) -> FullGpuEnergies {
-        assert!(self.pending.is_none(), "Metal: check during a force call");
+        assert!(
+            self.pending.is_none() && self.resident.pending_batch.is_none(),
+            "Metal: check during a force call"
+        );
+        self.resident.state_resident = false;
         assert_eq!(d_out.len(), 3 * self.natom);
         let n = self.natom;
         let nwat = (self.natom - self.nat_solute) / 3;
@@ -6329,20 +9581,8 @@ impl MetalPairs {
         if run_wpol {
             self.full.wpol.last_shells.clear();
             self.upload_wpol_shells_if_needed(shells_out);
-            self.full.wpol.uniforms.as_mut_slice()[0] = WpolUniforms {
-                nwat: nwat as u32,
-                nat_solute: self.nat_solute as u32,
-                nsh: nsh as u32,
-                istep: istep as u32,
-                wpol_frozen: u32::from(restraints.wpol_frozen),
-                fkwpol: restraints.fkwpol as f32,
-                pi_f32: PI_F32,
-                pad0: 0,
-                xwcent_hi: self.full.fix.xwcent_hi,
-                pad1: 0.0,
-                xwcent_lo: self.full.fix.xwcent_lo,
-                pad2: 0.0,
-            };
+            self.full.wpol.uniforms.as_mut_slice()[0] =
+                self.make_wpol_uniforms(nwat, shells_out, istep, restraints);
         }
         let shift = if restraints.fk_wsphere != 0.0 {
             (f64::from(BOLTZ) * last_tfree / restraints.fk_wsphere).sqrt()
@@ -6366,7 +9606,7 @@ impl MetalPairs {
             fk_wsphere: self.full.fix.fk_wsphere,
             dwmz: self.full.fix.dwmz,
             awmz: self.full.fix.awmz,
-            pad0: 0,
+            use_thermo_reff: 0,
             xwcent_hi: self.full.fix.xwcent_hi,
             pad1: 0.0,
             xwcent_lo: self.full.fix.xwcent_lo,
@@ -6384,13 +9624,9 @@ impl MetalPairs {
             self.encode_aux_phase1(&encoder);
         }
         if run_wpol {
-            self.encode_wpol_orient(&encoder, nwat);
+            self.encode_wpol_shells(&encoder, nsh);
         }
         if run_aux || run_wpol {
-            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-        }
-        if run_wpol {
-            self.encode_wpol_shells(&encoder, nsh);
             encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
         }
         self.encode_combine(&encoder, true);
@@ -6451,7 +9687,11 @@ impl MetalPairs {
     /// kernel dispatches and read-back as production unobserved steps. Returns
     /// `false` if P7 left bonded terms on the CPU.
     pub fn check_bonded(&mut self, x: &[f64], d_bonded: &mut [f64]) -> bool {
-        assert!(self.pending.is_none(), "Metal: check during a force call");
+        assert!(
+            self.pending.is_none() && self.resident.pending_batch.is_none(),
+            "Metal: check during a force call"
+        );
+        self.resident.state_resident = false;
         assert_eq!(
             d_bonded.len(),
             3 * self.natom,
@@ -6495,7 +9735,11 @@ impl MetalPairs {
     /// two-phase concurrent dispatches, barrier, and read-back as production
     /// unobserved steps. Returns `false` if GPU Q-pairs are not active.
     pub fn check_q(&mut self, x: &[f64], d_q: &mut [f64]) -> bool {
-        assert!(self.pending.is_none(), "Metal: check during a force call");
+        assert!(
+            self.pending.is_none() && self.resident.pending_batch.is_none(),
+            "Metal: check during a force call"
+        );
+        self.resident.state_resident = false;
         assert_eq!(
             d_q.len(),
             3 * self.natom,
@@ -6603,6 +9847,146 @@ impl MetalPairs {
         r
     }
 
+    /// Diagnostic: times each GPU phase back-to-back (`n_rep` reps per command
+    /// buffer after warmup) using Metal's GPU hardware timestamps.
+    #[allow(unsafe_code)]
+    pub fn phase_breakdown(&mut self, n_rep: usize) -> String {
+        let n = self.natom;
+        let nsh = self.resident.int_uni.nsh as usize;
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        let pair_threads = (n * LANES).div_ceil(self.width_grad) * self.width_grad;
+        type PassFn<'a> = Box<dyn FnMut(&ProtocolObject<dyn MTLComputeCommandEncoder>) + 'a>;
+        let time_pass = |mut f: PassFn<'_>| -> f64 {
+            // Warmup + timed command buffer
+            for _ in 0..2 {
+                let cmd = self.queue.commandBuffer().unwrap();
+                let enc = cmd
+                    .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+                    .unwrap();
+                for _ in 0..n_rep {
+                    f(&enc);
+                    enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+                }
+                enc.endEncoding();
+                cmd.commit();
+                cmd.waitUntilCompleted();
+            }
+            let cmd = self.queue.commandBuffer().unwrap();
+            let enc = cmd
+                .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+                .unwrap();
+            for _ in 0..n_rep {
+                f(&enc);
+                enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            }
+            enc.endEncoding();
+            cmd.commit();
+            cmd.waitUntilCompleted();
+            1000.0 * (cmd.GPUEndTime() - cmd.GPUStartTime()) / n_rep as f64
+        };
+        let t_pair = time_pass(Box::new(|enc| {
+            enc.setComputePipelineState(&self.pipeline_grad);
+            for (index, buf) in [
+                &self.atoms.buf,
+                &self.offsets.buf,
+                &self.neigh.buf,
+                &self.lj.buf,
+                &self.out_grad.buf,
+                &self.uniforms.buf,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // SAFETY: diagnostic timing of valid `pair_forces` bindings.
+                unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, index) };
+            }
+            enc.dispatchThreads_threadsPerThreadgroup(size(pair_threads), size(self.width_grad));
+        }));
+        let t_q1 = time_pass(Box::new(|enc| {
+            self.encode_q_phase1(enc);
+        }));
+        let t_q2 = time_pass(Box::new(|enc| {
+            self.encode_q_phase2(enc);
+        }));
+        let t_bonded = time_pass(Box::new(|enc| {
+            self.encode_bonded_phase1_full(enc, false);
+        }));
+        let t_aux = time_pass(Box::new(|enc| {
+            self.encode_aux_phase1(enc);
+        }));
+        let t_wpol = time_pass(Box::new(|enc| {
+            self.encode_wpol_shells_at(enc, nsh, &self.resident.step_wpol_unis.buf, 0);
+        }));
+        let t_combine = time_pass(Box::new(|enc| {
+            self.encode_combine(enc, false);
+        }));
+        let t_leap = time_pass(Box::new(|enc| {
+            self.encode_leap_frog_save(enc, 0);
+        }));
+        let t_lincs = time_pass(Box::new(|enc| {
+            self.encode_lincs(enc);
+        }));
+        let t_settle = time_pass(Box::new(|enc| {
+            self.encode_settle(enc);
+        }));
+        let t_vel = time_pass(Box::new(|enc| {
+            self.encode_vel_and_ekin(enc, 0);
+        }));
+        let t_temp = time_pass(Box::new(|enc| {
+            self.encode_temp_update(enc, 0);
+        }));
+        let t_p1_all = time_pass(Box::new(|enc| {
+            enc.setComputePipelineState(&self.pipeline_grad);
+            for (index, buf) in [
+                &self.atoms.buf,
+                &self.offsets.buf,
+                &self.neigh.buf,
+                &self.lj.buf,
+                &self.out_grad.buf,
+                &self.uniforms.buf,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // SAFETY: diagnostic timing of valid `pair_forces` bindings.
+                unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, index) };
+            }
+            enc.dispatchThreads_threadsPerThreadgroup(size(pair_threads), size(self.width_grad));
+            self.encode_q_phase1(enc);
+            self.encode_bonded_phase1_full(enc, false);
+            self.encode_aux_phase1(enc);
+        }));
+        format!(
+            "GPU kernel breakdown ({n_rep} reps, ms/call):\n  \
+             pair_forces(grad): {t_pair:.4}\n  \
+             q_phase1:          {t_q1:.4}\n  \
+             q_phase2:          {t_q2:.4}\n  \
+             bonded_terms:      {t_bonded:.4}\n  \
+             aux_terms:         {t_aux:.4}\n  \
+             watpol_shells:     {t_wpol:.4}\n  \
+             phase1_concurrent: {t_p1_all:.4}\n  \
+             combine_forces:    {t_combine:.4}\n  \
+             leap_frog_save:    {t_leap:.4}\n  \
+             lincs:             {t_lincs:.4} (small={})\n  \
+             settle:            {t_settle:.4}\n  \
+             vel_and_ekin:      {t_vel:.4}\n  \
+             temp_update:       {t_temp:.4}\n  \
+             sum_phases:        {:.4}\n",
+            self.resident.lincs_all_small,
+            t_p1_all
+                + t_q2.max(t_wpol)
+                + t_combine
+                + t_leap
+                + t_lincs.max(t_settle)
+                + t_vel
+                + t_temp
+        )
+    }
+
     /// Per-call timings (ms) and table sizes, for `RUSTFEP_PROFILE`.
     pub fn report(&self) -> String {
         let s = &self.stats;
@@ -6615,7 +9999,8 @@ impl MetalPairs {
              force calls with a nonfinite GPU result, recomputed in f64 on the CPU: {}\n  \
              GPU solute bonded: {} calls ({} bonds, {} angles, {} torsions, {} impropers), {} nonfinite fallbacks\n  \
              GPU Gapsys Q pairs: {} calls ({} solute partners, {} CPU fallback pairs, {} waters), {} nonfinite fallbacks\n  \
-             GPU full-force steps: {} calls ({} with energies), {} nonfinite fallbacks\n",
+             GPU full-force steps: {} calls ({} with energies), {} nonfinite fallbacks\n  \
+             GPU resident batches: {} batches ({} steps, {:.3} ms/step GPU, {:.3} ms/batch turnaround), {} rollbacks\n",
             self.device_name(),
             s.calls,
             s.calls_grad_only,
@@ -6644,6 +10029,11 @@ impl MetalPairs {
             s.full_calls,
             s.full_calls_energies,
             s.full_nonfinite,
+            s.resident_batches,
+            s.resident_steps,
+            per(s.resident_gpu, s.resident_steps),
+            per(s.resident_turnaround, s.resident_batches),
+            s.resident_rollbacks,
         )
     }
 }
