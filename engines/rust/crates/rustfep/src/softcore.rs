@@ -833,6 +833,7 @@ impl Nonlinear {
     /// Evaluate independent pairs on the pool, then replay the pair/state
     /// rows in serial order. In particular the Q atom gets a subtraction,
     /// not an addition with reversed displacement (signed zero matters).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn qp_energy_parallel(
         &self,

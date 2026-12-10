@@ -574,7 +574,7 @@ fn r2_scaled_components_match_s_and_sqrt_s() {
             let (e1, _) = sys1.pot_energy(0, &top.xtop);
             let t1 = e1.totals(&lambdas);
 
-            for s in [0.5, 0.25] {
+            for s in [0.5f64, 0.25] {
                 let rs = s.sqrt();
                 let fr: Vec<f64> = vec![s; fl.len()];
                 let (_, mut syss) = make_system(
