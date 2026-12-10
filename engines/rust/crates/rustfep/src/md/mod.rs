@@ -111,6 +111,54 @@ use no_metal::MetalPairs;
 /// Q's `boltz` (default `REAL`).
 pub const BOLTZ: f32 = 0.001986;
 
+/// REST2 Hamiltonian scaling factor `s = T_0 / T_eff ∈ (0, 1]` (QGPU PR #144).
+///
+/// Q–Q nonbonded pairs, Q torsions, and topology torsions whose four atoms are
+/// all in the Q region scale by `full = s`; Q–P and Q–W nonbonded pairs scale
+/// by `half = sqrt(s)`. At `s = 1` every term is untouched.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RestScale {
+    pub full: f64,
+    pub half: f64,
+}
+
+impl Default for RestScale {
+    fn default() -> Self {
+        Self {
+            full: 1.0,
+            half: 1.0,
+        }
+    }
+}
+
+impl RestScale {
+    pub fn new(scale: f64) -> Self {
+        if scale == 1.0 {
+            Self::default()
+        } else {
+            Self {
+                full: scale,
+                half: scale.sqrt(),
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_scaled(self) -> bool {
+        self.full != 1.0
+    }
+
+    /// Factor for an interaction involving `n_q` Q atoms (0, 1, or 2).
+    #[inline]
+    pub fn pair(self, n_q: u8) -> f64 {
+        match n_q {
+            2 => self.full,
+            1 => self.half,
+            _ => 1.0,
+        }
+    }
+}
+
 /// Energies of one force evaluation (Q's `E` and `EQ`).
 #[derive(Debug, Clone, Default)]
 pub struct Energies {
@@ -146,6 +194,11 @@ pub struct Energies {
     /// Q branch foreign-Hamiltonian work of an energy step (energy-table
     /// columns `W_k`, docs/foreign-work-table.md).
     pub foreign: Option<ForeignRow>,
+    /// Unscaled energy of topology torsions whose four atoms are all Q atoms
+    /// (REST2, QGPU PR #144). Included in `torsion` scaled by `rest_scale.full`.
+    pub rest_tor: f64,
+    /// Active REST2 scale of this evaluation (`1.0` when unscaled).
+    pub rest_scale: RestScale,
 }
 
 /// The λ-weighted totals `pot_energy` forms at its end (`E%q`, `E%qx`,
@@ -165,23 +218,59 @@ pub struct Totals {
 }
 
 impl Energies {
+    /// Per-state Q energy evaluated at REST2 scale `rest` (unweighted by λ;
+    /// matches `q_state_energies` at `rest = 1`).
+    pub fn state_energy(&self, s: usize, rest: RestScale) -> f64 {
+        let q = self.q_bonded.get(s).copied().unwrap_or([0.0; 4]);
+        let p = self.q.get(s).copied().unwrap_or_default();
+        let qw = self.qw.get(s).copied().unwrap_or((0.0, 0.0));
+        let restraint = self.restraints.states.get(s).copied().unwrap_or(0.0);
+        let qx0 = rest.full * p.qq_el + rest.half * (p.qp_el + qw.0);
+        let qx1 = rest.full * p.qq_vdw + rest.half * (p.qp_vdw + qw.1);
+        let mut total = q[0] + q[1] + rest.full * q[2] + q[3] + qx0 + qx1 + restraint;
+        if let Some(&b) = self.born.get(s) {
+            total += b;
+        }
+        total
+    }
+
     /// The end of `pot_energy`: Q-state summary and total energy.
     pub fn totals(&self, lambdas: &[f64]) -> Totals {
         let mut t = Totals {
             protein: self.restraints.protein,
             ..Totals::default()
         };
-        for (s, &l) in lambdas.iter().enumerate() {
-            let q = self.q_bonded.get(s).copied().unwrap_or([0.0; 4]);
-            let p = self.q.get(s).copied().unwrap_or_default();
-            let qw = self.qw.get(s).copied().unwrap_or((0.0, 0.0));
-            let qx = (p.qq_el + p.qp_el + qw.0, p.qq_vdw + p.qp_vdw + qw.1);
-            for k in 0..4 {
-                t.q[k] += q[k] * l;
+        let r = self.rest_scale;
+        if !r.is_scaled() {
+            for (s, &l) in lambdas.iter().enumerate() {
+                let q = self.q_bonded.get(s).copied().unwrap_or([0.0; 4]);
+                let p = self.q.get(s).copied().unwrap_or_default();
+                let qw = self.qw.get(s).copied().unwrap_or((0.0, 0.0));
+                let qx = (p.qq_el + p.qp_el + qw.0, p.qq_vdw + p.qp_vdw + qw.1);
+                for k in 0..4 {
+                    t.q[k] += q[k] * l;
+                }
+                t.qx.0 += qx.0 * l;
+                t.qx.1 += qx.1 * l;
+                t.protein += self.restraints.states.get(s).copied().unwrap_or(0.0) * l;
             }
-            t.qx.0 += qx.0 * l;
-            t.qx.1 += qx.1 * l;
-            t.protein += self.restraints.states.get(s).copied().unwrap_or(0.0) * l;
+        } else {
+            for (s, &l) in lambdas.iter().enumerate() {
+                let q = self.q_bonded.get(s).copied().unwrap_or([0.0; 4]);
+                let p = self.q.get(s).copied().unwrap_or_default();
+                let qw = self.qw.get(s).copied().unwrap_or((0.0, 0.0));
+                let qx = (
+                    r.full * p.qq_el + r.half * (p.qp_el + qw.0),
+                    r.full * p.qq_vdw + r.half * (p.qp_vdw + qw.1),
+                );
+                t.q[0] += q[0] * l;
+                t.q[1] += q[1] * l;
+                t.q[2] += r.full * q[2] * l;
+                t.q[3] += q[3] * l;
+                t.qx.0 += qx.0 * l;
+                t.qx.1 += qx.1 * l;
+                t.protein += self.restraints.states.get(s).copied().unwrap_or(0.0) * l;
+            }
         }
         t.restraint = self.fix + self.shell + t.protein + self.radial + self.water_pol;
         t.potential = self.bond
@@ -331,6 +420,8 @@ pub struct System {
     pub born: Vec<f64>,
     /// Q branch foreign-Hamiltonian targets (`[foreign_lambdas]`).
     pub foreign: Option<Foreign>,
+    /// REST2 Hamiltonian scaling factor (`[MD] rest_scale`, default 1.0).
+    pub rest_scale: RestScale,
     /// The opt-in Metal path (`docs/metal.md`): the solute–solute,
     /// solute–water and water–water kernels of the fast mode on the GPU.
     gpu: Option<MetalPairs>,
@@ -666,11 +757,21 @@ impl System {
                 q_compat: l.q_compat,
             }),
             born,
-            foreign: (!inp.foreign_lambdas.is_empty()).then(|| Foreign {
-                mode: inp.foreign_mode,
-                targets: inp.foreign_lambdas.clone(),
-                iene_cycle: inp.iene_cycle.max(1) as usize,
+            foreign: (!inp.foreign_lambdas.is_empty()).then(|| {
+                let rest = if inp.foreign_rest.is_empty() {
+                    vec![RestScale::default(); inp.foreign_lambdas.len()]
+                } else {
+                    let fr = &inp.foreign_rest;
+                    fr.iter().map(|&s| RestScale::new(s)).collect()
+                };
+                Foreign {
+                    mode: inp.foreign_mode,
+                    targets: inp.foreign_lambdas.clone(),
+                    rest,
+                    iene_cycle: inp.iene_cycle.max(1) as usize,
+                }
             }),
+            rest_scale: RestScale::new(inp.rest_scale_value()),
             dlambda: 0.0,
             du_dlambda: 0.0,
             du_dlambda_linear: 0.0,

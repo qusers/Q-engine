@@ -190,10 +190,9 @@ pub fn read_table(text: &str, name: &str) -> Result<Vec<RunSamples>, String> {
 
 /// `read_fhe`'s checks of one run.
 fn check(s: &RunSamples) -> Result<(), String> {
-    if !matches!(s.method.as_str(), "gapsys" | "beutler")
-        || s.parameters.is_empty()
-        || s.parameters.iter().any(|p| !p.is_finite())
-    {
+    let method_ok = (matches!(s.method.as_str(), "gapsys" | "beutler") && !s.parameters.is_empty())
+        || (s.method == "none" && s.parameters.is_empty());
+    if !method_ok || s.parameters.iter().any(|p| !p.is_finite()) {
         return Err("invalid soft-core method metadata".into());
     }
     let t = &s.targets;

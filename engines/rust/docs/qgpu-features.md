@@ -134,6 +134,27 @@ from #144 (at `a0e8eb98`) to the `rustfep` package, using the in-memory
   ΔG lies within 3 combined SE of the equilibrium rustFEP result for that
   leg (`fep_two_pr` table).
 
+**Design note (G5).**
+- Input keys: `[MD] rest_scale` (default `1.0`, finite in `(0, 1]`) and
+  `[foreign_rest]` (one value per `[foreign_lambdas]` target, finite in `(0, 1]`;
+  default all `1.0`). Rejected with `[lambda_scaling]` (NEQ) or EVB
+  `[off_diagonals]`.
+- Scaled terms (matching QGPU `rest_scale.h`): Q–Q nonbonded pairs (`p.jq.is_some()`),
+  Q torsions (including coupled Morse gradients), and topology torsions whose four
+  atoms are all Q atoms scale by `s`; Q–P (including near-Q Q–P pairs in
+  `QPairs::qq`) and Q–W nonbonded pairs scale by `√s`. All other terms stay at `1.0`.
+  At `s = 1`, the existing unscaled kernels and summation orders run unchanged (N0).
+- Foreign work: `[foreign_lambdas]` and `[foreign_rest]` work for both nonlinear
+  soft-core (Gapsys, Beutler; shape correction weights each pair by target REST
+  scale) and linear FEP (`softcore_method standard`, exact algebraic recombination,
+  method label `"none"` in the energy table). `Engine.run()` also populates
+  `RunResult.final_foreign_work` at the post-step coordinates for HREX swaps.
+- Python HREX (`rustfep.hrex`, `python -m rustfep.run_hrex`): runs one in-memory
+  `Engine` per window (via `Engine.copy()`) with file outputs off — no per-window
+  `.en` or `.fhe` sidecars are written; `write_summary_tsv` writes a single
+  summary TSV. Differs from QGPU #144 by avoiding per-window `.en`/`.fhe` files
+  and using count-corrected log-space BAR in pure numpy.
+
 ### G6 Python API parity (#139 and its follow-ups)
 
 - **A1.** A table in `docs/python-api.md` lists every public name and
@@ -165,3 +186,8 @@ from #144 (at `a0e8eb98`) to the `rustfep` package, using the in-memory
 - **Baseline** `90cf501` (contract only, code as `main`), job 35646152
   (`gate`): fmt, clippy and the fixture-free roster pass (91 tests pass;
   every other test fails only on its missing Q fixture).
+- **G5** (`feat/qgpu-rest`, pending Hábrók run): REST2 core scaling, linear and
+  nonlinear foreign REST work, `rustfep.hrex` / `run_hrex`, R1–R2 Rust tests
+  (`rest_scale.rs`), R3 unit tests (`test_hrex.py`), and R4 script
+  (`scripts/qgpu/hrex_t14.py`, default 12 windows × 80 cycles × 500 steps,
+  `rest_min = 0.6`).

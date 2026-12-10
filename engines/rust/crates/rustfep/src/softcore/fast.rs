@@ -253,10 +253,27 @@ impl Nonlinear {
         d: &mut [f64],
         eq: &mut [QEnergies],
     ) {
+        self.qp_energy_fast_rest(qp, sp, list, has_q14, lambdas, 1.0, x, d, eq);
+    }
+
+    /// REST2-aware [`Self::qp_energy_fast`]: scales Q–P forces by `rest_half`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qp_energy_fast_rest(
+        &self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        list: &[QPPair],
+        has_q14: &[bool],
+        lambdas: &[f64],
+        rest_half: f64,
+        x: &[f64],
+        d: &mut [f64],
+        eq: &mut [QEnergies],
+    ) {
         if self.method.beutler() {
-            self.qp_fast_impl::<true>(qp, sp, list, has_q14, lambdas, x, d, eq);
+            self.qp_fast_impl::<true>(qp, sp, list, has_q14, lambdas, rest_half, x, d, eq);
         } else {
-            self.qp_fast_impl::<false>(qp, sp, list, has_q14, lambdas, x, d, eq);
+            self.qp_fast_impl::<false>(qp, sp, list, has_q14, lambdas, rest_half, x, d, eq);
         }
     }
 
@@ -268,6 +285,7 @@ impl Nonlinear {
         list: &[QPPair],
         has_q14: &[bool],
         lambdas: &[f64],
+        rest_half: f64,
         x: &[f64],
         d: &mut [f64],
         eq: &mut [QEnergies],
@@ -317,7 +335,7 @@ impl Nonlinear {
                 while end < list.len() && list[end].j == j {
                     end += 1;
                 }
-                self.qp_energy(qp, sp, &list[idx..end], lambdas, x, d, eq);
+                self.qp_energy_rest(qp, sp, &list[idx..end], lambdas, rest_half, x, d, eq);
                 idx = end;
                 continue;
             }
@@ -332,7 +350,11 @@ impl Nonlinear {
             };
             let mut dj = [[0.0f64; 4]; 3];
             for s in 0..ns {
-                let lam = lambdas[s];
+                let lam = if rest_half == 1.0 {
+                    lambdas[s]
+                } else {
+                    lambdas[s] * rest_half
+                };
                 let st = &fq.states[s];
                 let nc = packed[s].len();
                 let rows = &st.lj4[jt * nc..(jt + 1) * nc];
@@ -976,6 +998,23 @@ impl Nonlinear {
         x: &[f64],
         d: &mut [f64],
     ) -> Vec<(f64, f64)> {
+        self.qw_energy_fast_rest(qp, sp, sv, list, lambdas, 1.0, x, d)
+    }
+
+    /// REST2-aware [`Self::qw_energy_fast`]: builds/caches soft-core radii at
+    /// true `lambdas` and scales Q–W forces by `rest_half`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qw_energy_fast_rest(
+        &self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        sv: &crate::solvent::Solvent,
+        list: &[usize],
+        lambdas: &[f64],
+        rest_half: f64,
+        x: &[f64],
+        d: &mut [f64],
+    ) -> Vec<(f64, f64)> {
         let built;
         let tables = match self.fast_qw.get() {
             Some(t) if t.lambdas == lambdas => t,
@@ -987,17 +1026,24 @@ impl Nonlinear {
                 &built
             }
         };
+        let eff_buf: Vec<f64>;
+        let force_lam = if rest_half == 1.0 {
+            lambdas
+        } else {
+            eff_buf = lambdas.iter().map(|&l| l * rest_half).collect();
+            &eff_buf
+        };
         #[cfg(target_arch = "x86_64")]
         if list.len() >= 4 && std::arch::is_x86_feature_detected!("avx") {
             // SAFETY: CPU and OS support the AVX instructions in nonlinear().
             #[allow(unsafe_code)]
-            return unsafe { qw_avx::nonlinear(self, tables, list, lambdas, x, d) };
+            return unsafe { qw_avx::nonlinear(self, tables, list, force_lam, x, d) };
         }
         match (self.method.beutler(), tables.h_lj) {
-            (true, true) => self.qw_fast_impl::<true, true>(tables, list, lambdas, x, d),
-            (true, false) => self.qw_fast_impl::<true, false>(tables, list, lambdas, x, d),
-            (false, true) => self.qw_fast_impl::<false, true>(tables, list, lambdas, x, d),
-            (false, false) => self.qw_fast_impl::<false, false>(tables, list, lambdas, x, d),
+            (true, true) => self.qw_fast_impl::<true, true>(tables, list, force_lam, x, d),
+            (true, false) => self.qw_fast_impl::<true, false>(tables, list, force_lam, x, d),
+            (false, true) => self.qw_fast_impl::<false, true>(tables, list, force_lam, x, d),
+            (false, false) => self.qw_fast_impl::<false, false>(tables, list, force_lam, x, d),
         }
     }
 
@@ -1063,7 +1109,11 @@ impl Nonlinear {
             let mut dj2z = [0.0f64; 2];
 
             for s in 0..ns {
-                let lam = lambdas[s];
+                let lam = if rest_half == 1.0 {
+                    lambdas[s]
+                } else {
+                    lambdas[s] * rest_half
+                };
                 let st = &tables.states[s];
                 let range = offsets[s]..offsets[s + 1];
                 let mut els = el2[s];

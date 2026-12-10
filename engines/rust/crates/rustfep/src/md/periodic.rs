@@ -73,6 +73,7 @@ impl System {
         let mut e = Energies {
             q: vec![QEnergies::default(); ns],
             qw: vec![(0.0, 0.0); ns],
+            rest_scale: self.rest_scale,
             ..old.clone()
         };
         e.pp_el = 0.0;
@@ -86,7 +87,7 @@ impl System {
         self.nonbonded_terms(x, &mut d, &mut e);
         e.restraints = self.input_restraints.energy(&self.lambdas, x, &mut d);
         if let Some((qp, _)) = &self.q {
-            qp.qq_energy(&self.sp, &self.lambdas, x, &mut d, &mut e.q);
+            qp.qq_energy_rest(&self.sp, &self.lambdas, self.rest_scale, x, &mut d, &mut e.q);
         }
         let t = e.totals(&self.lambdas);
         let oq = old.totals(&self.lambdas).q;

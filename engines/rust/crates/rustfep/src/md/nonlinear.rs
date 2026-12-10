@@ -10,12 +10,16 @@ use crate::input::ForeignMode;
 /// `born_ke` (kcal Å / (mol e²)).
 const BORN_KE: f64 = 332.0637;
 
-/// Foreign-Hamiltonian targets of a nonlinear soft-core run.
+/// Foreign-Hamiltonian targets (`[foreign_lambdas]` and optional
+/// `[foreign_rest]`).
 #[derive(Debug, Clone)]
 pub struct Foreign {
     pub mode: ForeignMode,
     /// Target state-2 weights (`foreign_lambda`).
     pub targets: Vec<f64>,
+    /// Target REST2 scales (`[foreign_rest]`, same length as `targets`;
+    /// defaults to 1.0).
+    pub rest: Vec<RestScale>,
     pub iene_cycle: usize,
 }
 
@@ -42,9 +46,60 @@ pub(super) fn check(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> Resul
         // Q leaves the Born energies unallocated in a box.
         return Err("perstate_born_correction requires a spherical boundary".into());
     }
+    let rest_val = inp.rest_scale_value();
+    if !rest_val.is_finite() || rest_val <= 0.0 || rest_val > 1.0 {
+        return Err(format!("rest_scale must be finite and in (0, 1], got {rest_val}"));
+    }
+    if !inp.foreign_rest.is_empty() && inp.foreign_rest.len() != inp.foreign_lambdas.len() {
+        return Err(format!(
+            "[foreign_rest] has {} values but [foreign_lambdas] has {}",
+            inp.foreign_rest.len(),
+            inp.foreign_lambdas.len()
+        ));
+    }
+    if let Some(&bad) = inp
+        .foreign_rest
+        .iter()
+        .find(|&&v| !v.is_finite() || v <= 0.0 || v > 1.0)
+    {
+        return Err(format!("[foreign_rest] value {bad} must be finite and in (0, 1]"));
+    }
+    let rest_scaled = rest_val != 1.0 || inp.foreign_rest.iter().any(|&v| v != 1.0);
+    if rest_scaled {
+        if inp.lambda_scaling.is_some() {
+            return Err("REST2 scaling does not support [lambda_scaling] NEQ runs".into());
+        }
+        if let Some(f) = fep
+            && !f.off_diagonals.is_empty()
+        {
+            return Err("REST2 scaling does not support EVB [off_diagonals]".into());
+        }
+    }
     let Some(f) = fep.filter(|_| nonlinear) else {
         if !inp.foreign_lambdas.is_empty() {
-            return Err("[foreign_lambdas] currently requires nonlinear softcore".into());
+            let Some(f) = fep else {
+                return Err("[foreign_lambdas] requires a FEP file".into());
+            };
+            let lam = &inp.lambdas;
+            if f.nstates != 2 || lam.len() != 2 {
+                return Err(
+                    "[foreign_lambdas] requires two FEP states and two lambda weights".into(),
+                );
+            }
+            if !lam.iter().all(|l| l.is_finite())
+                || lam.iter().any(|&l| !(0.0..=1.0).contains(&l))
+                || ((lam[0] + lam[1]) - 1.0).abs() > 1.0e-12
+            {
+                return Err(
+                    "[foreign_lambdas] requires lambda weights in [0,1] summing to one".into(),
+                );
+            }
+            if inp.lambda_scaling.is_some() {
+                return Err("[foreign_lambdas] does not support [lambda_scaling] NEQ runs".into());
+            }
+            if !f.off_diagonals.is_empty() {
+                return Err("[foreign_lambdas] does not support EVB [off_diagonals]".into());
+            }
         }
         return Ok(());
     };
@@ -254,9 +309,16 @@ pub(super) fn born(
 }
 
 impl System {
+    /// Whether any configured foreign target has a non-unit REST2 scale.
+    pub(super) fn has_foreign_rest(&self) -> bool {
+        self.foreign
+            .as_ref()
+            .is_some_and(|fw| fw.rest.iter().any(|r| r.is_scaled()))
+    }
+
     /// `write_foreign_hamiltonians` at an energy step: the source→target
     /// works from the positions and energies of this step's `pot_energy`.
-    pub(super) fn foreign_row(
+    pub fn foreign_row(
         &mut self,
         istep: usize,
         x: &[f64],
@@ -265,32 +327,68 @@ impl System {
         let fw = self.foreign.clone().expect("foreign targets");
         let source = [self.lambdas[0], self.lambdas[1]];
         let source_h = e.totals(&self.lambdas).potential;
+        let has_rest = self.rest_scale.is_scaled() || fw.rest.iter().any(|r| r.is_scaled());
         let correction = || -> Vec<f64> {
             let (qp, _) = self.q.as_ref().expect("Q atoms");
-            let nl = qp.nonlinear.as_ref().expect("nonlinear softcore");
-            let totals: Vec<f64> = crate::energy_file::q_state_energies(e, &self.lambdas)
-                .iter()
-                .map(|s| s.total)
-                .collect();
-            nl.correction_work(
-                qp,
-                &self.sp,
-                &self.sv,
-                &self.qp_list,
-                &self.qw_list,
-                &self.lambdas,
-                &totals,
-                &fw.targets,
-                x,
-                self.fast(),
-            )
+            if let Some(nl) = qp.nonlinear.as_ref() {
+                if !has_rest {
+                    let totals: Vec<f64> = crate::energy_file::q_state_energies(e, &self.lambdas)
+                        .iter()
+                        .map(|s| s.total)
+                        .collect();
+                    nl.correction_work(
+                        qp,
+                        &self.sp,
+                        &self.sv,
+                        &self.qp_list,
+                        &self.qw_list,
+                        &self.lambdas,
+                        &totals,
+                        &fw.targets,
+                        x,
+                        self.fast(),
+                    )
+                } else {
+                    nl.correction_work_rest(
+                        qp,
+                        &self.sp,
+                        &self.sv,
+                        &self.qp_list,
+                        &self.qw_list,
+                        &self.lambdas,
+                        self.rest_scale,
+                        e,
+                        &fw.targets,
+                        &fw.rest,
+                        x,
+                        self.fast(),
+                    )
+                }
+            } else {
+                // Linear FEP (with or without REST2): exact algebraic recombination.
+                let sr = self.rest_scale;
+                let s0 = e.state_energy(0, sr);
+                let s1 = e.state_energy(1, sr);
+                fw.targets
+                    .iter()
+                    .zip(&fw.rest)
+                    .map(|(&t, &tr)| {
+                        (tr.full - sr.full) * e.rest_tor
+                            + ((1.0 - t) * e.state_energy(0, tr) - source[0] * s0)
+                            + (t * e.state_energy(1, tr) - source[1] * s1)
+                    })
+                    .collect()
+            }
         };
         let (work, max_difference) = match fw.mode {
             ForeignMode::Correction => (correction(), None),
-            ForeignMode::Direct => (self.direct_work(istep, x, source_h, &fw.targets), None),
+            ForeignMode::Direct => (
+                self.direct_work(istep, x, source_h, &fw.targets, &fw.rest),
+                None,
+            ),
             ForeignMode::Validate => {
                 let c = correction();
-                let d = self.direct_work(istep, x, source_h, &fw.targets);
+                let d = self.direct_work(istep, x, source_h, &fw.targets, &fw.rest);
                 if !c.iter().chain(&d).all(|v| v.is_finite()) {
                     return Err("non-finite foreign Hamiltonian work during validation".into());
                 }
@@ -302,8 +400,7 @@ impl System {
                 for (k, (a, b)) in c.iter().zip(&d).enumerate() {
                     if (a - b).abs() > 1.0e-7 * (1.0 + b.abs()) {
                         return Err(format!(
-                            "nonlinear softcore correction/direct foreign work mismatch for \
-                             target {}: {a:e} {b:e}",
+                            "foreign work correction/direct mismatch for target {}: {a:e} {b:e}",
                             k + 1
                         ));
                     }
@@ -321,21 +418,33 @@ impl System {
         })
     }
 
-    /// `evaluate_direct_foreign_work`: `pot_energy` at each target's λ with
-    /// the general radius path and frozen polarisation statistics.
-    fn direct_work(&mut self, istep: usize, x: &[f64], source_h: f64, targets: &[f64]) -> Vec<f64> {
-        let saved = self.lambdas.clone();
+    /// `evaluate_direct_foreign_work`: `pot_energy` at each target's λ and
+    /// REST2 scale with the general radius path and frozen polarisation
+    /// statistics.
+    fn direct_work(
+        &mut self,
+        istep: usize,
+        x: &[f64],
+        source_h: f64,
+        targets: &[f64],
+        target_rest: &[RestScale],
+    ) -> Vec<f64> {
+        let saved_lam = self.lambdas.clone();
+        let saved_rest = self.rest_scale;
         self.set_foreign_evaluation(true);
         let work = targets
             .iter()
-            .map(|&t| {
+            .zip(target_rest)
+            .map(|(&t, &r)| {
                 self.lambdas = vec![1.0 - t, t];
+                self.rest_scale = r;
                 let (e, _) = self.pot_energy_at(istep, x, false);
                 e.totals(&self.lambdas).potential - source_h
             })
             .collect();
         self.set_foreign_evaluation(false);
-        self.lambdas = saved;
+        self.lambdas = saved_lam;
+        self.rest_scale = saved_rest;
         work
     }
 
@@ -345,13 +454,28 @@ impl System {
     /// current lists. λ, the NEQ schedule and the radius tables are left
     /// as they were.
     pub fn hamiltonian_at(&mut self, istep: usize, x: &[f64], target: f64) -> f64 {
-        let saved = self.lambdas.clone();
+        self.hamiltonian_at_rest(istep, x, target, self.rest_scale.full)
+    }
+
+    /// Validation: [`Self::hamiltonian_at`] at both target state-2 weight
+    /// `target` and REST2 scale `rest_scale`.
+    pub fn hamiltonian_at_rest(
+        &mut self,
+        istep: usize,
+        x: &[f64],
+        target: f64,
+        rest_scale: f64,
+    ) -> f64 {
+        let saved_lam = self.lambdas.clone();
+        let saved_rest = self.rest_scale;
         self.set_foreign_evaluation(true);
         self.lambdas = vec![1.0 - target, target];
+        self.rest_scale = RestScale::new(rest_scale);
         let (e, _) = self.pot_energy_at(istep, x, false);
         let h = e.totals(&self.lambdas).potential;
         self.set_foreign_evaluation(false);
-        self.lambdas = saved;
+        self.lambdas = saved_lam;
+        self.rest_scale = saved_rest;
         h
     }
 

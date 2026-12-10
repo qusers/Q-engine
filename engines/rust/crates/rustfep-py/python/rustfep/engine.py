@@ -39,6 +39,7 @@ _SETTINGS = {
     "bath_coupling": ("MD", "bath_coupling", _inp.real),
     "seed": ("MD", "random_seed", lambda v: str(int(v))),
     "initial_temperature": ("MD", "initial_temperature", _inp.real),
+    "rest_scale": ("MD", "rest_scale", _inp.real),
     "shake_solvent": ("MD", "shake_solvent", _inp.onoff),
     "shake_solute": ("MD", "shake_solute", _inp.onoff),
     "shake_hydrogens": ("MD", "shake_hydrogens", _inp.onoff),
@@ -119,26 +120,61 @@ class Engine:
     def stepsize(self):
         return float(_inp.get(self._text, "MD", "stepsize") or 0.0)
 
+    @property
+    def temperature(self):
+        return float(_inp.get(self._text, "MD", "temperature") or 0.0)
+
+    @property
+    def rest_scale(self):
+        v = _inp.get(self._text, "MD", "rest_scale")
+        return 1.0 if v is None else float(v)
+
+    @property
+    def foreign_lambdas(self):
+        rows = _inp.section_lines(self._text, "foreign_lambdas") or []
+        return np.array([float(x) for x in " ".join(rows).split()], dtype=np.float64)
+
+    @property
+    def foreign_rest(self):
+        rows = _inp.section_lines(self._text, "foreign_rest") or []
+        return np.array([float(x) for x in " ".join(rows).split()], dtype=np.float64)
+
+    def copy(self):
+        """An independent Engine sharing the same loaded system, input and current state."""
+        eng = object.__new__(type(self))
+        eng._workdir = self._workdir
+        eng._native = self._native.clone_engine()
+        eng._text = self._text
+        eng._write = dict(self._write)
+        eng._runs = self._runs
+        eng.last_result = None
+        return eng
+
     def get_setting(self, section, key):
         """The value of `key` in `[section]` of input_text (None if absent)."""
         return _inp.get(self._text, section, key)
 
-    def update_config(self, *, lambdas: Sequence[float] = _KEEP, energy_file=_KEEP,
-                      trajectory_file=_KEEP, final_file=_KEEP, **settings):
+    def update_config(self, *, lambdas: Sequence[float] = _KEEP,
+                      foreign_lambdas: Sequence[float] = _KEEP,
+                      foreign_rest: Sequence[float] = _KEEP,
+                      energy_file=_KEEP, trajectory_file=_KEEP,
+                      final_file=_KEEP, **settings):
         """Change settings for the next run(); those not passed keep their value.
 
         Settings: steps, stepsize, temperature, bath_coupling, seed, initial_temperature,
-        shake_solvent, shake_solute, shake_hydrogens, output, non_bond, energy, trajectory
-        (qdyn's [MD] and [intervals] keys), lambdas, and the output files energy_file,
-        trajectory_file, final_file ("" or None: not written; energies are kept in memory
-        whenever energy > 0). seed=None / initial_temperature=None remove the key.
+        rest_scale, shake_solvent, shake_solute, shake_hydrogens, output, non_bond, energy,
+        trajectory (qdyn's [MD] and [intervals] keys), lambdas, foreign_lambdas, foreign_rest,
+        and the output files energy_file, trajectory_file, final_file ("" or None: not written;
+        energies are kept in memory whenever energy > 0). seed=None / initial_temperature=None /
+        rest_scale=None remove the key; empty or None foreign_lambdas/foreign_rest remove the
+        section (setting foreign_lambdas without foreign_rest clears [foreign_rest]).
         Everything is checked (the input is parsed) before the engine changes.
         For any other qdyn setting use set_input().
         """
         unknown = set(settings) - set(_SETTINGS)
         if unknown:
             raise TypeError(f"unknown settings {sorted(unknown)}; known: "
-                            f"{sorted(_SETTINGS) + ['lambdas'] + sorted(_FILES)}")
+                            f"{sorted(_SETTINGS) + ['lambdas', 'foreign_lambdas', 'foreign_rest'] + sorted(_FILES)}")
         text = self._text
         write = dict(self._write)
         for name, value in settings.items():
@@ -149,6 +185,22 @@ class Engine:
             if len(values) != self.n_states:
                 raise ValueError(f"expected {self.n_states} lambdas, got {len(values)}")
             text = _inp.set_section(text, "lambdas", [" ".join(_inp.real(x) for x in values)])
+        if foreign_lambdas is not _KEEP:
+            if foreign_lambdas is None or len(foreign_lambdas) == 0:
+                text = _inp.remove_section(text, "foreign_lambdas")
+                if foreign_rest is _KEEP:
+                    text = _inp.remove_section(text, "foreign_rest")
+            else:
+                values = [float(x) for x in foreign_lambdas]
+                text = _inp.set_section(text, "foreign_lambdas", [_inp.real(x) for x in values])
+                if foreign_rest is _KEEP:
+                    text = _inp.remove_section(text, "foreign_rest")
+        if foreign_rest is not _KEEP:
+            if foreign_rest is None or len(foreign_rest) == 0:
+                text = _inp.remove_section(text, "foreign_rest")
+            else:
+                values = [float(x) for x in foreign_rest]
+                text = _inp.set_section(text, "foreign_rest", [_inp.real(x) for x in values])
         for name, value in (("energy_file", energy_file), ("trajectory_file", trajectory_file),
                             ("final_file", final_file)):
             if value is _KEEP:

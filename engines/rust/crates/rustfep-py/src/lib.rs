@@ -203,6 +203,18 @@ impl NativeEngine {
         Ok(())
     }
 
+    /// Clones this engine in memory without re-reading topology or FEP files.
+    fn clone_engine(&self) -> Self {
+        NativeEngine {
+            inp: self.inp.clone(),
+            dir: self.dir.clone(),
+            loaded: self.loaded.clone(),
+            state: self.state.clone(),
+            nstates: self.nstates,
+            nshells: self.nshells,
+        }
+    }
+
     #[getter]
     fn n_atoms(&self) -> usize {
         self.loaded.top.nat_pro
@@ -364,14 +376,17 @@ impl NativeEngine {
             })
             .map_err(runtime)?;
         let n = fin.summary.steps;
-        // The final values (qdyn's FINAL block), not a table row.
-        let last = Table::new(
-            n,
-            n as f64 * (inp.dt / input::time_unit()) / 1000.0,
-            &fin.system.lambdas,
-            &fin.energies,
-            &fin.q,
-            &fin.temperatures,
+        // The final values (qdyn's FINAL block), not a table row; carry final
+        // foreign work when `[foreign_lambdas]` is configured.
+        let last = qdyn::table_frame(
+            inp,
+            &Frame {
+                istep: n,
+                energies: &fin.energies,
+                q: &fin.q,
+                temperatures: &fin.temperatures,
+                system: &fin.system,
+            },
         );
         self.state = fin.state;
         let d = PyDict::new(py);
@@ -390,18 +405,31 @@ impl NativeEngine {
     /// be (step `istep`).
     #[pyo3(signature = (istep = 0))]
     fn compute<'py>(&self, py: Python<'py>, istep: usize) -> PyResult<Bound<'py, PyDict>> {
-        let (e, eq, grad, lambdas) = py
+        let (frame, grad) = py
             .detach(|| -> Result<_, String> {
                 let mut sys = qdyn::system_at(&self.inp, &self.loaded, &self.state)?;
                 sys.make_pair_lists(&self.state.x);
-                let (e, d) = sys.pot_energy(istep, &self.state.x);
+                let (mut e, d) = sys.pot_energy(istep, &self.state.x);
+                if sys.foreign.is_some() {
+                    e.foreign = Some(sys.foreign_row(istep, &self.state.x, &e)?);
+                }
                 let eq = q_state_energies(&e, &sys.lambdas);
-                Ok((e, eq, d, sys.lambdas.clone()))
+                let t = Temperatures::default();
+                let mut frame = qdyn::table_frame(
+                    &self.inp,
+                    &Frame {
+                        istep,
+                        energies: &e,
+                        q: &eq,
+                        temperatures: &t,
+                        system: &sys,
+                    },
+                );
+                frame.time_ps = 0.0;
+                Ok((frame, d))
             })
             .map_err(runtime)?;
         let d = PyDict::new(py);
-        let t = Temperatures::default();
-        let frame = Table::new(istep, 0.0, &lambdas, &e, &eq, &t);
         d.set_item("frame", Frames::new(vec![frame], self.nstates))?;
         d.set_item("gradient", PyBytes::new(py, &le_bytes(&grad)))?;
         Ok(d)

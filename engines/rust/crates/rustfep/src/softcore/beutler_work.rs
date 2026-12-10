@@ -29,6 +29,7 @@ pub(super) struct State {
 
 pub(super) fn states(
     targets: &[f64],
+    target_rest: Option<&[crate::md::RestScale]>,
     src_lj: &[f64],
     src_q: &[f64],
     tgt_lj: &[Vec<f64>],
@@ -41,10 +42,14 @@ pub(super) fn states(
                 .iter()
                 .enumerate()
                 .filter_map(|(k, &t)| {
-                    let w = if s == 0 { 1.0 - t } else { t };
-                    if w == 0.0 {
+                    let lam = if s == 0 { 1.0 - t } else { t };
+                    if lam == 0.0 {
                         None
                     } else {
+                        let w = match target_rest {
+                            Some(tr) => lam * tr[k].half,
+                            None => lam,
+                        };
                         Some((k, w, Radius::new(tgt_lj[s][k], tgt_q[s][k])))
                     }
                 })

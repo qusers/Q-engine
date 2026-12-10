@@ -1873,6 +1873,58 @@ impl Solvent {
         rows.apply(&buf.dv, x, d);
     }
 
+    /// REST2-aware [`Self::qw_energy_fast`]: scales Q–W forces by `rest_half`
+    /// while leaving returned per-state energies raw.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qw_energy_fast_rest(
+        &self,
+        sp: &SolutePairs,
+        qp: &QPairs,
+        list: &[usize],
+        lambdas: &[f64],
+        rest_half: f64,
+        x: &[f64],
+        d: &mut [f64],
+    ) -> Vec<(f64, f64)> {
+        if rest_half == 1.0 {
+            return self.qw_energy_fast(sp, qp, list, lambdas, x, d);
+        }
+        if let Some(nl) = &qp.nonlinear {
+            return if !nl.general {
+                nl.qw_energy_fast_rest(qp, sp, self, list, lambdas, rest_half, x, d)
+            } else {
+                nl.qw_energy_rest(qp, sp, self, list, lambdas, rest_half, x, d)
+            };
+        }
+        let eff: Vec<f64> = lambdas.iter().map(|&l| l * rest_half).collect();
+        self.qw_energy_fast(sp, qp, list, &eff, x, d)
+    }
+
+    /// REST2-aware [`Self::qw_energy`]: scales Q–W forces by `rest_half` while
+    /// leaving returned per-state energies raw.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qw_energy_rest(
+        &self,
+        sp: &SolutePairs,
+        qp: &QPairs,
+        list: &[usize],
+        qbox: Option<(&PbcBox, usize)>,
+        lambdas: &[f64],
+        rest_half: f64,
+        x: &[f64],
+        d: &mut [f64],
+    ) -> Vec<(f64, f64)> {
+        if rest_half == 1.0 {
+            return self.qw_energy(sp, qp, list, qbox, lambdas, x, d);
+        }
+        if let Some(nl) = &qp.nonlinear {
+            assert!(qbox.is_none(), "nonlinear softcore is sphere-only");
+            return nl.qw_energy_rest(qp, sp, self, list, lambdas, rest_half, x, d);
+        }
+        let eff: Vec<f64> = lambdas.iter().map(|&l| l * rest_half).collect();
+        self.qw_energy(sp, qp, list, qbox, &eff, x, d)
+    }
+
     /// Q–solvent pairs, or with `qbox` their `_box` forms: per-state
     /// `(el, vdw)` (Q's `EQ%qw`). Arithmetic rule `nonbon2_qw`; geometric
     /// rule `nonbond_qw_spc` or `nonbond_qw_3atom`.

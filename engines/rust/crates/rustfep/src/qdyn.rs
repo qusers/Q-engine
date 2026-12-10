@@ -338,7 +338,7 @@ pub fn table_frame(inp: &QdynInput, f: &Frame<'_>) -> crate::energy_table::Frame
             Some(fep::SoftcoreMethod::Beutler { alpha_lj, alpha_c }) => {
                 ("beutler", vec![alpha_lj, alpha_c])
             }
-            _ => ("", Vec::new()),
+            _ => ("none", Vec::new()),
         };
         frame.foreign = Some(crate::energy_table::ForeignWork {
             method: method.into(),
@@ -763,7 +763,10 @@ pub fn run_loaded(
     }
     qgpu_log::md_loop(log, start.elapsed().as_secs_f64() * 1000.0, nsteps).map_err(logerr)?;
     sys.make_pair_lists(&x);
-    let (e, d) = sys.pot_energy(nsteps, &x);
+    let (mut e, d) = sys.pot_energy(nsteps, &x);
+    if sys.foreign.is_some() {
+        e.foreign = Some(sys.foreign_row(nsteps, &x, &e)?);
+    }
     let eq = q_state_energies(&e, &sys.lambdas);
     qgpu_log::energies(log, Block::Final, &e, &eq, &sys.lambdas, &sys, &t).map_err(logerr)?;
     work_line(log, nsteps, &sys).map_err(logerr)?;
