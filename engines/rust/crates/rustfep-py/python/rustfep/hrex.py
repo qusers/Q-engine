@@ -135,28 +135,25 @@ def bar(work_fwd, work_rev, beta: float, tol: float = 1e-10, max_iter: int = 200
     return (0.5 * (lo + hi) - log_ratio) / beta
 
 
-def round_trips(replica: np.ndarray) -> int:
-    """Count completed end-to-end round trips (0 -> n-1 -> 0 or n-1 -> 0 -> n-1)."""
+def round_trips(replica: np.ndarray) -> np.ndarray:
+    """How often each configuration went from one end window to the other and back.
+
+    Matches QGPU PR #144's `round_trips`: returns a 1D integer array of length
+    `n_windows` with `half_crossings // 2` per replica.
+    """
     rep = np.asarray(replica)
     if rep.ndim != 2 or rep.shape[1] < 2:
-        return 0
-    n_cycles_plus_1, n = rep.shape
-    end = n - 1
-    # Track per-replica (not per-window) last-visited end and whether it reached the opposite end.
-    origin = {}
-    reached_other = set()
-    trips = 0
-    for step in range(n_cycles_plus_1):
-        row = rep[step]
-        for w, r in ((0, int(row[0])), (end, int(row[end]))):
-            if r not in origin:
-                origin[r] = w
-            elif origin[r] != w:
-                reached_other.add(r)
-            elif r in reached_other:
-                trips += 1
-                reached_other.remove(r)
-    return trips
+        return np.zeros(0 if rep.ndim != 2 else rep.shape[1], dtype=int)
+    n = rep.shape[1]
+    last_end = np.full(n, -1, dtype=int)
+    half = np.zeros(n, dtype=int)
+    for row in rep:
+        for end, window in ((0, 0), (1, n - 1)):
+            r = int(row[window])
+            if last_end[r] not in (-1, end):
+                half[r] += 1
+            last_end[r] = end
+    return half // 2
 
 
 @dataclass(frozen=True)
@@ -203,7 +200,7 @@ class HrexResult:
             where=self.tried > 0,
         )
 
-    def round_trips(self) -> int:
+    def round_trips(self) -> np.ndarray:
         return round_trips(self.replica)
 
 
@@ -502,7 +499,7 @@ def write_summary_tsv(
         result, temperature=temperature, n_blocks=n_blocks, skip_cycles=skip_cycles
     )
     acc = result.acceptance
-    trips = result.round_trips()
+    trips = int(result.round_trips().sum())
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = [

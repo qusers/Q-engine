@@ -196,7 +196,7 @@ def main(argv=None):
     acc = res.acceptance
     trips = res.round_trips()
     print("Acceptance per pair:", " ".join(f"{a:.3f}" for a in acc))
-    print(f"Min acceptance: {acc.min():.3f}, round trips: {trips}")
+    print(f"Min acceptance: {acc.min():.3f}, round trips: {int(trips.sum())} ({trips.tolist()})")
     print(f"Per-pair BAR dG: {' '.join(f'{v:+.3f}' for v in pair_dg)}")
     print(f"Total BAR dG = {dg:.3f} +/- {se:.3f} kcal/mol (T={temp:.2f} K)")
     print(f"Summary TSV: {args.out_tsv}")

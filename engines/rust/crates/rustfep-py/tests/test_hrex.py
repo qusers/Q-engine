@@ -243,7 +243,8 @@ def test_detailed_balance_and_bar_two_window_toy():
     # Detailed balance check: swaps occur frequently and leave BOTH window
     # marginals at their exact Boltzmann distributions.
     assert 0.35 < res.acceptance[0] < 0.90, f"unexpected acceptance {res.acceptance[0]}"
-    assert res.round_trips() > 100
+    trips = res.round_trips()
+    assert trips.shape == (2,) and int(trips.sum()) > 100 and np.all(trips > 40)
     skip_c = 300
     xa = res.coords[skip_c:, 0, 0, 0].astype(np.float64)
     xb = res.coords[skip_c:, 1, 0, 0].astype(np.float64)
@@ -270,19 +271,24 @@ def test_detailed_balance_and_bar_two_window_toy():
 
 
 def test_round_trips_counting():
-    # 3 windows: replica 0 travels 0 -> 1 -> 2 -> 1 -> 0 (1 trip) -> 1 -> 2 -> 1 -> 0 (2 trips).
+    # 3 windows, per-replica end-to-end crossings (QGPU `half // 2` semantics):
+    # - replica 0: end 0 (row 0) -> end 2 (row 2) -> end 0 (row 5) -> end 2 (row 7) -> end 0 (row 8): 4 half-trips -> 2
+    # - replica 1: end 0 (row 1) -> end 2 (row 4) -> end 0 (row 6) -> end 2 (row 8): 3 half-trips -> 1
+    # - replica 2: end 2 (row 0) -> end 0 (row 3) -> end 2 (row 6): 2 half-trips -> 1
     traj = np.array([
         [0, 1, 2],
         [1, 0, 2],
-        [1, 2, 0],  # replica 0 at end 2; replica 2 at 1
-        [2, 1, 0],  # replica 2 at end 0 (first end visit -> origin=0)
+        [1, 2, 0],
+        [2, 1, 0],
         [2, 0, 1],
-        [0, 2, 1],  # replica 0 back at 0 -> trip 1!
+        [0, 2, 1],
         [1, 0, 2],
-        [1, 2, 0],  # replica 0 at end 2 again
-        [0, 2, 1],  # replica 0 back at 0 -> trip 2!
+        [1, 2, 0],
+        [0, 2, 1],
     ], dtype=np.int32)
-    assert hrex.round_trips(traj) == 2
+    trips = hrex.round_trips(traj)
+    assert trips.tolist() == [2, 1, 1]
+    assert int(trips.sum()) == 4
 
 
 def main():

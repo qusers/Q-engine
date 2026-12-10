@@ -47,7 +47,8 @@ def main(argv=None):
     acc = res.acceptance
     print(f"HREX complete: {res.n_windows} windows, {res.cycles} cycles x {args.block} steps")
     print(f"Acceptance per pair: {' '.join(f'{a:.3f}' for a in acc)} (min={acc.min():.3f})")
-    print(f"Round trips: {res.round_trips()}")
+    trips = res.round_trips()
+    print(f"Round trips: {int(trips.sum())} (per replica: {trips.tolist()})")
     print(f"BAR dG = {dg:.3f} +/- {se:.3f} kcal/mol (skip_cycles={args.skip_cycles})")
     print(f"Per-pair dG: {' '.join(f'{v:+.3f}' for v in pair_dg)}")
     print(f"Summary written to {args.out}")

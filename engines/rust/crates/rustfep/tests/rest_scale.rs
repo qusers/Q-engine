@@ -8,7 +8,8 @@
 //! - 4-Q topology torsions (`s`), mixed Q/P topology torsions (`1`), P torsions (`1`)
 //! - Q torsions with Morse bond coupling (`s`), Q bonds/angles/impropers (`1`)
 //! - ordinary P–P, P–W, W–W, LRF, bonds, angles, impropers (`1`)
-//! across linear FEP, Gapsys, and Beutler, both LJ combination rules, and both
+//!
+//! Covers linear FEP, Gapsys, and Beutler, both LJ combination rules, and both
 //! exact and fast modes.
 
 use rustfep::fep;
@@ -245,12 +246,22 @@ fn build_topology(geometric: bool) -> Topology {
         nexnbrs: 5,
         listex,
         listexlong: vec![],
-        residues: vec![Residue {
-            start: 1,
-            name: "LIG".into(),
-        }],
+        residues: vec![
+            Residue {
+                start: 1,
+                name: "LIG".into(),
+            },
+            Residue {
+                start: 11,
+                name: "SPC".into(),
+            },
+            Residue {
+                start: 14,
+                name: "SPC".into(),
+            },
+        ],
         nres_solute: 1,
-        istart_mol: vec![],
+        istart_mol: vec![1, 11, 14],
         solvent_type: 0,
         boundary: Boundary::Sphere {
             rexcl_o: 20.0,
