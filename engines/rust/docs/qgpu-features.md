@@ -215,6 +215,19 @@ denser at the ends. Everything else in R4 is unchanged: acceptance above
 0.1 for every pair, and ΔG within 3 combined SE of the `fep_two_pr`
 result for that leg.
 
+**Amendment 2 (2026-12-10, before the screen).** Two causes may limit
+acceptance: the window spacing and the REST2 scale step between neighbours
+(the whole ligand is Q, so s changes all ligand–water energies). A screen
+on the same edge and seed separates them: (A) 12 campaign windows, REST2
+off (rest_min 1); (B) 20 campaign windows (indices round(k·100/19)),
+rest_min 0.6; (C) 20 campaign windows, REST2 off. R4 is then evaluated by
+one confirmation run with a new seed (54321), using the window count and
+rest_min of the best screen arm that meets R4. If only REST2-off arms meet
+it, R4 is met for the HREX driver, and REST2 across the λ ladder is
+reported as not useful on this leg (QGPU's later workflow, b539828c, puts
+REST2 on a separate branch at the end states instead). The criteria are
+unchanged.
+
 ### G6 Python API parity (#139 and its follow-ups)
 
 - **A1.** A table in `docs/python-api.md` lists every public name and
@@ -290,6 +303,11 @@ result for that leg.
   0–1 and 10–11 accept 0.000 (inner pairs 0.22–0.70), and their BAR steps
   are +7.5 and −7.9 kcal/mol. Evenly spaced linear-λ windows leave no
   overlap next to the end states; no round trips. See amendment 1 of G5.
+- **G5 R4, second run** (job 35709161, campaign schedule, 12 windows,
+  REST2 1 → 0.6 → 1): ΔG = −1.63 ± 0.26 against −1.11 ± 0.26 (z = −1.39,
+  passes). Acceptance fails again: 0.025 and 0.050 at the end pairs
+  (Δλ = 0.01, REST scale 1 → 0.903) and **0.000 in the middle** (λ2 0.225 →
+  0.775: 12 samples of a sigmoidal schedule leave a large middle gap).
 - **G2 H3 diagnosis** (job 35682083, `4f5e1db`, T14 protein edge
   1a_1c, from one state equilibrated at 2 fs without HMR, 100 ps per arm):
   **H3 still fails at 4 fs.**
