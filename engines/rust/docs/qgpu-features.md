@@ -119,6 +119,17 @@ the unmodified masses do now.
   is the control.
 - **N0** holds (`hmr off`).
 
+**Amendment 2 (2026-12-10, user; before the run that evaluates it).**
+H3 is restated as **H3'**: with `hmr on`, `thermostat langevin`,
+`constraint_algorithm LINCS SETTLE` on hydrogen bonds and a 4 fs step,
+starting from a state equilibrated with HMR on (as QGPU's workflow does),
+a T14 protein leg runs 400 ps with no crash, no hot-atom warnings after
+the first 5 ps, and Tfree within ±30 K of the target. It must hold for
+two seeds. The friction and the pair-list interval are chosen by the
+single-variable experiment of [hmr-4fs.md](hmr-4fs.md) (job to come),
+stated here before the confirmation run. Berendsen at 4 fs is not
+required.
+
 **Amendment 1 (2026-12-09).** The first H3 run (job 35647166) crashed
 at 4 fs with HMR (LINCS failure at step 11310 of 25000). The 2 fs control
 passed. H3 stays open until the cause is known: which constraint failed,
