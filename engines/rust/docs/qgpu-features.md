@@ -353,6 +353,13 @@ runs stay recorded as failed for acceptance.
   ΔG −1.37 ± 0.31 (z −0.65); acceptance 0.025 and 0.050 at the end pairs
   and 0.000 in the middle, as with REST2 on. REST2 is not the cause; the
   window spacing is.
+- **G5 R4 on T15, REST2 off** (job 35715566, `feat/qgpu-integration`
+  `5ab0c04`, FEP_6e_1b water leg, Gapsys soft-core, 20 even windows,
+  80 cycles × 500 steps, 8 threads, 1729 s): **met.** Acceptance 0.125–0.750
+  for every pair (minimum 0.125 at the last pair); ΔG = 13.19 ± 0.46
+  against 13.48 ± 0.24 kcal/mol from the rustFEP T15 equilibrium campaign
+  (z = −0.56). No round trip completed in 80 cycles; R4 does not ask for
+  one.
 - **G5 R4 screen arm C** (job 35711875, 20 campaign windows, REST2 off):
   ΔG −1.74 ± 0.21 (z −1.88, passes); acceptance 0.28–0.83 except **0.000
   at the middle pair** and 0.075 at the last pair. With arms A and B this
