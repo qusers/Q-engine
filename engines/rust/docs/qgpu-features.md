@@ -177,6 +177,16 @@ from #144 (at `a0e8eb98`) to the `rustfep` package, using the in-memory
   ΔG lies within 3 combined SE of the equilibrium rustFEP result for that
   leg (`fep_two_pr` table).
 
+**Amendment 1 (2026-12-10, before the re-run).** R4 did not fix the
+window placement. The first run used 12 evenly spaced windows and found
+no overlap next to the end states (job 35704902). The re-run takes its 12
+windows from the λ schedule of the equilibrium campaign it is compared
+with: QligFEP's 101-window sigmoidal schedule for T14 (the `order` of the
+rendered `manifest.json`), indices round(k·100/11) for k = 0…11, which is
+denser at the ends. Everything else in R4 is unchanged: acceptance above
+0.1 for every pair, and ΔG within 3 combined SE of the `fep_two_pr`
+result for that leg.
+
 ### G6 Python API parity (#139 and its follow-ups)
 
 - **A1.** A table in `docs/python-api.md` lists every public name and
@@ -208,6 +218,14 @@ from #144 (at `a0e8eb98`) to the `rustfep` package, using the in-memory
 - **Baseline** `90cf501` (contract only, code as `main`), job 35646152
   (`gate`): fmt, clippy and the fixture-free roster pass (91 tests pass;
   every other test fails only on its missing Q fixture).
+- **G5 R4, first run** (job 35704902, `9137a86`, T14 water edge 6a_6e,
+  12 evenly spaced windows, REST2 ladder 1 → 0.6 → 1, 80 cycles × 500
+  steps, 8 threads, fast mode, 1005 s): ΔG = −0.96 ± 0.37 kcal/mol versus
+  −1.11 ± 0.26 from the equilibrium rustFEP campaign (`fep_two_pr`,
+  z = +0.34): the ΔG part passes. The acceptance part **fails**: pairs
+  0–1 and 10–11 accept 0.000 (inner pairs 0.22–0.70), and their BAR steps
+  are +7.5 and −7.9 kcal/mol. Evenly spaced linear-λ windows leave no
+  overlap next to the end states; no round trips. See amendment 1 of G5.
 - **G2 H3 diagnosis** (job 35682083, `4f5e1db`, T14 protein edge
   1a_1c, from one state equilibrated at 2 fs without HMR, 100 ps per arm):
   **H3 still fails at 4 fs.**
