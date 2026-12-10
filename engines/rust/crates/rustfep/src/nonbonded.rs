@@ -161,6 +161,13 @@ impl LongPairs {
     }
 }
 
+/// A number no other set of derived tables carries
+/// ([`SolutePairs::tables_id`]).
+fn next_tables_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl SolutePairs {
     /// `q_atoms` are 0-based topology atoms of the FEP file (empty without
     /// one).
@@ -185,10 +192,7 @@ impl SolutePairs {
         let mut sp = SolutePairs {
             atoms: Vec::new(),
             mixed: Vec::new(),
-            tables_id: {
-                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            },
+            tables_id: next_tables_id(),
             factors: Vec::new(),
             crg: top
                 .crg
@@ -1484,6 +1488,7 @@ pub(crate) mod fast_pp_lanes {
             is_q: vec![false; X.len()],
             atoms,
             mixed,
+            tables_id: next_tables_id(),
             factors,
             list14: vec![],
             listex: vec![],
