@@ -357,10 +357,7 @@ impl Constraints {
         {
             let c = f.constraint;
             let err = es12_4(f.error.unwrap_or(0.0));
-            let atoms = c
-                .checked_sub(1)
-                .and_then(|k| Some((l.atom_i.get(k)? + 1, l.atom_j.get(k)? + 1)));
-            let msg = match atoms {
+            let msg = match l.constraint_atoms(c) {
                 Some((i, j)) => format!(
                     "Initial LINCS projection failed at constraint {c} (atoms {i} {j}); \
                      maximum relative error = {err}"
