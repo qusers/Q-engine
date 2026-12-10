@@ -197,6 +197,24 @@ from #144 (at `a0e8eb98`) to the `rustfep` package, using the in-memory
 - **Baseline** `90cf501` (contract only, code as `main`), job 35646152
   (`gate`): fmt, clippy and the fixture-free roster pass (91 tests pass;
   every other test fails only on its missing Q fixture).
+- **G2 H3 diagnosis** (job 35682083, `4f5e1db`, T14 protein edge
+  1a_1c, from one state equilibrated at 2 fs without HMR, 100 ps per arm):
+  **H3 still fails at 4 fs.**
+  - (a) 4 fs, HMR, LINCS SETTLE: crash at step 11310 (45 ps), LINCS
+    constraint 1064 = Tyr135 CA–HA (protein, not ligand; masses 9.99 and
+    3.02). No relative-error value is printed, so LINCS diverged
+    geometrically; it did not merely miss its 1e-6 tolerance.
+  - (b) 4 fs, HMR, SHAKE SETTLE: crash at step 7283 (29 ps), SHAKE on
+    Trp264 CA–HA, an atom in the excluded shell. Both solvers fail, so the
+    cause is not LINCS-specific.
+  - (d) 3 fs, HMR, LINCS: **passes**, 100 ps, Tfree 297.9 K, no hot atoms.
+  - (e) 4 fs without HMR: crash at step 104 (relative error 2.8e-5). HMR
+    therefore extends the stable step, as intended.
+  - (ctrl) 2 fs without HMR: passes (298.4 K).
+  - Not yet tested: velocities carried unchanged from the non-HMR state
+    (hydrogen kinetic energy triples at the switch; review G2 point 2), the
+    48 fs pair-list interval at 4 fs, and whether QGPU's own HMR survives
+    4 fs on this input.
 - **G1 L4, L5a, N0** (job 35682082, `dc9575d`, T14 water edge 1a_1c,
   8 threads): **pass.** 1 vs 8 threads bitwise identical; same seed
   identical, different seeds differ; after 100 + 100 steps the counter is
