@@ -19,11 +19,13 @@ The binary is target/release/rustfep of this tree, built with
 directories: build/metal_bench/<label>/.
 """
 import argparse
+import datetime
 import fcntl
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import statistics
 import subprocess
 import sys
@@ -72,6 +74,62 @@ def power_state():
         return None
 
 
+def system_state():
+    """`pmset -g systemstate` (capabilities and power state), recorded at
+    the start and the end of a benchmark."""
+    try:
+        return " | ".join(l.strip() for l in subprocess.run(["pmset", "-g", "systemstate"], capture_output=True,
+                                                             text=True).stdout.splitlines()[:2])
+    except OSError:
+        return None
+
+
+def load():
+    """The four busiest other processes (%CPU, name), recorded at the
+    start and the end of a benchmark: the timings assume an idle machine
+    and background daemons cannot be stopped from here."""
+    try:
+        rows = subprocess.run(["ps", "-Ao", "pid=,pcpu=,comm=", "-r"], capture_output=True, text=True).stdout.splitlines()
+    except OSError:
+        return None
+    out = []
+    for row in rows:
+        pid, cpu, name = row.split(None, 2)
+        if int(pid) != os.getpid() and not name.endswith("/ps") and name != "ps":
+            out.append(f"{cpu}% {name.rsplit('/', 1)[-1]}")
+        if len(out) == 4:
+            break
+    return out
+
+
+def keep_awake():
+    """Holds a sleep assertion for the life of this process (`caffeinate
+    -s -i -w PID`). Observed 2026-12-10 with the lid closed: a block of
+    runs that spanned maintenance sleeps gave linear f4 6.5 ms/step, and
+    the same binary 2.5 with this assertion held. An idle-sleep assertion
+    alone (PreventUserIdleSystemSleep) did not prevent those sleeps."""
+    try:
+        return subprocess.Popen(["caffeinate", "-s", "-i", "-w", str(os.getpid())])
+    except OSError:
+        return None
+
+
+def sleep_events(start, end):
+    """The system's Sleep entries of `pmset -g log` between two epoch
+    times: a benchmark that spans one is void (see keep_awake). None if
+    the log cannot be read."""
+    try:
+        log = subprocess.run(["pmset", "-g", "log"], capture_output=True, text=True, errors="replace").stdout
+    except OSError:
+        return None
+    found = []
+    for line in log.splitlines():
+        m = re.match(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}) Sleep\s", line)
+        if m and start <= datetime.datetime.strptime(m[1], "%Y-%m-%d %H:%M:%S %z").timestamp() <= end:
+            found.append(" ".join(line.split())[:120])
+    return found
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("--rounds", type=int, default=7)
@@ -95,6 +153,8 @@ def main():
             print((d / "stderr.log").read_text())
         return
     configs = args.configs.split(",")
+    awake = keep_awake()
+    began, state, busy = time.time(), [system_state()], [load()]
     per_step = {c: [] for c in configs}
     wall = {c: [] for c in configs}
     for r in range(args.rounds):
@@ -106,18 +166,29 @@ def main():
             per_step[c].append(v)
             wall[c].append(t_long)
             print(f"round {r + 1} {c}: {v:.3f} ms/step ({args.long} steps in {t_long:.2f} s)", flush=True)
+    slept = sleep_events(began, time.time())
+    state.append(system_state())
+    busy.append(load())
     summary = {c: {"median_ms": statistics.median(v), "min_ms": min(v), "max_ms": max(v), "runs_ms": v,
                    "long_wall_s_median": statistics.median(wall[c]), "long_wall_s": wall[c]}
                for c, v in per_step.items()}
     record = {"label": args.label, "workload": "relaxed thrombin sphere (scripts/bench/metal_systems.py)",
               "short_steps": args.short, "long_steps": args.long, "rounds": args.rounds,
               "platform": platform.platform(), "machine": platform.machine(), "power": power_state(),
+              "sleep_events": slept, "sleep_assertion_held": awake is not None and awake.poll() is None,
+              "system_state_start_end": state, "busiest_processes_start_end": busy,
               "rustfep_commit": subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
                                                capture_output=True, text=True).stdout.strip(),
               "alt": args.alt, "results": summary}
+    if slept:
+        # Kept beside the runs for the record, never among the results.
+        (args.work / f"bench_{args.label}.VOID.json").write_text(json.dumps(record, indent=1) + "\n")
+        sys.exit(f"VOID: the machine slept {len(slept)} time(s) during the benchmark (keep it awake, "
+                 f"e.g. `caffeinate -s`); first: {slept[0]}")
     out = ROOT / f"docs/results/bench_{args.label}.json"
     out.write_text(json.dumps(record, indent=1) + "\n")
-    print(f"power: {record['power']}")
+    print(f"power: {record['power']}; sleep entries during the run: {slept}; sleep assertion held: "
+          f"{record['sleep_assertion_held']}; system state: {state}; busiest other processes: {busy}")
     for c, s in summary.items():
         print(f"{c:14s} median {s['median_ms']:7.3f} ms/step  (range {s['min_ms']:.3f}-{s['max_ms']:.3f}); "
               f"{args.long} steps: {s['long_wall_s_median']:.2f} s")
