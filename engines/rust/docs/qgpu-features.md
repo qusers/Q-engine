@@ -303,6 +303,21 @@ unchanged.
   0–1 and 10–11 accept 0.000 (inner pairs 0.22–0.70), and their BAR steps
   are +7.5 and −7.9 kcal/mol. Evenly spaced linear-λ windows leave no
   overlap next to the end states; no round trips. See amendment 1 of G5.
+- **G1 B3, first run with leap-frog BAOAB** (job 35712881, `098b523`, T14
+  water edge 1a_1c, 2 fs, 22 ps per arm): **fails** on the solvent.
+  Langevin 10/ps against Berendsen 10 fs: Tfree all 299.42 ± 0.23 vs
+  298.27 ± 0.05 K (+1.15 K, |z| 5.0); solvent 299.44 vs 298.28 K
+  (+1.17 K, |z| 5.1); solute 298.46 vs 297.94 K (passes); Upot −19436 ±
+  10 vs −19452 ± 10 kcal/mol (passes). The old QGPU scheme gave +3.15 K
+  in the solvent at 2 fs, so BAOAB removes about two thirds of it. The
+  rest is in the rigid (SETTLE) water.
+- **G1 L4, L5a, N0 with leap-frog BAOAB** (job 35712880, `098b523`):
+  **pass**; the split-versus-whole difference is 0.03–0.23 times the
+  Berendsen one.
+- **G5 R4 screen arm A** (job 35711873, 12 campaign windows, REST2 off):
+  ΔG −1.37 ± 0.31 (z −0.65); acceptance 0.025 and 0.050 at the end pairs
+  and 0.000 in the middle, as with REST2 on. REST2 is not the cause; the
+  window spacing is.
 - **Combined branch gate** (job 35711386, `feat/qgpu-integration`
   `a9a5ee5` = G1 + G2 + G5 + G6): fmt, clippy (`-D warnings`, workspace
   and rustfep-py) and the fixture-free roster pass (117 tests pass; every
