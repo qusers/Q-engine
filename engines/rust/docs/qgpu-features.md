@@ -228,6 +228,20 @@ reported as not useful on this leg (QGPU's later workflow, b539828c, puts
 REST2 on a separate branch at the end states instead). The criteria are
 unchanged.
 
+**Amendment 3 (2026-12-10, before the run).** All four R4 runs agree with
+the equilibrium ΔG (|z| ≤ 1.9) but fail acceptance at the same pairs,
+with or without REST2 and with 12 or 20 windows (screen arms A–C). The T14
+water leg has linear λ and no soft-core, so the windows at the crossover
+and next to the end states hold disjoint configurations. QGPU's HREX
+(#144) was written for soft-core FEP files. R4 is therefore evaluated on
+the soft-core T15 water leg of FEP_6e_1b (Gapsys, rendered by
+`scripts/neq/render_t15.py`), with 20 windows evenly spaced in λ (the
+nonlinear soft-core path) and REST2 off and on (rest_min 0.6). The
+criteria are unchanged: acceptance > 0.1 for every pair, and ΔG within
+3 combined SE of the rustFEP T15 equilibrium result for that leg
+(`thrombin_qligfep/campaign_t15_result.json`, 5 replicates). The T14
+runs stay recorded as failed for acceptance.
+
 ### G6 Python API parity (#139 and its follow-ups)
 
 - **A1.** A table in `docs/python-api.md` lists every public name and
@@ -339,6 +353,11 @@ unchanged.
   ΔG −1.37 ± 0.31 (z −0.65); acceptance 0.025 and 0.050 at the end pairs
   and 0.000 in the middle, as with REST2 on. REST2 is not the cause; the
   window spacing is.
+- **G5 R4 screen arm C** (job 35711875, 20 campaign windows, REST2 off):
+  ΔG −1.74 ± 0.21 (z −1.88, passes); acceptance 0.28–0.83 except **0.000
+  at the middle pair** and 0.075 at the last pair. With arms A and B this
+  shows the zero-acceptance pairs do not depend on REST2 or on the window
+  count: the linear-λ crossover of a hard-core (no soft-core) FEP file.
 - **G5 R4 screen arm B** (job 35711874, 20 campaign windows, REST2 0.6):
   ΔG −1.41 ± 0.13 (z −1.03, passes). Acceptance 0.55–0.75 for 16 of 19
   pairs, but 0.075 and 0.050 at the end pairs (λ2 0 → 0.005 and 0.995 →
