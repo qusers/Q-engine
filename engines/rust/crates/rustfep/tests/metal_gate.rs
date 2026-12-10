@@ -255,6 +255,14 @@ fn static_check(name: &str) {
     let repeat = metal.metal_check(&x).unwrap();
     assert_eq!(bits(&repeat.gpu), bits(&check.gpu));
     assert_eq!(bits(&repeat.gpu_energies), bits(&check.gpu_energies));
+    // The pass without energy sums (steps whose energies nothing reads)
+    // gives the same gradient in bits (docs/metal-12x.md, increment 2).
+    assert_eq!(
+        bits(&check.gpu_gradient_only),
+        bits(&check.gpu),
+        "{name}: the gradient-only pass differs from the pass with energies"
+    );
+    println!("{name}: gradient-only pass equal in bits to the pass with energies");
 }
 
 #[test]
@@ -299,6 +307,13 @@ fn metal_terms_along_a_trajectory_within_the_policy() {
         if check {
             let c = oracle.metal_check(&x_before).unwrap();
             let label = format!("thrombin step {istep}");
+            assert!(
+                c.gpu_gradient_only
+                    .iter()
+                    .zip(&c.gpu)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{label}: the gradient-only pass differs from the pass with energies"
+            );
             let (w, a) = within_policy(&label, &c.gpu, c.gpu_energies, &c.cpu, c.cpu_energies, &c);
             worst = worst.max(w);
             worst_abs = worst_abs.max(a);
@@ -365,6 +380,13 @@ fn metal_type2_pairs_within_the_policy() {
     assert!(n2 > 100, "only {n2} type-2 pairs listed");
     let c = sys.metal_check(&x).unwrap();
     let c0 = plain.metal_check(&x).unwrap();
+    assert!(
+        c.gpu_gradient_only
+            .iter()
+            .zip(&c.gpu)
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "thrombin type 2: the gradient-only pass differs from the pass with energies"
+    );
     let (worst, _) = within_policy(
         "thrombin type 2",
         &c.gpu,

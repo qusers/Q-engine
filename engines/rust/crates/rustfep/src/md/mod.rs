@@ -350,6 +350,9 @@ pub struct MetalCheck {
     /// Gradient and `E_pp`, `E_pw`, `E_ww` (el, vdW each) from the GPU.
     pub gpu: Vec<f64>,
     pub gpu_energies: [f64; 6],
+    /// The gradient of the pass without energy sums (the steps whose
+    /// energies nothing reads); the gate requires it to equal `gpu` in bits.
+    pub gpu_gradient_only: Vec<f64>,
     /// The same from Q's serial kernels (`nonbond_pp`, `nonbon2_pw`, …).
     pub cpu: Vec<f64>,
     pub cpu_energies: [f64; 6],
@@ -370,12 +373,18 @@ impl System {
             .unwrap_or_else(|e| panic!("{e}"));
         gpu.submit(x, true);
         let gpu_energies = gpu.finish(&mut g).flatten().unwrap_or([f64::NAN; 6]);
+        let mut gpu_gradient_only = vec![0.0; x.len()];
+        gpu.submit(x, false);
+        if gpu.finish(&mut gpu_gradient_only).is_none() {
+            gpu_gradient_only.fill(f64::NAN);
+        }
         let reference = gpu.reference(x);
         let mut d = vec![0.0; x.len()];
         let cpu_energies = self.cpu_pair_terms(x, &mut d);
         Some(MetalCheck {
             gpu: g,
             gpu_energies,
+            gpu_gradient_only,
             cpu: d,
             cpu_energies,
             reference,
