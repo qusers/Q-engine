@@ -218,6 +218,31 @@ result for that leg.
 - **Baseline** `90cf501` (contract only, code as `main`), job 35646152
   (`gate`): fmt, clippy and the fixture-free roster pass (91 tests pass;
   every other test fails only on its missing Q fixture).
+- **G2 4 fs experiment** (job 35704607, `4e9b440`, T14 protein edge
+  1a_1c, LINCS SETTLE, non_bond 12 unless stated; [hmr-4fs.md](hmr-4fs.md)):
+  | Arm (4 fs, HMR) | Result | mean Tfree | mean Upot (kcal/mol) |
+  | --- | --- | --- | --- |
+  | A: start without HMR, Berendsen 10 fs | crash 11 ps | | |
+  | A + velocities rescaled to HMR masses | crash 7 ps | | |
+  | B: start with HMR, Berendsen 10 fs | crash 8 ps | | |
+  | B, Berendsen 10 fs, non_bond 25 / 6 | crash 8 ps / 8 ps | | |
+  | B, SHAKE instead of LINCS | crash 7 ps | | |
+  | B, Berendsen **100 fs** | **100 ps, no hot atoms** | 299.7 K | −10070 |
+  | B, Langevin 1 / ps | 100 ps | 335.8 K | −9127 |
+  | B, Langevin 10 / ps | **400 ps, no hot atoms** | 327.8 K (max block 329.6) | −9200 |
+  | B, Langevin 100 / ps | 100 ps | 320.1 K | −7738 |
+  | control: 2 fs, no HMR, Berendsen 10 fs | 100 ps | 298.3 K | −10115 |
+
+  Findings: every crash is in a Phe/Tyr/Trp ring (CA–HA), mostly of
+  excluded-shell atoms; the start state and the pair-list interval do not
+  matter. The 10 fs Berendsen coupling is what fails: with 100 fs the run
+  is stable at 4 fs. Langevin is stable too, but the system is 22–38 K
+  too hot and its potential energy is 900–2400 kcal/mol higher, so this is
+  real heating, not a measurement artefact; it grows as the friction
+  falls. QGPU's integrator (`cpu_integrator.cpp:15-57`) applies the same
+  update as rustFEP. This is the same problem as the failed L3a (warm
+  water at 2 fs), much larger here. H3' is not met: a 30 K error is not
+  acceptable for FEP even where it stays inside ±30 K.
 - **G5 R4, first run** (job 35704902, `9137a86`, T14 water edge 6a_6e,
   12 evenly spaced windows, REST2 ladder 1 → 0.6 → 1, 80 cycles × 500
   steps, 8 threads, fast mode, 1005 s): ΔG = −0.96 ± 0.37 kcal/mol versus
