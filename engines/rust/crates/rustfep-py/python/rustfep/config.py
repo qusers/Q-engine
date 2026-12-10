@@ -16,6 +16,11 @@ from . import _inp, _native
 from .errors import InputError
 from .restraints import RESTRAINT_SECTIONS, validate_restraints
 
+MAX_INP_PATH_LEN = 80
+
+_PLACEHOLDER_TOPOLOGY = "rustfep_top.top"
+_PLACEHOLDER_FEP = "rustfep_fep.fep"
+_PLACEHOLDER_RESTART = "rustfep_restart.re"
 _PLACEHOLDER_FINAL = "rustfep_state.re"
 _PLACEHOLDER_ENERGY = "rustfep_memory.en"
 _PLACEHOLDER_TRAJECTORY = "rustfep_memory.dcd"
@@ -86,6 +91,49 @@ def _resolve_path(path_str, base_dir):
     if not p.is_absolute() and base_dir is not None:
         p = Path(base_dir) / p
     return str(p.resolve())
+
+
+def _try_format_inp_path(path_str, workdir):
+    """Format a `[files]` value relative to `workdir` when possible, without raising."""
+    if not path_str:
+        return ""
+    raw = os.fspath(path_str)
+    p = Path(raw).expanduser()
+    if not p.is_absolute() or workdir is None:
+        return raw
+    wd_raw = Path(workdir).expanduser()
+    wd_res = wd_raw.resolve()
+    p_res = p.resolve()
+    if p_res.is_relative_to(wd_res):
+        return os.fspath(p_res.relative_to(wd_res))
+    if wd_raw.is_absolute() and p.is_relative_to(wd_raw):
+        return os.fspath(p.relative_to(wd_raw))
+    if len(raw) > MAX_INP_PATH_LEN:
+        try:
+            rel = os.path.relpath(p_res, wd_res)
+        except ValueError:
+            rel = None
+        if rel is not None and len(rel) < len(raw):
+            return rel
+    return raw
+
+
+def format_inp_path(path_str, workdir, key):
+    """Format a `[files]` value for qdyn `.inp` text and enforce Q's 80-char limit.
+
+    Absolute paths under `workdir` are written relative to `workdir`. Absolute
+    paths outside `workdir` that exceed 80 characters are shortened with
+    `os.path.relpath` when that helps. Raises `InputError` if the result still
+    exceeds Q's 80-character file-name limit (`prmfile.f90::get_strings`).
+    """
+    candidate = _try_format_inp_path(path_str, workdir)
+    if len(candidate) > MAX_INP_PATH_LEN:
+        raise InputError(
+            f"[files] {key} path is {len(candidate)} characters, exceeding Q's "
+            f"{MAX_INP_PATH_LEN}-character file-name limit: {candidate!r}; "
+            "pass a closer workdir or use a shorter path"
+        )
+    return candidate
 
 
 def _parse_inp_exact(text):
@@ -212,10 +260,46 @@ class Config:
         if self.trajectory > 0 and not self.trajectory_file:
             raise InputError("trajectory > 0 needs trajectory_file (or set trajectory=0)")
         # Validate the fully resolved input through rustFEP's parser.
+        inp_text = self._to_inp_text(workdir=self._effective_workdir())
         try:
-            _native.parse_inp(self._to_inp_text())
+            _native.parse_inp(inp_text)
         except ValueError as e:
             raise InputError(str(e)) from None
+
+    def _effective_workdir(self) -> Path:
+        """Default workdir for rendering `[files]` paths when Engine(cfg) gets no workdir."""
+        if self._workdir is not None:
+            return Path(self._workdir).expanduser().resolve()
+        file_values = (
+            self.topology,
+            self.fep,
+            self.restart,
+            self.energy_file,
+            self.trajectory_file,
+            self.final_file,
+        )
+        abs_paths = [
+            Path(os.fspath(s)).expanduser().resolve()
+            for s in file_values
+            if s and Path(os.fspath(s)).expanduser().is_absolute()
+        ]
+        if not abs_paths:
+            return Path.cwd()
+        parents = [p.parent for p in abs_paths]
+        try:
+            common = Path(os.path.commonpath(parents))
+        except ValueError:
+            common = parents[0]
+        if all(len(_try_format_inp_path(s, common)) <= MAX_INP_PATH_LEN for s in file_values if s):
+            return common
+        longest_parent = max(abs_paths, key=lambda p: len(os.fspath(p))).parent
+        if all(
+            len(_try_format_inp_path(s, longest_parent)) <= MAX_INP_PATH_LEN
+            for s in file_values
+            if s
+        ):
+            return longest_parent
+        return common
 
     def _resolve(self):
         solute, solvent = self.solute_constraint_algorithm, self.solvent_constraint_algorithm
@@ -230,7 +314,7 @@ class Config:
             if getattr(self, name) is None:
                 object.__setattr__(self, name, values[name])
 
-    def _to_inp_text(self, *, resolving=False):
+    def _to_inp_text(self, *, workdir=None, resolving=False):
         """Render this Config to a qdyn `.inp` string."""
         text = self._base_text if self._base_text is not None else ""
         use_dev = bool(self._dev_constraints) or (
@@ -293,24 +377,73 @@ class Config:
             )
 
         # [files]
-        if self.topology:
-            text = _inp.set_key(text, "files", "topology", self.topology)
-        text = _inp.set_key(text, "files", "fep", self.fep or None)
-        text = _inp.set_key(text, "files", "restart", self.restart or None)
-        text = _inp.set_key(text, "files", "final", self.final_file or _PLACEHOLDER_FINAL)
-
         en_interval = self.energy or 0
-        if en_interval > 0:
-            text = _inp.set_key(text, "files", "energy", self.energy_file or _PLACEHOLDER_ENERGY)
-        else:
-            text = _inp.set_key(text, "files", "energy", None)
-
         trj_interval = self.trajectory or 0
-        if trj_interval > 0:
-            trj = self.trajectory_file or (_PLACEHOLDER_TRAJECTORY if resolving else "")
-            text = _inp.set_key(text, "files", "trajectory", trj or None)
+        if resolving:
+            text = _inp.set_key(
+                text, "files", "topology", _PLACEHOLDER_TOPOLOGY if self.topology else None
+            )
+            text = _inp.set_key(text, "files", "fep", _PLACEHOLDER_FEP if self.fep else None)
+            text = _inp.set_key(
+                text, "files", "restart", _PLACEHOLDER_RESTART if self.restart else None
+            )
+            text = _inp.set_key(text, "files", "final", _PLACEHOLDER_FINAL)
+            text = _inp.set_key(
+                text, "files", "energy", _PLACEHOLDER_ENERGY if en_interval > 0 else None
+            )
+            text = _inp.set_key(
+                text, "files", "trajectory", _PLACEHOLDER_TRAJECTORY if trj_interval > 0 else None
+            )
         else:
-            text = _inp.set_key(text, "files", "trajectory", None)
+            wd = (
+                Path(workdir).expanduser().resolve()
+                if workdir is not None
+                else self._effective_workdir()
+            )
+            text = _inp.set_key(
+                text,
+                "files",
+                "topology",
+                format_inp_path(self.topology, wd, "topology") if self.topology else None,
+            )
+            text = _inp.set_key(
+                text,
+                "files",
+                "fep",
+                format_inp_path(self.fep, wd, "fep") if self.fep else None,
+            )
+            text = _inp.set_key(
+                text,
+                "files",
+                "restart",
+                format_inp_path(self.restart, wd, "restart") if self.restart else None,
+            )
+            final_val = (
+                format_inp_path(self.final_file, wd, "final")
+                if self.final_file
+                else _PLACEHOLDER_FINAL
+            )
+            text = _inp.set_key(text, "files", "final", final_val)
+
+            if en_interval > 0:
+                ene_val = (
+                    format_inp_path(self.energy_file, wd, "energy")
+                    if self.energy_file
+                    else _PLACEHOLDER_ENERGY
+                )
+                text = _inp.set_key(text, "files", "energy", ene_val)
+            else:
+                text = _inp.set_key(text, "files", "energy", None)
+
+            if trj_interval > 0:
+                trj_val = (
+                    format_inp_path(self.trajectory_file, wd, "trajectory")
+                    if self.trajectory_file
+                    else None
+                )
+                text = _inp.set_key(text, "files", "trajectory", trj_val)
+            else:
+                text = _inp.set_key(text, "files", "trajectory", None)
 
         # [trajectory_atoms]
         if self.trajectory_atoms:

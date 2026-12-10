@@ -319,7 +319,7 @@ def test_g6_config_from_inp_direct_and_restraints(tmp_path):
     dist_r = DistRestraint(1, 3, 2.5, 4.0, 10.0, 0)
     seq_r = SeqRestraint(1, 2, 2.0, True, 0)
     ang_r = AngRestraint(1, 2, 3, 0, 120.0, 5.0)
-    wall_r = WallRestraint(1, 2, 10.0, 1.0, 1.0, 1.0, False)
+    wall_r = WallRestraint(3, 4, 10.0, 1.0, 1.0, 1.0, False)
 
     eng.update_config(
         separate_scaling=True,
@@ -467,12 +467,100 @@ def test_g6_run_result_foreign_lambdas_and_final_foreign_work(tmp_path):
     assert r_lin.n_targets == 0
 
 
+def test_g6_long_paths_relative_to_workdir_and_80_char_limit(tmp_path):
+    """Config/Engine write `[files]` paths relative to workdir (avoiding Q's 80-char truncation)
+    and raise a clear InputError naming the 80-character limit when a path cannot fit."""
+    long_dir = tmp_path / ("very_long_directory_name_" * 4)
+    long_dir.mkdir(parents=True)
+    top = long_dir / "sys.top"
+    fep = long_dir / "sys.fep"
+    top.write_text(_synthetic_topology_text())
+    fep.write_text(_shake_fep_text())
+    assert len(str(top.resolve())) > 80
+
+    inp = long_dir / "run.inp"
+    inp.write_text(_base_inp(
+        extra_md="shake_solvent             off\nshake_solute              off",
+        lambdas="0.5 0.5",
+    ))
+
+    # 1. Config.from_inp keeps resolved absolute paths on Config, but Engine writes relative paths.
+    cfg = Config.from_inp(inp, steps=2, energy_file="", final_file="")
+    assert Path(cfg.topology) == top.resolve()
+    assert Path(cfg.fep) == fep.resolve()
+    eng = Engine(cfg)
+    assert eng.get_setting("files", "topology") == "sys.top"
+    assert eng.get_setting("files", "fep") == "sys.fep"
+    assert eng.run().n_steps == 2
+
+    # 2. Direct Config(...) with long absolute paths under the same folder.
+    direct = Config(
+        topology=str(top),
+        fep=str(fep),
+        steps=2,
+        stepsize=1.0,
+        temperature=300.0,
+        initial_temperature=300.0,
+        seed=9,
+        constrain_solvent=False,
+        constrain_solute=False,
+        lambdas=(0.5, 0.5),
+    )
+    eng2 = Engine(direct)
+    assert eng2.get_setting("files", "topology") == "sys.top"
+    assert eng2.get_setting("files", "fep") == "sys.fep"
+    assert eng2.run().n_steps == 2
+
+    # 3. update_config with absolute output paths under workdir writes relative paths.
+    sub = long_dir / "sub"
+    sub.mkdir()
+    eng2.update_config(energy=5, energy_file=str(long_dir / "out.en"), final_file=sub / "out.re")
+    assert eng2.get_setting("files", "energy") == "out.en"
+    assert eng2.get_setting("files", "final") == "sub/out.re"
+
+    # 4. Un-shortenable filename (> 80 chars) raises InputError naming the 80-character limit.
+    too_long_name = long_dir / ("a" * 85 + ".top")
+    try:
+        Config(
+            topology=str(too_long_name),
+            steps=2,
+            stepsize=1.0,
+            temperature=300.0,
+            initial_temperature=300.0,
+            seed=9,
+            constrain_solvent=False,
+        )
+    except InputError as e:
+        assert "80" in str(e), f"error should mention 80-character limit: {e}"
+    else:
+        raise AssertionError("topology filename > 80 chars must raise InputError")
+
+    # 5. Distant workdir where even relpath > 80 chars raises InputError naming the 80-char limit.
+    far_dir = tmp_path / ("far_workdir_segment_" * 5)
+    far_dir.mkdir()
+    try:
+        Engine(direct, workdir=far_dir)
+    except InputError as e:
+        assert "80" in str(e), f"error should mention 80-character limit: {e}"
+    else:
+        raise AssertionError("un-shortenable topology path > 80 chars must raise InputError")
+
+    # 6. update_config with an un-shortenable > 80-char output filename raises InputError.
+    try:
+        eng2.update_config(energy_file=str(long_dir / ("e" * 85 + ".en")))
+    except InputError as e:
+        assert "80" in str(e), f"error should mention 80-character limit: {e}"
+    else:
+        raise AssertionError("energy_file > 80 chars must raise InputError")
+
+
 def main():
     tests = [
         test_g3_s2_fep_shake_rebuilt_on_update_config_lambdas,
         test_g6_exception_hierarchy_and_typed_errors,
         test_g6_config_from_inp_direct_and_restraints,
         test_g6_run_result_foreign_lambdas_and_final_foreign_work,
+        test_g6_long_paths_relative_to_workdir_and_80_char_limit,
     ]
     for fn in tests:
         with tempfile.TemporaryDirectory() as td:

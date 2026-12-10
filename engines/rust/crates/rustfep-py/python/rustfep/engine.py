@@ -18,7 +18,7 @@ from pathlib import Path
 import numpy as np
 
 from . import _inp, _native
-from .config import Config
+from .config import Config, format_inp_path
 from .energy import FrameEnergies, RunResult
 from .errors import InputError, _wrap_runtime
 from .restraints import RESTRAINT_SECTIONS, validate_restraints
@@ -85,8 +85,9 @@ class Engine:
         self._precision = "double"
         _ = device
         if isinstance(inp, Config):
-            text = inp._to_inp_text()
-            default_dir = Path(inp._workdir) if inp._workdir else Path.cwd()
+            default_dir = inp._effective_workdir()
+            self._workdir = Path(workdir).expanduser().resolve() if workdir else default_dir
+            text = inp._to_inp_text(workdir=self._workdir)
             write = {
                 "energy": bool(inp.energy_file),
                 "trajectory": bool(inp.trajectory_file),
@@ -98,12 +99,13 @@ class Engine:
                 raise InputError(f"Input file does not exist: {path}")
             text = path.read_text()
             default_dir = path.resolve().parent
+            self._workdir = Path(workdir).expanduser().resolve() if workdir else default_dir
             write = {"energy": True, "trajectory": True, "final": True}
         else:
             text = str(inp)
             default_dir = Path.cwd()
+            self._workdir = Path(workdir).expanduser().resolve() if workdir else default_dir
             write = {"energy": True, "trajectory": True, "final": True}
-        self._workdir = Path(workdir).expanduser().resolve() if workdir else default_dir
         try:
             self._native = _native.NativeEngine(text, str(self._workdir))
         except ValueError as e:
@@ -264,7 +266,8 @@ class Engine:
             key = _FILES[name]
             write[key] = bool(value)
             if value:
-                text = _inp.set_key(text, "files", key, str(value))
+                formatted = format_inp_path(os.fspath(value), self._workdir, key)
+                text = _inp.set_key(text, "files", key, formatted)
         text = self._normalise(text)
         try:
             self._native.set_input(text)  # parses: raises before anything changes

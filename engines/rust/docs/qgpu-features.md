@@ -274,6 +274,11 @@ from #144 (at `a0e8eb98`) to the `rustfep` package, using the in-memory
   `WallRestraint`. `Engine` now accepts `Config` (as well as path/text),
   `device=0` (ignored on CPU/Metal), `precision="double"` (any other value
   raises `InputError`), and exposes `engine.config` and `engine.precision`.
+  When rendering `.inp` text from `Config` or `Engine.update_config`, `[files]`
+  paths under `workdir` are written relative to `workdir` (avoiding silent
+  truncation at Q's 80-character `prmfile` limit), and any path that still
+  exceeds 80 characters raises `InputError` naming the limit; existing
+  path/text inputs (`Engine(path)`, `Engine.from_inp`) are untouched (**N0**).
 - **`Engine.update_config`**: added QGPU's non-G1/G2/G5 keys
   (`constrain_solvent`, `constrain_solute`, `constrain_hydrogens`,
   `separate_scaling`, `shell_force`, `foreign_lambdas`, `trajectory_atoms`,
