@@ -303,6 +303,14 @@ unchanged.
   0–1 and 10–11 accept 0.000 (inner pairs 0.22–0.70), and their BAR steps
   are +7.5 and −7.9 kcal/mol. Evenly spaced linear-λ windows leave no
   overlap next to the end states; no round trips. See amendment 1 of G5.
+- **Combined branch gate** (job 35711386, `feat/qgpu-integration`
+  `a9a5ee5` = G1 + G2 + G5 + G6): fmt, clippy (`-D warnings`, workspace
+  and rustfep-py) and the fixture-free roster pass (117 tests pass; every
+  other test fails only on its missing Q fixture). Integration tests:
+  rest_scale 6/6 (R1 bitwise at s = 1; R2 components, finite-difference
+  forces in all six mode/rule cases, foreign work to 1e-8, fast = exact),
+  qgpu_audit 2/2 (S2), hmr 5/5 (H1, H2, N0), langevin 5/5 (L1, L2, L4,
+  L5, N0). Python (job 35709160, `c7c866f`): 16/16 (R3, S2, A2, H1).
 - **G5 R4, second run** (job 35709161, campaign schedule, 12 windows,
   REST2 1 → 0.6 → 1): ΔG = −1.63 ± 0.26 against −1.11 ± 0.26 (z = −1.39,
   passes). Acceptance fails again: 0.025 and 0.050 at the end pairs
