@@ -173,14 +173,25 @@ fn build_topology(geometric: bool) -> Topology {
     }
     mark(&mut list14, 6, 9);
 
-    let charge_groups: Vec<ChargeGroup> = (1..=nat_solute as i32)
+    // One group per solute atom, then one per water (oxygen as switch atom),
+    // as Q topologies list them; LRF needs each water in its own group.
+    let mut charge_groups: Vec<ChargeGroup> = (1..=nat_solute as i32)
         .map(|a| ChargeGroup {
             iswitch: a,
             first: a,
             last: a,
         })
         .collect();
-    let cgpatom: Vec<i32> = (1..=nat_solute as i32).collect();
+    let ncgp_solute = charge_groups.len() as i32;
+    for o in (nat_solute + 1..=n).step_by(3) {
+        let o = o as i32;
+        charge_groups.push(ChargeGroup {
+            iswitch: o,
+            first: o,
+            last: o + 2,
+        });
+    }
+    let cgpatom: Vec<i32> = (1..=n as i32).collect();
 
     Topology {
         version: 5.1,
@@ -226,7 +237,7 @@ fn build_topology(geometric: bool) -> Topology {
             imp0: 180.0,
         }],
         crg,
-        ncgp_solute: charge_groups.len() as i32,
+        ncgp_solute,
         charge_groups,
         iuse_switch_atom: 0,
         cgpatom,
