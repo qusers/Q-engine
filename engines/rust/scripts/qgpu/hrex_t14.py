@@ -10,12 +10,15 @@ Accepts either:
 
 Equilibrates in memory through eq1.inp..eq5.inp (replacing literal SEED_VAR with an
 integer seed), runs prepare() and 12-window HREX with REST2 scaling built from
-md_0500_0500.inp by changing lambdas, writes ONE summary TSV to <out.tsv>, prints
-acceptance per pair and BAR dG +/- SE, and exits non-zero if any pair acceptance <= 0.1
-or |z| > 3 against the fep_two_pr rustFEP equilibrium water-leg reference.
+md_0500_0500.inp by changing lambdas (by default subsampled from the equilibrium
+campaign schedule in manifest.json; see --schedule), writes ONE summary TSV to
+<out.tsv>, prints chosen windows, acceptance per pair, and BAR dG +/- SE, and exits
+non-zero if any pair acceptance <= 0.1 or |z| > 3 against the fep_two_pr rustFEP
+equilibrium water-leg reference.
 """
 
 import argparse
+import json
 import math
 import os
 from pathlib import Path
@@ -66,6 +69,42 @@ def resolve_edge_dir(input_path: Path, edge_name: str) -> Path:
 def edge_key(edge_dir: Path) -> str:
     name = edge_dir.name
     return name[4:] if name.startswith("FEP_") else name
+
+
+def find_manifest(input_path: Path, edge_dir: Path) -> Path:
+    """Locate manifest.json relative to the given input path, edge dir, or $QGPU_T14_CASES."""
+    candidates = [
+        input_path / "manifest.json",
+        edge_dir / "manifest.json",
+        edge_dir.parent / "manifest.json",
+        edge_dir.parent.parent / "manifest.json",
+    ]
+    env_cases = os.environ.get("QGPU_T14_CASES")
+    if env_cases:
+        candidates.append(Path(env_cases) / "manifest.json")
+    seen = set()
+    searched = []
+    for cand in candidates:
+        resolved = cand.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        searched.append(str(cand))
+        if cand.is_file():
+            return cand
+    raise FileNotFoundError(f"cannot locate manifest.json; searched: {', '.join(searched)}")
+
+
+def campaign_windows(manifest_path: Path, n: int) -> list[tuple[float, float]]:
+    """Build `n` windows by subsampling the equilibrium campaign `order` in manifest.json."""
+    data = json.loads(manifest_path.read_text())
+    order = data.get("order")
+    if not isinstance(order, list) or not order:
+        raise ValueError(f"manifest {manifest_path} missing non-empty 'order' list")
+    md_names = [name for name in order if isinstance(name, str) and name.startswith("md_")]
+    names = md_names if md_names else order
+    pairs = hrex.window_pairs(names)
+    return hrex.select_windows(pairs, n)
 
 
 def _load_inp(path: Path, seed_int: int) -> str:
@@ -128,6 +167,12 @@ def main(argv=None):
         help="Output summary TSV path (default: hrex_t14.tsv)",
     )
     ap.add_argument("--edge", default="FEP_6a_6e", help="Edge name when given $QGPU_T14_CASES root")
+    ap.add_argument(
+        "--schedule",
+        choices=("campaign", "even"),
+        default="campaign",
+        help="Lambda schedule: subsample manifest.json campaign order or even spacing (default: campaign)",
+    )
     ap.add_argument("--windows", type=int, default=12, help="Number of lambda windows (default: 12)")
     ap.add_argument("--prepare-steps", type=int, default=2000, help="Steps per window in prepare()")
     ap.add_argument("--cycles", type=int, default=80, help="HREX cycles (default: 80)")
@@ -147,27 +192,40 @@ def main(argv=None):
     if args.fast:
         rustfep.set_fast(True)
 
-    edge_dir = resolve_edge_dir(Path(args.input_dir), args.edge)
+    input_path = Path(args.input_dir)
+    edge_dir = resolve_edge_dir(input_path, args.edge)
     key = edge_key(edge_dir)
+    if args.schedule == "campaign":
+        manifest_path = find_manifest(input_path, edge_dir)
+        wins = campaign_windows(manifest_path, args.windows)
+    else:
+        manifest_path = None
+        wins = hrex.even_windows(args.windows)
+    scales = hrex.rest_ladder(args.windows, args.rest_min)
+
     print(
         f"R4 T14 water HREX: edge={key} dir={edge_dir} "
         f"threads={rustfep.threads()} fast={rustfep.fast()}",
         flush=True,
     )
     print(
-        f"schedule: windows={args.windows} prepare={args.prepare_steps} "
+        f"schedule: mode={args.schedule} windows={args.windows} prepare={args.prepare_steps} "
         f"cycles={args.cycles} block={args.block} energy={args.energy} "
         f"rest_min={args.rest_min} skip_cycles={args.skip_cycles} seed={args.seed}",
         flush=True,
     )
+    if manifest_path is not None:
+        print(f"Campaign manifest: {manifest_path}", flush=True)
+    print(
+        "Windows (lambda1, lambda2): "
+        + " ".join(f"({l1:.4f},{l2:.4f})" for l1, l2 in wins),
+        flush=True,
+    )
+    print(f"REST2 ladder: {scales}", flush=True)
 
     t_all = time.monotonic()
     eng = equilibrate(edge_dir, args.seed)
     temp = eng.temperature
-
-    wins = hrex.even_windows(args.windows)
-    scales = hrex.rest_ladder(args.windows, args.rest_min)
-    print(f"REST2 ladder: {scales}", flush=True)
 
     t0 = time.monotonic()
     starts = hrex.prepare(eng, wins, steps=args.prepare_steps, scales=scales)

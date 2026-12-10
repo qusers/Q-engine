@@ -73,6 +73,25 @@ def window_pairs(paths: Sequence) -> list[tuple[float, float]]:
     return out
 
 
+def select_windows(
+    pairs: Sequence[tuple[float, float]],
+    n: int,
+) -> list[tuple[float, float]]:
+    """Subsample `n` windows spanning `pairs` (sorted by lambda_2 ascending).
+
+    Picks indices `round(k * (len(pairs) - 1) / (n - 1))` for `k = 0 .. n - 1`,
+    preserving non-uniform (e.g. sigmoidal) spacing from an equilibrium campaign.
+    """
+    n = int(n)
+    if n < 2:
+        raise ValueError(f"need at least two windows, got {n}")
+    ordered = sorted(((float(a), float(b)) for a, b in pairs), key=lambda pair: pair[1])
+    if len(ordered) < n:
+        raise ValueError(f"cannot pick {n} windows from only {len(ordered)} pairs")
+    last = len(ordered) - 1
+    return [ordered[round(k * last / (n - 1))] for k in range(n)]
+
+
 def _logsumexp(a: np.ndarray) -> float:
     m = float(np.max(a))
     if not np.isfinite(m):

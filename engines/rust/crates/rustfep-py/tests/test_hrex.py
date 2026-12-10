@@ -89,6 +89,45 @@ def test_even_windows_and_window_pairs():
     assert parsed == [(1.0, 0.0), (0.5, 0.5), (0.0, 1.0)]
 
 
+def test_select_windows_campaign_sigmoidal_and_errors():
+    # Synthetic 101-window sigmoidal campaign in execution order (midpoint outward),
+    # mimicking QligFEP's manifest.json `order` (names without .inp).
+    t = np.linspace(-1.0, 1.0, 101)
+    lam2_sorted = 0.5 * (1.0 + np.tanh(2.5 * t) / np.tanh(2.5))
+    lam2_sorted[0], lam2_sorted[-1] = 0.0, 1.0
+    names_sorted = [
+        f"md_{round((1.0 - x) * 1000):04d}_{round(x * 1000):04d}"
+        for x in lam2_sorted
+    ]
+    order = [names_sorted[50]] + names_sorted[49::-1] + names_sorted[51:]
+    assert len(order) == 101
+
+    pairs = hrex.window_pairs(order)
+    assert len(pairs) == 101
+    assert pairs[0] == (1.0, 0.0) and pairs[-1] == (0.0, 1.0)
+
+    wins = hrex.select_windows(pairs, 12)
+    expected_idx = [round(k * 100 / 11) for k in range(12)]
+    assert expected_idx == [0, 9, 18, 27, 36, 45, 55, 64, 73, 82, 91, 100]
+    assert wins == [pairs[i] for i in expected_idx]
+    assert wins[0] == (1.0, 0.0) and wins[-1] == (0.0, 1.0)
+    # Sigmoidal campaign subsampling is denser at the ends than at the midpoint.
+    gaps = [wins[k + 1][1] - wins[k][1] for k in range(11)]
+    assert gaps[0] < gaps[5] and gaps[-1] < gaps[5]
+
+    # Unsorted pair list gives the exact same result.
+    assert hrex.select_windows(list(reversed(pairs)), 12) == wins
+
+    # Invalid arguments raise ValueError.
+    for bad_pairs, bad_n in ((pairs, 1), (pairs[:5], 6), ([], 2)):
+        try:
+            hrex.select_windows(bad_pairs, bad_n)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for ({len(bad_pairs)} pairs, n={bad_n})")
+
+
 # ---------------------------------------------------------------------------
 # BAR on analytic work distributions
 
