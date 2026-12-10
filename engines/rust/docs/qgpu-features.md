@@ -197,6 +197,11 @@ from #144 (at `a0e8eb98`) to the `rustfep` package, using the in-memory
 - **Baseline** `90cf501` (contract only, code as `main`), job 35646152
   (`gate`): fmt, clippy and the fixture-free roster pass (91 tests pass;
   every other test fails only on its missing Q fixture).
+- **G1 L4, L5a, N0** (job 35682082, `dc9575d`, T14 water edge 1a_1c,
+  8 threads): **pass.** 1 vs 8 threads bitwise identical; same seed
+  identical, different seeds differ; after 100 + 100 steps the counter is
+  200, a reset counter diverges (|dx| ≈ 2.6 Å), and the split-versus-whole
+  difference with Langevin is 0.6–3.8 times the Berendsen one (limit 10).
 - **G1 L3a/L3b** (job 35682081, `9e66b6e`+`dc9575d` scripts, T14 water
   edge 1a_1c, 20 ps per arm, 20 blocks): **both fail.**
   - Langevin (γ = 10/ps) excess ΔT for (2, 1, 0.5 fs): all +3.35, +1.76,
