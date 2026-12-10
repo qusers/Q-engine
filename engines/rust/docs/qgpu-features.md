@@ -197,3 +197,19 @@ from #144 (at `a0e8eb98`) to the `rustfep` package, using the in-memory
 - **Baseline** `90cf501` (contract only, code as `main`), job 35646152
   (`gate`): fmt, clippy and the fixture-free roster pass (91 tests pass;
   every other test fails only on its missing Q fixture).
+- **G1 L3a/L3b** (job 35682081, `9e66b6e`+`dc9575d` scripts, T14 water
+  edge 1a_1c, 20 ps per arm, 20 blocks): **both fail.**
+  - Langevin (γ = 10/ps) excess ΔT for (2, 1, 0.5 fs): all +3.35, +1.76,
+    +1.15 K (p = 0.77); solvent +3.15, +1.81, +1.16 K (p = 0.72); solute
+    +12.79, −0.49, +0.42 K (p = 2.46). The solute excess vanishes as dt²
+    (stiff unconstrained modes); the solvent excess does not. It fits
+    ΔT ≈ 0.47 K + 1.34 K·(dt/fs), a first-order term. The leap-frog
+    dt² hypothesis of amendment 1 is refuted for the solvent.
+  - Berendsen control: a constant +0.25 to +0.30 K in the solvent at every
+    dt (SE 0.05 K, |z| 5–6); solute within 1 SE. This is the unchanged
+    Q-identical Berendsen path, so L3b's assumption was also wrong.
+  - Open: whether the first-order solvent term comes from QGPU's scheme
+    itself (noise added to the half-step velocity, then SETTLE and
+    v = Δx/dt) or from the port. Next: run QGPU's CPU path at `cd32f09f`
+    on the same input, and a pure-water box, before any change.
+
