@@ -162,6 +162,10 @@ pub(super) struct ParState {
     pub(super) legacy_absent: bool,
     /// Metal path: the neighbour table of the current lists.
     pub(super) gpu_table: crate::neighbours::NeighbourTable,
+    /// Metal path: Q-atom pairs left on the f64 CPU kernels (1-4 partners,
+    /// non-code-1 pairs, partial runs).
+    pub(super) gpu_qp_cpu_fallback: Vec<QPPair>,
+    pub(super) gpu_qw_cpu_fallback: Vec<usize>,
     pub(super) pp: Option<crate::par::Rows>,
     pub(super) pp_buf: std::cell::RefCell<crate::par::Buffers<[f64; 3]>>,
     /// Solute–water, and arithmetic-rule water–water (sphere): rows, and
@@ -413,6 +417,18 @@ impl System {
                 self.par.qw = (rows && !self.sp.geometric)
                     .then(|| self.sv.qw_rows(self.natom, qp, &self.qw_list));
                 self.qlists_built = true;
+                if let Some(gpu) = &mut self.gpu {
+                    let (cpu_qp, cpu_qw) = gpu.build_q_lists(
+                        qp,
+                        &self.sp,
+                        &self.sv,
+                        &self.qp_list,
+                        &self.qw_list,
+                        &self.lambdas,
+                    );
+                    self.par.gpu_qp_cpu_fallback = cpu_qp;
+                    self.par.gpu_qw_cpu_fallback = cpu_qw;
+                }
             }
         }
     }
@@ -911,17 +927,65 @@ impl System {
         }
         let nb = crate::par::blocks();
         let mut bufs = std::mem::take(&mut self.par.fast_bufs);
-        // Metal: the GPU terms start now and are collected after the CPU
-        // terms into one more buffer, the last of the reduction.
+        // Metal: decide whether this unobserved step uses the Increment 5
+        // CPU-idle-during-GPU schedule (Case A: Gapsys or no-Q sphere) or the
+        // Increment 2 overlapped schedule (observed steps, or Case B: Beutler,
+        // linear, or `set_metal_q(false)`).
         let on_gpu = self.gpu.is_some();
+        let (mut gpu_quiet_schedule, mut bonded_on_gpu, mut q_on_gpu) = (false, false, false);
         if let Some(gpu) = &mut self.gpu {
             gpu.sync(&self.sp, &self.sv)
                 .unwrap_or_else(|e| panic!("{e}"));
-            gpu.submit(x, need_energies);
+            if !need_energies {
+                let q_covered = if self.metal_q {
+                    if let Some((qp, _)) = &self.q {
+                        gpu.sync_q(&self.sp, &self.sv, Some(qp), &self.lambdas)
+                            .unwrap_or_else(|e| panic!("{e}"));
+                        let active = gpu.q_active();
+                        q_on_gpu = active;
+                        active
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                };
+                if q_covered {
+                    gpu_quiet_schedule = true;
+                    if self.metal_bonded {
+                        bonded_on_gpu = gpu
+                            .sync_bonded(&self.bonded)
+                            .unwrap_or_else(|e| panic!("{e}"));
+                    }
+                }
+            }
         }
-        bufs.resize(nb + 1 + usize::from(on_gpu), Vec::new());
+        bufs.resize(
+            nb + 1 + usize::from(on_gpu) + usize::from(bonded_on_gpu) + usize::from(q_on_gpu),
+            Vec::new(),
+        );
         for b in &mut bufs {
             b.resize(x.len(), 0.0);
+        }
+        let mut gpu_finish: Option<Finish> = None;
+        if let Some(gpu) = &mut self.gpu {
+            gpu.submit_step(x, need_energies, bonded_on_gpu, q_on_gpu);
+            if gpu_quiet_schedule {
+                // Increment 5 (Case A): wait for GPU completion BEFORE spawning
+                // any Rayon worker threads so the CPU stays idle during the GPU
+                // pass.
+                let (pair_buf, rest_bufs) = bufs[nb + 1..].split_at_mut(1);
+                let (bonded_buf, q_buf) = match (bonded_on_gpu, q_on_gpu) {
+                    (true, true) => {
+                        let (b, q) = rest_bufs.split_at_mut(1);
+                        (Some(b[0].as_mut_slice()), Some(q[0].as_mut_slice()))
+                    }
+                    (true, false) => (Some(rest_bufs[0].as_mut_slice()), None),
+                    (false, true) => (None, Some(rest_bufs[0].as_mut_slice())),
+                    (false, false) => (None, None),
+                };
+                gpu_finish = Some(gpu.finish_step(&mut pair_buf[0], bonded_buf, q_buf));
+            }
         }
         let (sp, sv, b, lambdas) = (&self.sp, &self.sv, &self.bonded, &self.lambdas);
         // Field by field: the restraints below borrow other fields mutably.
@@ -939,6 +1003,8 @@ impl System {
             &self.par.fast_ww,
         );
         let (qp_list, qw_list, lrf) = (&self.qp_list, &self.qw_list, &self.lrf);
+        let (gpu_qp_fallback, gpu_qw_fallback) =
+            (&self.par.gpu_qp_cpu_fallback, &self.par.gpu_qw_cpu_fallback);
         let order = PairKernel::fast_order(sp.geometric);
         let ns = lambdas.len();
         let block = crate::par::block_range;
@@ -965,6 +1031,18 @@ impl System {
                 let tq = profile::start();
                 qp.qq_energy(sp, lambdas, x, dd, &mut e.q);
                 profile::lap(profile::QQ_KERNEL, tq);
+                // When the GPU evaluates the dense Gapsys Q-atom pairs, the few
+                // pairs it does not take (1-4, non-code-1, partial runs) stay in
+                // the f64 CPU kernel so every pair is evaluated exactly once.
+                if q_on_gpu {
+                    if !gpu_qp_fallback.is_empty() {
+                        let mut dummy = vec![QEnergies::default(); ns];
+                        qp.qp_energy(sp, gpu_qp_fallback, None, lambdas, x, dd, &mut dummy);
+                    }
+                    if !gpu_qw_fallback.is_empty() && sv.nwat > 0 {
+                        let _ = sv.qw_energy(sp, qp, gpu_qw_fallback, None, lambdas, x, dd);
+                    }
+                }
                 for (s, &l) in lambdas.iter().enumerate() {
                     e.q_bonded.push(qb.state(s, l, x, dd, morse));
                 }
@@ -982,21 +1060,31 @@ impl System {
                 };
                 let tb = profile::start();
                 let (rs, rw) = (0..b.nbonds_solute, b.nbonds_solute..b.bonds.len());
-                o.bonded[0] = b.bond(piece(rs), x, dd);
+                if !bonded_on_gpu {
+                    o.bonded[0] = b.bond(piece(rs), x, dd);
+                }
                 o.bonded[1] = b.bond(piece(rw), x, dd);
                 let (rs, rw) = (0..b.nangles_solute, b.nangles_solute..b.angles.len());
-                o.bonded[2] = b.angle_mode::<true>(piece(rs.clone()), x, dd);
+                if !bonded_on_gpu {
+                    o.bonded[2] = b.angle_mode::<true>(piece(rs.clone()), x, dd);
+                }
                 o.bonded[3] = b.angle_mode::<true>(piece(rw.clone()), x, dd);
                 if b.ff_type == FF_CHARMM {
-                    o.bonded[2] += b.urey_bradley(piece(rs), x, dd);
+                    if !bonded_on_gpu {
+                        o.bonded[2] += b.urey_bradley(piece(rs), x, dd);
+                    }
                     o.bonded[3] += b.urey_bradley(piece(rw), x, dd);
                 }
                 let tt = profile::start();
-                o.bonded[4] = b.torsion_mode::<true>(piece(0..b.ntors_solute), x, dd);
+                if !bonded_on_gpu {
+                    o.bonded[4] = b.torsion_mode::<true>(piece(0..b.ntors_solute), x, dd);
+                }
                 o.bonded[5] =
                     b.torsion_mode::<true>(piece(b.ntors_solute..b.torsions.len()), x, dd);
                 profile::lap(profile::TORSION_KERNEL, tt);
-                o.bonded[6] = b.improper_mode::<true>(piece(0..b.nimps_solute), x, dd);
+                if !bonded_on_gpu {
+                    o.bonded[6] = b.improper_mode::<true>(piece(0..b.nimps_solute), x, dd);
+                }
                 o.bonded[7] =
                     b.improper_mode::<true>(piece(b.nimps_solute..b.impropers.len()), x, dd);
                 let tb = profile::lap(profile::BONDED_KERNEL, tb);
@@ -1019,10 +1107,18 @@ impl System {
                 if kernels.qp.is_some() {
                     o.e.q = vec![QEnergies::default(); ns];
                 }
-                // Metal: solute–solute, solute–water and water–water run
-                // on the GPU.
-                let on_cpu =
-                    |k: PairKernel| !on_gpu || matches!(k, PairKernel::Qp | PairKernel::Qw);
+                // Metal: solute–solute, solute–water and water–water run on
+                // the GPU; on unobserved Gapsys steps (`q_on_gpu`), dense
+                // Q-solute and Q-water pairs run on the GPU as well.
+                let on_cpu = |k: PairKernel| {
+                    if !on_gpu {
+                        true
+                    } else if matches!(k, PairKernel::Qp | PairKernel::Qw) {
+                        !q_on_gpu
+                    } else {
+                        false
+                    }
+                };
                 for kernel in order {
                     if kernels.runs(kernel) && on_cpu(kernel) {
                         let t = profile::start();
@@ -1083,29 +1179,58 @@ impl System {
             outs
         };
         profile::lap(profile::REGION, t);
-        // Metal: the CPU buffers are reduced while the GPU still runs; its
-        // buffer is added last, as `reduce_blocks` would add it.
+        // Metal: reduce CPU buffers in fixed order; on overlapped steps
+        // (observed steps and Case B), collect the ordinary GPU pass afterwards.
         let t = profile::start();
         crate::par::reduce_blocks(&bufs[..nb + 1], d);
         profile::lap(profile::REDUCE, t);
-        let gpu_energies = self.gpu.as_mut().map(|gpu| gpu.finish(&mut bufs[nb + 1]));
-        // A nonfinite GPU result (f32 overflow at a very close contact):
-        // the same terms on the same lists in f64 with Q's serial kernels.
-        // On unobserved steps the pp/pw/ww energy fields are poisoned with NaN
-        // so stale or plausible-looking zeros can never leak if read.
-        let gpu_energies = gpu_energies.map(|g| match g {
-            Some(en) => en.unwrap_or([f64::NAN; 6]),
-            None => {
-                let buf = &mut bufs[nb + 1];
-                buf.iter_mut().for_each(|v| *v = 0.0);
-                let en = self.cpu_pair_terms(x, buf);
-                if need_energies { en } else { [f64::NAN; 6] }
+        if on_gpu && !gpu_quiet_schedule {
+            gpu_finish = self
+                .gpu
+                .as_mut()
+                .map(|gpu| gpu.finish_step(&mut bufs[nb + 1], None, None));
+        }
+        // Independent P7 fallbacks: a nonfinite GPU result in ordinary pairs,
+        // solute bonded, or Gapsys Q-pairs is recomputed in f64 on the CPU
+        // into its own dedicated buffer. On unobserved steps, skipped energy
+        // fields are poisoned with NaN so stale or plausible zeros cannot leak.
+        let gpu_energies = gpu_finish.map(|f| {
+            if bonded_on_gpu && f.bonded_nonfinite {
+                let buf = &mut bufs[nb + 2];
+                buf.fill(0.0);
+                self.cpu_solute_bonded_terms(x, buf);
+            }
+            if q_on_gpu && f.q_nonfinite {
+                let q_idx = nb + 2 + usize::from(bonded_on_gpu);
+                let buf = &mut bufs[q_idx];
+                buf.fill(0.0);
+                self.cpu_gpu_q_terms(x, buf);
+            }
+            match f.pairs {
+                Some(en) => en.unwrap_or([f64::NAN; 6]),
+                None => {
+                    let buf = &mut bufs[nb + 1];
+                    buf.fill(0.0);
+                    let en = self.cpu_pair_terms(x, buf);
+                    if need_energies { en } else { [f64::NAN; 6] }
+                }
             }
         });
         if on_gpu {
             let t = profile::start();
             for (o, v) in d.iter_mut().zip(&bufs[nb + 1]) {
                 *o += v;
+            }
+            if bonded_on_gpu {
+                for (o, v) in d.iter_mut().zip(&bufs[nb + 2]) {
+                    *o += v;
+                }
+            }
+            if q_on_gpu {
+                let q_idx = nb + 2 + usize::from(bonded_on_gpu);
+                for (o, v) in d.iter_mut().zip(&bufs[q_idx]) {
+                    *o += v;
+                }
             }
             profile::lap(profile::REDUCE, t);
         }
@@ -1142,6 +1267,12 @@ impl System {
             e.improper,
             e.w_improper,
         ] = bonded;
+        if bonded_on_gpu {
+            e.bond = f64::NAN;
+            e.angle = f64::NAN;
+            e.torsion = f64::NAN;
+            e.improper = f64::NAN;
+        }
         if let Some(g) = gpu_energies {
             [e.pp_el, e.pp_vdw, e.pw_el, e.pw_vdw, e.ww_el, e.ww_vdw] = g;
         }
@@ -1154,6 +1285,13 @@ impl System {
             (a.qq_el, a.qq_vdw) = (v.qq_el, v.qq_vdw);
             a.qp_el += v.qp_el;
             a.qp_vdw += v.qp_vdw;
+        }
+        if q_on_gpu {
+            for a in &mut e.q {
+                a.qp_el = f64::NAN;
+                a.qp_vdw = f64::NAN;
+            }
+            e.qw.fill((f64::NAN, f64::NAN));
         }
     }
 
@@ -1309,6 +1447,8 @@ impl System {
         self.par.fast = fast;
         if !fast {
             self.gpu = None;
+            self.par.gpu_qp_cpu_fallback.clear();
+            self.par.gpu_qw_cpu_fallback.clear();
         }
         if changed {
             self.rebuild_lists();
@@ -1320,6 +1460,33 @@ impl System {
         self.gpu.is_some() && self.fast()
     }
 
+    /// Whether GPU solute bonded evaluation on unobserved Metal steps is
+    /// enabled (default `true`).
+    pub fn metal_bonded(&self) -> bool {
+        self.metal_bonded
+    }
+
+    /// Enables or disables GPU solute bonded evaluation on unobserved Metal
+    /// steps (default `true`). When `false`, solute bonded terms stay on the
+    /// CPU in f64 on every step.
+    pub fn set_metal_bonded(&mut self, on: bool) {
+        self.metal_bonded = on;
+    }
+
+    /// Whether GPU Gapsys Q-pair evaluation on unobserved Metal steps is
+    /// enabled (default `true`).
+    pub fn metal_q(&self) -> bool {
+        self.metal_q
+    }
+
+    /// Enables or disables GPU Gapsys Q-pair evaluation on unobserved Metal
+    /// steps (default `true`). When `false`, Q-pair terms stay on the CPU in
+    /// f64 on every step (and the force schedule reverts to the overlapped
+    /// ordinary-pair pass).
+    pub fn set_metal_q(&mut self, on: bool) {
+        self.metal_q = on;
+    }
+
     /// Switches the Metal path (default: `par::metal`), which implies the
     /// fast mode; lists built before the switch are rebuilt from the
     /// coordinates of that build. Fails in a build
@@ -1327,6 +1494,8 @@ impl System {
     pub fn set_metal(&mut self, on: bool) -> Result<(), String> {
         if !on {
             if self.gpu.take().is_some() {
+                self.par.gpu_qp_cpu_fallback.clear();
+                self.par.gpu_qw_cpu_fallback.clear();
                 self.rebuild_lists();
             }
             return Ok(());
@@ -1348,6 +1517,19 @@ impl System {
                 &self.ww,
             )?;
             gpu.build_lists(&mut self.par.gpu_table, &self.pairs, &self.pw, &self.ww);
+            if let Some((qp, _)) = &self.q {
+                let (cpu_qp, cpu_qw) = gpu.build_q_lists(
+                    qp,
+                    &self.sp,
+                    &self.sv,
+                    &self.qp_list,
+                    &self.qw_list,
+                    &self.lambdas,
+                );
+                self.par.gpu_qp_cpu_fallback = cpu_qp;
+                self.par.gpu_qw_cpu_fallback = cpu_qw;
+            }
+            gpu.sync_bonded(&self.bonded)?;
             self.gpu = Some(gpu);
             self.par.fast = true;
             // The LRF fields in the fast mode's form as well.

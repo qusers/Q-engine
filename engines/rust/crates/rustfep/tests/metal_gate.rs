@@ -10,7 +10,7 @@
 #![cfg(all(feature = "metal", target_os = "macos"))]
 
 use rustfep::energy_file::q_state_energies;
-use rustfep::md::{Energies, MetalCheck, System};
+use rustfep::md::{Energies, MetalBondedCheck, MetalCheck, System};
 use rustfep::reference::fixture;
 use rustfep::{fep, input, restart, topology};
 use serde_json::Value;
@@ -1137,10 +1137,12 @@ fn temp_bits(t: &rustfep::md::Temperatures) -> [u64; 9] {
     .map(f64::to_bits)
 }
 
-/// I2.b (`docs/metal-12x.md`): G and L over 60 steps (list rebuilds at 0, 25,
-/// 50), once with every step observed and once with the driver's pattern
-/// (`qdyn.rs` ~663–680): final positions and velocities equal in bits, and
-/// every energy of every observed step equal in bits.
+/// I5.a (3) (preserving I2.b, `docs/metal-12x.md`): with GPU Q-pairs and GPU
+/// solute bonded switched off (`set_metal_q(false)`, `set_metal_bonded(false)`),
+/// G and L over 60 steps (list rebuilds at 0, 25, 50), once with every step
+/// observed and once with the driver's pattern (`qdyn.rs` ~663–680): final
+/// positions and velocities equal in bits, and every energy of every observed
+/// step equal in bits.
 #[test]
 fn metal_unobserved_steps_match_observed_in_bits() {
     const STEPS: usize = 60;
@@ -1149,6 +1151,12 @@ fn metal_unobserved_steps_match_observed_in_bits() {
         let (mut sys_drv, _, mut x_drv, mut v_drv) = benchmark_thrombin(gapsys, STEPS);
         sys_all.set_metal(true).unwrap();
         sys_drv.set_metal(true).unwrap();
+        sys_all.set_metal_q(false);
+        sys_all.set_metal_bonded(false);
+        sys_drv.set_metal_q(false);
+        sys_drv.set_metal_bonded(false);
+        assert!(!sys_all.metal_q() && !sys_all.metal_bonded());
+        assert!(!sys_drv.metal_q() && !sys_drv.metal_bonded());
         sys_all.begin_md_run(&mut v_all);
         sys_all.temperature(&mut v_all);
         sys_drv.begin_md_run(&mut v_drv);
@@ -1166,7 +1174,7 @@ fn metal_unobserved_steps_match_observed_in_bits() {
                 assert_eq!(
                     all_energy_bits(&e_drv, &sys_drv.lambdas),
                     all_energy_bits(&e_all, &sys_all.lambdas),
-                    "I2.b {name} step {istep}: observed energies differ from all-observed run"
+                    "I5.a(3) {name} step {istep}: observed energies differ from all-observed run"
                 );
                 n_obs += 1;
                 t
@@ -1179,43 +1187,156 @@ fn metal_unobserved_steps_match_observed_in_bits() {
             assert_eq!(
                 temp_bits(&t_drv),
                 temp_bits(&t_all),
-                "I2.b {name} step {istep}: temperatures differ"
+                "I5.a(3) {name} step {istep}: temperatures differ"
             );
         }
         assert!(
             n_obs > 0 && n_unobs > 0,
-            "I2.b {name}: expected both observed ({n_obs}) and unobserved ({n_unobs}) steps"
+            "I5.a(3) {name}: expected both observed ({n_obs}) and unobserved ({n_unobs}) steps"
         );
         assert_eq!(
             x_drv.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             x_all.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            "I2.b {name}: final positions differ"
+            "I5.a(3) {name}: final positions differ"
         );
         assert_eq!(
             v_drv.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             v_all.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            "I2.b {name}: final velocities differ"
+            "I5.a(3) {name}: final velocities differ"
         );
         assert_eq!(
             sys_drv.last_grms.to_bits(),
             sys_all.last_grms.to_bits(),
-            "I2.b {name}: final grms differs"
+            "I5.a(3) {name}: final grms differs"
         );
         let (_, rep_all) = sys_all.metal_report().unwrap();
         let (_, rep_drv) = sys_drv.metal_report().unwrap();
         assert!(
             rep_all.contains(&format!("{STEPS} force calls (0 gradient-only)")),
-            "I2.b {name}: all-observed run used gradient-only pass:\n{rep_all}"
+            "I5.a(3) {name}: all-observed run used gradient-only pass:\n{rep_all}"
         );
         assert!(
             rep_drv.contains(&format!("{STEPS} force calls ({n_unobs} gradient-only)")),
-            "I2.b {name}: driver run did not use gradient-only pass on unobserved steps:\n{rep_drv}"
+            "I5.a(3) {name}: driver run did not use gradient-only pass on unobserved steps:\n{rep_drv}"
+        );
+        assert!(
+            rep_drv.contains("GPU solute bonded: 0 calls"),
+            "I5.a(3) {name}: GPU solute bonded ran despite set_metal_bonded(false):\n{rep_drv}"
+        );
+        assert!(
+            rep_drv.contains("GPU Gapsys Q pairs: 0 calls"),
+            "I5.a(3) {name}: GPU Gapsys Q pairs ran despite set_metal_q(false):\n{rep_drv}"
         );
         println!(
-            "I2.b {name}: {STEPS} steps ({n_obs} observed, {n_unobs} unobserved): \
+            "I5.a(3) (offload off) {name}: {STEPS} steps ({n_obs} observed, {n_unobs} unobserved): \
              positions, velocities and observed energies equal in bits"
         );
     }
+}
+
+/// I5.a (3) (`docs/metal-12x.md`): with defaults on (`metal_q && metal_bonded`)
+/// on G, compare all-observed vs driver's mix of observed and unobserved steps
+/// over 60 steps. At every observed step, ordinary pairs, Gapsys Q-pairs, and
+/// solute bonded gradients satisfy their P3 bounds; production report confirms
+/// `n_unobs` GPU bonded and GPU Gapsys Q-pair calls.
+#[test]
+fn metal_unobserved_steps_with_gpu_offload_within_policy() {
+    const STEPS: usize = 60;
+    let (mut sys_all, inp, mut x_all, mut v_all) = benchmark_thrombin(true, STEPS);
+    let (mut sys_drv, _, mut x_drv, mut v_drv) = benchmark_thrombin(true, STEPS);
+    let (mut oracle, _, _, _) = benchmark_thrombin(true, STEPS);
+    sys_all.set_metal(true).unwrap();
+    sys_drv.set_metal(true).unwrap();
+    oracle.set_metal(true).unwrap();
+    assert!(sys_all.metal_q() && sys_all.metal_bonded());
+    assert!(sys_drv.metal_q() && sys_drv.metal_bonded());
+
+    sys_all.begin_md_run(&mut v_all);
+    sys_all.temperature(&mut v_all);
+    sys_drv.begin_md_run(&mut v_drv);
+    sys_drv.temperature(&mut v_drv);
+
+    let nb = sys_drv.nb_cycle;
+    let (mut n_obs, mut n_unobs) = (0usize, 0usize);
+    let (mut worst_pair, mut worst_q, mut worst_bonded) = (0.0f64, 0.0f64, 0.0f64);
+    for istep in 0..STEPS {
+        sys_all.step(istep, &mut x_all, &mut v_all).unwrap();
+        let x_before = x_drv.clone();
+        if istep.is_multiple_of(nb) {
+            oracle.make_pair_lists(&x_before);
+        }
+        let log_block = rustfep::qgpu_log::wants_block(istep, inp.iout_cycle);
+        let sample =
+            inp.iene_cycle > 0 && istep > 0 && istep.is_multiple_of(inp.iene_cycle as usize);
+        let volume = sys_drv.volume_step(istep);
+        if log_block || sample || volume {
+            let (e_drv, _) = sys_drv.step(istep, &mut x_drv, &mut v_drv).unwrap();
+            let cp = oracle.metal_check(&x_before).unwrap();
+            let label = format!("I5.a(3) G step {istep}");
+            assert!(
+                cp.gpu_gradient_only
+                    .iter()
+                    .zip(&cp.gpu)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{label}: gradient-only pair pass differs from energy pass"
+            );
+            let (wp, _) = within_policy(
+                &label,
+                &cp.gpu,
+                cp.gpu_energies,
+                &cp.cpu,
+                cp.cpu_energies,
+                &cp,
+            );
+            assert_eq!(
+                gpu_energies(&e_drv).map(f64::to_bits),
+                cp.gpu_energies.map(f64::to_bits),
+                "{label}: observed step saw different positions or lists"
+            );
+            let (wq, _, _, _) = within_q_policy(&format!("{label} Q"), &cp);
+            let cb = oracle.metal_bonded_check(&x_before).unwrap();
+            let (wb, _, _) = check_bonded_policy(&format!("{label} bonded"), &cb);
+            worst_pair = worst_pair.max(wp);
+            worst_q = worst_q.max(wq);
+            worst_bonded = worst_bonded.max(wb);
+            n_obs += 1;
+        } else {
+            sys_drv
+                .step_unobserved(istep, &mut x_drv, &mut v_drv)
+                .unwrap();
+            n_unobs += 1;
+        }
+    }
+    assert!(n_obs > 0 && n_unobs > 0);
+    let (_, rep_all) = sys_all.metal_report().unwrap();
+    let (_, rep_drv) = sys_drv.metal_report().unwrap();
+    assert!(
+        rep_all.contains("GPU solute bonded: 0 calls")
+            && rep_all.contains("GPU Gapsys Q pairs: 0 calls"),
+        "I5.a(3) G: all-observed run should not offload bonded or Q pairs:\n{rep_all}"
+    );
+    assert!(
+        rep_drv.contains(&format!("GPU solute bonded: {n_unobs} calls"))
+            && rep_drv.contains(&format!("GPU Gapsys Q pairs: {n_unobs} calls")),
+        "I5.a(3) G: driver run did not run GPU bonded and Q pairs on unobserved steps:\n{rep_drv}"
+    );
+    let max_dx = x_drv
+        .iter()
+        .zip(&x_all)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f64, f64::max);
+    let rms_dx = (x_drv
+        .iter()
+        .zip(&x_all)
+        .map(|(a, b)| (a - b).powi(2))
+        .sum::<f64>()
+        / x_drv.len() as f64)
+        .sqrt();
+    println!(
+        "I5.a(3) (offload on) G: {STEPS} steps ({n_obs} observed, {n_unobs} unobserved GPU full-force); \
+         worst pair ratio {worst_pair:.4}, worst Q ratio {worst_q:.4}, worst bonded ratio {worst_bonded:.4}; \
+         after {STEPS} steps max |dx| {max_dx:.3e} A (RMS {rms_dx:.3e} A)"
+    );
 }
 
 /// I2.c (`docs/metal-12x.md`, P7): a nonfinite GPU gradient on an unobserved
@@ -1291,5 +1412,1308 @@ fn metal_unobserved_close_contact_falls_back_to_f64() {
         "I2.c unobserved close contact {i}-{j} at 5e-4 A: gradient-only fallback \
          recomputed in f64; grms {:.3e}",
         sys.last_grms
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Increment 5 (docs/metal-12x.md): Gapsys Q-pair & solute bonded forces on GPU
+
+/// Transforms `thrombin_mid.fep` as `scripts/bench/metal_systems.py` does
+/// for `GAPSYS` or `BEUTLER`.
+fn nonlinear_fep_text(method: &str) -> String {
+    let text = std::fs::read_to_string(fixture("solvated/thrombin_mid.fep")).unwrap();
+    let flag = "softcore_use_max_potential on";
+    assert_eq!(text.matches(flag).count(), 1);
+    let text = text.replace(
+        flag,
+        &format!("softcore_method {method}\nsoftcore_use_max_potential off"),
+    );
+    let (head, rest) = text.split_once("[softcore]\n").unwrap();
+    let (body, tail) = rest.split_once("[change_atoms]").unwrap();
+    let mut lines = Vec::new();
+    for line in body.lines() {
+        let p: Vec<&str> = line.split_whitespace().collect();
+        if p.len() == 3 {
+            let on0 = usize::from(p[2].parse::<f64>().unwrap() != 0.0);
+            let on1 = usize::from(p[1].parse::<f64>().unwrap() != 0.0);
+            lines.push(format!("{:<12} {on0} {on1}", p[0]));
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    format!(
+        "{head}[softcore]\n{}\n[change_atoms]{tail}",
+        lines.join("\n")
+    )
+}
+
+/// Transforms `thrombin_relaxed.json`'s input as `scripts/bench/metal_systems.py`
+/// does for the T15 nonlinear protocol (2 fs, LINCS + SETTLE, foreign lambdas).
+fn nonlinear_input_text(steps: usize) -> String {
+    let meta: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture("solvated/thrombin_relaxed.json")).unwrap(),
+    )
+    .unwrap();
+    let mut text = meta["input"].as_str().unwrap().to_string();
+    let mut sub = |old: &str, new: &str| {
+        assert_eq!(text.matches(old).count(), 1, "missing {old:?}");
+        text = text.replace(old, new);
+    };
+    sub(
+        "steps                     5001",
+        &format!("steps                     {steps}"),
+    );
+    sub(
+        "output                    1\n",
+        "output                    25\n",
+    );
+    sub(
+        "energy                    0",
+        "energy                    10",
+    );
+    sub(
+        "trajectory                0",
+        "trajectory                100",
+    );
+    sub(
+        "final                     final.re",
+        "final                     final.re\nenergy                    run.en\ntrajectory                run.dcd",
+    );
+    sub(
+        "stepsize                  1.0",
+        "stepsize                  2.0",
+    );
+    sub(
+        "shake_solvent             on",
+        "constrain_solvent         on",
+    );
+    sub(
+        "shake_hydrogens           off",
+        "constrain_hydrogens       on",
+    );
+    sub(
+        "shake_solute              off",
+        "constraint_algorithm      LINCS SETTLE\nconstrain_solute          off",
+    );
+    sub(
+        "[lambdas]\n0.500 0.500\n",
+        "[lambdas]\n0.500 0.500\n\n[foreign_lambdas]\n0.408\n0.500\n0.592\n",
+    );
+    text
+}
+
+/// System G (`"GAPSYS"`) or B (`"BEUTLER"`) from `thrombin_relaxed.re`,
+/// with `project_initial` applied as in `qdyn::run_loaded`.
+fn thrombin_nonlinear(method: &str) -> (System, Vec<f64>, Vec<f64>) {
+    let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+    let fep = fep::load(&nonlinear_fep_text(method), &top).unwrap();
+    let inp = input::parse(&nonlinear_input_text(60)).unwrap();
+    let mut sys = System::new(&top, Some(&fep), &inp);
+    let data = std::fs::read(fixture("solvated/thrombin_relaxed.re")).unwrap();
+    let mut r = restart::Restart::read(&data, top.nat_pro, false).unwrap();
+    let n = sys.restraints.shells.len();
+    if let Some(t) = r.theta_corr(n).unwrap() {
+        for (s, t) in sys.restraints.shells.iter_mut().zip(t) {
+            s.theta_corr = t;
+        }
+    }
+    sys.project_initial(&mut r.x).unwrap();
+    (sys, r.x, r.v)
+}
+
+/// Finds a specific report line starting with `prefix` (ignoring leading spaces).
+fn report_line<'a>(report: &'a str, prefix: &str) -> &'a str {
+    report
+        .lines()
+        .map(str::trim_start)
+        .find(|line| line.starts_with(prefix))
+        .unwrap_or_else(|| panic!("missing `{prefix}` in Metal report:\n{report}"))
+}
+
+/// Criterion I5.a(1) / I1.a (`docs/metal-12x.md`): GPU Gapsys Q-pair gradient
+/// against the f64 CPU kernels on the same positions and lists.
+/// Returns `(worst_ratio, worst_abs, rel_rms, max_net_component)`.
+fn within_q_policy(label: &str, check: &MetalCheck) -> (f64, f64, f64, f64) {
+    assert!(check.q_active, "{label}: GPU Q-pair kernel was not active");
+    let qr = &check.q_reference;
+    let n = check.q_gpu.len();
+    let (mut worst, mut worst_abs, mut square) = (0.0f64, 0.0f64, 0.0f64);
+    for k in 0..n {
+        let diff = (check.q_gpu[k] - check.q_cpu[k]).abs();
+        let bound = 200.0 * U * qr.abs[k] + 1e-9;
+        assert!(
+            diff <= bound,
+            "{label}: Q gradient {k}: |{} - {}| = {diff:e} > {bound:e} (S_k = {:e})",
+            check.q_gpu[k],
+            check.q_cpu[k],
+            qr.abs[k]
+        );
+        worst = worst.max(diff / bound);
+        worst_abs = worst_abs.max(diff);
+        square += diff * diff;
+    }
+    let diff_norm = square.sqrt();
+    let norm_bound = 200.0 * U * qr.squares.sqrt() + 1e-9 * (n as f64).sqrt();
+    assert!(
+        diff_norm <= norm_bound,
+        "{label}: Q gradient 2-norm {diff_norm:e} > {norm_bound:e}"
+    );
+    worst = worst.max(diff_norm / norm_bound);
+    let ref_norm = norm(&check.q_cpu);
+    let rel_rms = if ref_norm > 0.0 {
+        diff_norm / ref_norm
+    } else {
+        0.0
+    };
+    assert!(
+        rel_rms <= 1e-5,
+        "{label}: Q gradient relative RMS {rel_rms:e} > 1e-5"
+    );
+    let mut net = 0.0f64;
+    for c in 0..3 {
+        let total: f64 = check.q_gpu.iter().skip(c).step_by(3).sum();
+        assert!(
+            total.abs() <= 1e-6,
+            "{label}: summed GPU Q gradient {c}: {total:e}"
+        );
+        net = net.max(total.abs());
+    }
+    (worst, worst_abs, rel_rms, net)
+}
+
+/// Amended I4.a / I5.a(2) bound (`docs/metal-12x.md`, 1c1df9c):
+/// `|Δg_k| ≤ 400·u·Σ_ba |t| + 8·u·Σ_ba fk·|v|·|∂v/∂x| + 2000·u·Σ_di |t|`,
+/// and net GPU bonded gradient `|Σ_i g_i| ≤ 1e-6` per Cartesian component.
+fn check_bonded_policy(label: &str, c: &MetalBondedCheck) -> (f64, f64, f64) {
+    assert!(c.gpu_ran, "{label}: GPU solute bonded path did not run");
+    let (mut worst, mut worst_abs) = (0.0f64, 0.0f64);
+    for k in 0..c.gpu.len() {
+        let diff = (c.gpu[k] - c.cpu[k]).abs();
+        let bound = 400.0 * U * c.ba_abs[k] + 8.0 * U * c.ba_eq[k] + 2000.0 * U * c.di_abs[k];
+        assert!(
+            diff <= bound,
+            "{label}: bonded gradient {k}: |{} - {}| = {diff:e} > {bound:e} \
+             (ba_abs {:e}, ba_eq {:e}, di_abs {:e})",
+            c.gpu[k],
+            c.cpu[k],
+            c.ba_abs[k],
+            c.ba_eq[k],
+            c.di_abs[k]
+        );
+        if bound > 0.0 {
+            worst = worst.max(diff / bound);
+        }
+        worst_abs = worst_abs.max(diff);
+    }
+    let mut net = 0.0f64;
+    for comp in 0..3 {
+        let total: f64 = c.gpu.iter().skip(comp).step_by(3).sum();
+        assert!(
+            total.abs() <= 1e-6,
+            "{label}: summed GPU bonded gradient {comp}: {total:e}"
+        );
+        net = net.max(total.abs());
+    }
+    (worst, worst_abs, net)
+}
+
+/// CPU-computed energies (all bonded, LRF, restraints, Q, QW, Q-bonded, Born,
+/// off-diagonals) and foreign works as bit patterns, for I5.b / P2.
+fn cpu_and_foreign_energy_bits(e: &Energies, lambdas: &[f64]) -> Vec<u64> {
+    let mut v = vec![
+        e.lrf,
+        e.bond,
+        e.angle,
+        e.torsion,
+        e.improper,
+        e.w_bond,
+        e.w_angle,
+        e.w_torsion,
+        e.w_improper,
+        e.fix,
+        e.shell,
+        e.radial,
+        e.water_pol,
+        e.restraints.protein,
+    ];
+    v.extend(&e.restraints.states);
+    for q in &e.q {
+        v.extend([q.qq_el, q.qq_vdw, q.qp_el, q.qp_vdw]);
+    }
+    for &(el, vdw) in &e.qw {
+        v.extend([el, vdw]);
+    }
+    for qb in &e.q_bonded {
+        v.extend(qb);
+    }
+    v.extend(&e.born);
+    for s in q_state_energies(e, lambdas) {
+        v.push(s.total);
+    }
+    for o in &e.offd {
+        v.extend([o.hij, o.rkl]);
+    }
+    if let Some(fw) = &e.foreign {
+        v.extend(fw.source);
+        v.extend(&fw.work);
+        if let Some(m) = fw.max_difference {
+            v.push(m);
+        }
+    }
+    v.into_iter().map(f64::to_bits).collect()
+}
+
+/// I5.a(1): static check on system G (Gapsys).
+#[test]
+fn metal_gapsys_static_within_policy() {
+    let (mut fast, x, _) = thrombin_nonlinear("GAPSYS");
+    let (mut metal, _, _) = thrombin_nonlinear("GAPSYS");
+    fast.set_metal(false).unwrap();
+    fast.set_fast(true);
+    metal.set_metal(true).unwrap();
+    assert!(metal.metal() && !fast.metal());
+    fast.make_pair_lists(&x);
+    metal.make_pair_lists(&x);
+    assert!(metal.gpu_q_active(), "GPU Gapsys Q kernel did not activate");
+    let (ef, df) = fast.pot_energy(0, &x);
+    let (em, dm) = metal.pot_energy(0, &x);
+    let check = metal.metal_check(&x).unwrap();
+
+    assert!(
+        check
+            .gpu_gradient_only
+            .iter()
+            .zip(&check.gpu)
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "gapsys static: gradient-only ordinary pair pass differs from energy pass"
+    );
+    let (q_worst, q_abs, q_rel, q_net) = within_q_policy("gapsys static", &check);
+    let (ord_worst, ord_abs) = within_policy(
+        "gapsys static ordinary",
+        &check.gpu,
+        check.gpu_energies,
+        &check.cpu,
+        check.cpu_energies,
+        &check,
+    );
+    // Observed `pot_energy` runs ordinary pairs on GPU and Q/bonded in f64 on CPU.
+    for k in 0..x.len() {
+        let diff = (dm[k] - df[k]).abs();
+        let bound = 100.0 * U * check.reference.abs[k] + 1e-8;
+        assert!(
+            diff <= bound,
+            "gapsys static observed total gradient {k}: {diff:e} > {bound:e}"
+        );
+    }
+    // P2: all CPU and Q energies are bit-identical to CPU fast mode at the same positions.
+    assert_eq!(
+        cpu_and_foreign_energy_bits(&em, &metal.lambdas),
+        cpu_and_foreign_energy_bits(&ef, &fast.lambdas),
+        "gapsys static: observed CPU/Q energies differ from CPU fast mode"
+    );
+    // Determinism: repeated check matches bit for bit.
+    let repeat = metal.metal_check(&x).unwrap();
+    assert_eq!(
+        repeat.q_gpu.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        check.q_gpu.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    println!(
+        "I5.a(1) gapsys static: Q worst ratio {q_worst:.4}, max |dg_q| {q_abs:.3e}, \
+         rel RMS {q_rel:.3e}, net {q_net:.3e}; ordinary worst ratio {ord_worst:.4}, \
+         max |dg_ord| {ord_abs:.3e}; soft interior terms {}",
+        check.q_reference.soft_count
+    );
+}
+
+/// I5.a(1): soft-core interior and boundary (`r = 0.3, 0.8, 1 - 1e-7, 1 + 1e-7`
+/// times a soft radius of a vanishing Q atom) for both a solute partner and a water.
+#[test]
+fn metal_gapsys_soft_interior_within_policy() {
+    let (mut sys, x0, _) = thrombin_nonlinear("GAPSYS");
+    sys.set_metal(true).unwrap();
+    sys.make_pair_lists(&x0);
+    assert!(sys.gpu_q_active());
+
+    let (qp, _) = sys.q.as_ref().unwrap();
+    let nl = qp.nonlinear.as_deref().unwrap();
+    let sp = &sys.sp;
+    let sv = &sys.sv;
+
+    // Pick a Q atom that vanishes in one state (active and soft-enabled in state `s_act`,
+    // dummy in `1 - s_act`).
+    let (iq, s_act) = (0..qp.iqseq.len())
+        .find_map(|iq| {
+            for s in 0..2 {
+                let tq = qp.qiac[iq][s];
+                let to = qp.qiac[iq][1 - s];
+                if nl.enabled[iq][s]
+                    && qp.qcrg[iq][s] != 0.0
+                    && qp.qavdw[tq][0] > 0.0
+                    && qp.qbvdw[tq][0] > 0.0
+                    && qp.qcrg[iq][1 - s] == 0.0
+                    && qp.qavdw[to][0] == 0.0
+                    && qp.qbvdw[to][0] == 0.0
+                {
+                    return Some((iq, s));
+                }
+            }
+            None
+        })
+        .expect("no vanishing Q atom with charge and LJ");
+    let qi_atom = qp.iqseq[iq];
+    let qi_pos = [x0[3 * qi_atom], x0[3 * qi_atom + 1], x0[3 * qi_atom + 2]];
+
+    // Pick a solute partner (already within cutoff) with nonzero charge and LJ
+    // that has code 1 and non-1-4 connectivity with all Q atoms.
+    let j_sol = (0..sys.nat_solute)
+        .find(|&j| {
+            let dx = x0[3 * j] - qi_pos[0];
+            let dy = x0[3 * j + 1] - qi_pos[1];
+            let dz = x0[3 * j + 2] - qi_pos[2];
+            dx * dx + dy * dy + dz * dz < 64.0
+                && !sp.is_q[j]
+                && !sp.excl[j]
+                && sp.crg[j] != 0.0
+                && sp.avdw[sp.iac[j]][0] > 0.0
+                && sp.bvdw[sp.iac[j]][0] > 0.0
+                && (0..qp.iqseq.len()).all(|q| sp.ljcod[sp.iac[j]][sp.iac[qp.iqseq[q]]] == 1)
+                && (0..2).all(|s| {
+                    (0..qp.iqseq.len()).all(|q| {
+                        let c = qp.qconn[(s * sys.nat_solute + j) * qp.iqseq.len() + q];
+                        c > 4
+                    })
+                })
+        })
+        .expect("no eligible solute partner within cutoff");
+
+    // Pick a non-excluded water already within cutoff of `qi_atom`.
+    let o_wat = (0..sv.nwat)
+        .map(|w| sv.nat_solute + 3 * w)
+        .find(|&o| {
+            let dx = x0[3 * o] - qi_pos[0];
+            let dy = x0[3 * o + 1] - qi_pos[1];
+            let dz = x0[3 * o + 2] - qi_pos[2];
+            !sp.excl[o] && dx * dx + dy * dy + dz * dz < 64.0
+        })
+        .expect("no active water within cutoff");
+
+    // Soft radii for `(iq, j_sol)` and `(iq, o_wat)` in `s_act`.
+    let jt = sp.iac[j_sol];
+    let (_, _, sig_sol) = rustfep::softcore::lj_pair(
+        sp.geometric,
+        qp.qavdw[qp.qiac[iq][s_act]][0],
+        qp.qbvdw[qp.qiac[iq][s_act]][0],
+        sp.avdw[jt][0],
+        sp.bvdw[jt][0],
+    );
+    let dec = (1.0 - sys.lambdas[s_act]).max(0.0);
+    let rlj_sol = nl.method.lj_radius(sig_sol, dec);
+    let t_o = sp.iac[sv.nat_solute];
+    let (_, _, sig_wat) = rustfep::softcore::lj_pair(
+        sp.geometric,
+        qp.qavdw[qp.qiac[iq][s_act]][0],
+        qp.qbvdw[qp.qiac[iq][s_act]][0],
+        sp.avdw[t_o][0],
+        sp.bvdw[t_o][0],
+    );
+    let rlj_wat = nl.method.lj_radius(sig_wat, dec);
+    assert!(rlj_sol > 0.5 && rlj_wat > 0.5);
+
+    // Choose unit directions for `j_sol` and `o_wat` that avoid colliding with
+    // other atoms at any test radius.
+    let pick_dir = |r_scale: f64, avoid: &[usize], forbid: Option<[f64; 3]>| -> [f64; 3] {
+        let candidates = [
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+            [0.577350269, 0.577350269, 0.577350269],
+            [-0.577350269, 0.577350269, -0.577350269],
+        ];
+        *candidates
+            .iter()
+            .filter(|u| {
+                forbid.is_none_or(|f| {
+                    (u[0] - f[0]).abs() + (u[1] - f[1]).abs() + (u[2] - f[2]).abs() > 0.5
+                })
+            })
+            .max_by(|a, b| {
+                let min_d2 = |u: &[f64; 3]| {
+                    let p = [
+                        qi_pos[0] + r_scale * u[0],
+                        qi_pos[1] + r_scale * u[1],
+                        qi_pos[2] + r_scale * u[2],
+                    ];
+                    (0..sys.natom)
+                        .filter(|a| !avoid.contains(a))
+                        .map(|a| {
+                            let dx = x0[3 * a] - p[0];
+                            let dy = x0[3 * a + 1] - p[1];
+                            let dz = x0[3 * a + 2] - p[2];
+                            dx * dx + dy * dy + dz * dz
+                        })
+                        .fold(f64::INFINITY, f64::min)
+                };
+                min_d2(a).partial_cmp(&min_d2(b)).unwrap()
+            })
+            .unwrap()
+    };
+    let u_sol = pick_dir(
+        0.3 * rlj_sol,
+        &[qi_atom, j_sol, o_wat, o_wat + 1, o_wat + 2],
+        None,
+    );
+    let u_wat = pick_dir(
+        0.3 * rlj_wat,
+        &[qi_atom, j_sol, o_wat, o_wat + 1, o_wat + 2],
+        Some(u_sol),
+    );
+
+    let mut total_soft = 0usize;
+    let mut worst_all = 0.0f64;
+    for &fac in &[0.3f64, 0.8, 1.0 - 1e-7, 1.0 + 1e-7] {
+        let mut x = x0.clone();
+        for c in 0..3 {
+            x[3 * j_sol + c] = qi_pos[c] + fac * rlj_sol * u_sol[c];
+        }
+        let shift = [
+            qi_pos[0] + fac * rlj_wat * u_wat[0] - x0[3 * o_wat],
+            qi_pos[1] + fac * rlj_wat * u_wat[1] - x0[3 * o_wat + 1],
+            qi_pos[2] + fac * rlj_wat * u_wat[2] - x0[3 * o_wat + 2],
+        ];
+        for site in 0..3 {
+            for c in 0..3 {
+                x[3 * (o_wat + site) + c] = x0[3 * (o_wat + site) + c] + shift[c];
+            }
+        }
+        let check = sys.metal_check(&x).unwrap();
+        let label = format!("I5.a(1) soft fac={fac}");
+        let (qw, qa, qr, qn) = within_q_policy(&label, &check);
+        worst_all = worst_all.max(qw);
+        total_soft += check.q_reference.soft_count;
+        if fac < 1.0 {
+            assert!(
+                check.q_reference.soft_count > 0,
+                "{label}: expected pair states inside a soft radius"
+            );
+        }
+        println!(
+            "{label}: soft pair-states {}, worst ratio {qw:.4}, max |dg_q| {qa:.3e}, \
+             rel RMS {qr:.3e}, net {qn:.3e}",
+            check.q_reference.soft_count
+        );
+    }
+    assert!(
+        total_soft > 0,
+        "I5.a(1): no pair states inside a soft radius"
+    );
+    println!(
+        "I5.a(1) soft summary: total soft pair-states {total_soft}, worst ratio {worst_all:.4}"
+    );
+}
+
+/// I5.a(1) (60-step G trajectory Q-pair check) and I5.b (P2 energy-table schema
+/// matching CPU fast mode) on system G.
+#[test]
+fn metal_gapsys_trajectory_and_p2() {
+    const STEPS: usize = 60;
+    const CHECK_STEPS: [usize; 7] = [0, 1, 24, 25, 26, 50, 59];
+    let (mut sys, inp, mut x, mut v) = benchmark_thrombin(true, STEPS);
+    let (mut oracle, _, _, _) = benchmark_thrombin(true, STEPS);
+    let (mut cpu_oracle, _, _, _) = benchmark_thrombin(true, STEPS);
+    sys.set_metal(true).unwrap();
+    oracle.set_metal(true).unwrap();
+    cpu_oracle.set_metal(false).unwrap();
+    cpu_oracle.set_fast(true);
+    sys.begin_md_run(&mut v);
+    sys.temperature(&mut v);
+
+    let nb = sys.nb_cycle;
+    let (mut q_worst, mut ord_worst) = (0.0f64, 0.0f64);
+    let (mut n_obs, mut n_unobs) = (0usize, 0usize);
+    let mut checked = Vec::new();
+    let mut p2_checked = Vec::new();
+    for istep in 0..STEPS {
+        let x_before = x.clone();
+        let v_before = v.clone();
+        let tfree_before = sys.last_tfree;
+        if istep.is_multiple_of(nb) {
+            oracle.make_pair_lists(&x_before);
+        }
+        let log_block = rustfep::qgpu_log::wants_block(istep, inp.iout_cycle);
+        let sample =
+            inp.iene_cycle > 0 && istep > 0 && istep.is_multiple_of(inp.iene_cycle as usize);
+        let volume = sys.volume_step(istep);
+        let observed = log_block || sample || volume;
+        let obs_e = if observed {
+            cpu_oracle.last_tfree = tfree_before;
+            for (dst, src) in cpu_oracle
+                .restraints
+                .shells
+                .iter_mut()
+                .zip(&sys.restraints.shells)
+            {
+                dst.theta_corr = src.theta_corr;
+            }
+            let (em, _) = sys.step(istep, &mut x, &mut v).unwrap();
+            let mut xc = x_before.clone();
+            let mut vc = v_before;
+            let (ef, _) = cpu_oracle.step(istep, &mut xc, &mut vc).unwrap();
+            assert_eq!(
+                cpu_and_foreign_energy_bits(&em, &sys.lambdas),
+                cpu_and_foreign_energy_bits(&ef, &cpu_oracle.lambdas),
+                "I5.b G step {istep}: CPU energies or foreign works differ from CPU fast mode"
+            );
+            p2_checked.push(istep);
+            n_obs += 1;
+            Some(em)
+        } else {
+            if istep.is_multiple_of(nb) {
+                cpu_oracle.make_pair_lists(&x_before);
+            }
+            sys.step_unobserved(istep, &mut x, &mut v).unwrap();
+            n_unobs += 1;
+            None
+        };
+        if CHECK_STEPS.contains(&istep) {
+            let c = oracle.metal_check(&x_before).unwrap();
+            let label = format!("I5.a(1) gapsys step {istep}");
+            let (qw, _, _, _) = within_q_policy(&label, &c);
+            let (ow, _) = within_policy(
+                &format!("{label} ordinary"),
+                &c.gpu,
+                c.gpu_energies,
+                &c.cpu,
+                c.cpu_energies,
+                &c,
+            );
+            q_worst = q_worst.max(qw);
+            ord_worst = ord_worst.max(ow);
+            if let Some(e) = &obs_e {
+                assert_eq!(
+                    gpu_energies(e).map(f64::to_bits),
+                    c.gpu_energies.map(f64::to_bits),
+                    "{label}: production GPU call saw different positions or lists"
+                );
+            }
+            checked.push(istep);
+        }
+    }
+    assert_eq!(checked, CHECK_STEPS);
+    assert!(n_obs > 0 && n_unobs > 0);
+    let (_, rep) = sys.metal_report().unwrap();
+    assert!(
+        rep.contains(&format!("GPU Gapsys Q pairs: {n_unobs} calls"))
+            && rep.contains(&format!("GPU solute bonded: {n_unobs} calls")),
+        "I5.a(1) G: production unobserved steps did not offload Q pairs and bonded:\n{rep}"
+    );
+    println!(
+        "I5.a(1)/I5.b gapsys trajectory: checked {checked:?}, P2 bit-exact {p2_checked:?}; \
+         worst Q ratio {q_worst:.4}, worst ordinary ratio {ord_worst:.4}"
+    );
+
+    // I5.b: energy-table CSV has the exact same header (columns) and row count
+    // for Metal (using the driver observed/unobserved pattern) and CPU fast mode.
+    let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+    let fep_parsed = fep::load(&nonlinear_fep_text("GAPSYS"), &top).unwrap();
+    let inp_tbl = input::parse(&nonlinear_input_text(30)).unwrap();
+    let run_table = |metal: bool| -> (String, usize) {
+        let dir = std::env::temp_dir().join(format!(
+            "rustfep_i5b_{}_{}",
+            if metal { "metal" } else { "fast" },
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let table_path = dir.join("energy_table.csv");
+        let mut writer = rustfep::energy_table::Writer::open(
+            &table_path,
+            "run",
+            inp_tbl.lambdas.len(),
+            inp_tbl.foreign_lambdas.len(),
+            false,
+            rustfep::energy_table::IfExists::Replace,
+        )
+        .unwrap();
+        let mut sys = System::new(&top, Some(&fep_parsed), &inp_tbl);
+        sys.set_metal(metal).unwrap();
+        sys.set_fast(true);
+        let data = std::fs::read(fixture("solvated/thrombin_relaxed.re")).unwrap();
+        let mut r = restart::Restart::read(&data, top.nat_pro, false).unwrap();
+        sys.project_initial(&mut r.x).unwrap();
+        sys.begin_md_run(&mut r.v);
+        sys.temperature(&mut r.v);
+        let mut rows = 0usize;
+        for istep in 0..30 {
+            let log_block = rustfep::qgpu_log::wants_block(istep, inp_tbl.iout_cycle);
+            let sample = inp_tbl.iene_cycle > 0
+                && istep > 0
+                && istep.is_multiple_of(inp_tbl.iene_cycle as usize);
+            let volume = sys.volume_step(istep);
+            if log_block || sample || volume {
+                let (e, t) = sys.step(istep, &mut r.x, &mut r.v).unwrap();
+                if sample {
+                    let eq = q_state_energies(&e, &sys.lambdas);
+                    let frame = rustfep::qdyn::table_frame(
+                        &inp_tbl,
+                        &rustfep::qdyn::Frame {
+                            istep,
+                            energies: &e,
+                            q: &eq,
+                            temperatures: &t,
+                            system: &sys,
+                        },
+                    );
+                    assert!(
+                        frame
+                            .foreign
+                            .as_ref()
+                            .unwrap()
+                            .work
+                            .iter()
+                            .all(|v| v.is_finite())
+                    );
+                    writer.write(std::slice::from_ref(&frame)).unwrap();
+                    rows += 1;
+                }
+            } else {
+                sys.step_unobserved(istep, &mut r.x, &mut r.v).unwrap();
+            }
+        }
+        drop(writer);
+        let text = std::fs::read_to_string(&table_path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let header = lines[0].to_string();
+        assert_eq!(lines.len(), rows + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+        (header, rows)
+    };
+    let (fast_header, fast_rows) = run_table(false);
+    let (metal_header, metal_rows) = run_table(true);
+    assert_eq!(
+        fast_header, metal_header,
+        "I5.b: energy-table columns differ"
+    );
+    assert_eq!(
+        fast_rows, metal_rows,
+        "I5.b: energy-table row counts differ"
+    );
+    assert_eq!(metal_rows, 2);
+}
+
+/// I5.a(2) (`docs/metal-12x.md`, P3): GPU solute bonded gradient against CPU f64
+/// fast-mode bonded kernels on G and L, statically and at steps 0, 1, 24, 25,
+/// 26, 50, 59 of a 60-step trajectory. On G, production unobserved steps run
+/// GPU solute bonded and GPU Gapsys Q pairs; on L, production leaves both on
+/// CPU (preserving I5.d `linear:m4` byte-identity).
+#[test]
+fn metal_bonded_terms_within_policy() {
+    const STEPS: usize = 60;
+    const CHECK_STEPS: [usize; 7] = [0, 1, 24, 25, 26, 50, 59];
+    for (name, gapsys) in [("L", false), ("G", true)] {
+        let (mut sys, inp, mut x, mut v) = benchmark_thrombin(gapsys, STEPS);
+        let (mut oracle, _, _, _) = benchmark_thrombin(gapsys, STEPS);
+        sys.set_metal(true).unwrap();
+        oracle.set_metal(true).unwrap();
+
+        let c0 = oracle.metal_bonded_check(&x).unwrap();
+        assert!(
+            c0.cpu.iter().any(|&g| g != 0.0),
+            "I5.a(2) {name}: expected nonzero solute bonded gradient"
+        );
+        let (w0, a0, net0) = check_bonded_policy(&format!("I5.a(2) static {name}"), &c0);
+        println!(
+            "I5.a(2) static {name}: worst ratio to bound {w0:.4}, largest |dg| {a0:.3e} kcal/mol/A, \
+             net {net0:.3e}"
+        );
+
+        sys.begin_md_run(&mut v);
+        sys.temperature(&mut v);
+        let (mut worst, mut worst_abs, mut worst_net) = (0.0f64, 0.0f64, 0.0f64);
+        let (mut n_obs, mut n_unobs) = (0usize, 0usize);
+        let mut checked = Vec::new();
+        for istep in 0..STEPS {
+            let x_before = x.clone();
+            let log_block = rustfep::qgpu_log::wants_block(istep, inp.iout_cycle);
+            let sample =
+                inp.iene_cycle > 0 && istep > 0 && istep.is_multiple_of(inp.iene_cycle as usize);
+            let volume = sys.volume_step(istep);
+            if log_block || sample || volume {
+                sys.step(istep, &mut x, &mut v).unwrap();
+                n_obs += 1;
+            } else {
+                sys.step_unobserved(istep, &mut x, &mut v).unwrap();
+                n_unobs += 1;
+            }
+            if CHECK_STEPS.contains(&istep) {
+                let c = oracle.metal_bonded_check(&x_before).unwrap();
+                let (w, a, net) = check_bonded_policy(&format!("I5.a(2) {name} step {istep}"), &c);
+                worst = worst.max(w);
+                worst_abs = worst_abs.max(a);
+                worst_net = worst_net.max(net);
+                checked.push(istep);
+            }
+        }
+        assert_eq!(checked, CHECK_STEPS);
+        assert!(n_obs > 0 && n_unobs > 0);
+        let (_, rep) = sys.metal_report().unwrap();
+        if gapsys {
+            assert!(
+                rep.contains(&format!("GPU solute bonded: {n_unobs} calls")),
+                "I5.a(2) G: production unobserved steps did not run GPU solute bonded:\n{rep}"
+            );
+            assert!(
+                rep.contains(&format!("GPU Gapsys Q pairs: {n_unobs} calls")),
+                "I5.a(2) G: production unobserved steps did not run GPU Gapsys Q pairs:\n{rep}"
+            );
+        } else {
+            assert!(
+                rep.contains("GPU solute bonded: 0 calls"),
+                "I5.a(2) L: production L should keep solute bonded on CPU:\n{rep}"
+            );
+            assert!(
+                rep.contains("GPU Gapsys Q pairs: 0 calls"),
+                "I5.a(2) L: production L should keep Q pairs on CPU:\n{rep}"
+            );
+        }
+        println!(
+            "I5.a(2) trajectory {name}: steps {checked:?} ({n_unobs} unobserved); \
+             worst ratio to bound {worst:.4}, largest |dg| {worst_abs:.3e}, net {worst_net:.3e}"
+        );
+    }
+}
+
+/// I5.b (`docs/metal-12x.md`, P2): on every observed step of 60-step G and L
+/// trajectories, every CPU energy and foreign work equals the CPU fast mode's
+/// at the same positions in bits.
+#[test]
+fn metal_observed_energies_match_fast_in_bits() {
+    const STEPS: usize = 60;
+    for (name, gapsys) in [("L", false), ("G", true)] {
+        let (mut sys, inp, mut x, mut v) = benchmark_thrombin(gapsys, STEPS);
+        let (mut fast, _, _, _) = benchmark_thrombin(gapsys, STEPS);
+        sys.set_metal(true).unwrap();
+        fast.set_metal(false).unwrap();
+        fast.set_fast(true);
+
+        sys.begin_md_run(&mut v);
+        sys.temperature(&mut v);
+        let nb = sys.nb_cycle;
+        let (mut n_obs, mut n_unobs, mut n_foreign) = (0usize, 0usize, 0usize);
+        for istep in 0..STEPS {
+            let x_before = x.clone();
+            let v_before = v.clone();
+            let log_block = rustfep::qgpu_log::wants_block(istep, inp.iout_cycle);
+            let sample =
+                inp.iene_cycle > 0 && istep > 0 && istep.is_multiple_of(inp.iene_cycle as usize);
+            let volume = sys.volume_step(istep);
+            if log_block || sample || volume {
+                fast.last_tfree = sys.last_tfree;
+                for (dst, src) in fast
+                    .restraints
+                    .shells
+                    .iter_mut()
+                    .zip(&sys.restraints.shells)
+                {
+                    dst.theta_corr = src.theta_corr;
+                }
+                let (em, _) = sys.step(istep, &mut x, &mut v).unwrap();
+                let mut xf = x_before;
+                let mut vf = v_before;
+                let (ef, _) = fast.step(istep, &mut xf, &mut vf).unwrap();
+                assert_eq!(
+                    cpu_and_foreign_energy_bits(&em, &sys.lambdas),
+                    cpu_and_foreign_energy_bits(&ef, &fast.lambdas),
+                    "I5.b {name} step {istep}: observed CPU energies or foreign work differ from fast mode"
+                );
+                if em.foreign.is_some() {
+                    n_foreign += 1;
+                }
+                n_obs += 1;
+            } else {
+                if istep.is_multiple_of(nb) {
+                    fast.make_pair_lists(&x_before);
+                }
+                sys.step_unobserved(istep, &mut x, &mut v).unwrap();
+                n_unobs += 1;
+            }
+        }
+        assert!(n_obs > 0 && n_unobs > 0);
+        let (_, rep) = sys.metal_report().unwrap();
+        if gapsys {
+            assert!(n_foreign > 0, "I5.b G: expected foreign-work rows");
+            assert!(
+                rep.contains(&format!("GPU solute bonded: {n_unobs} calls"))
+                    && rep.contains(&format!("GPU Gapsys Q pairs: {n_unobs} calls")),
+                "I5.b G: unobserved steps did not offload bonded and Q pairs:\n{rep}"
+            );
+        } else {
+            assert!(
+                rep.contains("GPU solute bonded: 0 calls")
+                    && rep.contains("GPU Gapsys Q pairs: 0 calls"),
+                "I5.b L: L should keep bonded and Q pairs on CPU:\n{rep}"
+            );
+        }
+        println!(
+            "I5.b {name}: {n_obs} observed steps ({n_foreign} with foreign work), \
+             {n_unobs} unobserved steps: all observed CPU energies & foreign works bit-identical"
+        );
+    }
+}
+
+/// I5.e (P7): independent Gapsys Q-pair close-contact fallback (solute partner
+/// and water oxygen) on unobserved steps of G, nonfinite buffer recovery without
+/// list rebuild, exact `r = 0` overlap detection on an unobserved step of G,
+/// and Beutler/linear leaving Q-pairs on the CPU.
+#[test]
+fn metal_gapsys_fallback_and_coverage() {
+    // 1. Beutler and linear leave Q pairs on the CPU.
+    let (mut beut, xb, _) = thrombin_nonlinear("BEUTLER");
+    beut.set_metal(true).unwrap();
+    beut.make_pair_lists(&xb);
+    assert!(
+        beut.metal() && !beut.gpu_q_active(),
+        "Beutler must keep Q pairs on CPU"
+    );
+
+    let (mut lin, xl, _) = thrombin();
+    lin.set_metal(true).unwrap();
+    lin.make_pair_lists(&xl);
+    assert!(
+        lin.metal() && !lin.gpu_q_active(),
+        "Linear must keep Q pairs on CPU"
+    );
+
+    // 2. Solute-partner and water close contacts at endpoint lambda = (1, 0)
+    //    (where Gapsys soft radii vanish, r_sc = 0, so r = 5e-4 A overflows f32
+    //    while remaining finite in f64) on unobserved steps of G. Constraints
+    //    are switched off on this synthetic close-contact input so `step_unobserved`
+    //    integrates the huge finite f64 force cleanly without LINCS/SETTLE
+    //    rejecting the test displacement.
+    let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+    let fep_g = fep::load(&nonlinear_fep_text("GAPSYS"), &top).unwrap();
+    let inp_ep = input::parse(
+        &nonlinear_input_text(60)
+            .replace("[lambdas]\n0.500 0.500\n", "[lambdas]\n1.000 0.000\n")
+            .replace(
+                "[foreign_lambdas]\n0.408\n",
+                "[foreign_lambdas]\n0.000\n0.408\n",
+            )
+            .replace(
+                "constrain_solvent         on",
+                "constrain_solvent         off",
+            )
+            .replace(
+                "constrain_hydrogens       on",
+                "constrain_hydrogens       off",
+            ),
+    )
+    .unwrap();
+    let data = std::fs::read(fixture("solvated/thrombin_relaxed.re")).unwrap();
+    let r = restart::Restart::read(&data, top.nat_pro, false).unwrap();
+    let x_orig = r.x.clone();
+    let v_orig = r.v.clone();
+
+    let (mut sys_sol, mut sys_sol_obs) = (
+        System::new(&top, Some(&fep_g), &inp_ep),
+        System::new(&top, Some(&fep_g), &inp_ep),
+    );
+    sys_sol.set_metal(true).unwrap();
+    sys_sol_obs.set_metal(true).unwrap();
+    sys_sol.make_pair_lists(&x_orig);
+    sys_sol_obs.make_pair_lists(&x_orig);
+    assert!(sys_sol.gpu_q_active());
+
+    let (qp, _) = sys_sol.q.as_ref().unwrap();
+    let iq_hc = (0..qp.iqseq.len())
+        .find(|&iq| qp.qavdw[qp.qiac[iq][0]][0] > 0.0 && qp.qbvdw[qp.qiac[iq][0]][0] > 0.0)
+        .expect("no active state-0 Q atom in fallback test");
+    let qi_atom = qp.iqseq[iq_hc];
+    let qi_pos = [
+        x_orig[3 * qi_atom],
+        x_orig[3 * qi_atom + 1],
+        x_orig[3 * qi_atom + 2],
+    ];
+    let j_sol = (0..sys_sol.nat_solute)
+        .find(|&j| {
+            let dx = x_orig[3 * j] - qi_pos[0];
+            let dy = x_orig[3 * j + 1] - qi_pos[1];
+            let dz = x_orig[3 * j + 2] - qi_pos[2];
+            dx * dx + dy * dy + dz * dz < 64.0
+                && !sys_sol.sp.is_q[j]
+                && !sys_sol.sp.excl[j]
+                && sys_sol.sp.avdw[sys_sol.sp.iac[j]][0] > 0.0
+                && sys_sol.sp.bvdw[sys_sol.sp.iac[j]][0] > 0.0
+                && (0..qp.iqseq.len())
+                    .all(|q| sys_sol.sp.ljcod[sys_sol.sp.iac[j]][sys_sol.sp.iac[qp.iqseq[q]]] == 1)
+                && (0..2).all(|s| {
+                    (0..qp.iqseq.len())
+                        .all(|q| qp.qconn[(s * sys_sol.nat_solute + j) * qp.iqseq.len() + q] > 4)
+                })
+        })
+        .expect("no eligible solute partner within cutoff for fallback test");
+
+    // 2a. Q-solute close contact on unobserved step 1. Keep solute bonded on
+    //     the CPU in f64 here so the stretched covalent bonds on `j_sol` match
+    //     `sys_sol_obs` to 1e-9 on every Cartesian component (2b and
+    //     `metal_unobserved_bonded_nonfinite_falls_back_to_f64` exercise
+    //     concurrent GPU solute bonded alongside GPU Gapsys Q-pairs).
+    sys_sol.set_metal_bonded(false);
+    let mut xu = x_orig.clone();
+    let mut vu = v_orig.clone();
+    let mut xo = x_orig.clone();
+    let mut vo = v_orig.clone();
+    for c in 0..3 {
+        let v = qi_pos[c] + if c == 0 { 5e-4 } else { 0.0 };
+        xu[3 * j_sol + c] = v;
+        xo[3 * j_sol + c] = v;
+    }
+    sys_sol.begin_md_run(&mut vu);
+    sys_sol.temperature(&mut vu);
+    sys_sol_obs.begin_md_run(&mut vo);
+    sys_sol_obs.temperature(&mut vo);
+    let tu = sys_sol.step_unobserved(1, &mut xu, &mut vu).unwrap();
+    let (_, to) = sys_sol_obs.step(1, &mut xo, &mut vo).unwrap();
+    let (_, rep) = sys_sol.metal_report().unwrap();
+    assert!(
+        rep.contains("1 force calls (1 gradient-only)"),
+        "I5.e Q-solute: unobserved step did not run gradient-only pass:\n{rep}"
+    );
+    assert!(
+        rep.contains("recomputed in f64 on the CPU: 0"),
+        "I5.e Q-solute: ordinary pairs should stay finite:\n{rep}"
+    );
+    let b_line = report_line(&rep, "GPU solute bonded:");
+    let q_line = report_line(&rep, "GPU Gapsys Q pairs:");
+    assert!(
+        b_line.contains("0 calls") && b_line.contains("0 nonfinite fallbacks"),
+        "I5.e Q-solute: solute bonded should remain on CPU in 2a:\n{rep}"
+    );
+    assert!(
+        q_line.contains("1 calls") && q_line.contains("1 nonfinite fallbacks"),
+        "I5.e Q-solute: Q-pair close-contact fallback not recorded:\n{rep}"
+    );
+    assert!(
+        xu.iter().all(|v| v.is_finite())
+            && vu.iter().all(|v| v.is_finite())
+            && sys_sol.last_grms.is_finite()
+            && tu.tfree.is_finite(),
+        "I5.e Q-solute: nonfinite state after Q-pair fallback"
+    );
+    assert!(
+        (sys_sol.last_grms - sys_sol_obs.last_grms).abs()
+            <= 1e-9 * (1.0 + sys_sol_obs.last_grms.abs()),
+        "I5.e Q-solute: grms {} vs {}",
+        sys_sol.last_grms,
+        sys_sol_obs.last_grms
+    );
+    for atom in [qi_atom, j_sol] {
+        for c in 0..3 {
+            let k = 3 * atom + c;
+            assert!(
+                (xu[k] - xo[k]).abs() <= 1e-9 * (1.0 + xo[k].abs()),
+                "I5.e Q-solute atom {atom} x[{c}]: {} vs {}",
+                xu[k],
+                xo[k]
+            );
+            assert!(
+                (vu[k] - vo[k]).abs() <= 1e-9 * (1.0 + vo[k].abs()),
+                "I5.e Q-solute atom {atom} v[{c}]: {} vs {}",
+                vu[k],
+                vo[k]
+            );
+        }
+    }
+    assert!(
+        (tu.tfree - to.tfree).abs() <= 1e-4 * (1.0 + to.tfree.abs()),
+        "I5.e Q-solute: tfree {} vs {}",
+        tu.tfree,
+        to.tfree
+    );
+
+    // Verify `read_q_out` zeroed `q_out` on nonfinite so a subsequent normal
+    // unobserved step without a list rebuild stays finite with no extra fallback.
+    let mut x_rec = x_orig.clone();
+    let mut v_rec = v_orig.clone();
+    sys_sol.temperature(&mut v_rec);
+    sys_sol.step_unobserved(2, &mut x_rec, &mut v_rec).unwrap();
+    let (_, rep2) = sys_sol.metal_report().unwrap();
+    let q_line2 = report_line(&rep2, "GPU Gapsys Q pairs:");
+    assert!(
+        q_line2.contains("2 calls") && q_line2.contains("1 nonfinite fallbacks"),
+        "I5.e Q-solute recovery: nonfinite persisted into next step:\n{rep2}"
+    );
+
+    // 2b. Q-water close contact on unobserved step 1 (shifting a whole water
+    //     molecule so O is 5e-4 A from `qi_atom` while H1/H2 stay clear of all
+    //     other atoms).
+    let (mut sys_wat, mut sys_wat_obs) = (
+        System::new(&top, Some(&fep_g), &inp_ep),
+        System::new(&top, Some(&fep_g), &inp_ep),
+    );
+    sys_wat.set_metal(true).unwrap();
+    sys_wat_obs.set_metal(true).unwrap();
+    sys_wat.make_pair_lists(&x_orig);
+    sys_wat_obs.make_pair_lists(&x_orig);
+    assert!(sys_wat.gpu_q_active());
+    let o_wat = (0..sys_wat.sv.nwat)
+        .map(|w| sys_wat.sv.nat_solute + 3 * w)
+        .find(|&o| {
+            let dx = x_orig[3 * o] - qi_pos[0];
+            let dy = x_orig[3 * o + 1] - qi_pos[1];
+            let dz = x_orig[3 * o + 2] - qi_pos[2];
+            if sys_wat.sp.excl[o] || dx * dx + dy * dy + dz * dz >= 64.0 {
+                return false;
+            }
+            let shift = [
+                qi_pos[0] + 5e-4 - x_orig[3 * o],
+                qi_pos[1] - x_orig[3 * o + 1],
+                qi_pos[2] - x_orig[3 * o + 2],
+            ];
+            [o + 1, o + 2].into_iter().all(|h| {
+                let ph = [
+                    x_orig[3 * h] + shift[0],
+                    x_orig[3 * h + 1] + shift[1],
+                    x_orig[3 * h + 2] + shift[2],
+                ];
+                (0..sys_wat.natom)
+                    .filter(|&a| a != o && a != o + 1 && a != o + 2 && a != qi_atom)
+                    .all(|a| {
+                        let d2 = (x_orig[3 * a] - ph[0]).powi(2)
+                            + (x_orig[3 * a + 1] - ph[1]).powi(2)
+                            + (x_orig[3 * a + 2] - ph[2]).powi(2);
+                        d2 > 0.04
+                    })
+            })
+        })
+        .expect("no clear active water within cutoff for Q-water fallback test");
+    let mut xwu = x_orig.clone();
+    let mut vwu = v_orig.clone();
+    let mut xwo = x_orig.clone();
+    let mut vwo = v_orig.clone();
+    let wshift = [
+        qi_pos[0] + 5e-4 - x_orig[3 * o_wat],
+        qi_pos[1] - x_orig[3 * o_wat + 1],
+        qi_pos[2] - x_orig[3 * o_wat + 2],
+    ];
+    for site in 0..3 {
+        for c in 0..3 {
+            let v = x_orig[3 * (o_wat + site) + c] + wshift[c];
+            xwu[3 * (o_wat + site) + c] = v;
+            xwo[3 * (o_wat + site) + c] = v;
+        }
+    }
+    sys_wat.begin_md_run(&mut vwu);
+    sys_wat.temperature(&mut vwu);
+    sys_wat_obs.begin_md_run(&mut vwo);
+    sys_wat_obs.temperature(&mut vwo);
+    let twu = sys_wat.step_unobserved(1, &mut xwu, &mut vwu).unwrap();
+    let (_, _) = sys_wat_obs.step(1, &mut xwo, &mut vwo).unwrap();
+    let (_, repw) = sys_wat.metal_report().unwrap();
+    assert!(
+        repw.contains("1 force calls (1 gradient-only)"),
+        "I5.e Q-water: unobserved step did not run gradient-only pass:\n{repw}"
+    );
+    assert!(
+        repw.contains("recomputed in f64 on the CPU: 0"),
+        "I5.e Q-water: ordinary pairs should stay finite:\n{repw}"
+    );
+    let bw_line = report_line(&repw, "GPU solute bonded:");
+    let qw_line = report_line(&repw, "GPU Gapsys Q pairs:");
+    assert!(
+        bw_line.contains("1 calls") && bw_line.contains("0 nonfinite fallbacks"),
+        "I5.e Q-water: solute bonded should stay finite:\n{repw}"
+    );
+    assert!(
+        qw_line.contains("1 calls") && qw_line.contains("1 nonfinite fallbacks"),
+        "I5.e Q-water: Q-pair close-contact fallback not recorded:\n{repw}"
+    );
+    assert!(
+        xwu.iter().all(|v| v.is_finite())
+            && vwu.iter().all(|v| v.is_finite())
+            && sys_wat.last_grms.is_finite()
+            && twu.tfree.is_finite(),
+        "I5.e Q-water: nonfinite state after Q-pair fallback"
+    );
+    assert!(
+        (sys_wat.last_grms - sys_wat_obs.last_grms).abs()
+            <= 1e-9 * (1.0 + sys_wat_obs.last_grms.abs()),
+        "I5.e Q-water: grms {} vs {}",
+        sys_wat.last_grms,
+        sys_wat_obs.last_grms
+    );
+
+    // 3. Exact overlap (`r = 0.0`) on a soft-enabled Gapsys Q pair during an
+    //    unobserved step of G (where CPU qp/qw kernels do not run) must be
+    //    detected by the GPU kernel and trigger CPU f64 overlap handling.
+    let (mut sys_ov, mut x_ov, mut v_ov) = thrombin_nonlinear("GAPSYS");
+    sys_ov.set_metal(true).unwrap();
+    sys_ov.begin_md_run(&mut v_ov);
+    sys_ov.temperature(&mut v_ov);
+    sys_ov.make_pair_lists(&x_ov);
+    assert!(sys_ov.gpu_q_active());
+    for c in 0..3 {
+        x_ov[3 * j_sol + c] = x_ov[3 * qi_atom + c];
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // istep = 1 is unobserved (energy_cycle = 10, output = 25, nb_cycle = 25).
+        sys_ov.step_unobserved(1, &mut x_ov, &mut v_ov)
+    }));
+    assert!(
+        res.is_err(),
+        "I5.e: exact Q-pair overlap on unobserved G step did not trigger overlap_die"
+    );
+    println!(
+        "I5.e Q fallback & coverage: Beutler/linear Q on CPU, solute {qi_atom}-{j_sol} & \
+         water {qi_atom}-{o_wat} close contacts recomputed in f64 on unobserved G steps, \
+         q_out recovery verified, unobserved exact overlap caught"
+    );
+}
+
+/// I5.e (`docs/metal-12x.md`, P7): a nonfinite GPU solute bonded gradient
+/// (`1e-23` A bond underflow) on an unobserved step of G is detected and
+/// recomputed in f64 on the CPU while ordinary pairs and Gapsys Q-pairs stay
+/// finite on the GPU, and an unsupported `ff_type = 99` leaves bonded terms on
+/// the CPU.
+#[test]
+fn metal_unobserved_bonded_nonfinite_falls_back_to_f64() {
+    // System G with solute hydrogen constraints off so integrating the
+    // synthetic `1e-23` A collapsed bond does not trip LINCS while SETTLE,
+    // Gapsys Q-pairs, solute bonded, and ordinary pairs all run on GPU.
+    let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+    let fep_g = fep::load(&nonlinear_fep_text("GAPSYS"), &top).unwrap();
+    let inp_g = input::parse(&nonlinear_input_text(60).replace(
+        "constrain_hydrogens       on",
+        "constrain_hydrogens       off",
+    ))
+    .unwrap();
+    let data = std::fs::read(fixture("solvated/thrombin_relaxed.re")).unwrap();
+    let r = restart::Restart::read(&data, top.nat_pro, false).unwrap();
+
+    let mut sys_unobs = System::new(&top, Some(&fep_g), &inp_g);
+    let mut sys_ref = System::new(&top, Some(&fep_g), &inp_g);
+    let mut xu = r.x.clone();
+    let mut vu = r.v.clone();
+    let mut xr = r.x.clone();
+    let mut vr = r.v.clone();
+    sys_unobs.set_metal(true).unwrap();
+    sys_ref.set_metal(true).unwrap();
+    // `sys_ref` runs the exact same GPU ordinary pairs and GPU Gapsys Q-pairs
+    // on `step_unobserved`, but evaluates solute bonded on the CPU in f64.
+    sys_ref.set_metal_bonded(false);
+
+    // Pick a non-Q solute bond near x = 0 whose shifted position [0, y_i, z_i]
+    // stays at least 0.5 A from all other atoms: (i, j) is 1-2 excluded from
+    // nonbonded pairs so GPU pairs and GPU Q-pairs stay finite, while placing
+    // i at [0, y, z] and j at [1e-23, y, z] underflows the GPU f32 bond length
+    // to 0 -> NaN, whereas CPU f64 keeps dx = [1e-23, 0, 0] exact and finite.
+    let x3 = xu.as_chunks::<3>().0;
+    let chosen = sys_unobs.bonded.bonds[..sys_unobs.bonded.nbonds_solute]
+        .iter()
+        .filter(|b| !sys_unobs.sp.is_q[b.i] && !sys_unobs.sp.is_q[b.j] && x3[b.i][0].abs() < 1.0)
+        .find_map(|b| {
+            let cand = [0.0, x3[b.i][1], x3[b.i][2]];
+            let clear = x3.iter().enumerate().all(|(k, p)| {
+                k == b.i
+                    || k == b.j
+                    || (p[0] - cand[0]).powi(2)
+                        + (p[1] - cand[1]).powi(2)
+                        + (p[2] - cand[2]).powi(2)
+                        >= 0.25
+            });
+            clear.then_some((b.i, b.j, cand))
+        });
+    let (i, j, pi) = chosen.unwrap_or_else(|| {
+        let b = sys_unobs.bonded.bonds[..sys_unobs.bonded.nbonds_solute]
+            .iter()
+            .find(|b| !sys_unobs.sp.is_q[b.i] && !sys_unobs.sp.is_q[b.j])
+            .expect("no non-Q solute bond");
+        let max_y = x3.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+        (b.i, b.j, [0.0, max_y + 5.0, 0.0])
+    });
+    let pj = [1.0e-23, pi[1], pi[2]];
+    for c in 0..3 {
+        xu[3 * i + c] = pi[c];
+        xu[3 * j + c] = pj[c];
+        xr[3 * i + c] = pi[c];
+        xr[3 * j + c] = pj[c];
+    }
+    sys_unobs.make_pair_lists(&xu);
+    sys_ref.make_pair_lists(&xr);
+    assert!(sys_unobs.gpu_q_active() && sys_ref.gpu_q_active());
+    sys_unobs.begin_md_run(&mut vu);
+    sys_unobs.temperature(&mut vu);
+    sys_ref.begin_md_run(&mut vr);
+    sys_ref.temperature(&mut vr);
+
+    let tu = sys_unobs.step_unobserved(1, &mut xu, &mut vu).unwrap();
+    let tr = sys_ref.step_unobserved(1, &mut xr, &mut vr).unwrap();
+
+    let (_, rep) = sys_unobs.metal_report().unwrap();
+    assert!(
+        rep.contains("1 force calls (1 gradient-only)"),
+        "I5.e bonded: unobserved step did not run gradient-only pass:\n{rep}"
+    );
+    assert!(
+        rep.contains("recomputed in f64 on the CPU: 0"),
+        "I5.e bonded: expected ordinary pair pass to stay finite:\n{rep}"
+    );
+    let b_line = report_line(&rep, "GPU solute bonded:");
+    let q_line = report_line(&rep, "GPU Gapsys Q pairs:");
+    assert!(
+        b_line.contains("1 calls") && b_line.contains("1 nonfinite fallbacks"),
+        "I5.e bonded: nonfinite GPU bonded fallback not recorded:\n{rep}"
+    );
+    assert!(
+        q_line.contains("1 calls") && q_line.contains("0 nonfinite fallbacks"),
+        "I5.e bonded: expected GPU Gapsys Q pairs to stay finite:\n{rep}"
+    );
+    assert!(
+        xu.iter().all(|v| v.is_finite())
+            && vu.iter().all(|v| v.is_finite())
+            && sys_unobs.last_grms.is_finite()
+            && tu.tfree.is_finite(),
+        "I5.e bonded: nonfinite state after bonded f64 fallback"
+    );
+    assert!(
+        (sys_unobs.last_grms - sys_ref.last_grms).abs() <= 1e-9 * (1.0 + sys_ref.last_grms.abs()),
+        "I5.e bonded: grms {} against {}",
+        sys_unobs.last_grms,
+        sys_ref.last_grms
+    );
+    for k in 0..xu.len() {
+        assert!(
+            (xu[k] - xr[k]).abs() <= 1e-9 * (1.0 + xr[k].abs()),
+            "I5.e bonded: position {k}: {} against {}",
+            xu[k],
+            xr[k]
+        );
+        assert!(
+            (vu[k] - vr[k]).abs() <= 1e-9 * (1.0 + vr[k].abs()),
+            "I5.e bonded: velocity {k}: {} against {}",
+            vu[k],
+            vr[k]
+        );
+    }
+    assert!(
+        (tu.tfree - tr.tfree).abs() <= 1e-9 * (1.0 + tr.tfree.abs()),
+        "I5.e bonded: tfree {} against {}",
+        tu.tfree,
+        tr.tfree
+    );
+
+    // P7: an unknown force-field type leaves bonded terms on the CPU.
+    sys_ref.bonded.ff_type = 99;
+    let c = sys_ref.metal_bonded_check(&xr).unwrap();
+    assert!(
+        !c.gpu_ran,
+        "I5.e bonded: unsupported ff_type should leave bonded terms on the CPU"
+    );
+    println!(
+        "I5.e unobserved bonded overlap {i}-{j} at 1e-23 A on G: GPU bonded fell back to f64 \
+         while pairs and Gapsys Q-pairs stayed finite; grms {:.3e}",
+        sys_unobs.last_grms
     );
 }

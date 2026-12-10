@@ -398,13 +398,13 @@ pub struct Nonlinear {
     lj_unit: Vec<f64>,
     /// The bits of the λ the radius tables (`lj_rsc`, `q_factor`,
     /// `fast_qp`) hold: the start-up λ, or the last NEQ λ.
-    table_lambdas: Vec<u64>,
+    pub(crate) table_lambdas: Vec<u64>,
     /// Weights used to construct the startup radii (including signed zero).
     source: Option<[u64; 2]>,
     /// `sqrt(coulomb_constant)`.
-    sqrt_cc: f64,
-    natyps: usize,
-    nstates: usize,
+    pub(crate) sqrt_cc: f64,
+    pub(crate) natyps: usize,
+    pub(crate) nstates: usize,
     geometric: bool,
     /// Per (q, topology type, state, LJ code 1 or 3): `(c12, c6, sigma)`
     /// (`ensure_softcore_pair_tables`).
@@ -588,12 +588,12 @@ impl Nonlinear {
         self.table_lambdas = lambdas.iter().map(|l| l.to_bits()).collect();
     }
 
-    fn rsc_table(&self, iq: usize, col: usize, s: usize) -> f64 {
+    pub(crate) fn rsc_table(&self, iq: usize, col: usize, s: usize) -> f64 {
         let width = self.natyps + self.enabled.len();
         self.lj_rsc[(iq * width + col) * self.nstates + s]
     }
 
-    fn q_factor(&self, iq: usize, s: usize) -> f64 {
+    pub(crate) fn q_factor(&self, iq: usize, s: usize) -> f64 {
         self.q_factor[iq * self.nstates + s]
     }
 
@@ -715,7 +715,7 @@ impl Nonlinear {
         }
     }
 
-    fn qp_pair(&self, iq: usize, jt: usize, s: usize, code: u8) -> (f64, f64, f64) {
+    pub(crate) fn qp_pair(&self, iq: usize, jt: usize, s: usize, code: u8) -> (f64, f64, f64) {
         let slot = usize::from(code == 3);
         self.qp_pairs[((iq * self.natyps + jt) * self.nstates + s) * 2 + slot]
     }
@@ -827,7 +827,7 @@ impl Nonlinear {
     /// Per (q, state) and site (oxygen, hydrogen): `(c12, c6, sigma, qq,
     /// r_lj, r_q, enabled, qfactor)` of `nonbon2_qw_softcore` and
     /// `foreign_shape_qw`.
-    fn water_params(
+    pub(crate) fn water_params(
         &self,
         qp: &QPairs,
         sp: &SolutePairs,
@@ -1392,15 +1392,15 @@ impl Nonlinear {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct WaterSite {
-    c12: f64,
-    c6: f64,
-    sigma: f64,
-    qq: f64,
-    rlj: f64,
-    rq: f64,
-    on: bool,
-    qfactor: f64,
+pub(crate) struct WaterSite {
+    pub(crate) c12: f64,
+    pub(crate) c6: f64,
+    pub(crate) sigma: f64,
+    pub(crate) qq: f64,
+    pub(crate) rlj: f64,
+    pub(crate) rq: f64,
+    pub(crate) on: bool,
+    pub(crate) qfactor: f64,
 }
 
 #[cfg(test)]

@@ -68,7 +68,7 @@ use periodic::PbcOptions;
 pub use periodic::{Npt, VolumeMove};
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
-use crate::metal::MetalPairs;
+use crate::metal::{Finish, MetalPairs};
 
 /// Without the `metal` feature (or off macOS) the GPU path does not exist:
 /// an uninhabited stand-in keeps the call sites free of `cfg`, and
@@ -80,6 +80,12 @@ mod no_metal {
     #[derive(Debug)]
     pub enum MetalPairs {}
 
+    pub struct Finish {
+        pub pairs: Option<Option<[f64; 6]>>,
+        pub bonded_nonfinite: bool,
+        pub q_nonfinite: bool,
+    }
+
     impl MetalPairs {
         pub fn build_lists(
             &mut self,
@@ -90,7 +96,18 @@ mod no_metal {
         ) {
             match *self {}
         }
-        pub fn submit(&mut self, _: &[f64], _: bool) {
+        pub fn q_active(&self) -> bool {
+            match *self {}
+        }
+        pub fn build_q_lists(
+            &mut self,
+            _: &crate::qnonbonded::QPairs,
+            _: &crate::nonbonded::SolutePairs,
+            _: &crate::solvent::Solvent,
+            _: &[crate::qnonbonded::QPPair],
+            _: &[usize],
+            _: &[f64],
+        ) -> (Vec<crate::qnonbonded::QPPair>, Vec<usize>) {
             match *self {}
         }
         pub fn sync(
@@ -100,7 +117,27 @@ mod no_metal {
         ) -> Result<(), String> {
             match *self {}
         }
-        pub fn finish(&mut self, _: &mut [f64]) -> Option<Option<[f64; 6]>> {
+        pub fn sync_q(
+            &mut self,
+            _: &crate::nonbonded::SolutePairs,
+            _: &crate::solvent::Solvent,
+            _: Option<&crate::qnonbonded::QPairs>,
+            _: &[f64],
+        ) -> Result<(), String> {
+            match *self {}
+        }
+        pub fn sync_bonded(&mut self, _: &crate::bonded::BondedTerms) -> Result<bool, String> {
+            match *self {}
+        }
+        pub fn submit_step(&mut self, _: &[f64], _: bool, _: bool, _: bool) {
+            match *self {}
+        }
+        pub fn finish_step(
+            &mut self,
+            _: &mut [f64],
+            _: Option<&mut [f64]>,
+            _: Option<&mut [f64]>,
+        ) -> Finish {
             match *self {}
         }
         pub fn report(&self) -> String {
@@ -112,7 +149,7 @@ mod no_metal {
     }
 }
 #[cfg(not(all(feature = "metal", target_os = "macos")))]
-use no_metal::MetalPairs;
+use no_metal::{Finish, MetalPairs};
 
 /// Q's `boltz` (default `REAL`).
 pub const BOLTZ: f32 = 0.001986;
@@ -340,6 +377,13 @@ pub struct System {
     /// The opt-in Metal path (`docs/metal.md`): the solute–solute,
     /// solute–water and water–water kernels of the fast mode on the GPU.
     gpu: Option<MetalPairs>,
+    /// Whether the Metal path evaluates solute bonded forces on the GPU on
+    /// unobserved steps (default `true`; switchable via
+    /// [`Self::set_metal_bonded`]).
+    metal_bonded: bool,
+    /// Whether the Metal path evaluates Gapsys Q-pair forces on the GPU on
+    /// unobserved steps (default `true`; switchable via [`Self::set_metal_q`]).
+    metal_q: bool,
 }
 
 /// The Metal path against the CPU kernels on the same positions and lists
@@ -347,7 +391,8 @@ pub struct System {
 #[cfg(all(feature = "metal", target_os = "macos"))]
 #[derive(Debug, Clone)]
 pub struct MetalCheck {
-    /// Gradient and `E_pp`, `E_pw`, `E_ww` (el, vdW each) from the GPU.
+    /// Ordinary pair gradient (`pp`, `pw`, `ww`) and `E_pp`, `E_pw`, `E_ww`
+    /// (el, vdW each) from the GPU.
     pub gpu: Vec<f64>,
     pub gpu_energies: [f64; 6],
     /// The gradient of the pass without energy sums (the steps whose
@@ -359,28 +404,82 @@ pub struct MetalCheck {
     /// The neighbour table evaluated in f64, with the absolute sums of
     /// the error bounds.
     pub reference: crate::metal::Reference,
+    /// Whether the GPU Q-atom pair kernels were active for this call.
+    pub q_active: bool,
+    /// GPU Q-pair gradient (`qp` + `qw`, GPU-covered pairs only).
+    pub q_gpu: Vec<f64>,
+    /// Existing f64 CPU kernels evaluated on the GPU-covered Q pairs.
+    pub q_cpu: Vec<f64>,
+    /// Contract f64 error-bound sums for the GPU Q pairs.
+    pub q_reference: crate::metal::QReference,
+}
+
+/// The Metal solute bonded pass against the CPU f64 kernels on the same
+/// positions ([`System::metal_bonded_check`]; validation only, Increments 4 & 5).
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[derive(Debug, Clone)]
+pub struct MetalBondedCheck {
+    /// Gradient of the solute bonded terms from the GPU.
+    pub gpu: Vec<f64>,
+    /// The same solute bonded terms from the CPU f64 fast-mode kernels.
+    pub cpu: Vec<f64>,
+    /// Per gradient component: `Σ |t|` over solute bonds and angles (+ UB).
+    pub ba_abs: Vec<f64>,
+    /// Per gradient component: `Σ |F|` over solute bonds and angles (+ UB).
+    pub ba_norm: Vec<f64>,
+    /// Per gradient component: `Σ |t|` over solute torsions and impropers.
+    pub di_abs: Vec<f64>,
+    /// Per gradient component: `Σ fk·|v|·|∂v/∂x|` over solute bonds, angles
+    /// (and Urey-Bradley), with v the bond length or angle: the scale of the
+    /// f32 rounding of `v` in `fk·(v − v0)` (I4.a amendment, 1c1df9c).
+    pub ba_eq: Vec<f64>,
+    /// Whether the GPU solute bonded kernels ran (`false` if P7 left them on the CPU).
+    pub gpu_ran: bool,
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 impl System {
-    /// Evaluates the GPU pair terms at `x` with the current lists, and
-    /// the same terms with Q's serial CPU kernels. `None` when the Metal
-    /// path is off.
+    /// Evaluates the GPU pair terms (and GPU Gapsys Q-pair terms, when active)
+    /// at `x` with the current lists, and the same terms with Q's serial CPU
+    /// kernels. `None` when the Metal path is off.
     pub fn metal_check(&mut self, x: &[f64]) -> Option<MetalCheck> {
-        let gpu = self.gpu.as_mut()?;
         let mut g = vec![0.0; x.len()];
-        gpu.sync(&self.sp, &self.sv)
-            .unwrap_or_else(|e| panic!("{e}"));
-        gpu.submit(x, true);
-        let gpu_energies = gpu.finish(&mut g).flatten().unwrap_or([f64::NAN; 6]);
         let mut gpu_gradient_only = vec![0.0; x.len()];
-        gpu.submit(x, false);
-        if gpu.finish(&mut gpu_gradient_only).is_none() {
-            gpu_gradient_only.fill(f64::NAN);
-        }
-        let reference = gpu.reference(x);
+        let mut q_gpu = vec![0.0; x.len()];
+        let (gpu_energies, reference, q_active, q_reference) = {
+            let gpu = self.gpu.as_mut()?;
+            gpu.sync(&self.sp, &self.sv)
+                .unwrap_or_else(|e| panic!("{e}"));
+            gpu.submit(x, true);
+            let gpu_energies = gpu.finish(&mut g).flatten().unwrap_or([f64::NAN; 6]);
+            gpu.submit(x, false);
+            if gpu.finish(&mut gpu_gradient_only).is_none() {
+                gpu_gradient_only.fill(f64::NAN);
+            }
+            let reference = gpu.reference(x);
+            gpu.sync_q(
+                &self.sp,
+                &self.sv,
+                self.q.as_ref().map(|(qp, _)| qp),
+                &self.lambdas,
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+            let q_active = gpu.q_active();
+            let q_reference = if q_active {
+                let _ = gpu.check_q(x, &mut q_gpu);
+                let (qp, _) = self.q.as_ref().expect("Q atoms");
+                gpu.q_reference(qp, &self.sp, &self.sv, &self.lambdas, x)
+            } else {
+                crate::metal::QReference::default()
+            };
+            (gpu_energies, reference, q_active, q_reference)
+        };
         let mut d = vec![0.0; x.len()];
         let cpu_energies = self.cpu_pair_terms(x, &mut d);
+        let mut q_cpu = vec![0.0; x.len()];
+        if q_active {
+            self.cpu_gpu_q_terms(x, &mut q_cpu);
+        }
         Some(MetalCheck {
             gpu: g,
             gpu_energies,
@@ -388,11 +487,138 @@ impl System {
             cpu: d,
             cpu_energies,
             reference,
+            q_active,
+            q_gpu,
+            q_cpu,
+            q_reference,
+        })
+    }
+
+    /// Evaluates the GPU solute bonded terms at `x`, together with the CPU f64
+    /// fast-mode bonded kernels and per-term magnitude sums for I4.a's bound.
+    /// `None` when the Metal path is off.
+    pub fn metal_bonded_check(&mut self, x: &[f64]) -> Option<MetalBondedCheck> {
+        let gpu = self.gpu.as_mut()?;
+        let mut gpu_grad = vec![0.0; x.len()];
+        let active = gpu
+            .sync_bonded(&self.bonded)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let gpu_ran = active && gpu.check_bonded(x, &mut gpu_grad);
+
+        let mut cpu = vec![0.0; x.len()];
+        self.cpu_solute_bonded_terms(x, &mut cpu);
+
+        let b = &self.bonded;
+        let mut tmp = vec![0.0; x.len()];
+        let mut ba_abs = vec![0.0; x.len()];
+        let mut ba_norm = vec![0.0; x.len()];
+        let mut di_abs = vec![0.0; x.len()];
+
+        let record_ba =
+            |atoms: &[usize], tmp: &mut [f64], ba_abs: &mut [f64], ba_norm: &mut [f64]| {
+                for &atom in atoms {
+                    let g = [tmp[3 * atom], tmp[3 * atom + 1], tmp[3 * atom + 2]];
+                    let norm = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
+                    for c in 0..3 {
+                        ba_abs[3 * atom + c] += g[c].abs();
+                        ba_norm[3 * atom + c] += norm;
+                        tmp[3 * atom + c] = 0.0;
+                    }
+                }
+            };
+        let record_di = |atoms: &[usize], tmp: &mut [f64], di_abs: &mut [f64]| {
+            for &atom in atoms {
+                for c in 0..3 {
+                    di_abs[3 * atom + c] += tmp[3 * atom + c].abs();
+                    tmp[3 * atom + c] = 0.0;
+                }
+            }
+        };
+
+        let mut ba_eq = vec![0.0; x.len()];
+        let sub = |a: usize, c: usize| -> [f64; 3] {
+            [
+                x[3 * a] - x[3 * c],
+                x[3 * a + 1] - x[3 * c + 1],
+                x[3 * a + 2] - x[3 * c + 2],
+            ]
+        };
+        let norm = |r: [f64; 3]| (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
+        // A distance term: fk·|r|·|r_c|/|r| = fk·|r_c| on both atoms.
+        let add_dist = |ba_eq: &mut [f64], i: usize, j: usize, fk: f64| {
+            let r = sub(j, i);
+            for c in 0..3 {
+                ba_eq[3 * i + c] += fk.abs() * r[c].abs();
+                ba_eq[3 * j + c] += fk.abs() * r[c].abs();
+            }
+        };
+        for idx in 0..b.nbonds_solute {
+            let t = b.bonds[idx];
+            add_dist(&mut ba_eq, t.i, t.j, b.bond_params[t.cod as usize - 1].0);
+        }
+        for idx in 0..b.nangles_solute {
+            let t = b.angles[idx];
+            let p = b.angle_params[t.cod as usize - 1];
+            let (ra, rb) = (sub(t.i, t.j), sub(t.k, t.j));
+            let (la, lb) = (norm(ra), norm(rb));
+            let cs = ((ra[0] * rb[0] + ra[1] * rb[1] + ra[2] * rb[2]) / (la * lb)).clamp(-1.0, 1.0);
+            let theta = cs.acos();
+            let s = (1.0 - cs * cs).sqrt().max(1e-12);
+            for c in 0..3 {
+                let di = -(rb[c] / (la * lb) - cs * ra[c] / (la * la)) / s;
+                let dk = -(ra[c] / (la * lb) - cs * rb[c] / (lb * lb)) / s;
+                let k = p.fk.abs() * theta.abs();
+                ba_eq[3 * t.i + c] += k * di.abs();
+                ba_eq[3 * t.k + c] += k * dk.abs();
+                ba_eq[3 * t.j + c] += k * (di + dk).abs();
+            }
+            if b.ff_type == crate::bonded::FF_CHARMM && p.ureyfk > 0.0 {
+                add_dist(&mut ba_eq, t.i, t.k, 2.0 * p.ureyfk);
+            }
+        }
+        for idx in 0..b.nbonds_solute {
+            let t = b.bonds[idx];
+            b.bond(idx..idx + 1, x, &mut tmp);
+            record_ba(&[t.i, t.j], &mut tmp, &mut ba_abs, &mut ba_norm);
+        }
+        for idx in 0..b.nangles_solute {
+            let t = b.angles[idx];
+            b.angle_mode::<true>(idx..idx + 1, x, &mut tmp);
+            record_ba(&[t.i, t.j, t.k], &mut tmp, &mut ba_abs, &mut ba_norm);
+            if b.ff_type == crate::bonded::FF_CHARMM {
+                b.urey_bradley(idx..idx + 1, x, &mut tmp);
+                record_ba(&[t.i, t.k], &mut tmp, &mut ba_abs, &mut ba_norm);
+            }
+        }
+        for idx in 0..b.ntors_solute {
+            let t = b.torsions[idx];
+            b.torsion_mode::<true>(idx..idx + 1, x, &mut tmp);
+            record_di(&[t.i, t.j, t.k, t.l], &mut tmp, &mut di_abs);
+        }
+        for idx in 0..b.nimps_solute {
+            let t = b.impropers[idx];
+            b.improper_mode::<true>(idx..idx + 1, x, &mut tmp);
+            record_di(&[t.i, t.j, t.k, t.l], &mut tmp, &mut di_abs);
+        }
+
+        Some(MetalBondedCheck {
+            gpu: gpu_grad,
+            cpu,
+            ba_abs,
+            ba_norm,
+            di_abs,
+            ba_eq,
+            gpu_ran,
         })
     }
 }
 
 impl System {
+    /// Whether the Metal GPU Q-pair kernels are armed on this system.
+    pub fn gpu_q_active(&self) -> bool {
+        self.gpu.as_ref().is_some_and(MetalPairs::q_active)
+    }
+
     /// The terms the Metal path computes (`E_pp`, `E_pw`, `E_ww` as
     /// `(el, vdw)`), with Q's serial f64 kernels on the current lists; the
     /// gradient is added to `d`. The fallback for a nonfinite GPU result,
@@ -408,6 +634,62 @@ impl System {
         }
         [pp.0, pp.1, pw.0, pw.1, ww.0, ww.1]
     }
+
+    /// The solute bonded terms (`bond`, `angle` [+ Urey–Bradley], `torsion`,
+    /// `improper`), evaluated in f64 with the fast-mode kernels and added to
+    /// `d`. The fallback for a nonfinite GPU bonded result, and the oracle of
+    /// [`System::metal_bonded_check`].
+    #[cfg_attr(not(all(feature = "metal", target_os = "macos")), allow(dead_code))]
+    fn cpu_solute_bonded_terms(&self, x: &[f64], d: &mut [f64]) -> [f64; 4] {
+        let b = &self.bonded;
+        let eb = b.bond(0..b.nbonds_solute, x, d);
+        let ar = 0..b.nangles_solute;
+        let mut ea = b.angle_mode::<true>(ar.clone(), x, d);
+        if b.ff_type == crate::bonded::FF_CHARMM {
+            ea += b.urey_bradley(ar, x, d);
+        }
+        let et = b.torsion_mode::<true>(0..b.ntors_solute, x, d);
+        let ei = b.improper_mode::<true>(0..b.nimps_solute, x, d);
+        [eb, ea, et, ei]
+    }
+
+    /// The GPU-covered Q-pair terms (`qp` and `qw`) evaluated by the existing
+    /// f64 CPU kernels at `x`, adding their gradient to `d`. Used for the
+    /// nonfinite fallback (P7) and as the oracle of [`System::metal_check`].
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(super) fn cpu_gpu_q_terms(&self, x: &[f64], d: &mut [f64]) {
+        let (Some(gpu), Some((qp, _))) = (&self.gpu, &self.q) else {
+            return;
+        };
+        let nqat = qp.iqseq.len();
+        let partners = gpu.gpu_qp_partners();
+        let waters = gpu.gpu_qw_waters();
+        let mut eq = vec![QEnergies::default(); self.lambdas.len()];
+        if !partners.is_empty() && nqat > 0 {
+            let mut pairs = Vec::with_capacity(partners.len() * nqat);
+            for &j in partners {
+                for iq in 0..nqat {
+                    pairs.push(QPPair {
+                        iq,
+                        j: j as usize,
+                        ljcod: 1,
+                        qljcod: 1,
+                        cgp: 0,
+                    });
+                }
+            }
+            qp.qp_energy(&self.sp, &pairs, None, &self.lambdas, x, d, &mut eq);
+        }
+        if !waters.is_empty() && self.sv.nwat > 0 {
+            let ws: Vec<usize> = waters.iter().map(|&o| o as usize).collect();
+            let _ = self
+                .sv
+                .qw_energy(&self.sp, qp, &ws, None, &self.lambdas, x, d);
+        }
+    }
+
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    pub(super) fn cpu_gpu_q_terms(&self, _x: &[f64], _d: &mut [f64]) {}
 }
 
 /// Q's `force_rms` value: `sqrt(dot_product(d, d)/(3*natom))`.
@@ -674,6 +956,8 @@ impl System {
                 ..ParState::default()
             },
             gpu: None,
+            metal_bonded: true,
+            metal_q: true,
             neq: inp.lambda_scaling.as_ref().map(|l| Neq {
                 sigmoidal: l.sigmoidal(),
                 l_sigmoid: l.l_sigmoid,
