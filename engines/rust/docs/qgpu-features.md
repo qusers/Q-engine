@@ -325,6 +325,15 @@ unchanged.
   ΔG −1.37 ± 0.31 (z −0.65); acceptance 0.025 and 0.050 at the end pairs
   and 0.000 in the middle, as with REST2 on. REST2 is not the cause; the
   window spacing is.
+- **G5 R4 screen arm B** (job 35711874, 20 campaign windows, REST2 0.6):
+  ΔG −1.41 ± 0.13 (z −1.03, passes). Acceptance 0.55–0.75 for 16 of 19
+  pairs, but 0.075 and 0.050 at the end pairs (λ2 0 → 0.005 and 0.995 →
+  1) and **0.000 at the middle pair** (λ2 0.294 → 0.706), whose BAR step
+  is small (−0.31 kcal/mol). A small ΔG with zero acceptance means the
+  two windows hold different configurations: at linear λ with no
+  soft-core the end windows are catastrophe-prone (a vanishing atom's LJ
+  core collapses), and the middle pair is the linear-λ crossover. QGPU's
+  HREX is meant for soft-core (Gapsys) FEP files.
 - **Combined branch gate** (job 35711386, `feat/qgpu-integration`
   `a9a5ee5` = G1 + G2 + G5 + G6): fmt, clippy (`-D warnings`, workspace
   and rustfep-py) and the fixture-free roster pass (117 tests pass; every
