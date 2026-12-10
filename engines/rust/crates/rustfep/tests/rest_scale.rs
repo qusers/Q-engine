@@ -287,7 +287,7 @@ fn build_topology(geometric: bool) -> Topology {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 enum Mode {
     Linear,
     Gapsys,
@@ -586,8 +586,10 @@ fn r2_scaled_components_match_s_and_sqrt_s() {
         (Mode::Beutler, true),
     ] {
         for lambdas in [[0.6, 0.4], [1.0, 0.0]] {
+            let endpoint = lambdas[1] == 0.0 || lambdas[1] == 1.0;
             let fl: &[f64] = match mode {
                 Mode::Linear => &[],
+                Mode::Gapsys | Mode::Beutler if endpoint => &[0.0, 0.5, 1.0],
                 Mode::Gapsys | Mode::Beutler => &[0.0, lambdas[1], 1.0],
             };
             let (top, mut sys1) =
@@ -686,7 +688,9 @@ fn r2_forces_match_central_finite_differences() {
         (Mode::Linear, false),
         (Mode::Linear, true),
         (Mode::Gapsys, false),
+        (Mode::Gapsys, true),
         (Mode::Beutler, false),
+        (Mode::Beutler, true),
     ] {
         for fast in [false, true] {
             let fl: &[f64] = match mode {
@@ -704,6 +708,11 @@ fn r2_forces_match_central_finite_differences() {
                 "correction",
                 fast,
             );
+            // Q's frozen-field LRF is non-conservative by design (E_lrf = ½ Σ q_i φ_i
+            // while F_i = -q_i ∇φ_i, missing the frozen reciprocal ½ Σ_{j≠i} q_j ∂φ_j/∂x_i),
+            // and LRF skips Q atoms so it is untouched by REST2 (verified separately in
+            // r2_scaled_components_match_s_and_sqrt_s). Turn LRF off for finite differences.
+            sys.rc_lrf = None;
             let mut x = top.xtop.clone();
             sys.make_pair_lists(&x);
             let (_, grad) = sys.pot_energy(0, &x);
@@ -718,7 +727,8 @@ fn r2_forces_match_central_finite_differences() {
                 let tol = 1.0e-7 * (1.0 + grad[k].abs());
                 assert!(
                     (grad[k] - fd).abs() <= tol,
-                    "coord {k} (atom {} axis {}, fast={fast}): analytic {:e}, fd {:e}, diff {:e}",
+                    "mode={mode:?} geometric={geometric} fast={fast} coord {k} \
+                     (atom {} axis {}): analytic {:e}, fd {:e}, diff {:e}",
                     k / 3,
                     k % 3,
                     grad[k],
@@ -759,29 +769,40 @@ fn r2_foreign_work_matches_energy_difference() {
                 let mut x = top.xtop.clone();
                 let x_before = x.clone();
                 let mut v = vec![0.0; x.len()];
+                // Evaluate direct target energy differences before sys.step(1)
+                // integrates (integration updates sys.last_tfree, which shifts
+                // the solvent radial restraint radius in subsequent pot_energy calls).
+                sys.make_pair_lists(&x_before);
+                let (e0, _) = sys.pot_energy(1, &x_before);
+                let source_h = e0.totals(&sys.lambdas).potential;
+                let direct_diffs: Vec<f64> = targets
+                    .iter()
+                    .zip(&target_rest)
+                    .map(|(&t, &tr)| sys.hamiltonian_at_rest(1, &x_before, t, tr) - source_h)
+                    .collect();
                 // Step 1 with energy=1 computes foreign_row in Validate mode
                 // (checking correction vs direct internally) at x_before.
                 let (e, _) = sys.step(1, &mut x, &mut v).unwrap();
                 let row = e.foreign.as_ref().expect("foreign row on step 1");
                 assert!(
                     row.max_difference.unwrap() < 1.0e-8,
-                    "validate max_difference too large: {:?}",
+                    "mode={mode:?} geometric={geometric} fast={fast} rest={rest_scale}: \
+                     validate max_difference too large: {:?}",
                     row.max_difference
                 );
-                let source_h = e.totals(&sys.lambdas).potential;
-                for (k, (&t, &tr)) in targets.iter().zip(&target_rest).enumerate() {
-                    let h_target = sys.hamiltonian_at_rest(1, &x_before, t, tr);
-                    let direct_diff = h_target - source_h;
+                for (k, &direct_diff) in direct_diffs.iter().enumerate() {
                     assert!(
                         (row.work[k] - direct_diff).abs() < 1.0e-8,
-                        "target {k}: correction {:e} vs direct {:e}",
+                        "mode={mode:?} geometric={geometric} fast={fast} rest={rest_scale} \
+                         target {k}: correction {:e} vs direct {:e}",
                         row.work[k],
                         direct_diff
                     );
                 }
                 assert!(
                     row.work[self_idx].abs() < 1.0e-12,
-                    "self target work not zero: {:e}",
+                    "mode={mode:?} geometric={geometric} fast={fast} rest={rest_scale}: \
+                     self target work not zero: {:e}",
                     row.work[self_idx]
                 );
             }
