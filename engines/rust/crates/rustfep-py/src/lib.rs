@@ -661,7 +661,14 @@ fn parse_inp<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyDict>> {
     let pos: Vec<_> = q
         .atom_restraints
         .iter()
-        .map(|r| (r.i, r.ipsi, (r.x[0], r.x[1], r.x[2]), (r.fk[0], r.fk[1], r.fk[2])))
+        .map(|r| {
+            (
+                r.i,
+                r.ipsi,
+                (r.x[0], r.x[1], r.x[2]),
+                (r.fk[0], r.fk[1], r.fk[2]),
+            )
+        })
         .collect();
     d.set_item("seq_restraints", seq)?;
     d.set_item("dist_restraints", dist)?;
