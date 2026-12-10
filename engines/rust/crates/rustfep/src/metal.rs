@@ -104,9 +104,14 @@ static inline void sum2(thread float2 &h, thread float2 &l, float2 t) {
 
 // One pair term seen from atom i: Q's `dv = r2*(-Vel - 12*V_a + 6*V_b)`,
 // gradient of i `-dv*dx` with `dx = x_j - x_i`. `cc` = (c12, c6).
+// Compiled twice with `WANT_ENERGIES` = 1 (observed steps) and 0 (unobserved
+// steps) so the gradient arithmetic and summation order cannot drift apart.
 static inline void pair_term(float3 hi, float3 lo, float qi, Atom aj, float2 cc, float scale,
-                             thread float3 &gh, thread float3 &gl,
-                             thread float2 &eh, thread float2 &el) {
+                             thread float3 &gh, thread float3 &gl
+#if WANT_ENERGIES
+                             , thread float2 &eh, thread float2 &el
+#endif
+) {
     float3 dx = (float3(aj.hi) - hi) + (float3(aj.lo) - lo);
     float ir2 = 1.0f / (dx.x * dx.x + dx.y * dx.y + dx.z * dx.z);
     float ir = sqrt(ir2);
@@ -116,7 +121,9 @@ static inline void pair_term(float3 hi, float3 lo, float qi, Atom aj, float2 cc,
     float vb = cc.y * ir6;
     float dv = ir2 * (-vel - 12.0f * va + 6.0f * vb);
     sum3(gh, gl, -dv * dx);
+#if WANT_ENERGIES
     sum2(eh, el, float2(vel, va - vb));
+#endif
 }
 
 // LANES consecutive threads share one atom: lane w sums the entries w,
@@ -140,8 +147,10 @@ kernel void pair_forces(const device Atom *atoms [[buffer(0)]],
     uint a0 = offsets[4 * i], a1 = offsets[4 * i + 1];
     uint b0 = offsets[4 * i + 2], b1 = offsets[4 * i + 3];
     float3 gh = float3(0.0f), gl = float3(0.0f);
+#if WANT_ENERGIES
     float2 e0h = float2(0.0f), e0l = float2(0.0f);
     float2 e1h = float2(0.0f), e1l = float2(0.0f);
+#endif
     // Segment A: solute partners (atom, LJ code).
     uint row = ai.typ * u.nt;
     for (uint k = a0 + lane; k < a1; k += LANES) {
@@ -149,7 +158,11 @@ kernel void pair_forces(const device Atom *atoms [[buffer(0)]],
         uint c = n >> 30;
         Atom aj = atoms[n & 0x3fffffffu];
         float2 cc = lj[(row + aj.typ) * 3 + c];
-        pair_term(hi, lo, ai.q, aj, cc, c == 2 ? u.el14 : 1.0f, gh, gl, e0h, e0l);
+        pair_term(hi, lo, ai.q, aj, cc, c == 2 ? u.el14 : 1.0f, gh, gl
+#if WANT_ENERGIES
+                  , e0h, e0l
+#endif
+        );
     }
     if (i < u.nat_solute) {
         // Segment B of a solute atom: water atoms (atom, LJ code).
@@ -158,7 +171,11 @@ kernel void pair_forces(const device Atom *atoms [[buffer(0)]],
             uint c = n >> 30;
             Atom aj = atoms[n & 0x3fffffffu];
             float2 cc = lj[(row + aj.typ) * 3 + c];
-            pair_term(hi, lo, ai.q, aj, cc, c == 2 ? u.el14 : 1.0f, gh, gl, e1h, e1l);
+            pair_term(hi, lo, ai.q, aj, cc, c == 2 ? u.el14 : 1.0f, gh, gl
+#if WANT_ENERGIES
+                      , e1h, e1l
+#endif
+            );
         }
     } else {
         // Segment B of a water atom: partner waters (first atom); the
@@ -169,16 +186,27 @@ kernel void pair_forces(const device Atom *atoms [[buffer(0)]],
             uint o = u.natom + neigh[k];
             for (uint b = 0; b < 3; b++) {
                 Atom aj = atoms[o + b];
-                pair_term(hi, lo, bi.q, aj, lj[base + aj.typ], 1.0f, gh, gl, e1h, e1l);
+                pair_term(hi, lo, bi.q, aj, lj[base + aj.typ], 1.0f, gh, gl
+#if WANT_ENERGIES
+                          , e1h, e1l
+#endif
+                );
             }
         }
     }
+#if WANT_ENERGIES
     device float *r = part + 16 * t;
     r[0] = gh.x; r[1] = gh.y; r[2] = gh.z;
     r[3] = gl.x; r[4] = gl.y; r[5] = gl.z;
     r[6] = e0h.x; r[7] = e0h.y; r[8] = e0l.x; r[9] = e0l.y;
     r[10] = e1h.x; r[11] = e1h.y; r[12] = e1l.x; r[13] = e1l.y;
     r[14] = 0.0f; r[15] = 0.0f;
+#else
+    device float *r = part + 8 * t;
+    r[0] = gh.x; r[1] = gh.y; r[2] = gh.z;
+    r[3] = gl.x; r[4] = gl.y; r[5] = gl.z;
+    r[6] = 0.0f; r[7] = 0.0f;
+#endif
 }
 
 // Per atom: the compensated sum of its lanes' compensated sums, in lane
@@ -192,6 +220,7 @@ kernel void reduce_lanes(const device float *part [[buffer(0)]],
         return;
     }
     float3 gh = float3(0.0f), gl = float3(0.0f);
+#if WANT_ENERGIES
     float2 e0h = float2(0.0f), e0l = float2(0.0f);
     float2 e1h = float2(0.0f), e1l = float2(0.0f);
     for (uint w = 0; w < LANES; w++) {
@@ -209,6 +238,17 @@ kernel void reduce_lanes(const device float *part [[buffer(0)]],
     r[6] = e0h.x; r[7] = e0h.y; r[8] = e0l.x; r[9] = e0l.y;
     r[10] = e1h.x; r[11] = e1h.y; r[12] = e1l.x; r[13] = e1l.y;
     r[14] = 0.0f; r[15] = 0.0f;
+#else
+    for (uint w = 0; w < LANES; w++) {
+        const device float *p = part + 8 * (i * LANES + w);
+        sum3(gh, gl, float3(p[0], p[1], p[2]));
+        gl += float3(p[3], p[4], p[5]);
+    }
+    device float *r = out + 8 * i;
+    r[0] = gh.x; r[1] = gh.y; r[2] = gh.z;
+    r[3] = gl.x; r[4] = gl.y; r[5] = gl.z;
+    r[6] = 0.0f; r[7] = 0.0f;
+#endif
 }
 "#;
 
@@ -219,6 +259,7 @@ trait Plain: Copy {}
 impl Plain for u32 {}
 impl Plain for [u32; 4] {}
 impl Plain for [f32; 2] {}
+impl Plain for [f32; 8] {}
 impl Plain for [f32; 16] {}
 impl Plain for AtomRecord {}
 impl Plain for Uniforms {}
@@ -299,6 +340,8 @@ impl<T: Plain> Shared<T> {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Stats {
     pub calls: usize,
+    /// Force calls that ran the gradient-only pair pass (unobserved steps).
+    pub calls_grad_only: usize,
     pub rebuilds: usize,
     /// Neighbour-table build and upload.
     pub lists: f64,
@@ -321,21 +364,33 @@ pub struct Stats {
     pub nonfinite: usize,
 }
 
+type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
+
+struct Pending {
+    command: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    committed: Instant,
+    energies: bool,
+}
+
 /// GPU pair kernels for one system. See the module documentation.
 pub struct MetalPairs {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    reduce: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    /// One record of compensated sums per lane.
+    pipeline: Pipeline,
+    reduce: Pipeline,
+    pipeline_grad: Pipeline,
+    reduce_grad: Pipeline,
+    /// One record of compensated sums per lane (`[f32; 16]` for energy passes,
+    /// first half reused as `[f32; 8]` on the GPU for gradient-only passes).
     part: Shared<[f32; 16]>,
     atoms: Shared<AtomRecord>,
     offsets: Shared<[u32; 4]>,
     neigh: Shared<u32>,
     lj: Shared<[f32; 2]>,
     out: Shared<[f32; 16]>,
+    out_grad: Shared<[f32; 8]>,
     uniforms: Shared<Uniforms>,
-    pending: Option<(Retained<ProtocolObject<dyn MTLCommandBuffer>>, Instant)>,
+    pending: Option<Pending>,
     natom: usize,
     nat_solute: usize,
     origin: [f64; 3],
@@ -350,6 +405,7 @@ pub struct MetalPairs {
     el14: f64,
     three_atom: bool,
     width: usize,
+    width_grad: usize,
     pub stats: Stats,
 }
 
@@ -585,31 +641,38 @@ impl MetalPairs {
         // of the two evaluations of a pair depend on them.
         options.setMathMode(MTLMathMode::Safe);
         options.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Precise);
-        let source = format!("#define LANES {LANES}u\n{SHADER}");
-        let library = device
-            .newLibraryWithSource_options_error(&NSString::from_str(&source), Some(&options))
-            .map_err(|e| {
-                format!(
-                    "Metal: shader compilation failed: {}",
-                    e.localizedDescription()
-                )
-            })?;
-        let pipeline_of = |name: &str| {
-            let function = library
-                .newFunctionWithName(&NSString::from_str(name))
-                .ok_or("Metal: kernel function not found")?;
-            device
-                .newComputePipelineStateWithFunction_error(&function)
+        let compile_variant = |want_energies: bool| -> Result<(Pipeline, Pipeline), String> {
+            let source = format!(
+                "#define LANES {LANES}u\n#define WANT_ENERGIES {}\n{SHADER}",
+                usize::from(want_energies)
+            );
+            let library = device
+                .newLibraryWithSource_options_error(&NSString::from_str(&source), Some(&options))
                 .map_err(|e| {
                     format!(
-                        "Metal: pipeline creation failed: {}",
+                        "Metal: shader compilation failed: {}",
                         e.localizedDescription()
                     )
-                })
+                })?;
+            let pipeline_of = |name: &str| {
+                let function = library
+                    .newFunctionWithName(&NSString::from_str(name))
+                    .ok_or("Metal: kernel function not found")?;
+                device
+                    .newComputePipelineStateWithFunction_error(&function)
+                    .map_err(|e| {
+                        format!(
+                            "Metal: pipeline creation failed: {}",
+                            e.localizedDescription()
+                        )
+                    })
+            };
+            Ok((pipeline_of("pair_forces")?, pipeline_of("reduce_lanes")?))
         };
-        let pipeline = pipeline_of("pair_forces")?;
-        let reduce = pipeline_of("reduce_lanes")?;
+        let (pipeline, reduce) = compile_variant(true)?;
+        let (pipeline_grad, reduce_grad) = compile_variant(false)?;
         let width = pipeline.threadExecutionWidth().max(1);
+        let width_grad = pipeline_grad.threadExecutionWidth().max(1);
 
         let Tables {
             params,
@@ -630,8 +693,11 @@ impl MetalPairs {
             offsets: Shared::new(&device, natom)?,
             neigh: Shared::new(&device, 1 << 16)?,
             out: Shared::new(&device, natom)?,
+            out_grad: Shared::new(&device, natom)?,
             part: Shared::new(&device, natom * LANES)?,
             reduce,
+            pipeline_grad,
+            reduce_grad,
             lj,
             uniforms,
             device,
@@ -648,6 +714,7 @@ impl MetalPairs {
             el14,
             three_atom,
             width,
+            width_grad,
             stats: Stats::default(),
         };
         pairs.write_params();
@@ -747,9 +814,11 @@ impl MetalPairs {
     }
 
     /// Uploads the positions and starts the kernel; returns at once.
+    /// When `energies` is `false`, runs the gradient-only pair kernel and
+    /// reduction (bit-identical gradient, no pair-energy sums).
     /// [`Self::finish`] collects the result.
     #[allow(unsafe_code)]
-    pub fn submit(&mut self, x: &[f64]) {
+    pub fn submit(&mut self, x: &[f64], energies: bool) {
         assert!(self.pending.is_none(), "Metal: force call already pending");
         let t = Instant::now();
         let (n, ns, origin) = (self.natom, self.nat_solute, self.origin);
@@ -776,7 +845,17 @@ impl MetalPairs {
         let encoder = command
             .computeCommandEncoder()
             .expect("Metal: no compute encoder");
-        encoder.setComputePipelineState(&self.pipeline);
+        let (pair_pipe, red_pipe, out_buf, width) = if energies {
+            (&self.pipeline, &self.reduce, &self.out.buf, self.width)
+        } else {
+            (
+                &self.pipeline_grad,
+                &self.reduce_grad,
+                &self.out_grad.buf,
+                self.width_grad,
+            )
+        };
+        encoder.setComputePipelineState(pair_pipe);
         let buffers = [
             &self.atoms.buf,
             &self.offsets.buf,
@@ -793,7 +872,9 @@ impl MetalPairs {
             // an atom beyond `natom`) reads `atoms[..2·natom]`, `offsets[..natom]`,
             // `neigh[..]` below the offsets written by `build_lists`, the LJ
             // table at indices derived from stored types (all below its
-            // length by construction in `new`), and writes `part[..natom·LANES]`.
+            // length by construction in `new`), and writes `part[..natom·LANES]`
+            // (16 floats per lane with energies, or 8 floats per lane without,
+            // fitting in the first half of `part`; the CPU never reads `part`).
             // The offsets and entries are written only by
             // `NeighbourTable::build_into` through `build_lists`, for
             // this system's atom counts and after its checks: every atom
@@ -808,39 +889,49 @@ impl MetalPairs {
             height: 1,
             depth: 1,
         };
-        encoder.dispatchThreads_threadsPerThreadgroup(size(n * LANES), size(self.width));
-        encoder.setComputePipelineState(&self.reduce);
-        for (index, buffer) in [&self.part.buf, &self.out.buf, &self.uniforms.buf]
+        encoder.dispatchThreads_threadsPerThreadgroup(size(n * LANES), size(width));
+        encoder.setComputePipelineState(red_pipe);
+        for (index, buffer) in [&self.part.buf, out_buf, &self.uniforms.buf]
             .into_iter()
             .enumerate()
         {
             // SAFETY: the three bindings of `reduce_lanes`, offset 0,
             // buffers owned by `self`: it reads `part[..natom·LANES]`
             // (the records `pair_forces` wrote in this command buffer)
-            // and writes `out[..natom]`.
+            // and writes `out[..natom]` (or `out_grad[..natom]`).
             unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
         }
-        encoder.dispatchThreads_threadsPerThreadgroup(size(n), size(self.width));
+        encoder.dispatchThreads_threadsPerThreadgroup(size(n), size(width));
         encoder.endEncoding();
         command.commit();
-        self.pending = Some((command, Instant::now()));
+        self.pending = Some(Pending {
+            command,
+            committed: Instant::now(),
+            energies,
+        });
         self.stats.submit += t.elapsed().as_secs_f64();
     }
 
     /// Waits for the kernel started by [`Self::submit`], writes the GPU
     /// terms' gradient to `d` (f64 from the compensated f32 sums) and
-    /// returns `E_pp`, `E_pw`, `E_ww` as `(el, vdw)` each, summed over the
-    /// atoms in f64 in atom order. `None` if any gradient component or
-    /// energy is not finite (an f32 overflow at a very close contact, where
-    /// the f64 CPU kernels stay finite): the caller must then evaluate these
-    /// terms on the CPU; `d` is unspecified.
-    pub fn finish(&mut self, d: &mut [f64]) -> Option<[f64; 6]> {
+    /// returns `Some(Some(energies))` (`E_pp`, `E_pw`, `E_ww` as `(el, vdw)`
+    /// each, summed over the atoms in f64 in atom order) when energies were
+    /// requested, or `Some(None)` when the gradient-only pass ran. Returns
+    /// `None` if any gradient component (or energy, when computed) is not
+    /// finite (an f32 overflow at a very close contact, where the f64 CPU
+    /// kernels stay finite): the caller must then evaluate these terms on
+    /// the CPU; `d` is unspecified.
+    pub fn finish(&mut self, d: &mut [f64]) -> Option<Option<[f64; 6]>> {
         assert_eq!(
             d.len(),
             3 * self.natom,
             "Metal: gradient of the wrong length"
         );
-        let (command, committed) = self.pending.take().expect("Metal: submit first");
+        let Pending {
+            command,
+            committed,
+            energies,
+        } = self.pending.take().expect("Metal: submit first");
         let t = Instant::now();
         command.waitUntilCompleted();
         self.stats.wait += t.elapsed().as_secs_f64();
@@ -853,10 +944,29 @@ impl MetalPairs {
         }
         self.stats.gpu += command.GPUEndTime() - command.GPUStartTime();
         let t = Instant::now();
+        let two = |h: f32, l: f32| f64::from(h) + f64::from(l);
+        if !energies {
+            for (r, g) in self
+                .out_grad
+                .as_slice()
+                .iter()
+                .zip(d.as_chunks_mut::<3>().0)
+            {
+                *g = [two(r[0], r[3]), two(r[1], r[4]), two(r[2], r[5])];
+            }
+            self.stats.calls += 1;
+            self.stats.calls_grad_only += 1;
+            let finite = d.iter().all(|v| v.is_finite());
+            self.stats.read += t.elapsed().as_secs_f64();
+            if !finite {
+                self.stats.nonfinite += 1;
+                return None;
+            }
+            return Some(None);
+        }
         let ns = self.nat_solute;
         // Sums over the atoms: each pair's energy is under both atoms.
         let (mut pp, mut pw, mut ww) = ([0.0f64; 2], [0.0f64; 2], [0.0f64; 2]);
-        let two = |h: f32, l: f32| f64::from(h) + f64::from(l);
         for (i, (r, g)) in (self.out.as_slice().iter())
             .zip(d.as_chunks_mut::<3>().0)
             .enumerate()
@@ -889,7 +999,7 @@ impl MetalPairs {
             self.stats.nonfinite += 1;
             return None;
         }
-        Some(e)
+        Some(Some(e))
     }
 
     /// The table's terms in f64 at `x`, with the absolute sums of the
@@ -971,13 +1081,14 @@ impl MetalPairs {
         let s = &self.stats;
         let per = |v: f64, n: usize| 1000.0 * v / n.max(1) as f64;
         format!(
-            "Metal ({}): {} force calls, {} list rebuilds\n  \
+            "Metal ({}): {} force calls ({} gradient-only), {} list rebuilds\n  \
              per call (ms): parameter check {:.3}, upload and commit {:.3}, GPU kernel {:.3}, commit to completion {:.3}, \
              of which blocked in wait {:.3}, read-back {:.3}\n  \
              per neighbour-table build and upload (ms): {:.3}; entries: {} atom, {} water\n  \
              force calls with a nonfinite GPU result, recomputed in f64 on the CPU: {}\n",
             self.device_name(),
             s.calls,
+            s.calls_grad_only,
             s.rebuilds,
             per(s.sync, s.calls),
             per(s.submit, s.calls),

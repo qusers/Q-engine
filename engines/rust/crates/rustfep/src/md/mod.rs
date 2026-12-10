@@ -90,7 +90,7 @@ mod no_metal {
         ) {
             match *self {}
         }
-        pub fn submit(&mut self, _: &[f64]) {
+        pub fn submit(&mut self, _: &[f64], _: bool) {
             match *self {}
         }
         pub fn sync(
@@ -100,7 +100,7 @@ mod no_metal {
         ) -> Result<(), String> {
             match *self {}
         }
-        pub fn finish(&mut self, _: &mut [f64]) -> Option<[f64; 6]> {
+        pub fn finish(&mut self, _: &mut [f64]) -> Option<Option<[f64; 6]>> {
             match *self {}
         }
         pub fn report(&self) -> String {
@@ -368,8 +368,8 @@ impl System {
         let mut g = vec![0.0; x.len()];
         gpu.sync(&self.sp, &self.sv)
             .unwrap_or_else(|e| panic!("{e}"));
-        gpu.submit(x);
-        let gpu_energies = gpu.finish(&mut g).unwrap_or([f64::NAN; 6]);
+        gpu.submit(x, true);
+        let gpu_energies = gpu.finish(&mut g).flatten().unwrap_or([f64::NAN; 6]);
         let reference = gpu.reference(x);
         let mut d = vec![0.0; x.len()];
         let cpu_energies = self.cpu_pair_terms(x, &mut d);
@@ -864,15 +864,32 @@ impl System {
         self.step_impl(istep, x, v, true)
     }
 
-    /// Driver-only step with no external consumer of potential energy.
-    /// Do not expose partial energies; still honor internal energy users.
-    pub(crate) fn step_unobserved(
+    /// Step with no external consumer of potential energy.
+    /// Does not expose partial energies; still honors every internal energy
+    /// user (foreign works due on `istep`, NEQ work, volume steps).
+    pub fn step_unobserved(
         &mut self,
         istep: usize,
         x: &mut [f64],
         v: &mut [f64],
     ) -> Result<Temperatures, String> {
         self.step_impl(istep, x, v, false).map(|(_, t)| t)
+    }
+
+    /// Single decision point for whether step `istep` needs potential energies:
+    /// true when the caller observes `Energies` or when any internal step
+    /// consumer (`neq`, `volume_step`, or `foreign_row` due on `istep`) reads
+    /// them. When `false`, the Metal pair kernel skips its six energy sums and
+    /// writes `NaN` into the pp/pw/ww energy fields (discarded by
+    /// [`Self::step_unobserved`]).
+    fn needs_energies(&self, istep: usize, observed: bool) -> bool {
+        observed
+            || self.neq.is_some()
+            || self.volume_step(istep)
+            || self
+                .foreign
+                .as_ref()
+                .is_some_and(|fw| istep > 0 && istep.is_multiple_of(fw.iene_cycle))
     }
 
     fn step_impl(
@@ -894,6 +911,7 @@ impl System {
             self.make_pair_lists(x);
         }
         profile::add(0, t);
+        let need_energies = self.needs_energies(istep, observed);
         let (mut e, d) = if !observed
             && self.par.on
             && !self.par.fast
@@ -903,7 +921,7 @@ impl System {
         {
             self.pot_energy_at_with::<false>(istep, x, true)
         } else {
-            self.pot_energy_for(istep, x, true)
+            self.pot_energy_for_energies(istep, x, true, need_energies)
         };
         // Q branch: foreign works before the coordinates advance.
         if let Some(fw) = &self.foreign

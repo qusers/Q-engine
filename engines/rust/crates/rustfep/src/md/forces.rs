@@ -719,10 +719,25 @@ impl System {
         x: &[f64],
         ordinary_step: bool,
     ) -> (Energies, Vec<f64>) {
+        self.pot_energy_for_energies(istep, x, ordinary_step, true)
+    }
+
+    pub(super) fn pot_energy_for_energies(
+        &mut self,
+        istep: usize,
+        x: &[f64],
+        ordinary_step: bool,
+        need_energies: bool,
+    ) -> (Energies, Vec<f64>) {
         // Q main NEQ: the schedule's λ for this call (restored afterwards)
         // and the λ step of the work integral.
         let Some(neq) = self.neq else {
-            return self.pot_energy_at(istep, x, ordinary_step);
+            return self.pot_energy_at_with_energies::<true>(
+                istep,
+                x,
+                ordinary_step,
+                need_energies,
+            );
         };
         let old = self.lambdas.clone();
         let lam = neq.schedule(istep, old[0]);
@@ -794,6 +809,16 @@ impl System {
         x: &[f64],
         ordinary_step: bool,
     ) -> (Energies, Vec<f64>) {
+        self.pot_energy_at_with_energies::<RECORD>(istep, x, ordinary_step, true)
+    }
+
+    fn pot_energy_at_with_energies<const RECORD: bool>(
+        &mut self,
+        istep: usize,
+        x: &[f64],
+        ordinary_step: bool,
+        need_energies: bool,
+    ) -> (Energies, Vec<f64>) {
         let n = x.len();
         let mut d = vec![0.0; n];
         let ns = self.lambdas.len();
@@ -807,7 +832,7 @@ impl System {
         let full = !self.min_bonded_only;
         if full && self.par.fast && self.pbc.is_none() {
             let t = std::time::Instant::now();
-            self.fast_terms(istep, x, &mut d, &mut e);
+            self.fast_terms(istep, x, &mut d, &mut e, need_energies);
             crate::par::profile::add(2, t);
             return (e, d);
         }
@@ -870,7 +895,14 @@ impl System {
     /// combined in a fixed order, so
     /// the result is the same on any number of threads; it differs from the
     /// serial order of Q (and of the default mode) in rounding only.
-    fn fast_terms(&mut self, istep: usize, x: &[f64], d: &mut [f64], e: &mut Energies) {
+    fn fast_terms(
+        &mut self,
+        istep: usize,
+        x: &[f64],
+        d: &mut [f64],
+        e: &mut Energies,
+        need_energies: bool,
+    ) {
         #[derive(Default)]
         struct Out {
             /// Pair-kernel energies and LRF.
@@ -885,7 +917,7 @@ impl System {
         if let Some(gpu) = &mut self.gpu {
             gpu.sync(&self.sp, &self.sv)
                 .unwrap_or_else(|e| panic!("{e}"));
-            gpu.submit(x);
+            gpu.submit(x, need_energies);
         }
         bufs.resize(nb + 1 + usize::from(on_gpu), Vec::new());
         for b in &mut bufs {
@@ -1059,12 +1091,16 @@ impl System {
         let gpu_energies = self.gpu.as_mut().map(|gpu| gpu.finish(&mut bufs[nb + 1]));
         // A nonfinite GPU result (f32 overflow at a very close contact):
         // the same terms on the same lists in f64 with Q's serial kernels.
-        let gpu_energies = gpu_energies.map(|g| {
-            g.unwrap_or_else(|| {
+        // On unobserved steps the pp/pw/ww energy fields are poisoned with NaN
+        // so stale or plausible-looking zeros can never leak if read.
+        let gpu_energies = gpu_energies.map(|g| match g {
+            Some(en) => en.unwrap_or([f64::NAN; 6]),
+            None => {
                 let buf = &mut bufs[nb + 1];
                 buf.iter_mut().for_each(|v| *v = 0.0);
-                self.cpu_pair_terms(x, buf)
-            })
+                let en = self.cpu_pair_terms(x, buf);
+                if need_energies { en } else { [f64::NAN; 6] }
+            }
         });
         if on_gpu {
             let t = profile::start();

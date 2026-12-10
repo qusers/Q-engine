@@ -522,7 +522,7 @@ fn metal_close_contact_falls_back_to_f64() {
 fn metal_finish_refuses_a_short_gradient() {
     let (sys, x, _) = thrombin();
     let mut gpu = rustfep::metal::MetalPairs::new(&sys.sp, &sys.sv, false, [0.0; 3]).unwrap();
-    gpu.submit(&x);
+    gpu.submit(&x, true);
     let mut d = vec![0.0; x.len() - 3];
     gpu.finish(&mut d);
 }
@@ -943,5 +943,331 @@ fn metal_relaxed_matched_starts() {
     assert!(
         ok,
         "S3: the Metal path differs from the fast mode on Q's starts"
+    );
+}
+
+/// Builds system L (`gapsys == false`) or G (`gapsys == true`) from the
+/// relaxed thrombin fixture with the benchmark campaign's output/energy
+/// intervals (`scripts/bench/metal_systems.py`: `output 25`, `energy 10`).
+fn benchmark_thrombin(
+    gapsys: bool,
+    steps: usize,
+) -> (System, input::QdynInput, Vec<f64>, Vec<f64>) {
+    let meta: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture("solvated/thrombin_relaxed.json")).unwrap(),
+    )
+    .unwrap();
+    let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+    let mut fep_text = std::fs::read_to_string(fixture("solvated/thrombin_mid.fep")).unwrap();
+    if gapsys {
+        let flag = "softcore_use_max_potential on";
+        assert_eq!(fep_text.matches(flag).count(), 1);
+        fep_text = fep_text.replace(
+            flag,
+            "softcore_method GAPSYS\nsoftcore_use_max_potential off",
+        );
+        let (head, rest) = fep_text.split_once("[softcore]\n").unwrap();
+        let (body, tail) = rest.split_once("[change_atoms]").unwrap();
+        let mut lines = Vec::new();
+        for line in body.lines() {
+            let p: Vec<&str> = line.split_whitespace().collect();
+            if p.len() == 3 {
+                let on0 = usize::from(p[2].parse::<f64>().unwrap() != 0.0);
+                let on1 = usize::from(p[1].parse::<f64>().unwrap() != 0.0);
+                lines.push(format!("{:<12} {on0} {on1}", p[0]));
+            } else {
+                lines.push(line.to_string());
+            }
+        }
+        fep_text = format!(
+            "{head}[softcore]\n{}\n[change_atoms]{tail}",
+            lines.join("\n")
+        );
+    }
+    let fep_parsed = fep::load(&fep_text, &top).unwrap();
+
+    let mut text = meta["input"].as_str().unwrap().to_string();
+    let mut sub = |old: &str, new: &str| {
+        assert_eq!(text.matches(old).count(), 1, "missing {old:?}");
+        text = text.replace(old, new);
+    };
+    sub(
+        "steps                     5001",
+        &format!("steps                     {steps}"),
+    );
+    sub(
+        "output                    1\n",
+        "output                    25\n",
+    );
+    sub(
+        "energy                    0",
+        "energy                    10",
+    );
+    sub(
+        "trajectory                0",
+        "trajectory                100",
+    );
+    sub(
+        "final                     final.re",
+        "final                     final.re\nenergy                    run.en\ntrajectory                run.dcd",
+    );
+    if gapsys {
+        sub(
+            "stepsize                  1.0",
+            "stepsize                  2.0",
+        );
+        sub(
+            "shake_solvent             on",
+            "constrain_solvent         on",
+        );
+        sub(
+            "shake_hydrogens           off",
+            "constrain_hydrogens       on",
+        );
+        sub(
+            "shake_solute              off",
+            "constraint_algorithm      LINCS SETTLE\nconstrain_solute          off",
+        );
+        sub(
+            "[lambdas]\n0.500 0.500\n",
+            "[lambdas]\n0.500 0.500\n\n[foreign_lambdas]\n0.408\n0.500\n0.592\n",
+        );
+    }
+    let inp = input::parse(&text).unwrap();
+    let mut sys = System::new(&top, Some(&fep_parsed), &inp);
+    let data = std::fs::read(fixture("solvated/thrombin_relaxed.re")).unwrap();
+    let mut r = restart::Restart::read(&data, top.nat_pro, false).unwrap();
+    let n = sys.restraints.shells.len();
+    if let Some(t) = r.theta_corr(n).unwrap() {
+        for (s, t) in sys.restraints.shells.iter_mut().zip(t) {
+            s.theta_corr = t;
+        }
+    }
+    if gapsys {
+        sys.project_initial(&mut r.x).unwrap();
+    }
+    (sys, inp, r.x, r.v)
+}
+
+fn all_energy_bits(e: &Energies, lambdas: &[f64]) -> Vec<u64> {
+    let mut v = vec![
+        e.pp_el,
+        e.pp_vdw,
+        e.pw_el,
+        e.pw_vdw,
+        e.ww_el,
+        e.ww_vdw,
+        e.lrf,
+        e.bond,
+        e.angle,
+        e.torsion,
+        e.improper,
+        e.w_bond,
+        e.w_angle,
+        e.w_torsion,
+        e.w_improper,
+        e.fix,
+        e.shell,
+        e.radial,
+        e.water_pol,
+        e.restraints.protein,
+        e.totals(lambdas).potential,
+    ];
+    v.extend(&e.restraints.states);
+    for q in &e.q {
+        v.extend([q.qq_el, q.qq_vdw, q.qp_el, q.qp_vdw]);
+    }
+    for &(el, vdw) in &e.qw {
+        v.extend([el, vdw]);
+    }
+    for qb in &e.q_bonded {
+        v.extend(qb);
+    }
+    v.extend(&e.born);
+    for s in q_state_energies(e, lambdas) {
+        v.push(s.total);
+    }
+    for o in &e.offd {
+        v.extend([o.hij, o.rkl]);
+    }
+    if let Some(fw) = &e.foreign {
+        v.extend(fw.source);
+        v.extend(&fw.work);
+        if let Some(m) = fw.max_difference {
+            v.push(m);
+        }
+    }
+    v.into_iter().map(f64::to_bits).collect()
+}
+
+fn temp_bits(t: &rustfep::md::Temperatures) -> [u64; 9] {
+    [
+        t.temp,
+        t.tfree,
+        t.tfree_solute,
+        t.tfree_solvent,
+        t.kinetic,
+        t.kinetic_free,
+        t.texcl,
+        t.tscale_solute,
+        t.tscale_solvent,
+    ]
+    .map(f64::to_bits)
+}
+
+/// I2.b (`docs/metal-12x.md`): G and L over 60 steps (list rebuilds at 0, 25,
+/// 50), once with every step observed and once with the driver's pattern
+/// (`qdyn.rs` ~663–680): final positions and velocities equal in bits, and
+/// every energy of every observed step equal in bits.
+#[test]
+fn metal_unobserved_steps_match_observed_in_bits() {
+    const STEPS: usize = 60;
+    for (name, gapsys) in [("L", false), ("G", true)] {
+        let (mut sys_all, inp, mut x_all, mut v_all) = benchmark_thrombin(gapsys, STEPS);
+        let (mut sys_drv, _, mut x_drv, mut v_drv) = benchmark_thrombin(gapsys, STEPS);
+        sys_all.set_metal(true).unwrap();
+        sys_drv.set_metal(true).unwrap();
+        sys_all.begin_md_run(&mut v_all);
+        sys_all.temperature(&mut v_all);
+        sys_drv.begin_md_run(&mut v_drv);
+        sys_drv.temperature(&mut v_drv);
+
+        let (mut n_obs, mut n_unobs) = (0usize, 0usize);
+        for istep in 0..STEPS {
+            let (e_all, t_all) = sys_all.step(istep, &mut x_all, &mut v_all).unwrap();
+            let log_block = rustfep::qgpu_log::wants_block(istep, inp.iout_cycle);
+            let sample =
+                inp.iene_cycle > 0 && istep > 0 && istep.is_multiple_of(inp.iene_cycle as usize);
+            let volume = sys_drv.volume_step(istep);
+            let t_drv = if log_block || sample || volume {
+                let (e_drv, t) = sys_drv.step(istep, &mut x_drv, &mut v_drv).unwrap();
+                assert_eq!(
+                    all_energy_bits(&e_drv, &sys_drv.lambdas),
+                    all_energy_bits(&e_all, &sys_all.lambdas),
+                    "I2.b {name} step {istep}: observed energies differ from all-observed run"
+                );
+                n_obs += 1;
+                t
+            } else {
+                n_unobs += 1;
+                sys_drv
+                    .step_unobserved(istep, &mut x_drv, &mut v_drv)
+                    .unwrap()
+            };
+            assert_eq!(
+                temp_bits(&t_drv),
+                temp_bits(&t_all),
+                "I2.b {name} step {istep}: temperatures differ"
+            );
+        }
+        assert!(
+            n_obs > 0 && n_unobs > 0,
+            "I2.b {name}: expected both observed ({n_obs}) and unobserved ({n_unobs}) steps"
+        );
+        assert_eq!(
+            x_drv.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            x_all.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "I2.b {name}: final positions differ"
+        );
+        assert_eq!(
+            v_drv.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            v_all.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "I2.b {name}: final velocities differ"
+        );
+        assert_eq!(
+            sys_drv.last_grms.to_bits(),
+            sys_all.last_grms.to_bits(),
+            "I2.b {name}: final grms differs"
+        );
+        let (_, rep_all) = sys_all.metal_report().unwrap();
+        let (_, rep_drv) = sys_drv.metal_report().unwrap();
+        assert!(
+            rep_all.contains(&format!("{STEPS} force calls (0 gradient-only)")),
+            "I2.b {name}: all-observed run used gradient-only pass:\n{rep_all}"
+        );
+        assert!(
+            rep_drv.contains(&format!("{STEPS} force calls ({n_unobs} gradient-only)")),
+            "I2.b {name}: driver run did not use gradient-only pass on unobserved steps:\n{rep_drv}"
+        );
+        println!(
+            "I2.b {name}: {STEPS} steps ({n_obs} observed, {n_unobs} unobserved): \
+             positions, velocities and observed energies equal in bits"
+        );
+    }
+}
+
+/// I2.c (`docs/metal-12x.md`, P7): a nonfinite GPU gradient on an unobserved
+/// step (gradient-only kernel) is detected and recomputed in f64 on the CPU.
+#[test]
+fn metal_unobserved_close_contact_falls_back_to_f64() {
+    let (mut sys, _, mut xm, mut vm) = benchmark_thrombin(false, 60);
+    let (mut fast, _, mut xf, mut vf) = benchmark_thrombin(false, 60);
+    sys.set_metal(true).unwrap();
+    fast.set_metal(false).unwrap();
+    fast.set_fast(true);
+    sys.make_pair_lists(&xm);
+    let p = sys.pair_lists().0[0];
+    let (i, j) = (p.i(), p.j());
+    for c in 0..3 {
+        let v = xm[3 * i + c] + if c == 0 { 5e-4 } else { 0.0 };
+        xm[3 * j + c] = v;
+        xf[3 * j + c] = v;
+    }
+    sys.make_pair_lists(&xm);
+    fast.make_pair_lists(&xf);
+    sys.begin_md_run(&mut vm);
+    sys.temperature(&mut vm);
+    fast.begin_md_run(&mut vf);
+    fast.temperature(&mut vf);
+
+    // Step 1 is unobserved (not a multiple of nb_cycle=25, iout_cycle=25, or iene_cycle=10).
+    let tm = sys.step_unobserved(1, &mut xm, &mut vm).unwrap();
+    let (_, tf) = fast.step(1, &mut xf, &mut vf).unwrap();
+    let (_, report) = sys.metal_report().unwrap();
+    assert!(
+        report.contains("1 force calls (1 gradient-only)"),
+        "I2.c: unobserved step did not run gradient-only pass:\n{report}"
+    );
+    assert!(
+        report.contains("recomputed in f64 on the CPU: 1"),
+        "I2.c: nonfinite GPU gradient fallback not recorded:\n{report}"
+    );
+    assert!(
+        xm.iter().all(|v| v.is_finite())
+            && vm.iter().all(|v| v.is_finite())
+            && sys.last_grms.is_finite()
+            && tm.tfree.is_finite(),
+        "I2.c: nonfinite state after f64 fallback"
+    );
+    assert!(
+        (sys.last_grms - fast.last_grms).abs() <= 1e-9 * (1.0 + fast.last_grms.abs()),
+        "I2.c: grms {} against {}",
+        sys.last_grms,
+        fast.last_grms
+    );
+    for k in 0..xm.len() {
+        assert!(
+            (xm[k] - xf[k]).abs() <= 1e-9 * (1.0 + xf[k].abs()),
+            "I2.c: position {k}: {} against {}",
+            xm[k],
+            xf[k]
+        );
+        assert!(
+            (vm[k] - vf[k]).abs() <= 1e-9 * (1.0 + vf[k].abs()),
+            "I2.c: velocity {k}: {} against {}",
+            vm[k],
+            vf[k]
+        );
+    }
+    assert!(
+        (tm.tfree - tf.tfree).abs() <= 1e-9 * (1.0 + tf.tfree.abs()),
+        "I2.c: tfree {} against {}",
+        tm.tfree,
+        tf.tfree
+    );
+    println!(
+        "I2.c unobserved close contact {i}-{j} at 5e-4 A: gradient-only fallback \
+         recomputed in f64; grms {:.3e}",
+        sys.last_grms
     );
 }

@@ -55,7 +55,11 @@ limits the step time.
 - **Per step.** Positions are uploaded, the kernel is committed, the CPU
   runs its remaining terms on the thread pool meanwhile, then waits for the
   GPU and adds the GPU gradient as one more buffer at a fixed place in the
-  fast mode's reduction. Energies are computed at every step, as on the CPU.
+  fast mode's reduction. The six pair energies are summed only on steps
+  whose energies something reads (a log block, an energy sample, a
+  foreign-energy row, any NEQ run); on the other steps a second build of
+  the same shader source without the energy sums gives the same gradient
+  in bits (`System::needs_energies`, docs/metal-12x.md increment 2).
 - **Shader build.** Metal Shading Language source compiled at start-up
   (`newLibraryWithSource`), with fast math **disabled** (`MTLMathModeSafe`):
   the compensated sums below need IEEE semantics, and results must not
@@ -741,7 +745,8 @@ Corrections after the two reviews (2026-11-20):
      current lists first; charges, types, LJ tables and the 1-4 scale are
      recomputed from `sp`/`sv` before every force call and written to the GPU
      when they change.
-   - Close contacts (4): `finish` reports a nonfinite gradient or energy; the
+   - Close contacts (4): `finish` reports a nonfinite gradient or energy
+     (the gradient alone on steps without energy sums); the
      step then evaluates the three terms with Q's serial f64 kernels on the
      same lists and positions, and the profile counts such calls. The f32
      range limitation below no longer yields wrong forces; it costs speed.
