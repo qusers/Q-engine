@@ -303,6 +303,20 @@ unchanged.
   0–1 and 10–11 accept 0.000 (inner pairs 0.22–0.70), and their BAR steps
   are +7.5 and −7.9 kcal/mol. Evenly spaced linear-λ windows leave no
   overlap next to the end states; no round trips. See amendment 1 of G5.
+- **G2 H3'' with leap-frog BAOAB** (job 35712882, `098b523`, T14 protein
+  edge 1a_1c, HMR equilibrated with HMR on, 4 fs, LINCS SETTLE,
+  non_bond 12): **met.**
+  | Run | Tfree (after 5 ps) | Upot (kcal/mol) | hot atoms after 5 ps | speed |
+  | --- | --- | --- | --- | --- |
+  | Berendsen 100 fs (reference) | 299.57 ± 0.06 K | −10085.1 ± 3.6 | 0 | 109 ns/day |
+  | Langevin 10/ps, seed 2924 | 298.69 ± 0.09 K | −10094.5 ± 4.0 (\|z\| 1.76) | 0 | 90 ns/day |
+  | Langevin 10/ps, seed 2925 | 298.65 ± 0.08 K | −10080.5 ± 3.7 (\|z\| 0.90) | 0 | 90 ns/day |
+
+  Both seeds ran 400 ps without a crash, within ±3 K of 298 K, and with
+  Upot within 3 combined SE of the reference. The old QGPU scheme ran
+  22–38 K hot in the same setup (job 35704607). The 2 fs control without
+  HMR ran at 60 ns/day (job 35682083): HMR at 4 fs is 1.5× faster with
+  Langevin.
 - **G1 B1, B2 gate with leap-frog BAOAB** (job 35713235,
   `feat/qgpu-baoab-hmr` `c986ec1`): fmt, clippy and the fixture-free
   roster pass (112 tests); langevin 6/6, including
