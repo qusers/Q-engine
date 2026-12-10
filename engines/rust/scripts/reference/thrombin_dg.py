@@ -42,7 +42,10 @@ SOLVATED = ROOT / "reference/system/solvated"
 WORK = ROOT / "build/t76"
 QDYN = ROOT / "build/qdyn/src/q6/qdyn"
 QFEP = ROOT / "build/qdyn/src/q6/qfep"
-RUSTFEP = ROOT / "target/release/rustfep"
+RUSTFEP = Path(os.environ.get("P6_EXE", ROOT / "target/release/rustfep"))
+# P6_SOURCE: commit an executable kept under build/ was built from
+# (docs/metal-12x.md); the checkout may have moved on since.
+SOURCE = os.environ.get("P6_SOURCE")
 RESULT = ROOT / "docs/results/thrombin_dg.json"
 
 WINDOWS = [1.0, 0.75, 0.5, 0.25, 0.0]
@@ -99,7 +102,7 @@ def provenance(engine, seed):
     inputs = {name: sha256(SOLVATED / name) for name in ("thrombin.top", "thrombin_mid.fep", "thrombin_relaxed.re")}
     protocol = hashlib.sha256("\0".join(window_input(k, seed) for k in range(len(WINDOWS))).encode()).hexdigest()
     return {"executable": str(exe), "executable_sha256": sha256(exe),
-            "source": REVISION if engine == "q" else git("describe", "--always", "--dirty", "--abbrev=12"),
+            "source": REVISION if engine == "q" else (SOURCE or git("describe", "--always", "--dirty", "--abbrev=12")),
             "protocol_sha256": protocol, "inputs_sha256": inputs}
 
 
