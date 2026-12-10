@@ -107,7 +107,15 @@ def keep_awake():
     -s -i -w PID`). Observed 2026-12-10 with the lid closed: a block of
     runs that spanned maintenance sleeps gave linear f4 6.5 ms/step, and
     the same binary 2.5 with this assertion held. An idle-sleep assertion
-    alone (PreventUserIdleSystemSleep) did not prevent those sleeps."""
+    alone (PreventUserIdleSystemSleep) did not prevent those sleeps.
+
+    A block run in the dark wake before the first of those sleeps was as
+    slow (Gapsys f4 7.4 against 2.7 ms/step) with no Sleep entry inside
+    it. What slows the machine there is not established, and
+    `pmset -g systemstate` read the same in both states, so sleep_events
+    does not catch that case: only this assertion has been seen to avoid
+    it. Read absolute times against the base binary run in the same
+    rounds (--alt)."""
     try:
         return subprocess.Popen(["caffeinate", "-s", "-i", "-w", str(os.getpid())])
     except OSError:
@@ -116,8 +124,9 @@ def keep_awake():
 
 def sleep_events(start, end):
     """The system's Sleep entries of `pmset -g log` between two epoch
-    times: a benchmark that spans one is void (see keep_awake). None if
-    the log cannot be read."""
+    times: a benchmark that spans one is void. Their absence does not
+    show that a timing is valid (see keep_awake). None if the log cannot
+    be read."""
     try:
         log = subprocess.run(["pmset", "-g", "log"], capture_output=True, text=True, errors="replace").stdout
     except OSError:
