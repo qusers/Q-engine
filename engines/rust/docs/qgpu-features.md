@@ -252,6 +252,45 @@ runs stay recorded as failed for acceptance.
   typed errors and the new G1/G2/G5 keys in `update_config`. Deliberate
   differences are documented.
 
+### G7 Interchangeability with QGPU (user, 2026-12-10)
+
+QGPU and rustFEP are to be interchangeable engines for a perturbation:
+QGPU on a GPU, rustFEP on CPUs, with the same inputs, the same Python
+workflow and statistically equivalent results. This governs G1–G6 too:
+a rustFEP-only convention that QGPU does not share is a defect unless it
+repairs a QGPU defect and the deviation is documented (as BAOAB does,
+G1 amendment 2; it should be reported upstream).
+
+- **I1. Inputs.** Every `.inp` that QGPU's `Config` writes, and every key
+  and section QGPU's parser accepts for the features of G1–G6 (both the
+  underscore and the hyphen spelling), is accepted by rustFEP with the
+  same meaning. A fixture-free test feeds rustFEP the inputs that QGPU's
+  `Config.to_inp` produces for the T14/T15 templates (recorded from QGPU
+  at `cd32f09f`).
+- **I2. Python API.** Every name and argument that QGPU's `fep` package
+  (`cd32f09f`, `python/src/fep/`) uses from `qgpu` exists in `rustfep`
+  with the same semantics: `Config` fields (including `thermostat`,
+  `langevin_friction`, `langevin_seed`, `hmr`, `hmr_target_mass`,
+  `rest_scale`, `foreign_rest`), `Engine` methods (`run`,
+  `update_config`, `get_state`, `set_state`, `load_restart`, `close`,
+  `coordinates`, `log`, `n_atoms`) and `RunResult` fields. A test checks
+  the list mechanically against QGPU's source.
+- **I3. Workflow.** QGPU's replica-exchange workflow (`fep.run_hrex` at
+  `cd32f09f`, unmodified) runs with rustFEP as its engine through a
+  documented one-line switch, on the T15 Gapsys water leg of FEP_6e_1b,
+  with QGPU's REST2 layout (a REST2 branch at each end state,
+  `chain_with_rest`; `rest_ladder` unchanged). Acceptance > 0.1 for every
+  pair, and ΔG within 3 combined SE of the rustFEP T15 equilibrium result.
+  This replaces the REST2-on part of R4; HREX and REST2 are judged on
+  soft-core inputs only (user, 2026-12-10).
+- **I4. Numbers.** On the same coordinates, rustFEP (exact mode) and
+  QGPU's CPU build at `cd32f09f` (built from `git archive` as
+  `scripts/reference/qgpu_cases.py` does) agree on the potential energy
+  terms with `rest_scale` < 1 and HMR on, and on the foreign work to
+  each `[foreign_lambdas]` target with `[foreign_rest]`, within 1e-6
+  kcal/mol relative. Langevin trajectories are not compared (BAOAB is a
+  documented deviation); Berendsen dynamics are, as in T7.8.
+
 ## Process
 
 - **Workspace.** Each item has its own worktree, `/root/tp-wt/<item>`, on
