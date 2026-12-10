@@ -166,6 +166,8 @@ pub(super) struct ParState {
     /// non-code-1 pairs, partial runs).
     pub(super) gpu_qp_cpu_fallback: Vec<QPPair>,
     pub(super) gpu_qw_cpu_fallback: Vec<usize>,
+    /// Incremented whenever `self.lrf` is rebuilt so GPU LRF upload tracks rebuilds.
+    pub(super) lrf_gen: u64,
     pub(super) pp: Option<crate::par::Rows>,
     pub(super) pp_buf: std::cell::RefCell<crate::par::Buffers<[f64; 3]>>,
     /// Solute–water, and arithmetic-rule water–water (sphere): rows, and
@@ -402,6 +404,10 @@ impl System {
         (self.par.pw, self.par.ww) = solvent_rows;
         if self.rc_lrf.is_some() {
             self.lrf = lrf;
+            self.par.lrf_gen += 1;
+        }
+        if let Some(gpu) = &mut self.gpu {
+            let _ = gpu.sync_lrf(self.lrf.as_ref(), &self.sp, self.par.lrf_gen);
         }
         if let Some((qp, _)) = &self.q {
             // nbqplist/nbqwlist are built once when rcq exceeds the
@@ -903,6 +909,346 @@ impl System {
         (e, d)
     }
 
+    /// Coverage gate for the Increment 6 full-GPU-force path (`f_tot` on every
+    /// covered Gapsys sphere step). Returns `true` iff every per-step force term
+    /// is covered and synced on the GPU; returns `false` without mutating
+    /// Increment 5 state for uncovered systems (Beutler, linear, `seq` mode 1/2,
+    /// non-empty `q_bonded`, unconstrained water bonds, `ForeignMode::Direct` /
+    /// `Validate` on observed steps, or `set_metal_full_forces(false)`).
+    pub(super) fn prepare_full_gpu(&mut self, need_energies: bool) -> bool {
+        if self.gpu.is_none()
+            || self.pbc.is_some()
+            || !(self.metal_full_forces && self.metal_q && self.metal_bonded)
+            || self.neq.is_some()
+            || self.min_bonded_only
+            || self.restraints.foreign
+        {
+            return false;
+        }
+        let b = &self.bonded;
+        if b.bonds.len() != b.nbonds_solute
+            || b.angles.len() != b.nangles_solute
+            || b.torsions.len() != b.ntors_solute
+            || b.impropers.len() != b.nimps_solute
+        {
+            return false;
+        }
+        if !self.input_restraints.gpu_covered() {
+            return false;
+        }
+        if self.restraints.wpol_restr
+            && self.sv.nwat > 0
+            && (self.restraints.shells.is_empty() || self.restraints.shells.len() > 16)
+        {
+            return false;
+        }
+        if need_energies
+            && self
+                .foreign
+                .as_ref()
+                .is_some_and(|f| f.mode != crate::input::ForeignMode::Correction)
+        {
+            return false;
+        }
+        if let Some((qp, qb)) = &self.q {
+            if !self.par.gpu_qp_cpu_fallback.is_empty()
+                || !self.par.gpu_qw_cpu_fallback.is_empty()
+                || !qb.bonds.is_empty()
+                || !qb.angles.is_empty()
+                || !qb.torsions.is_empty()
+                || !qb.impropers.is_empty()
+                || qp.qq.iter().any(|v| v.iter().any(|p| p.ljcod == 2))
+            {
+                return false;
+            }
+            let gapsys_ok = qp.nonlinear.as_deref().is_some_and(|nl| {
+                matches!(nl.method, crate::fep::SoftcoreMethod::Gapsys { .. })
+                    && !nl.general
+                    && nl.nstates == 2
+                    && self.lambdas.len() == 2
+                    && !qp.iqseq.is_empty()
+            });
+            if !gapsys_ok {
+                return false;
+            }
+        }
+        let gpu = self.gpu.as_mut().unwrap();
+        gpu.sync(&self.sp, &self.sv)
+            .unwrap_or_else(|e| panic!("{e}"));
+        if let Some((qp, _)) = &self.q {
+            gpu.sync_q(&self.sp, &self.sv, Some(qp), &self.lambdas)
+                .unwrap_or_else(|e| panic!("{e}"));
+            if !gpu.q_active() {
+                return false;
+            }
+        }
+        if !gpu
+            .sync_bonded(&self.bonded)
+            .unwrap_or_else(|e| panic!("{e}"))
+        {
+            return false;
+        }
+        if !gpu
+            .sync_lrf(self.lrf.as_ref(), &self.sp, self.par.lrf_gen)
+            .unwrap_or_else(|e| panic!("{e}"))
+        {
+            return false;
+        }
+        gpu.sync_full_terms(
+            &self.sp,
+            &self.sv,
+            &self.restraints,
+            &self.input_restraints,
+            self.q.as_ref().map(|(qp, _)| qp),
+            &self.lambdas,
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn poison_unobserved_energies(e: &mut Energies) {
+        e.pp_el = f64::NAN;
+        e.pp_vdw = f64::NAN;
+        e.pw_el = f64::NAN;
+        e.pw_vdw = f64::NAN;
+        e.ww_el = f64::NAN;
+        e.ww_vdw = f64::NAN;
+        e.lrf = f64::NAN;
+        e.bond = f64::NAN;
+        e.angle = f64::NAN;
+        e.torsion = f64::NAN;
+        e.improper = f64::NAN;
+        e.fix = f64::NAN;
+        e.shell = f64::NAN;
+        e.radial = f64::NAN;
+        e.water_pol = f64::NAN;
+        e.restraints.protein = f64::NAN;
+        e.restraints.states.fill(f64::NAN);
+        for a in &mut e.q {
+            a.qq_el = f64::NAN;
+            a.qq_vdw = f64::NAN;
+            a.qp_el = f64::NAN;
+            a.qp_vdw = f64::NAN;
+        }
+        e.qw.fill((f64::NAN, f64::NAN));
+    }
+
+    /// Evaluates f64 `input_restraints` and Q-atom state energies (`e.q`,
+    /// `e.qw`, `e.q_bonded`) into throwaway buffers in the exact `nb`-block
+    /// fast-mode order (bit-identical to CPU fast mode at the same positions),
+    /// leaving the GPU gradient `d` untouched.
+    fn eval_f64_q_and_restraint_energies(&mut self, x: &[f64], e: &mut Energies) {
+        let nb = crate::par::blocks();
+        let block = crate::par::block_range;
+        let ns = self.lambdas.len();
+        let mut bufs = std::mem::take(&mut self.par.fast_bufs);
+        if bufs.len() < nb + 1 {
+            bufs.resize(nb + 1, Vec::new());
+        }
+        for b in &mut bufs[..nb + 1] {
+            b.resize(x.len(), 0.0);
+        }
+        let (bufs_blocks, bufs_rest) = bufs.split_at_mut(nb);
+        bufs_rest[0].fill(0.0);
+        e.restraints = self
+            .input_restraints
+            .energy(&self.lambdas, x, &mut bufs_rest[0]);
+        if let Some((qp, qb)) = &self.q {
+            let (sp, sv, lambdas, qp_list, qw_list) = (
+                &self.sp,
+                &self.sv,
+                &self.lambdas,
+                &self.qp_list,
+                &self.qw_list,
+            );
+            let outs = crate::par::run_blocks(bufs_blocks, |k, dd| {
+                let mut o_q = vec![QEnergies::default(); ns];
+                qp.qp_energy_fast(
+                    sp,
+                    &qp_list[block(qp_list.len(), k)],
+                    lambdas,
+                    x,
+                    dd,
+                    &mut o_q,
+                );
+                let o_qw = if sv.nwat > 0 {
+                    sv.qw_energy_fast(sp, qp, &qw_list[block(qw_list.len(), k)], lambdas, x, dd)
+                } else {
+                    vec![(0.0, 0.0); ns]
+                };
+                (o_q, o_qw)
+            });
+            for (o_q, o_qw) in &outs[..nb] {
+                for (a, v) in e.q.iter_mut().zip(o_q) {
+                    a.qp_el += v.qp_el;
+                    a.qp_vdw += v.qp_vdw;
+                }
+                for (a, v) in e.qw.iter_mut().zip(o_qw) {
+                    a.0 += v.0;
+                    a.1 += v.1;
+                }
+            }
+            let mut er_q = vec![QEnergies::default(); ns];
+            qp.qq_energy(sp, lambdas, x, &mut bufs_rest[0], &mut er_q);
+            for (a, v) in e.q.iter_mut().zip(&er_q) {
+                (a.qq_el, a.qq_vdw) = (v.qq_el, v.qq_vdw);
+                a.qp_el += v.qp_el;
+                a.qp_vdw += v.qp_vdw;
+            }
+            for (s, &l) in lambdas.iter().enumerate() {
+                e.q_bonded
+                    .push(qb.state(s, l, x, &mut bufs_rest[0], &mut self.morse));
+            }
+        }
+        self.par.fast_bufs = bufs;
+    }
+
+    /// Clean full f64 CPU fallback when `finish_full_step` detects a nonfinite
+    /// GPU result (or `watpol` shell overflow), and full CPU oracle for
+    /// [`System::metal_full_force_check`].
+    pub(super) fn cpu_full_step_fallback(
+        &mut self,
+        istep: usize,
+        x: &[f64],
+        d: &mut [f64],
+        e: &mut Energies,
+        need_energies: bool,
+    ) {
+        let nb = crate::par::blocks();
+        let block = crate::par::block_range;
+        let ns = self.lambdas.len();
+        d.fill(0.0);
+        for a in &mut e.q {
+            *a = QEnergies::default();
+        }
+        e.qw.fill((0.0, 0.0));
+        e.q_bonded.clear();
+        e.born = self.born.clone();
+        [e.pp_el, e.pp_vdw, e.pw_el, e.pw_vdw, e.ww_el, e.ww_vdw] = self.cpu_pair_terms(x, d);
+        e.lrf = self
+            .lrf
+            .as_ref()
+            .map_or(0.0, |lrf| lrf.energy(&self.sp, x, d));
+        [e.bond, e.angle, e.torsion, e.improper] = self.cpu_solute_bonded_terms(x, d);
+        [e.w_bond, e.w_angle, e.w_torsion, e.w_improper] = [0.0; 4];
+        (e.fix, e.shell) = self.restraints.fix_shell(x, d);
+        e.restraints = self.input_restraints.energy(&self.lambdas, x, d);
+        if self.sv.nwat > 0 {
+            e.radial = self.restraints.radial(self.last_tfree, x, d);
+            if self.restraints.wpol_restr {
+                e.water_pol = self.restraints.watpol(istep, x, d);
+            }
+        }
+        if let Some((qp, qb)) = &self.q {
+            let mut bufs = std::mem::take(&mut self.par.fast_bufs);
+            if bufs.len() < nb {
+                bufs.resize(nb, Vec::new());
+            }
+            for b in &mut bufs[..nb] {
+                b.resize(x.len(), 0.0);
+            }
+            let (sp, sv, lambdas, qp_list, qw_list) = (
+                &self.sp,
+                &self.sv,
+                &self.lambdas,
+                &self.qp_list,
+                &self.qw_list,
+            );
+            let outs = crate::par::run_blocks(&mut bufs[..nb], |k, dd| {
+                let mut o_q = vec![QEnergies::default(); ns];
+                qp.qp_energy_fast(
+                    sp,
+                    &qp_list[block(qp_list.len(), k)],
+                    lambdas,
+                    x,
+                    dd,
+                    &mut o_q,
+                );
+                let o_qw = if sv.nwat > 0 {
+                    sv.qw_energy_fast(sp, qp, &qw_list[block(qw_list.len(), k)], lambdas, x, dd)
+                } else {
+                    vec![(0.0, 0.0); ns]
+                };
+                (o_q, o_qw)
+            });
+            for buf in &bufs[..nb] {
+                for (o, &v) in d.iter_mut().zip(buf) {
+                    *o += v;
+                }
+            }
+            for (o_q, o_qw) in &outs[..nb] {
+                for (a, v) in e.q.iter_mut().zip(o_q) {
+                    a.qp_el += v.qp_el;
+                    a.qp_vdw += v.qp_vdw;
+                }
+                for (a, v) in e.qw.iter_mut().zip(o_qw) {
+                    a.0 += v.0;
+                    a.1 += v.1;
+                }
+            }
+            self.par.fast_bufs = bufs;
+            let mut er_q = vec![QEnergies::default(); ns];
+            qp.qq_energy(sp, lambdas, x, d, &mut er_q);
+            for (a, v) in e.q.iter_mut().zip(&er_q) {
+                (a.qq_el, a.qq_vdw) = (v.qq_el, v.qq_vdw);
+                a.qp_el += v.qp_el;
+                a.qp_vdw += v.qp_vdw;
+            }
+            for (s, &l) in lambdas.iter().enumerate() {
+                e.q_bonded.push(qb.state(s, l, x, d, &mut self.morse));
+            }
+        }
+        if !need_energies {
+            Self::poison_unobserved_energies(e);
+        }
+    }
+
+    /// Executes one Increment 6 full-GPU step: submits and waits (CPU idle
+    /// during GPU), reads `f_tot`, updates `restraints.shells`, and on observed
+    /// steps evaluates f64 Q & input-restraint energies into a throwaway buffer.
+    pub(super) fn run_full_gpu_step(
+        &mut self,
+        istep: usize,
+        x: &[f64],
+        d: &mut [f64],
+        e: &mut Energies,
+        need_energies: bool,
+    ) {
+        let with_q = self.q.is_some();
+        let gpu = self.gpu.as_mut().expect("Metal active");
+        gpu.submit_full_step(
+            x,
+            istep,
+            self.last_tfree,
+            &self.restraints,
+            need_energies,
+            true,
+            with_q,
+        );
+        let res = gpu.finish_full_step(d, &mut self.restraints.shells);
+        match res {
+            None => {
+                self.cpu_full_step_fallback(istep, x, d, e, need_energies);
+            }
+            Some(fe_opt) => {
+                if need_energies {
+                    let fe = fe_opt.expect("GPU observed energies");
+                    [e.pp_el, e.pp_vdw, e.pw_el, e.pw_vdw, e.ww_el, e.ww_vdw] = fe.pairs;
+                    [e.bond, e.angle, e.torsion, e.improper] = fe.bonded;
+                    [e.w_bond, e.w_angle, e.w_torsion, e.w_improper] = [0.0; 4];
+                    e.lrf = fe.lrf;
+                    e.fix = fe.fix;
+                    e.shell = fe.shell;
+                    e.radial = fe.radial;
+                    e.water_pol = fe.water_pol;
+                    e.born = self.born.clone();
+                    self.eval_f64_q_and_restraint_energies(x, e);
+                } else {
+                    Self::poison_unobserved_energies(e);
+                }
+            }
+        }
+    }
+
     /// The opt-in fast threaded mode (sphere): the pair kernels in
     /// `par::blocks` blocks of each list, with the same piece of the ordinary
     /// bonded terms and of the LRF energy, each task with Q's serial kernels
@@ -919,6 +1265,10 @@ impl System {
         e: &mut Energies,
         need_energies: bool,
     ) {
+        if self.prepare_full_gpu(need_energies) {
+            self.run_full_gpu_step(istep, x, d, e, need_energies);
+            return;
+        }
         #[derive(Default)]
         struct Out {
             /// Pair-kernel energies and LRF.
@@ -1485,6 +1835,18 @@ impl System {
     /// ordinary-pair pass).
     pub fn set_metal_q(&mut self, on: bool) {
         self.metal_q = on;
+    }
+
+    /// Whether the Increment 6 full-GPU-force path (`f_tot` on every covered
+    /// Gapsys step) is enabled (default `true`).
+    pub fn metal_full_forces(&self) -> bool {
+        self.metal_full_forces
+    }
+
+    /// Enables or disables the Increment 6 full-GPU-force path (default
+    /// `true`). When `false`, Metal reverts to the Increment 5 schedule.
+    pub fn set_metal_full_forces(&mut self, on: bool) {
+        self.metal_full_forces = on;
     }
 
     /// Switches the Metal path (default: `par::metal`), which implies the

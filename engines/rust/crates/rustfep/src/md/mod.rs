@@ -86,6 +86,16 @@ mod no_metal {
         pub q_nonfinite: bool,
     }
 
+    pub struct FullGpuEnergies {
+        pub pairs: [f64; 6],
+        pub bonded: [f64; 4],
+        pub lrf: f64,
+        pub fix: f64,
+        pub shell: f64,
+        pub radial: f64,
+        pub water_pol: f64,
+    }
+
     impl MetalPairs {
         pub fn build_lists(
             &mut self,
@@ -129,6 +139,26 @@ mod no_metal {
         pub fn sync_bonded(&mut self, _: &crate::bonded::BondedTerms) -> Result<bool, String> {
             match *self {}
         }
+        pub fn sync_lrf(
+            &mut self,
+            _: Option<&crate::lrf::Lrf>,
+            _: &crate::nonbonded::SolutePairs,
+            _: u64,
+        ) -> Result<bool, String> {
+            match *self {}
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub fn sync_full_terms(
+            &mut self,
+            _: &crate::nonbonded::SolutePairs,
+            _: &crate::solvent::Solvent,
+            _: &crate::restraints::SphereRestraints,
+            _: &crate::prestrain::InputRestraints,
+            _: Option<&crate::qnonbonded::QPairs>,
+            _: &[f64],
+        ) -> Result<bool, String> {
+            match *self {}
+        }
         pub fn submit_step(&mut self, _: &[f64], _: bool, _: bool, _: bool) {
             match *self {}
         }
@@ -138,6 +168,26 @@ mod no_metal {
             _: Option<&mut [f64]>,
             _: Option<&mut [f64]>,
         ) -> Finish {
+            match *self {}
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub fn submit_full_step(
+            &mut self,
+            _: &[f64],
+            _: usize,
+            _: f64,
+            _: &crate::restraints::SphereRestraints,
+            _: bool,
+            _: bool,
+            _: bool,
+        ) {
+            match *self {}
+        }
+        pub fn finish_full_step(
+            &mut self,
+            _: &mut [f64],
+            _: &mut [crate::restraints::Shell],
+        ) -> Option<Option<FullGpuEnergies>> {
             match *self {}
         }
         pub fn report(&self) -> String {
@@ -384,6 +434,10 @@ pub struct System {
     /// Whether the Metal path evaluates Gapsys Q-pair forces on the GPU on
     /// unobserved steps (default `true`; switchable via [`Self::set_metal_q`]).
     metal_q: bool,
+    /// Whether the Metal path evaluates all per-step forces into a single GPU
+    /// `f_tot` buffer on every covered Gapsys step (default `true`; switchable
+    /// via [`Self::set_metal_full_forces`]).
+    pub(crate) metal_full_forces: bool,
 }
 
 /// The Metal path against the CPU kernels on the same positions and lists
@@ -611,6 +665,217 @@ impl System {
             gpu_ran,
         })
     }
+
+    /// Evaluates the Increment 6 full-GPU `f_tot` path (with and without
+    /// energies) plus each new Increment 6 term (`LRF`, `fix_shell + radial +
+    /// input_restraints`, `watpol`, Gapsys `Q–Q`) in isolation against an f64
+    /// CPU evaluation on identical positions, lists, `last_tfree` and shell
+    /// state. Restores `self.restraints.shells` and `gpu.stats` before
+    /// returning so calling this on an oracle system leaves its state intact.
+    pub fn metal_full_force_check(
+        &mut self,
+        istep: usize,
+        x: &[f64],
+    ) -> Option<MetalFullForceCheck> {
+        let _ = self.gpu.as_ref()?;
+        let saved_shells = self.restraints.shells.clone();
+        let saved_stats = self.gpu.as_ref().unwrap().stats;
+
+        let active = self.prepare_full_gpu(false);
+        let n = x.len();
+        let ns = self.lambdas.len();
+        if !active {
+            self.gpu.as_mut().unwrap().stats = saved_stats;
+            self.restraints.shells = saved_shells;
+            return Some(MetalFullForceCheck {
+                full_gpu_active: false,
+                gpu_grad: vec![0.0; n],
+                gpu_grad_only: vec![0.0; n],
+                cpu_grad: vec![0.0; n],
+                gpu_energies: Energies::default(),
+                cpu_energies: Energies::default(),
+                gpu_shells: Vec::new(),
+                cpu_shells: Vec::new(),
+                lrf_gpu: vec![0.0; n],
+                lrf_cpu: vec![0.0; n],
+                lrf_e_gpu: 0.0,
+                lrf_e_cpu: 0.0,
+                restraints_gpu: vec![0.0; n],
+                restraints_cpu: vec![0.0; n],
+                watpol_gpu: vec![0.0; n],
+                watpol_cpu: vec![0.0; n],
+                watpol_e_gpu: 0.0,
+                watpol_e_cpu: 0.0,
+                qq_gpu: vec![0.0; n],
+                qq_cpu: vec![0.0; n],
+            });
+        }
+
+        // 1. Full GPU pass (observed: with energies).
+        let mut gpu_grad = vec![0.0; n];
+        let mut gpu_energies = Energies {
+            q: vec![QEnergies::default(); ns],
+            qw: vec![(0.0, 0.0); ns],
+            born: self.born.clone(),
+            ..Energies::default()
+        };
+        self.restraints.shells = saved_shells.clone();
+        self.run_full_gpu_step(istep, x, &mut gpu_grad, &mut gpu_energies, true);
+        let gpu_shells = self.restraints.shells.clone();
+
+        // 2. Full GPU pass (unobserved: gradient-only) from the same pre-step shells.
+        let mut gpu_grad_only = vec![0.0; n];
+        let mut dummy_e = Energies {
+            q: vec![QEnergies::default(); ns],
+            qw: vec![(0.0, 0.0); ns],
+            born: self.born.clone(),
+            ..Energies::default()
+        };
+        self.restraints.shells = saved_shells.clone();
+        self.run_full_gpu_step(istep, x, &mut gpu_grad_only, &mut dummy_e, false);
+
+        // 3. Full f64 CPU oracle from the exact same pre-step shells & lists.
+        let mut cpu_grad = vec![0.0; n];
+        let mut cpu_energies = Energies {
+            q: vec![QEnergies::default(); ns],
+            qw: vec![(0.0, 0.0); ns],
+            born: self.born.clone(),
+            ..Energies::default()
+        };
+        self.restraints.shells = saved_shells.clone();
+        self.cpu_full_step_fallback(istep, x, &mut cpu_grad, &mut cpu_energies, true);
+        let cpu_shells = self.restraints.shells.clone();
+
+        // 4. Per-term isolation checks on GPU vs CPU f64.
+        let mut lrf_gpu = vec![0.0; n];
+        let mut lrf_cpu = vec![0.0; n];
+        let mut dummy_sh = saved_shells.clone();
+        let lrf_fe = self.gpu.as_mut().unwrap().check_full_isolated(
+            crate::metal::FullTerm::Lrf,
+            x,
+            istep,
+            self.last_tfree,
+            &self.restraints,
+            &mut lrf_gpu,
+            &mut dummy_sh,
+        );
+        let lrf_e_cpu = self
+            .lrf
+            .as_ref()
+            .map_or(0.0, |lrf| lrf.energy(&self.sp, x, &mut lrf_cpu));
+
+        let mut restraints_gpu = vec![0.0; n];
+        let mut restraints_cpu = vec![0.0; n];
+        let mut dummy_sh = saved_shells.clone();
+        let _ = self.gpu.as_mut().unwrap().check_full_isolated(
+            crate::metal::FullTerm::Restraints,
+            x,
+            istep,
+            self.last_tfree,
+            &self.restraints,
+            &mut restraints_gpu,
+            &mut dummy_sh,
+        );
+        let _ = self.restraints.fix_shell(x, &mut restraints_cpu);
+        let _ = self
+            .input_restraints
+            .energy(&self.lambdas, x, &mut restraints_cpu);
+        if self.sv.nwat > 0 {
+            let _ = self
+                .restraints
+                .radial(self.last_tfree, x, &mut restraints_cpu);
+        }
+
+        let mut watpol_gpu = vec![0.0; n];
+        let mut watpol_cpu = vec![0.0; n];
+        let mut wpol_sh_gpu = saved_shells.clone();
+        let wpol_fe = self.gpu.as_mut().unwrap().check_full_isolated(
+            crate::metal::FullTerm::Watpol,
+            x,
+            istep,
+            self.last_tfree,
+            &self.restraints,
+            &mut watpol_gpu,
+            &mut wpol_sh_gpu,
+        );
+        self.restraints.shells = saved_shells.clone();
+        let watpol_e_cpu = if self.sv.nwat > 0 && self.restraints.wpol_restr {
+            self.restraints.watpol(istep, x, &mut watpol_cpu)
+        } else {
+            0.0
+        };
+
+        let mut qq_gpu = vec![0.0; n];
+        let mut qq_cpu = vec![0.0; n];
+        let mut dummy_sh = saved_shells.clone();
+        let _ = self.gpu.as_mut().unwrap().check_full_isolated(
+            crate::metal::FullTerm::Qq,
+            x,
+            istep,
+            self.last_tfree,
+            &self.restraints,
+            &mut qq_gpu,
+            &mut dummy_sh,
+        );
+        if let Some((qp, _)) = &self.q {
+            let mut eq = vec![QEnergies::default(); ns];
+            qp.qq_energy(&self.sp, &self.lambdas, x, &mut qq_cpu, &mut eq);
+        }
+
+        // Restore pre-check state.
+        self.restraints.shells = saved_shells;
+        self.gpu.as_mut().unwrap().stats = saved_stats;
+
+        Some(MetalFullForceCheck {
+            full_gpu_active: true,
+            gpu_grad,
+            gpu_grad_only,
+            cpu_grad,
+            gpu_energies,
+            cpu_energies,
+            gpu_shells,
+            cpu_shells,
+            lrf_gpu,
+            lrf_cpu,
+            lrf_e_gpu: lrf_fe.lrf,
+            lrf_e_cpu,
+            restraints_gpu,
+            restraints_cpu,
+            watpol_gpu,
+            watpol_cpu,
+            watpol_e_gpu: wpol_fe.water_pol,
+            watpol_e_cpu,
+            qq_gpu,
+            qq_cpu,
+        })
+    }
+}
+
+/// Full-GPU force and per-term validation report ([`System::metal_full_force_check`];
+/// Increment 6).
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[derive(Debug, Clone)]
+pub struct MetalFullForceCheck {
+    pub full_gpu_active: bool,
+    pub gpu_grad: Vec<f64>,
+    pub gpu_grad_only: Vec<f64>,
+    pub cpu_grad: Vec<f64>,
+    pub gpu_energies: Energies,
+    pub cpu_energies: Energies,
+    pub gpu_shells: Vec<crate::restraints::Shell>,
+    pub cpu_shells: Vec<crate::restraints::Shell>,
+    pub lrf_gpu: Vec<f64>,
+    pub lrf_cpu: Vec<f64>,
+    pub lrf_e_gpu: f64,
+    pub lrf_e_cpu: f64,
+    pub restraints_gpu: Vec<f64>,
+    pub restraints_cpu: Vec<f64>,
+    pub watpol_gpu: Vec<f64>,
+    pub watpol_cpu: Vec<f64>,
+    pub watpol_e_gpu: f64,
+    pub watpol_e_cpu: f64,
+    pub qq_gpu: Vec<f64>,
+    pub qq_cpu: Vec<f64>,
 }
 
 impl System {
@@ -958,6 +1223,7 @@ impl System {
             gpu: None,
             metal_bonded: true,
             metal_q: true,
+            metal_full_forces: true,
             neq: inp.lambda_scaling.as_ref().map(|l| Neq {
                 sigmoidal: l.sigmoidal(),
                 l_sigmoid: l.l_sigmoid,

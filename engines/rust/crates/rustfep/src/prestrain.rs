@@ -136,6 +136,56 @@ impl InputRestraints {
         })
     }
 
+    /// Whether every configured input restraint is covered by the Metal GPU
+    /// full-force path (sequence restraints with center-of-geometry or
+    /// center-of-mass modes 1 and 2 stay on the CPU).
+    pub(crate) fn gpu_covered(&self) -> bool {
+        !self
+            .seq
+            .iter()
+            .any(|&(_, _, _, _, mode)| mode == 1 || mode == 2)
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn seq(&self) -> &[(usize, usize, f64, bool, i32)] {
+        &self.seq
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn pos(&self) -> &[(usize, [f64; 3], [f64; 3], usize)] {
+        &self.pos
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn dist(&self) -> &[(usize, usize, f64, f64, f64, usize)] {
+        &self.dist
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn angle(&self) -> &[(usize, usize, usize, f64, f64, usize)] {
+        &self.angle
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn wall(&self) -> &[(usize, usize, f64, f64, f64, f64, bool)] {
+        &self.wall
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn heavy(&self) -> &[bool] {
+        &self.heavy
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn xtop(&self) -> &[f64] {
+        &self.xtop
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn xwcent(&self) -> [f64; 3] {
+        self.xwcent
+    }
+
     /// `p_restrain` (sphere): energies, gradient added to `d`.
     pub fn energy(&self, lambdas: &[f64], x: &[f64], d: &mut [f64]) -> RestraintEnergies {
         let mut e = RestraintEnergies {

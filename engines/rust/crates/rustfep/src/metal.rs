@@ -34,9 +34,14 @@
 
 use crate::bonded::{BondedTerms, FF_AMBER, FF_CHARMM, FF_GROMOS};
 use crate::fep::{PI_F32, SoftcoreMethod};
+use crate::lrf::Lrf;
+use crate::md::BOLTZ;
 use crate::neighbours::{ATOM_MASK, NeighbourTable};
 use crate::nonbonded::{Pair, SolutePairs};
+use crate::prestrain::InputRestraints;
 use crate::qnonbonded::{QPPair, QPairs};
+use crate::restraints::{Shell, SphereRestraints};
+use crate::softcore::lj_pair;
 use crate::solvent::Solvent;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
@@ -775,6 +780,7 @@ struct GpuTorsion {
     float phase_sin;
     float phase_cos;
     uint rmult_int;
+    float fk;
 };
 
 struct GpuImproper {
@@ -804,7 +810,7 @@ struct BondedUniforms {
     uint ff_type;
     uint qgpu_singularity;
     float two_pi;
-    uint pad;
+    uint nbonds_true;
 };
 
 static inline void sum3(thread float3 &h, thread float3 &l, float3 t) {
@@ -900,7 +906,15 @@ kernel void bonded_terms(const device Atom *atoms [[buffer(0)]],
                          const device GpuImproper *impropers [[buffer(4)]],
                          device packed_float3 *slots [[buffer(5)]],
                          constant BondedUniforms &bu [[buffer(6)]],
+#if WANT_ENERGIES
+                         device float *tg_energies [[buffer(7)]],
+                         uint tg_id [[threadgroup_position_in_grid]],
+                         uint ltid [[thread_index_in_threadgroup]],
+#endif
                          uint tid [[thread_position_in_grid]]) {
+#if WANT_ENERGIES
+    float eb = 0.0f, ea = 0.0f, et = 0.0f, ei = 0.0f;
+#endif
     if (tid < bu.nbonds) {
         GpuBond b = bonds[tid];
         float3 r = disp(atoms[b.i], atoms[b.j]);
@@ -911,6 +925,14 @@ kernel void bonded_terms(const device Atom *atoms [[buffer(0)]],
         uint s0 = 2u * tid;
         slots[s0] = packed_float3(-fj);
         slots[s0 + 1u] = packed_float3(fj);
+#if WANT_ENERGIES
+        float e_term = 0.5f * b.fk * (db * db);
+        if (tid < bu.nbonds_true) {
+            eb = e_term;
+        } else {
+            ea = e_term;
+        }
+#endif
     } else if (tid >= bu.angle_tid0 && tid < bu.angle_tid0 + bu.nangles) {
         uint idx = tid - bu.angle_tid0;
         GpuAngle a = angles[idx];
@@ -930,6 +952,9 @@ kernel void bonded_terms(const device Atom *atoms [[buffer(0)]],
         float angv = acos(scp);
         float da = angv - a.ang0;
         float dv = a.fk * da;
+#if WANT_ENERGIES
+        ea = 0.5f * a.fk * (da * da);
+#endif
         float s = sqrt((1.0f - scp) * (1.0f + scp));
         float f1;
         float scp_use;
@@ -978,6 +1003,9 @@ kernel void bonded_terms(const device Atom *atoms [[buffer(0)]],
             sin_arg = sin(arg);
             cos_arg = cos(arg);
         }
+#if WANT_ENERGIES
+        et = t.fk * (1.0f + cos_arg) * t.paths;
+#endif
         float dv = -(t.rmult_fk * sin_arg * t.paths);
         float dv_eff;
         if (bu.qgpu_singularity != 0u) {
@@ -1008,6 +1036,9 @@ kernel void bonded_terms(const device Atom *atoms [[buffer(0)]],
             float c2 = c * c - sin_phi * sin_phi;
             float sin_arg = s2 * m.phase_cos - c2 * m.phase_sin;
             float cos_arg = c2 * m.phase_cos + s2 * m.phase_sin;
+#if WANT_ENERGIES
+            ei = m.fk * (1.0f + cos_arg);
+#endif
             float dv = -((2.0f * m.fk) * sin_arg);
             if (bu.qgpu_singularity != 0u) {
                 if (fabs(sin_phi) < 1.0e-6f) {
@@ -1026,6 +1057,9 @@ kernel void bonded_terms(const device Atom *atoms [[buffer(0)]],
             float arg = phi - m.imp0;
             arg -= bu.two_pi * round(arg / bu.two_pi);
             float dv = m.fk * arg;
+#if WANT_ENERGIES
+            ei = 0.5f * dv * arg;
+#endif
             if (fabs(sin_phi) < 1.0e-12f) {
                 dv_eff = dv * (sin_phi / 1.0e-12f);
             } else {
@@ -1035,6 +1069,28 @@ kernel void bonded_terms(const device Atom *atoms [[buffer(0)]],
         dihedral_write(dv_eff, rji, rjk, rkl, rnj, rnk, bj2inv, bk2inv, rjk2inv, rjk_len,
                        slots, bu.imp_slot0 + 6u * idx);
     }
+#if WANT_ENERGIES
+    threadgroup float sh_e[256u * 4u];
+    sh_e[4u * ltid + 0u] = eb;
+    sh_e[4u * ltid + 1u] = ea;
+    sh_e[4u * ltid + 2u] = et;
+    sh_e[4u * ltid + 3u] = ei;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ltid < 4u) {
+        float h = 0.0f;
+        float l = 0.0f;
+        for (uint k = 0u; k < 256u; k++) {
+            float t = sh_e[4u * k + ltid];
+            float s = h + t;
+            float b = s - h;
+            l += (h - (s - b)) + (t - b);
+            h = s;
+        }
+        device float *dst = tg_energies + 8u * tg_id;
+        dst[ltid] = h;
+        dst[4u + ltid] = l;
+    }
+#endif
 }
 
 kernel void bonded_reduce(const device uint *atom_offsets [[buffer(0)]],
@@ -1059,16 +1115,900 @@ kernel void bonded_reduce(const device uint *atom_offsets [[buffer(0)]],
 }
 "#;
 
+/// Full-force GPU kernels (Metal Shading Language, Increment 6):
+/// - Phase 1: `aux_terms` (Gapsys Q-Q + input restraints `seq0`/`pos`/`dist`/`angle`/`wall`),
+///   `watpol_orient` (per-water dipole orientation and shell assignment).
+/// - Phase 2: `watpol_shells` (deterministic rank-counting polarisation shells + step-100 update).
+/// - Phase 3: `combine_forces` (fuses pair lanes, bonded CSR, Q-pair `q_out`, aux CSR,
+///   inline LRF Taylor, `fix_shell`, double-single `radial`, and `wpol_out` into one
+///   compensated `f_tot` buffer + GPU `nonfinite_flag` + optional observed non-Q energies).
+const FULL_SHADER: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+#pragma clang fp contract(off)
+
+struct Atom {
+    packed_float3 hi;
+    float q;
+    packed_float3 lo;
+    uint typ;
+};
+
+struct LrfCentre {
+    packed_float3 hi;
+    float phi0_hi;
+    packed_float3 lo;
+    float phi0_lo;
+};
+
+struct FixAtom {
+    packed_float3 xtop_hi;
+    float fk;
+    packed_float3 xtop_lo;
+    uint flags;
+};
+
+struct AuxQq {
+    uint i;
+    uint j;
+    uint slot_i;
+    uint slot_j;
+    float c12;
+    float c6;
+    float rlj2;
+    float inv_rlj;
+    float k_rep;
+    float k_att;
+    float qq;
+    float rq2;
+    float inv_rq;
+    float k_el;
+    float lam;
+    uint overlap_active;
+};
+
+struct AuxPos {
+    uint atom;
+    uint slot;
+    packed_float3 x0_hi;
+    float fk_x;
+    packed_float3 x0_lo;
+    float fk_y;
+    float fk_z;
+    uint pad;
+};
+
+struct AuxDist {
+    uint i;
+    uint j;
+    uint slot_i;
+    uint slot_j;
+    float d1;
+    float d2;
+    float fk_w;
+    uint pad;
+};
+
+struct AuxAngle {
+    uint i;
+    uint j;
+    uint k;
+    uint slot_i;
+    uint slot_j0;
+    uint slot_j1;
+    uint slot_k;
+    float ang_rad;
+    float fk_w;
+    uint pad;
+};
+
+struct AuxWall {
+    uint atom;
+    uint slot;
+    float dw;
+    float fk;
+    float am;
+    float dm;
+};
+
+struct AuxUniforms {
+    uint n_qq;
+    uint n_pos;
+    uint n_dist;
+    uint n_angle;
+    uint n_wall;
+    uint pos_tid0;
+    uint dist_tid0;
+    uint angle_tid0;
+    uint wall_tid0;
+    uint total_tids;
+    uint term_mask;
+    uint pad0;
+    packed_float3 xwcent_hi;
+    float pad1;
+    packed_float3 xwcent_lo;
+    float pad2;
+};
+
+struct GpuShell {
+    float rout;
+    float dr;
+    float cstb;
+    float avtheta;
+    float avn_insh;
+    float theta_corr;
+    uint n_insh;
+    float energy;
+};
+
+struct WpolUniforms {
+    uint nwat;
+    uint nat_solute;
+    uint nsh;
+    uint istep;
+    uint wpol_frozen;
+    float fkwpol;
+    float pi_f32;
+    uint pad0;
+    packed_float3 xwcent_hi;
+    float pad1;
+    packed_float3 xwcent_lo;
+    float pad2;
+};
+
+struct CombineUniforms {
+    uint natom;
+    uint nat_solute;
+    uint n_bonded_atoms;
+    uint pairs_active;
+    uint bonded_active;
+    uint q_active;
+    uint aux_active;
+    uint has_lrf;
+    uint fix_active;
+    uint wpol_active;
+    float r_eff_hi;
+    float r_eff_lo;
+    float fk_wsphere;
+    float dwmz;
+    float awmz;
+    uint pad0;
+    packed_float3 xwcent_hi;
+    float pad1;
+    packed_float3 xwcent_lo;
+    float pad2;
+};
+
+static inline void sum1(thread float &h, thread float &l, float t) {
+    float s = h + t;
+    float b = s - h;
+    l += (h - (s - b)) + (t - b);
+    h = s;
+}
+
+static inline void sum2(thread float2 &h, thread float2 &l, float2 t) {
+    float2 s = h + t;
+    float2 b = s - h;
+    l += (h - (s - b)) + (t - b);
+    h = s;
+}
+
+static inline void sum3(thread float3 &h, thread float3 &l, float3 t) {
+    float3 s = h + t;
+    float3 b = s - h;
+    l += (h - (s - b)) + (t - b);
+    h = s;
+}
+
+static inline float dot3(float3 a, float3 b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+static inline float3 disp(Atom a, Atom b) {
+    return (float3(b.hi) - float3(a.hi)) + (float3(b.lo) - float3(a.lo));
+}
+
+static inline float clamp_keep_nan(float v, float lo, float hi) {
+    if (v > hi) {
+        return hi;
+    } else if (v < lo) {
+        return lo;
+    }
+    return v;
+}
+
+// Double-single (hi + lo) IEEE-754 arithmetic for radial/wall `b - r_eff`.
+struct Ds {
+    float hi;
+    float lo;
+};
+
+static inline Ds two_sum(float a, float b) {
+    float s = a + b;
+    float v = s - a;
+    float e = (a - (s - v)) + (b - v);
+    return Ds{s, e};
+}
+
+static inline Ds ds_add(Ds a, Ds b) {
+    Ds s = two_sum(a.hi, b.hi);
+    Ds t = two_sum(a.lo, b.lo);
+    s.lo += t.hi;
+    s = two_sum(s.hi, s.lo);
+    s.lo += t.lo;
+    return two_sum(s.hi, s.lo);
+}
+
+static inline Ds ds_sub(Ds a, Ds b) {
+    return ds_add(a, Ds{-b.hi, -b.lo});
+}
+
+static inline Ds two_prod(float a, float b) {
+    float p = a * b;
+    float err = fma(a, b, -p);
+    return Ds{p, err};
+}
+
+static inline Ds ds_sqr(Ds a) {
+    Ds p = two_prod(a.hi, a.hi);
+    p.lo += 2.0f * a.hi * a.lo;
+    return two_sum(p.hi, p.lo);
+}
+
+static inline Ds ds_sqrt(Ds a) {
+    if (a.hi <= 0.0f) {
+        return Ds{0.0f, 0.0f};
+    }
+    float x = sqrt(a.hi);
+    Ds x2 = two_prod(x, x);
+    Ds rem = ds_sub(a, x2);
+    float corr = (rem.hi + rem.lo) / (2.0f * x);
+    return two_sum(x, corr);
+}
+
+static inline float gapsys_lj_dv(float r2, float ir2, float ir,
+                                 float c12, float c6, float rlj2, float inv_rlj,
+                                 float k_rep, float k_att) {
+    if (c12 == 0.0f && c6 == 0.0f) {
+        return 0.0f;
+    }
+    if (r2 < rlj2) {
+        float u_s = 1.0f - (r2 * ir) * inv_rlj;
+        if (u_s < 0.0f) {
+            u_s = 0.0f;
+        }
+        return (-(12.0f + 156.0f * u_s) * k_rep + (6.0f + 42.0f * u_s) * k_att) * ir;
+    }
+    float ir6 = ir2 * ir2 * ir2;
+    float va = c12 * (ir6 * ir6);
+    float vb = c6 * ir6;
+    return (-12.0f * va + 6.0f * vb) * ir2;
+}
+
+static inline float gapsys_el_dv_pre(float r2, float ir2, float ir,
+                                     float qq, float rq2, float inv_rq, float k_el) {
+    if (qq == 0.0f) {
+        return 0.0f;
+    }
+    if (r2 < rq2) {
+        float u_s = 1.0f - (r2 * ir) * inv_rq;
+        if (u_s < 0.0f) {
+            u_s = 0.0f;
+        }
+        return -(1.0f + 2.0f * u_s) * k_el * ir;
+    }
+    return -(qq * ir) * ir2;
+}
+
+// Phase 1 auxiliary terms: Gapsys Q-Q/Q-solute-in-qq and input restraints.
+kernel void aux_terms(const device Atom *atoms [[buffer(0)]],
+                      const device AuxQq *qqs [[buffer(1)]],
+                      const device AuxPos *poses [[buffer(2)]],
+                      const device AuxDist *dists [[buffer(3)]],
+                      const device AuxAngle *angles [[buffer(4)]],
+                      const device AuxWall *walls [[buffer(5)]],
+                      device packed_float3 *slots [[buffer(6)]],
+                      device atomic_uint *nonfinite_flag [[buffer(7)]],
+                      constant AuxUniforms &au [[buffer(8)]],
+                      uint tid [[thread_position_in_grid]]) {
+    if (tid < au.n_qq) {
+        AuxQq t = qqs[tid];
+        if ((au.term_mask & 1u) == 0u) {
+            slots[t.slot_i] = packed_float3(0.0f, 0.0f, 0.0f);
+            slots[t.slot_j] = packed_float3(0.0f, 0.0f, 0.0f);
+            return;
+        }
+        float3 dx = disp(atoms[t.i], atoms[t.j]);
+        float r2 = dot3(dx, dx);
+        if (!(r2 > 0.0f)) {
+            if (t.overlap_active != 0u) {
+                atomic_store_explicit(nonfinite_flag, 1u, memory_order_relaxed);
+                slots[t.slot_i] = packed_float3(NAN, NAN, NAN);
+                slots[t.slot_j] = packed_float3(NAN, NAN, NAN);
+            } else {
+                slots[t.slot_i] = packed_float3(0.0f, 0.0f, 0.0f);
+                slots[t.slot_j] = packed_float3(0.0f, 0.0f, 0.0f);
+            }
+            return;
+        }
+        float ir2 = 1.0f / r2;
+        float ir = sqrt(ir2);
+        float dv_lj = gapsys_lj_dv(r2, ir2, ir, t.c12, t.c6, t.rlj2, t.inv_rlj,
+                                   t.k_rep, t.k_att);
+        float dv_el = gapsys_el_dv_pre(r2, ir2, ir, t.qq, t.rq2, t.inv_rq, t.k_el);
+        float3 f = ((dv_lj + dv_el) * t.lam) * dx;
+        slots[t.slot_i] = packed_float3(-f);
+        slots[t.slot_j] = packed_float3(f);
+    } else if (tid >= au.pos_tid0 && tid < au.pos_tid0 + au.n_pos) {
+        uint idx = tid - au.pos_tid0;
+        AuxPos p = poses[idx];
+        if ((au.term_mask & 2u) == 0u) {
+            slots[p.slot] = packed_float3(0.0f, 0.0f, 0.0f);
+            return;
+        }
+        Atom a = atoms[p.atom];
+        float3 dr = (float3(a.hi) - float3(p.x0_hi)) + (float3(a.lo) - float3(p.x0_lo));
+        float3 g = float3(p.fk_x, p.fk_y, p.fk_z) * dr;
+        slots[p.slot] = packed_float3(g);
+    } else if (tid >= au.dist_tid0 && tid < au.dist_tid0 + au.n_dist) {
+        uint idx = tid - au.dist_tid0;
+        AuxDist d = dists[idx];
+        if ((au.term_mask & 2u) == 0u) {
+            slots[d.slot_i] = packed_float3(0.0f, 0.0f, 0.0f);
+            slots[d.slot_j] = packed_float3(0.0f, 0.0f, 0.0f);
+            return;
+        }
+        float3 dr = disp(atoms[d.i], atoms[d.j]);
+        float b = sqrt(dot3(dr, dr));
+        float db = (b < d.d1) ? (b - d.d1) : ((b > d.d2) ? (b - d.d2) : 0.0f);
+        float3 f = (db != 0.0f) ? ((d.fk_w * db / b) * dr) : float3(0.0f);
+        slots[d.slot_i] = packed_float3(-f);
+        slots[d.slot_j] = packed_float3(f);
+    } else if (tid >= au.angle_tid0 && tid < au.angle_tid0 + au.n_angle) {
+        uint idx = tid - au.angle_tid0;
+        AuxAngle a = angles[idx];
+        if ((au.term_mask & 2u) == 0u) {
+            slots[a.slot_i] = packed_float3(0.0f, 0.0f, 0.0f);
+            slots[a.slot_j0] = packed_float3(0.0f, 0.0f, 0.0f);
+            slots[a.slot_j1] = packed_float3(0.0f, 0.0f, 0.0f);
+            slots[a.slot_k] = packed_float3(0.0f, 0.0f, 0.0f);
+            return;
+        }
+        Atom ai = atoms[a.i];
+        Atom aj = atoms[a.j];
+        Atom ak = atoms[a.k];
+        float3 dr = disp(aj, ai);
+        float3 dr2 = disp(aj, ak);
+        float r2ij = dot3(dr, dr);
+        float r2jk = dot3(dr2, dr2);
+        float rij = sqrt(r2ij);
+        float rjk = sqrt(r2jk);
+        float scp = clamp_keep_nan(dot3(dr, dr2) / (rij * rjk), -1.0f, 1.0f);
+        float theta = acos(scp);
+        float db = theta - a.ang_rad;
+        float dv = a.fk_w * db;
+        float sn = sin(theta);
+        float f1 = (fabs(sn) < 1.0e-12f) ? -1.0e12f : (-1.0f / sn);
+        float3 di = f1 * (dr2 / (rij * rjk) - scp * dr / r2ij);
+        float3 dk = f1 * (dr / (rij * rjk) - scp * dr2 / r2jk);
+        float3 gi = dv * di;
+        float3 gk = dv * dk;
+        slots[a.slot_i] = packed_float3(gi);
+        slots[a.slot_j0] = packed_float3(-gi);
+        slots[a.slot_j1] = packed_float3(-gk);
+        slots[a.slot_k] = packed_float3(gk);
+    } else if (tid >= au.wall_tid0 && tid < au.wall_tid0 + au.n_wall) {
+        uint idx = tid - au.wall_tid0;
+        AuxWall w = walls[idx];
+        if ((au.term_mask & 2u) == 0u) {
+            slots[w.slot] = packed_float3(0.0f, 0.0f, 0.0f);
+            return;
+        }
+        Atom a = atoms[w.atom];
+        float3 ah = float3(a.hi);
+        float3 al = float3(a.lo);
+        float3 wh = float3(au.xwcent_hi);
+        float3 wl = float3(au.xwcent_lo);
+        Ds dx = ds_sub(Ds{ah.x, al.x}, Ds{wh.x, wl.x});
+        Ds dy = ds_sub(Ds{ah.y, al.y}, Ds{wh.y, wl.y});
+        Ds dz = ds_sub(Ds{ah.z, al.z}, Ds{wh.z, wl.z});
+        Ds r2 = ds_add(ds_add(ds_sqr(dx), ds_sqr(dy)), ds_sqr(dz));
+        Ds r = ds_sqrt(r2);
+        Ds db_ds = ds_sub(r, Ds{w.dw, 0.0f});
+        float db = db_ds.hi + db_ds.lo;
+        float3 dr = float3(dx.hi + dx.lo, dy.hi + dy.lo, dz.hi + dz.lo);
+        float dv;
+        if (db > 0.0f) {
+            dv = w.fk * db / r.hi;
+        } else {
+            float fexp = exp(w.am * db);
+            dv = -2.0f * w.dm * w.am * (fexp - fexp * fexp) / r.hi;
+        }
+        slots[w.slot] = packed_float3(dv * dr);
+    }
+}
+
+// Phase 1 water polarisation pass A: orientation and shell assignment.
+kernel void watpol_orient(const device Atom *atoms [[buffer(0)]],
+                          const device FixAtom *fix_atoms [[buffer(1)]],
+                          const device GpuShell *shells [[buffer(2)]],
+                          device float *wpol_theta [[buffer(3)]],
+                          device int *wpol_shell [[buffer(4)]],
+                          device float4 *wpol_out [[buffer(5)]],
+                          device atomic_uint *nonfinite_flag [[buffer(6)]],
+                          constant WpolUniforms &wu [[buffer(7)]],
+                          uint iw [[thread_position_in_grid]]) {
+    if (iw >= wu.nwat) {
+        return;
+    }
+    wpol_out[3u * iw + 0u] = float4(0.0f);
+    wpol_out[3u * iw + 1u] = float4(0.0f);
+    wpol_out[3u * iw + 2u] = float4(0.0f);
+    uint o = wu.nat_solute + 3u * iw;
+    if ((fix_atoms[o].flags & 1u) != 0u) {
+        wpol_shell[iw] = -1;
+        return;
+    }
+    Atom ao = atoms[o];
+    Atom h1 = atoms[o + 1u];
+    Atom h2 = atoms[o + 2u];
+    float3 rmu = (float3(h1.hi) + float3(h2.hi) - 2.0f * float3(ao.hi))
+               + (float3(h1.lo) + float3(h2.lo) - 2.0f * float3(ao.lo));
+    float rm = sqrt(dot3(rmu, rmu));
+    rmu /= rm;
+    float3 rcu = (float3(ao.hi) - float3(wu.xwcent_hi))
+               + (float3(ao.lo) - float3(wu.xwcent_lo));
+    float rc = sqrt(dot3(rcu, rcu));
+    rcu /= rc;
+    float scp = clamp_keep_nan(dot3(rmu, rcu), -1.0f, 1.0f);
+    float th = acos(scp);
+    if (!(isfinite(th) && isfinite(rc) && isfinite(rm))) {
+        atomic_store_explicit(nonfinite_flag, 1u, memory_order_relaxed);
+        wpol_theta[iw] = th;
+        wpol_shell[iw] = -1;
+        return;
+    }
+    wpol_theta[iw] = th;
+    float inner = shells[wu.nsh - 1u].rout - shells[wu.nsh - 1u].dr;
+    if (rc > inner) {
+        uint is = wu.nsh;
+        while (is >= 2u && rc > shells[is - 1u].rout) {
+            is -= 1u;
+        }
+        wpol_shell[iw] = int(is - 1u);
+    } else {
+        wpol_shell[iw] = -1;
+    }
+}
+
+// Phase 2 water polarisation pass B: deterministic rank-counting, step-100
+// `theta_corr` adaptation, and per-water forces (one 256-thread TG per shell).
+kernel void watpol_shells(const device Atom *atoms [[buffer(0)]],
+                          const device float *wpol_theta [[buffer(1)]],
+                          const device int *wpol_shell [[buffer(2)]],
+                          device GpuShell *shells [[buffer(3)]],
+                          device float4 *wpol_out [[buffer(4)]],
+                          device atomic_uint *nonfinite_flag [[buffer(5)]],
+                          constant WpolUniforms &wu [[buffer(6)]],
+                          uint is [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint sh_iw[2048u];
+    threadgroup float sh_theta[2048u];
+    threadgroup uint sh_counts[256u];
+    threadgroup float sh_sum_h[256u];
+    threadgroup float sh_sum_l[256u];
+    threadgroup float sh_esum_h[256u];
+    threadgroup float sh_esum_l[256u];
+    threadgroup uint tg_n_insh;
+    threadgroup float tg_tcorr;
+    if (is >= wu.nsh) {
+        return;
+    }
+
+    // Step 1: deterministic ascending-iw collection into threadgroup memory.
+    uint nwat = wu.nwat;
+    uint chunk = (nwat + 255u) / 256u;
+    uint c0 = min(tid * chunk, nwat);
+    uint c1 = min(c0 + chunk, nwat);
+    uint cnt = 0u;
+    for (uint iw = c0; iw < c1; iw++) {
+        if (wpol_shell[iw] == int(is)) {
+            cnt += 1u;
+        }
+    }
+    sh_counts[tid] = cnt;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint acc = 0u;
+        for (uint k = 0u; k < 256u; k++) {
+            uint v = sh_counts[k];
+            sh_counts[k] = acc;
+            acc += v;
+        }
+        tg_n_insh = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint n_insh = tg_n_insh;
+    if (n_insh > 2048u) {
+        if (tid == 0u) {
+            shells[is].n_insh = n_insh;
+            atomic_store_explicit(nonfinite_flag, 1u, memory_order_relaxed);
+        }
+        return;
+    }
+    uint pos = sh_counts[tid];
+    for (uint iw = c0; iw < c1; iw++) {
+        if (wpol_shell[iw] == int(is)) {
+            sh_iw[pos] = iw;
+            sh_theta[pos] = wpol_theta[iw];
+            pos += 1u;
+        }
+    }
+
+    // Step 2: step-100 theta_corr update before forces.
+    if (tid == 0u) {
+        shells[is].n_insh = n_insh;
+        shells[is].energy = 0.0f;
+        if (wu.istep != 0u && (wu.istep % 100u) == 0u) {
+            float avt = shells[is].avtheta / 100.0f;
+            if (wu.wpol_frozen == 0u) {
+                shells[is].theta_corr = shells[is].theta_corr + avt - acos(shells[is].cstb);
+            }
+            shells[is].avtheta = 0.0f;
+            shells[is].avn_insh = 0.0f;
+        }
+        tg_tcorr = shells[is].theta_corr;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (n_insh == 0u) {
+        return;
+    }
+
+    // Step 3: exact rank-counting and forces.
+    float my_sum_h = 0.0f, my_sum_l = 0.0f;
+    float my_esum_h = 0.0f, my_esum_l = 0.0f;
+    float cstb = shells[is].cstb;
+    float tcorr = tg_tcorr;
+    float fn = float(n_insh);
+    for (uint m = tid; m < n_insh; m += 256u) {
+        uint iw = sh_iw[m];
+        float th = sh_theta[m];
+        uint k = 0u;
+        for (uint j = 0u; j < n_insh; j++) {
+            float tj = sh_theta[j];
+            if (tj < th || (tj == th && sh_iw[j] < iw)) {
+                k += 1u;
+            }
+        }
+        float il = float(k + 1u);
+        float arg = 1.0f + (1.0f - 2.0f * il) / fn;
+        float t0 = acos(clamp_keep_nan(arg, -1.0f, 1.0f));
+        t0 -= 3.0f * sin(t0) * cstb / 2.0f;
+        t0 = clamp_keep_nan(t0, 0.0f, wu.pi_f32);
+        sum1(my_sum_h, my_sum_l, th);
+        float dev = th - t0 + tcorr;
+        sum1(my_esum_h, my_esum_l, 0.5f * wu.fkwpol * (dev * dev));
+        float dv = wu.fkwpol * dev;
+
+        uint o = wu.nat_solute + 3u * iw;
+        Atom ao = atoms[o];
+        Atom h1 = atoms[o + 1u];
+        Atom h2 = atoms[o + 2u];
+        float3 rmu = (float3(h1.hi) + float3(h2.hi) - 2.0f * float3(ao.hi))
+                   + (float3(h1.lo) + float3(h2.lo) - 2.0f * float3(ao.lo));
+        float rm = sqrt(dot3(rmu, rmu));
+        rmu /= rm;
+        float3 rcu = (float3(ao.hi) - float3(wu.xwcent_hi))
+                   + (float3(ao.lo) - float3(wu.xwcent_lo));
+        float rc = sqrt(dot3(rcu, rcu));
+        rcu /= rc;
+        float scp = clamp_keep_nan(dot3(rmu, rcu), -1.0f, 1.0f);
+        float3 p1 = rcu - rmu * scp;
+        float3 p2 = rmu - rcu * scp;
+        float lp1 = sqrt(dot3(p1, p1));
+        float f0;
+        float3 g, f1o, f2;
+        if (lp1 < 1.0e-4f) {
+            float3 u1 = (lp1 > 0.0f) ? (p1 / lp1) : float3(0.0f);
+            float lp2 = sqrt(dot3(p2, p2));
+            float3 u2 = (lp2 > 0.0f) ? (p2 / lp2) : float3(0.0f);
+            f0 = -dv;
+            g = u1 / rm;
+            f1o = (-2.0f * u1) / rm;
+            f2 = u2 / rc;
+        } else {
+            float s0 = sin(acos(scp));
+            if (fabs(s0) < 1.0e-12f) {
+                s0 = 1.0e-12f;
+            }
+            f0 = dv * (-1.0f / s0);
+            g = p1 / rm;
+            f1o = (-2.0f * p1) / rm;
+            f2 = p2 / rc;
+        }
+        wpol_out[3u * iw + 0u] = float4(f0 * (f1o + f2), 0.0f);
+        wpol_out[3u * iw + 1u] = float4(f0 * g, 0.0f);
+        wpol_out[3u * iw + 2u] = float4(f0 * g, 0.0f);
+    }
+    sh_sum_h[tid] = my_sum_h;
+    sh_sum_l[tid] = my_sum_l;
+    sh_esum_h[tid] = my_esum_h;
+    sh_esum_l[tid] = my_esum_l;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Step 4: deterministic compensated reduction & shell state update.
+    if (tid == 0u) {
+        float sh = 0.0f, sl = 0.0f;
+        float eh = 0.0f, el = 0.0f;
+        for (uint k = 0u; k < 256u; k++) {
+            sum1(sh, sl, sh_sum_h[k]);
+            sl += sh_sum_l[k];
+            sum1(eh, el, sh_esum_h[k]);
+            el += sh_esum_l[k];
+        }
+        float avtdum = sh + sl;
+        float esum = eh + el;
+        float new_av = shells[is].avtheta + avtdum / fn;
+        float new_n = shells[is].avn_insh + fn;
+        shells[is].avtheta = new_av;
+        shells[is].avn_insh = new_n;
+        shells[is].energy = esum;
+        if (!(isfinite(new_av) && isfinite(new_n) && isfinite(esum)
+              && isfinite(shells[is].theta_corr))) {
+            atomic_store_explicit(nonfinite_flag, 1u, memory_order_relaxed);
+        }
+    }
+}
+
+// Phase 3: fused total force reduction + inline LRF/fix/shell/radial +
+// nonfinite detection + optional observed-step non-Q energy reduction.
+kernel void combine_forces(const device Atom *atoms [[buffer(0)]],
+                           const device float *part [[buffer(1)]],
+                           const device uint *bonded_offsets [[buffer(2)]],
+                           const device uint *bonded_atom_slots [[buffer(3)]],
+                           const device packed_float3 *bonded_slots [[buffer(4)]],
+                           const device float *q_out [[buffer(5)]],
+                           const device uint *aux_offsets [[buffer(6)]],
+                           const device uint *aux_atom_slots [[buffer(7)]],
+                           const device packed_float3 *aux_slots [[buffer(8)]],
+                           const device uint *lrf_atom_group [[buffer(9)]],
+                           const device LrfCentre *lrf_centre [[buffer(10)]],
+                           const device float *lrf_phi [[buffer(11)]],
+                           const device FixAtom *fix_atoms [[buffer(12)]],
+                           const device float4 *wpol_out [[buffer(13)]],
+                           device float *f_tot [[buffer(14)]],
+                           device atomic_uint *nonfinite_flag [[buffer(15)]],
+                           constant CombineUniforms &cu [[buffer(16)]],
+#if WANT_ENERGIES
+                           device float *tg_energies [[buffer(17)]],
+                           uint tg_id [[threadgroup_position_in_grid]],
+                           uint ltid [[thread_index_in_threadgroup]],
+#endif
+                           uint i [[thread_position_in_grid]]) {
+#if WANT_ENERGIES
+    float e_h[10];
+    float e_l[7];
+    for (uint c = 0u; c < 10u; c++) {
+        e_h[c] = 0.0f;
+    }
+    for (uint c = 0u; c < 7u; c++) {
+        e_l[c] = 0.0f;
+    }
+#endif
+    if (i < cu.natom) {
+        Atom ai = atoms[i];
+        float3 x_hi = float3(ai.hi);
+        float3 x_lo = float3(ai.lo);
+        float3 gh = float3(0.0f), gl = float3(0.0f);
+
+        // 1. Ordinary pair lanes (same arithmetic & order as `reduce_lanes`).
+        if (cu.pairs_active != 0u) {
+#if WANT_ENERGIES
+            float2 e0h = float2(0.0f), e0l = float2(0.0f);
+            float2 e1h = float2(0.0f), e1l = float2(0.0f);
+            for (uint w = 0u; w < LANES; w++) {
+                const device float *p = part + 16u * (i * LANES + w);
+                sum3(gh, gl, float3(p[0], p[1], p[2]));
+                gl += float3(p[3], p[4], p[5]);
+                sum2(e0h, e0l, float2(p[6], p[7]));
+                e0l += float2(p[8], p[9]);
+                sum2(e1h, e1l, float2(p[10], p[11]));
+                e1l += float2(p[12], p[13]);
+            }
+            if (i < cu.nat_solute) {
+                e_h[0] = e0h.x; e_l[0] = e0l.x;
+                e_h[1] = e0h.y; e_l[1] = e0l.y;
+                e_h[2] = e1h.x; e_l[2] = e1l.x;
+                e_h[3] = e1h.y; e_l[3] = e1l.y;
+            } else {
+                e_h[2] = e0h.x; e_l[2] = e0l.x;
+                e_h[3] = e0h.y; e_l[3] = e0l.y;
+                e_h[4] = e1h.x; e_l[4] = e1l.x;
+                e_h[5] = e1h.y; e_l[5] = e1l.y;
+            }
+#else
+            for (uint w = 0u; w < LANES; w++) {
+                const device float *p = part + 8u * (i * LANES + w);
+                sum3(gh, gl, float3(p[0], p[1], p[2]));
+                gl += float3(p[3], p[4], p[5]);
+            }
+#endif
+        }
+
+        // 2. Solute bonded CSR slots.
+        if (cu.bonded_active != 0u && i < cu.n_bonded_atoms) {
+            uint p0 = bonded_offsets[i];
+            uint p1 = bonded_offsets[i + 1u];
+            for (uint k = p0; k < p1; k++) {
+                sum3(gh, gl, float3(bonded_slots[bonded_atom_slots[k]]));
+            }
+        }
+
+        // 3. Gapsys Q-pair gradient (`q_out`).
+        if (cu.q_active != 0u) {
+            const device float *qp = q_out + 8u * i;
+            sum3(gh, gl, float3(qp[0], qp[1], qp[2]));
+            sum3(gh, gl, float3(qp[3], qp[4], qp[5]));
+        }
+
+        // 4. Aux CSR slots (Gapsys Q-Q + input restraints).
+        if (cu.aux_active != 0u) {
+            uint a0 = aux_offsets[i];
+            uint a1 = aux_offsets[i + 1u];
+            for (uint k = a0; k < a1; k++) {
+                sum3(gh, gl, float3(aux_slots[aux_atom_slots[k]]));
+            }
+        }
+
+        // 5. LRF Taylor expansion.
+        if (cu.has_lrf != 0u) {
+            uint g = lrf_atom_group[i];
+            if (g != 0xffffffffu) {
+                LrfCentre lc = lrf_centre[g];
+                float3 dr = (float3(lc.hi) - x_hi) + (float3(lc.lo) - x_lo);
+                const device float *p = lrf_phi + 40u * g;
+                float r2_0 = p[4] * dr.x + p[5] * dr.y + p[6] * dr.z;
+                float r2_1 = p[7] * dr.x + p[8] * dr.y + p[9] * dr.z;
+                float r2_2 = p[10] * dr.x + p[11] * dr.y + p[12] * dr.z;
+                float df_arr[3];
+                for (uint a = 0u; a < 3u; a++) {
+                    uint b3 = 13u + 9u * a;
+                    float r3_0 = p[b3] * dr.x + p[b3 + 1u] * dr.y + p[b3 + 2u] * dr.z;
+                    float r3_1 = p[b3 + 3u] * dr.x + p[b3 + 4u] * dr.y + p[b3 + 5u] * dr.z;
+                    float r3_2 = p[b3 + 6u] * dr.x + p[b3 + 7u] * dr.y + p[b3 + 8u] * dr.z;
+                    float r2_a = (a == 0u) ? r2_0 : ((a == 1u) ? r2_1 : r2_2);
+                    df_arr[a] = p[1u + a] + r2_a
+                              + 0.5f * r3_0 * dr.x + 0.5f * r3_1 * dr.y + 0.5f * r3_2 * dr.z;
+                }
+                sum3(gh, gl, -ai.q * float3(df_arr[0], df_arr[1], df_arr[2]));
+#if WANT_ENERGIES
+                float vij_rest = p[1] * dr.x + p[2] * dr.y + p[3] * dr.z
+                               + 0.5f * r2_0 * dr.x + 0.5f * r2_1 * dr.y + 0.5f * r2_2 * dr.z;
+                float qh = 0.5f * ai.q;
+                Ds e0 = two_prod(qh, lc.phi0_hi);
+                e0.lo += qh * lc.phi0_lo;
+                e0 = two_sum(e0.hi, e0.lo);
+                Ds er = two_prod(qh, vij_rest);
+                Ds et = ds_add(e0, er);
+                e_h[6] = et.hi;
+                e_l[6] = et.lo;
+#endif
+            }
+        }
+
+        // 6 & 7. Sphere fix_shell and double-single radial restraint.
+        if (cu.fix_active != 0u) {
+            FixAtom fa = fix_atoms[i];
+            if ((fa.flags & 3u) != 0u) {
+                float3 dr = (x_hi - float3(fa.xtop_hi)) + (x_lo - float3(fa.xtop_lo));
+                sum3(gh, gl, fa.fk * dr);
+#if WANT_ENERGIES
+                float r2 = dot3(dr, dr);
+                float erst = 0.5f * fa.fk * r2;
+                if ((fa.flags & 1u) != 0u) {
+                    e_h[7] = erst;
+                }
+                if ((fa.flags & 2u) != 0u) {
+                    e_h[8] = erst;
+                }
+#endif
+            }
+            if ((fa.flags & 4u) != 0u) {
+                float3 wh = float3(cu.xwcent_hi);
+                float3 wl = float3(cu.xwcent_lo);
+                Ds dx = ds_sub(Ds{x_hi.x, x_lo.x}, Ds{wh.x, wl.x});
+                Ds dy = ds_sub(Ds{x_hi.y, x_lo.y}, Ds{wh.y, wl.y});
+                Ds dz = ds_sub(Ds{x_hi.z, x_lo.z}, Ds{wh.z, wl.z});
+                Ds r2 = ds_add(ds_add(ds_sqr(dx), ds_sqr(dy)), ds_sqr(dz));
+                Ds b = ds_sqrt(r2);
+                Ds db_ds = ds_sub(b, Ds{cu.r_eff_hi, cu.r_eff_lo});
+                float db = db_ds.hi + db_ds.lo;
+                float3 dr = float3(dx.hi + dx.lo, dy.hi + dy.lo, dz.hi + dz.lo);
+                float dv = 0.0f;
+#if WANT_ENERGIES
+                float erst = 0.0f;
+#endif
+                if (db > 0.0f) {
+                    dv = cu.fk_wsphere * db / b.hi;
+#if WANT_ENERGIES
+                    erst = 0.5f * cu.fk_wsphere * (db * db) - cu.dwmz;
+#endif
+                } else if (b.hi > 0.0f) {
+                    float fexp = exp(cu.awmz * db);
+                    dv = -2.0f * cu.dwmz * cu.awmz * (fexp - fexp * fexp) / b.hi;
+#if WANT_ENERGIES
+                    erst = cu.dwmz * (fexp * fexp - 2.0f * fexp);
+#endif
+                }
+                sum3(gh, gl, dv * dr);
+#if WANT_ENERGIES
+                e_h[9] = erst;
+#endif
+            }
+        }
+
+        // 8. Water polarisation.
+        if (cu.wpol_active != 0u && i >= cu.nat_solute) {
+            sum3(gh, gl, wpol_out[i - cu.nat_solute].xyz);
+        }
+
+        // 9 & 10. Write total compensated gradient and check finiteness.
+        device float *r = f_tot + 8u * i;
+        r[0] = gh.x; r[1] = gh.y; r[2] = gh.z;
+        r[3] = gl.x; r[4] = gl.y; r[5] = gl.z;
+        r[6] = 0.0f; r[7] = 0.0f;
+        if (!(isfinite(gh.x) && isfinite(gh.y) && isfinite(gh.z)
+              && isfinite(gl.x) && isfinite(gl.y) && isfinite(gl.z))) {
+            atomic_store_explicit(nonfinite_flag, 1u, memory_order_relaxed);
+        }
+    }
+
+#if WANT_ENERGIES
+    threadgroup float sh_eh[256u * 10u];
+    threadgroup float sh_el[256u * 7u];
+    for (uint c = 0u; c < 10u; c++) {
+        sh_eh[ltid * 10u + c] = e_h[c];
+    }
+    for (uint c = 0u; c < 7u; c++) {
+        sh_el[ltid * 7u + c] = e_l[c];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ltid < 10u) {
+        float h = 0.0f;
+        float l = 0.0f;
+        for (uint k = 0u; k < 256u; k++) {
+            float th = sh_eh[k * 10u + ltid];
+            float s = h + th;
+            float b = s - h;
+            l += (h - (s - b)) + (th - b);
+            h = s;
+            if (ltid < 7u) {
+                l += sh_el[k * 7u + ltid];
+            }
+        }
+        device float *dst = tg_energies + 20u * tg_id;
+        dst[ltid] = h;
+        dst[10u + ltid] = l;
+    }
+#endif
+}
+"#;
+
 /// Element types of [`Shared`] buffers: plain `f32`/`u32` data without
 /// padding, valid for every bit pattern (implemented below only for such
 /// types; the trait is private to this module).
 trait Plain: Copy {}
 impl Plain for u32 {}
+impl Plain for i32 {}
+impl Plain for f32 {}
 impl Plain for [u32; 4] {}
 impl Plain for [f32; 2] {}
 impl Plain for [f32; 3] {}
+impl Plain for [f32; 4] {}
 impl Plain for [f32; 8] {}
 impl Plain for [f32; 16] {}
+impl Plain for [f32; 20] {}
 impl Plain for AtomRecord {}
 impl Plain for Uniforms {}
 impl Plain for QpQState {}
@@ -1082,6 +2022,17 @@ impl Plain for GpuAngle {}
 impl Plain for GpuTorsion {}
 impl Plain for GpuImproper {}
 impl Plain for BondedUniforms {}
+impl Plain for LrfCentre {}
+impl Plain for FixAtom {}
+impl Plain for AuxQq {}
+impl Plain for AuxPos {}
+impl Plain for AuxDist {}
+impl Plain for AuxAngle {}
+impl Plain for AuxWall {}
+impl Plain for AuxUniforms {}
+impl Plain for GpuShell {}
+impl Plain for WpolUniforms {}
+impl Plain for CombineUniforms {}
 
 /// The shader's `Atom`: position words, charge and type (32 bytes).
 #[repr(C)]
@@ -1228,6 +2179,7 @@ struct GpuTorsion {
     phase_sin: f32,
     phase_cos: f32,
     rmult_int: u32,
+    fk: f32,
 }
 
 #[repr(C)]
@@ -1261,7 +2213,186 @@ struct BondedUniforms {
     ff_type: u32,
     qgpu_singularity: u32,
     two_pi: f32,
+    nbonds_true: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct LrfCentre {
+    hi: [f32; 3],
+    phi0_hi: f32,
+    lo: [f32; 3],
+    phi0_lo: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct FixAtom {
+    xtop_hi: [f32; 3],
+    fk: f32,
+    xtop_lo: [f32; 3],
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct AuxQq {
+    i: u32,
+    j: u32,
+    slot_i: u32,
+    slot_j: u32,
+    c12: f32,
+    c6: f32,
+    rlj2: f32,
+    inv_rlj: f32,
+    k_rep: f32,
+    k_att: f32,
+    qq: f32,
+    rq2: f32,
+    inv_rq: f32,
+    k_el: f32,
+    lam: f32,
+    overlap_active: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct AuxPos {
+    atom: u32,
+    slot: u32,
+    x0_hi: [f32; 3],
+    fk_x: f32,
+    x0_lo: [f32; 3],
+    fk_y: f32,
+    fk_z: f32,
     pad: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct AuxDist {
+    i: u32,
+    j: u32,
+    slot_i: u32,
+    slot_j: u32,
+    d1: f32,
+    d2: f32,
+    fk_w: f32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct AuxAngle {
+    i: u32,
+    j: u32,
+    k: u32,
+    slot_i: u32,
+    slot_j0: u32,
+    slot_j1: u32,
+    slot_k: u32,
+    ang_rad: f32,
+    fk_w: f32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct AuxWall {
+    atom: u32,
+    slot: u32,
+    dw: f32,
+    fk: f32,
+    am: f32,
+    dm: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct AuxUniforms {
+    n_qq: u32,
+    n_pos: u32,
+    n_dist: u32,
+    n_angle: u32,
+    n_wall: u32,
+    pos_tid0: u32,
+    dist_tid0: u32,
+    angle_tid0: u32,
+    wall_tid0: u32,
+    total_tids: u32,
+    term_mask: u32,
+    pad0: u32,
+    xwcent_hi: [f32; 3],
+    pad1: f32,
+    xwcent_lo: [f32; 3],
+    pad2: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct GpuShell {
+    rout: f32,
+    dr: f32,
+    cstb: f32,
+    avtheta: f32,
+    avn_insh: f32,
+    theta_corr: f32,
+    n_insh: u32,
+    energy: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct WpolUniforms {
+    nwat: u32,
+    nat_solute: u32,
+    nsh: u32,
+    istep: u32,
+    wpol_frozen: u32,
+    fkwpol: f32,
+    pi_f32: f32,
+    pad0: u32,
+    xwcent_hi: [f32; 3],
+    pad1: f32,
+    xwcent_lo: [f32; 3],
+    pad2: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct CombineUniforms {
+    natom: u32,
+    nat_solute: u32,
+    n_bonded_atoms: u32,
+    pairs_active: u32,
+    bonded_active: u32,
+    q_active: u32,
+    aux_active: u32,
+    has_lrf: u32,
+    fix_active: u32,
+    wpol_active: u32,
+    r_eff_hi: f32,
+    r_eff_lo: f32,
+    fk_wsphere: f32,
+    dwmz: f32,
+    awmz: f32,
+    pad0: u32,
+    xwcent_hi: [f32; 3],
+    pad1: f32,
+    xwcent_lo: [f32; 3],
+    pad2: f32,
+}
+
+/// Non-Q potential energies collected on the GPU during an observed full-GPU step.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FullGpuEnergies {
+    pub pairs: [f64; 6],
+    pub bonded: [f64; 4],
+    pub lrf: f64,
+    pub fix: f64,
+    pub shell: f64,
+    pub radial: f64,
+    pub water_pol: f64,
 }
 
 /// A buffer of `len` elements in memory shared by the CPU and the GPU
@@ -1353,6 +2484,12 @@ pub struct Stats {
     pub q_nonfinite: usize,
     /// Gapsys Q-pair GPU counts: `(solute partners, CPU fallback pairs, waters)`.
     pub q_entries: (usize, usize, usize),
+    /// Force calls that ran the Increment 6 full-GPU force pass (`f_tot`).
+    pub full_calls: usize,
+    /// Full-GPU force calls that also evaluated non-Q energies on GPU.
+    pub full_calls_energies: usize,
+    /// Full-GPU force calls whose `f_tot` / energy check was nonfinite and fell back to f64.
+    pub full_nonfinite: usize,
 }
 
 /// Outcome of [`MetalPairs::finish_step`].
@@ -1377,6 +2514,8 @@ struct Pending {
     energies: bool,
     with_bonded: bool,
     with_q: bool,
+    with_wpol: bool,
+    nsh: usize,
 }
 
 /// Everything the GPU Gapsys Q-pair tables are derived from ([`MetalPairs::sync_q`]).
@@ -1564,6 +2703,8 @@ struct GpuBonded {
     atom_offsets: Shared<u32>,
     atom_slots: Shared<u32>,
     out: Shared<[f32; 8]>,
+    tg_energies: Shared<[f32; 8]>,
+    num_tg: usize,
     uniforms: Shared<BondedUniforms>,
     uni: BondedUniforms,
 }
@@ -1617,6 +2758,7 @@ impl GpuBonded {
             });
         }
 
+        let nbonds_true = bonds.len();
         let mut angles = Vec::with_capacity(b.nangles_solute);
         for t in &b.angles[..b.nangles_solute] {
             if !touch(t.i) || !touch(t.j) || !touch(t.k) || t.cod < 1 {
@@ -1702,6 +2844,7 @@ impl GpuBonded {
                 phase_sin: ps as f32,
                 phase_cos: pc as f32,
                 rmult_int,
+                fk: p.fk,
             });
         }
 
@@ -1844,7 +2987,7 @@ impl GpuBonded {
             ff_type: b.ff_type as u32,
             qgpu_singularity: u32::from(b.qgpu_singularity),
             two_pi: (2.0 * f64::from(PI_F32)) as f32,
-            pad: 0,
+            nbonds_true: nbonds_true as u32,
         };
 
         let mut sh_bonds = Shared::new(device, bonds.len())?;
@@ -1861,6 +3004,7 @@ impl GpuBonded {
         sh_atom_slots.as_mut_slice().copy_from_slice(&atom_slots);
         let mut sh_uni = Shared::new(device, 1)?;
         sh_uni.as_mut_slice()[0] = uni;
+        let num_tg = total_tids.div_ceil(256);
 
         Ok(Some(GpuBonded {
             bonds: sh_bonds,
@@ -1871,6 +3015,8 @@ impl GpuBonded {
             atom_offsets: sh_offsets,
             atom_slots: sh_atom_slots,
             out: Shared::new(device, n_bonded_atoms)?,
+            tg_energies: Shared::new(device, num_tg.max(1))?,
+            num_tg,
             uniforms: sh_uni,
             uni,
         }))
@@ -1882,8 +3028,150 @@ struct MetalBonded {
     gpu: Option<GpuBonded>,
 }
 
-/// GPU pair kernels (plus Gapsys Q-pair and solute bonded kernels on
-/// unobserved steps) for one system. See the module documentation.
+#[derive(Debug, Clone, PartialEq)]
+struct LrfKey {
+    lrf_gen: u64,
+    phi_ptr: usize,
+    ng: usize,
+    group_ptr: usize,
+    tables_id: u64,
+    excl: Vec<bool>,
+    is_q: Vec<bool>,
+}
+
+struct LrfState {
+    atom_group: Shared<u32>,
+    centre: Shared<LrfCentre>,
+    phi: Shared<f32>,
+    has_lrf: bool,
+    key: Option<LrfKey>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct FixKey {
+    excl: Vec<bool>,
+    shell: Vec<bool>,
+    solvent_switch: Vec<usize>,
+    nwat: usize,
+    xtop_ptr: usize,
+    xtop_len: usize,
+    fk_pshell: u64,
+    xwcent: [u64; 3],
+    rwat: u64,
+    fk_wsphere: u64,
+    dwmz: u64,
+    awmz: u64,
+}
+
+struct FixState {
+    fix_atoms: Shared<FixAtom>,
+    xwcent_hi: [f32; 3],
+    xwcent_lo: [f32; 3],
+    fk_wsphere: f32,
+    dwmz: f32,
+    awmz: f32,
+    key: Option<FixKey>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct AuxKey {
+    tables_id: u64,
+    el14: u64,
+    lambdas: Vec<u64>,
+    nl_table_lambdas: Vec<u64>,
+    qq_ptrs: Vec<(usize, usize)>,
+    seq: Vec<(usize, usize, u64, bool, i32)>,
+    pos: Vec<(usize, [u64; 3], [u64; 3], usize)>,
+    dist: Vec<(usize, usize, u64, u64, u64, usize)>,
+    angle: Vec<(usize, usize, usize, u64, u64, usize)>,
+    wall: Vec<(usize, usize, u64, u64, u64, u64, bool)>,
+    xwcent: [u64; 3],
+}
+
+struct AuxState {
+    qqs: Shared<AuxQq>,
+    poses: Shared<AuxPos>,
+    dists: Shared<AuxDist>,
+    angles: Shared<AuxAngle>,
+    walls: Shared<AuxWall>,
+    slots: Shared<[f32; 3]>,
+    atom_offsets: Shared<u32>,
+    atom_slots: Shared<u32>,
+    uniforms: Shared<AuxUniforms>,
+    uni: AuxUniforms,
+    key: Option<AuxKey>,
+}
+
+struct WpolState {
+    shells: Shared<GpuShell>,
+    theta: Shared<f32>,
+    shell_id: Shared<i32>,
+    out: Shared<[f32; 4]>,
+    uniforms: Shared<WpolUniforms>,
+    last_shells: Vec<Shell>,
+}
+
+struct FullState {
+    aux_pipe: Pipeline,
+    wpol_orient_pipe: Pipeline,
+    wpol_shells_pipe: Pipeline,
+    combine_pipe_grad: Pipeline,
+    combine_pipe_en: Pipeline,
+    f_tot: Shared<[f32; 8]>,
+    nonfinite_flag: Shared<u32>,
+    tg_energies: Shared<[f32; 20]>,
+    combine_uniforms: Shared<CombineUniforms>,
+    dummy_u32: Shared<u32>,
+    dummy_f32_3: Shared<[f32; 3]>,
+    lrf: LrfState,
+    fix: FixState,
+    aux: AuxState,
+    wpol: WpolState,
+    combine_num_tg: usize,
+    aux_width: usize,
+    wpol_orient_width: usize,
+    combine_grad_width: usize,
+}
+
+/// Which per-term isolation check to run in [`MetalPairs::check_full_isolated`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullTerm {
+    Lrf,
+    Restraints,
+    Watpol,
+    Qq,
+}
+
+fn split_hi_lo(v: f64) -> (f32, f32) {
+    let hi = v as f32;
+    let lo = (v - f64::from(hi)) as f32;
+    (hi, lo)
+}
+
+fn split_vec3(v: [f64; 3], origin: [f64; 3]) -> ([f32; 3], [f32; 3]) {
+    let mut hi = [0.0f32; 3];
+    let mut lo = [0.0f32; 3];
+    for c in 0..3 {
+        (hi[c], lo[c]) = split_hi_lo(v[c] - origin[c]);
+    }
+    (hi, lo)
+}
+
+fn shells_match(a: &[Shell], b: &[Shell]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.rout.to_bits() == y.rout.to_bits()
+                && x.dr.to_bits() == y.dr.to_bits()
+                && x.cstb.to_bits() == y.cstb.to_bits()
+                && x.avtheta.to_bits() == y.avtheta.to_bits()
+                && x.avn_insh.to_bits() == y.avn_insh.to_bits()
+                && x.theta_corr.to_bits() == y.theta_corr.to_bits()
+                && x.n_insh == y.n_insh
+        })
+}
+
+/// GPU pair kernels (plus Gapsys Q-pair, solute bonded, and full-force kernels)
+/// for one system. See the module documentation.
 pub struct MetalPairs {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
@@ -1892,6 +3180,7 @@ pub struct MetalPairs {
     pipeline_grad: Pipeline,
     reduce_grad: Pipeline,
     bonded_pipeline: Pipeline,
+    bonded_pipeline_en: Pipeline,
     bonded_reduce: Pipeline,
     /// One record of compensated sums per lane (`[f32; 16]` for energy passes,
     /// first half reused as `[f32; 8]` on the GPU for gradient-only passes).
@@ -1905,6 +3194,7 @@ pub struct MetalPairs {
     uniforms: Shared<Uniforms>,
     q: QState,
     bonded: Option<MetalBonded>,
+    full: FullState,
     pending: Option<Pending>,
     natom: usize,
     nat_solute: usize,
@@ -2230,8 +3520,12 @@ impl MetalPairs {
         let qw_q_pipe = compile_pipe(&q_lib, "Q-pair", "qw_q_forces_gapsys")?;
         let q_reduce_pipe = compile_pipe(&q_lib, "Q-pair", "q_reduce_gapsys")?;
 
+        let bonded_src_grad = format!("#define WANT_ENERGIES 0\n{BONDED_SHADER}");
         let bonded_lib = device
-            .newLibraryWithSource_options_error(&NSString::from_str(BONDED_SHADER), Some(&options))
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(&bonded_src_grad),
+                Some(&options),
+            )
             .map_err(|e| {
                 format!(
                     "Metal: bonded shader compilation failed: {}",
@@ -2241,10 +3535,57 @@ impl MetalPairs {
         let bonded_pipeline = compile_pipe(&bonded_lib, "bonded", "bonded_terms")?;
         let bonded_reduce = compile_pipe(&bonded_lib, "bonded", "bonded_reduce")?;
 
+        let bonded_src_en = format!("#define WANT_ENERGIES 1\n{BONDED_SHADER}");
+        let bonded_lib_en = device
+            .newLibraryWithSource_options_error(&NSString::from_str(&bonded_src_en), Some(&options))
+            .map_err(|e| {
+                format!(
+                    "Metal: bonded energy shader compilation failed: {}",
+                    e.localizedDescription()
+                )
+            })?;
+        let bonded_pipeline_en = compile_pipe(&bonded_lib_en, "bonded", "bonded_terms")?;
+
+        let full_src_grad =
+            format!("#define LANES {LANES}u\n#define WANT_ENERGIES 0\n{FULL_SHADER}");
+        let full_lib_grad = device
+            .newLibraryWithSource_options_error(&NSString::from_str(&full_src_grad), Some(&options))
+            .map_err(|e| {
+                format!(
+                    "Metal: full-force shader compilation failed: {}",
+                    e.localizedDescription()
+                )
+            })?;
+        let aux_pipe = compile_pipe(&full_lib_grad, "full", "aux_terms")?;
+        let wpol_orient_pipe = compile_pipe(&full_lib_grad, "full", "watpol_orient")?;
+        let wpol_shells_pipe = compile_pipe(&full_lib_grad, "full", "watpol_shells")?;
+        let combine_pipe_grad = compile_pipe(&full_lib_grad, "full", "combine_forces")?;
+
+        let full_src_en = format!("#define LANES {LANES}u\n#define WANT_ENERGIES 1\n{FULL_SHADER}");
+        let full_lib_en = device
+            .newLibraryWithSource_options_error(&NSString::from_str(&full_src_en), Some(&options))
+            .map_err(|e| {
+                format!(
+                    "Metal: full-force energy shader compilation failed: {}",
+                    e.localizedDescription()
+                )
+            })?;
+        let combine_pipe_en = compile_pipe(&full_lib_en, "full", "combine_forces")?;
+
+        assert!(
+            bonded_pipeline_en.maxTotalThreadsPerThreadgroup() >= 256
+                && wpol_shells_pipe.maxTotalThreadsPerThreadgroup() >= 256
+                && combine_pipe_en.maxTotalThreadsPerThreadgroup() >= 256,
+            "Metal: GPU threadgroup limit below 256"
+        );
+
         let width = pipeline.threadExecutionWidth().max(1);
         let width_grad = pipeline_grad.threadExecutionWidth().max(1);
         let bonded_width = bonded_pipeline.threadExecutionWidth().max(1);
         let bonded_reduce_width = bonded_reduce.threadExecutionWidth().max(1);
+        let aux_width = aux_pipe.threadExecutionWidth().max(1);
+        let wpol_orient_width = wpol_orient_pipe.threadExecutionWidth().max(1);
+        let combine_grad_width = combine_pipe_grad.threadExecutionWidth().max(1);
 
         let Tables {
             params,
@@ -2294,6 +3635,62 @@ impl MetalPairs {
             key: None,
             active: false,
         };
+        let nwat = (natom - ns) / 3;
+        let combine_num_tg = natom.div_ceil(256);
+        let full = FullState {
+            aux_pipe,
+            wpol_orient_pipe,
+            wpol_shells_pipe,
+            combine_pipe_grad,
+            combine_pipe_en,
+            f_tot: Shared::new(&device, natom)?,
+            nonfinite_flag: Shared::new(&device, 1)?,
+            tg_energies: Shared::new(&device, combine_num_tg.max(1))?,
+            combine_uniforms: Shared::new(&device, 1)?,
+            dummy_u32: Shared::new(&device, 1)?,
+            dummy_f32_3: Shared::new(&device, 1)?,
+            lrf: LrfState {
+                atom_group: Shared::new(&device, natom)?,
+                centre: Shared::new(&device, 1)?,
+                phi: Shared::new(&device, 40)?,
+                has_lrf: false,
+                key: None,
+            },
+            fix: FixState {
+                fix_atoms: Shared::new(&device, natom)?,
+                xwcent_hi: [0.0; 3],
+                xwcent_lo: [0.0; 3],
+                fk_wsphere: 0.0,
+                dwmz: 0.0,
+                awmz: 0.0,
+                key: None,
+            },
+            aux: AuxState {
+                qqs: Shared::new(&device, 1)?,
+                poses: Shared::new(&device, 1)?,
+                dists: Shared::new(&device, 1)?,
+                angles: Shared::new(&device, 1)?,
+                walls: Shared::new(&device, 1)?,
+                slots: Shared::new(&device, 1)?,
+                atom_offsets: Shared::new(&device, natom + 1)?,
+                atom_slots: Shared::new(&device, 1)?,
+                uniforms: Shared::new(&device, 1)?,
+                uni: AuxUniforms::default(),
+                key: None,
+            },
+            wpol: WpolState {
+                shells: Shared::new(&device, 16)?,
+                theta: Shared::new(&device, nwat.max(1))?,
+                shell_id: Shared::new(&device, nwat.max(1))?,
+                out: Shared::new(&device, (3 * nwat).max(1))?,
+                uniforms: Shared::new(&device, 1)?,
+                last_shells: Vec::new(),
+            },
+            combine_num_tg,
+            aux_width,
+            wpol_orient_width,
+            combine_grad_width,
+        };
         let mut pairs = MetalPairs {
             atoms: Shared::new(&device, 2 * natom)?,
             offsets: Shared::new(&device, natom)?,
@@ -2305,11 +3702,13 @@ impl MetalPairs {
             pipeline_grad,
             reduce_grad,
             bonded_pipeline,
+            bonded_pipeline_en,
             bonded_reduce,
             lj,
             uniforms,
             q,
             bonded: None,
+            full,
             device,
             queue,
             pipeline,
@@ -3468,6 +4867,8 @@ impl MetalPairs {
             energies,
             with_bonded,
             with_q: run_q,
+            with_wpol: false,
+            nsh: 0,
         });
         self.stats.submit += t.elapsed().as_secs_f64();
     }
@@ -3506,6 +4907,7 @@ impl MetalPairs {
             energies,
             with_bonded,
             with_q,
+            ..
         } = self.pending.take().expect("Metal: submit first");
         let t = Instant::now();
         command.waitUntilCompleted();
@@ -3599,6 +5001,1448 @@ impl MetalPairs {
             pairs,
             bonded_nonfinite,
             q_nonfinite,
+        }
+    }
+
+    /// Uploads LRF Taylor group centres, expansion coefficients, and atom->group
+    /// map when `lrf` or `sp` changed. Returns `Ok(false)` if any parameter is
+    /// nonfinite in f32 or an index is out of range (P7).
+    pub fn sync_lrf(
+        &mut self,
+        lrf: Option<&Lrf>,
+        sp: &SolutePairs,
+        lrf_gen: u64,
+    ) -> Result<bool, String> {
+        assert!(
+            self.pending.is_none(),
+            "Metal: LRF changed during a force call"
+        );
+        let Some(lrf) = lrf else {
+            self.full.lrf.has_lrf = false;
+            self.full.lrf.key = None;
+            return Ok(true);
+        };
+        let ng = lrf.phi.len();
+        if let Some(k) = &self.full.lrf.key
+            && k.lrf_gen == lrf_gen
+            && k.phi_ptr == lrf.phi.as_ptr() as usize
+            && k.ng == ng
+            && k.group_ptr == lrf.group_of.as_ptr() as usize
+            && k.tables_id == sp.tables_id()
+            && k.excl == sp.excl
+            && k.is_q == sp.is_q
+        {
+            self.full.lrf.has_lrf = true;
+            return Ok(true);
+        }
+        if lrf.group_of.len() != self.natom
+            || lrf.centre.len() != ng
+            || sp.excl.len() != self.natom
+            || sp.is_q.len() != self.natom
+        {
+            self.full.lrf.has_lrf = false;
+            self.full.lrf.key = None;
+            return Ok(false);
+        }
+        let mut atom_group = vec![u32::MAX; self.natom];
+        for i in 0..self.natom {
+            if !sp.excl[i] && !sp.is_q[i] {
+                let g = lrf.group_of[i];
+                if g >= ng {
+                    self.full.lrf.has_lrf = false;
+                    self.full.lrf.key = None;
+                    return Ok(false);
+                }
+                atom_group[i] = g as u32;
+            }
+        }
+        let mut centres = Vec::with_capacity(ng);
+        for (&c, row) in lrf.centre.iter().zip(&lrf.phi) {
+            let (hi, lo) = split_vec3(c, self.origin);
+            let phi0_hi = row[0] as f32;
+            let phi0_lo = (row[0] - f64::from(phi0_hi)) as f32;
+            if !hi
+                .iter()
+                .chain(&lo)
+                .chain(&[phi0_hi, phi0_lo])
+                .all(|v| v.is_finite())
+            {
+                self.full.lrf.has_lrf = false;
+                self.full.lrf.key = None;
+                return Ok(false);
+            }
+            centres.push(LrfCentre {
+                hi,
+                phi0_hi,
+                lo,
+                phi0_lo,
+            });
+        }
+        let mut phi = Vec::with_capacity(ng * 40);
+        for row in &lrf.phi {
+            for &v in row {
+                let f = v as f32;
+                if !f.is_finite() {
+                    self.full.lrf.has_lrf = false;
+                    self.full.lrf.key = None;
+                    return Ok(false);
+                }
+                phi.push(f);
+            }
+        }
+        self.full
+            .lrf
+            .atom_group
+            .as_mut_slice()
+            .copy_from_slice(&atom_group);
+        if self.full.lrf.centre.len < ng {
+            self.full.lrf.centre = Shared::new(&self.device, ng.max(1))?;
+        }
+        self.full.lrf.centre.as_mut_slice()[..ng].copy_from_slice(&centres);
+        if self.full.lrf.phi.len < phi.len() {
+            self.full.lrf.phi = Shared::new(&self.device, phi.len().max(40))?;
+        }
+        self.full.lrf.phi.as_mut_slice()[..phi.len()].copy_from_slice(&phi);
+        self.full.lrf.has_lrf = true;
+        self.full.lrf.key = Some(LrfKey {
+            lrf_gen,
+            phi_ptr: lrf.phi.as_ptr() as usize,
+            ng,
+            group_ptr: lrf.group_of.as_ptr() as usize,
+            tables_id: sp.tables_id(),
+            excl: sp.excl.clone(),
+            is_q: sp.is_q.clone(),
+        });
+        Ok(true)
+    }
+
+    /// Syncs `fix_shell`/`radial` and `aux_terms` (Gapsys `Q–Q` + input
+    /// restraints) tables onto the GPU when parameters or `lambdas` change.
+    /// Returns `Ok(false)` if any parameter is uncovered or nonfinite in f32.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_full_terms(
+        &mut self,
+        sp: &SolutePairs,
+        sv: &Solvent,
+        restraints: &SphereRestraints,
+        input: &InputRestraints,
+        qp: Option<&QPairs>,
+        lambdas: &[f64],
+    ) -> Result<bool, String> {
+        assert!(
+            self.pending.is_none(),
+            "Metal: full-force parameters changed during a force call"
+        );
+        if !self.sync_fix_and_radial(sv, restraints)? {
+            return Ok(false);
+        }
+        self.sync_aux(sp, input, qp, lambdas)
+    }
+
+    fn sync_fix_and_radial(
+        &mut self,
+        sv: &Solvent,
+        restraints: &SphereRestraints,
+    ) -> Result<bool, String> {
+        let key = FixKey {
+            excl: restraints.excl.clone(),
+            shell: restraints.shell.clone(),
+            solvent_switch: restraints.solvent_switch.clone(),
+            nwat: sv.nwat,
+            xtop_ptr: restraints.xtop.as_ptr() as usize,
+            xtop_len: restraints.xtop.len(),
+            fk_pshell: restraints.fk_pshell.to_bits(),
+            xwcent: restraints.xwcent.map(f64::to_bits),
+            rwat: restraints.rwat.to_bits(),
+            fk_wsphere: restraints.fk_wsphere.to_bits(),
+            dwmz: restraints.dwmz.to_bits(),
+            awmz: restraints.awmz.to_bits(),
+        };
+        if self.full.fix.key.as_ref() == Some(&key) {
+            return Ok(true);
+        }
+        let n = self.natom;
+        if restraints.excl.len() != n
+            || restraints.shell.len() != n
+            || restraints.xtop.len() != 3 * n
+        {
+            self.full.fix.key = None;
+            return Ok(false);
+        }
+        let (xwcent_hi, xwcent_lo) = split_vec3(restraints.xwcent, self.origin);
+        let fk_pshell = restraints.fk_pshell as f32;
+        let fk_wsphere = restraints.fk_wsphere as f32;
+        let dwmz = restraints.dwmz as f32;
+        let awmz = restraints.awmz as f32;
+        if !xwcent_hi
+            .iter()
+            .chain(&xwcent_lo)
+            .chain(&[fk_pshell, fk_wsphere, dwmz, awmz])
+            .all(|v| v.is_finite())
+        {
+            self.full.fix.key = None;
+            return Ok(false);
+        }
+        let mut is_radial = vec![false; n];
+        if sv.nwat > 0 {
+            for &i in &restraints.solvent_switch {
+                if i >= n {
+                    self.full.fix.key = None;
+                    return Ok(false);
+                }
+                if !restraints.excl[i] {
+                    if is_radial[i] {
+                        // Duplicate switching atom would need two terms.
+                        self.full.fix.key = None;
+                        return Ok(false);
+                    }
+                    is_radial[i] = true;
+                }
+            }
+        }
+        let mut fix_atoms = Vec::with_capacity(n);
+        for i in 0..n {
+            let excl = restraints.excl[i];
+            let sh = restraints.shell[i];
+            let fk = if excl {
+                200.0f32
+            } else if sh {
+                fk_pshell
+            } else {
+                0.0f32
+            };
+            let flags = u32::from(excl) | (u32::from(sh) << 1) | (u32::from(is_radial[i]) << 2);
+            let (xtop_hi, xtop_lo) = split_vec3(
+                [
+                    restraints.xtop[3 * i],
+                    restraints.xtop[3 * i + 1],
+                    restraints.xtop[3 * i + 2],
+                ],
+                self.origin,
+            );
+            if !xtop_hi.iter().chain(&xtop_lo).all(|v| v.is_finite()) {
+                self.full.fix.key = None;
+                return Ok(false);
+            }
+            fix_atoms.push(FixAtom {
+                xtop_hi,
+                fk,
+                xtop_lo,
+                flags,
+            });
+        }
+        self.full
+            .fix
+            .fix_atoms
+            .as_mut_slice()
+            .copy_from_slice(&fix_atoms);
+        self.full.fix.xwcent_hi = xwcent_hi;
+        self.full.fix.xwcent_lo = xwcent_lo;
+        self.full.fix.fk_wsphere = fk_wsphere;
+        self.full.fix.dwmz = dwmz;
+        self.full.fix.awmz = awmz;
+        self.full.fix.key = Some(key);
+        Ok(true)
+    }
+
+    fn sync_aux(
+        &mut self,
+        sp: &SolutePairs,
+        input: &InputRestraints,
+        qp: Option<&QPairs>,
+        lambdas: &[f64],
+    ) -> Result<bool, String> {
+        if !input.gpu_covered() {
+            self.full.aux.key = None;
+            return Ok(false);
+        }
+        let nl_table_lambdas = qp
+            .and_then(|q| q.nonlinear.as_deref())
+            .map(|nl| nl.table_lambdas.clone())
+            .unwrap_or_default();
+        let qq_ptrs = qp
+            .map(|q| {
+                q.qq.iter()
+                    .map(|v| (v.as_ptr() as usize, v.len()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let key = AuxKey {
+            tables_id: sp.tables_id(),
+            el14: sp.el14_scale.to_bits(),
+            lambdas: lambdas.iter().map(|v| v.to_bits()).collect(),
+            nl_table_lambdas,
+            qq_ptrs,
+            seq: input
+                .seq()
+                .iter()
+                .map(|&(a, b, fk, ih, m)| (a, b, fk.to_bits(), ih, m))
+                .collect(),
+            pos: input
+                .pos()
+                .iter()
+                .map(|&(i, x0, fk, s)| (i, x0.map(f64::to_bits), fk.map(f64::to_bits), s))
+                .collect(),
+            dist: input
+                .dist()
+                .iter()
+                .map(|&(i, j, d1, d2, fk, s)| (i, j, d1.to_bits(), d2.to_bits(), fk.to_bits(), s))
+                .collect(),
+            angle: input
+                .angle()
+                .iter()
+                .map(|&(i, j, k, ang, fk, s)| (i, j, k, ang.to_bits(), fk.to_bits(), s))
+                .collect(),
+            wall: input
+                .wall()
+                .iter()
+                .map(|&(a, b, dw, fk, am, dm, ih)| {
+                    (
+                        a,
+                        b,
+                        dw.to_bits(),
+                        fk.to_bits(),
+                        am.to_bits(),
+                        dm.to_bits(),
+                        ih,
+                    )
+                })
+                .collect(),
+            xwcent: input.xwcent().map(f64::to_bits),
+        };
+        if self.full.aux.key.as_ref() == Some(&key) {
+            return Ok(true);
+        }
+
+        let n = self.natom;
+        let mut all_finite = true;
+        let mut f32_chk = |v: f64| -> f32 {
+            let f = v as f32;
+            if !f.is_finite() {
+                all_finite = false;
+            }
+            f
+        };
+
+        // 1. Gapsys Q-Q / Q-solute-in-qq terms.
+        let mut qqs: Vec<AuxQq> = Vec::new();
+        if let Some(qp) = qp {
+            let Some(nl) = qp.nonlinear.as_deref() else {
+                self.full.aux.key = None;
+                return Ok(false);
+            };
+            let SoftcoreMethod::Gapsys { .. } = nl.method else {
+                self.full.aux.key = None;
+                return Ok(false);
+            };
+            if nl.general || nl.nstates != lambdas.len() {
+                self.full.aux.key = None;
+                return Ok(false);
+            }
+            for s in 0..nl.nstates {
+                let lam = lambdas[s];
+                for p in &qp.qq[s] {
+                    if p.ljcod == 2 || p.ljcod < 1 || p.ljcod > 3 {
+                        self.full.aux.key = None;
+                        return Ok(false);
+                    }
+                    let i = qp.iqseq[p.iq];
+                    let j = p.j;
+                    if i >= n || j >= n {
+                        self.full.aux.key = None;
+                        return Ok(false);
+                    }
+                    let code = p.ljcod;
+                    let c = usize::from(code - 1);
+                    let ti = qp.qiac[p.iq][s];
+                    let qi = f64::from(qp.qcrg[p.iq][s]);
+                    let (c12, c6, sigma, qj, col) = match p.jq {
+                        Some(jq) => {
+                            let tj = qp.qiac[jq][s];
+                            let (a, b, sg) = lj_pair(
+                                sp.geometric,
+                                qp.qavdw[ti][c],
+                                qp.qbvdw[ti][c],
+                                qp.qavdw[tj][c],
+                                qp.qbvdw[tj][c],
+                            );
+                            (a, b, sg, f64::from(qp.qcrg[jq][s]), nl.natyps + jq)
+                        }
+                        None => {
+                            let tj = sp.iac[j];
+                            let (a, b, sg) = lj_pair(
+                                sp.geometric,
+                                qp.qavdw[ti][c],
+                                qp.qbvdw[ti][c],
+                                sp.avdw[tj][c],
+                                sp.bvdw[tj][c],
+                            );
+                            (a, b, sg, f64::from(sp.atoms[j].crg), tj)
+                        }
+                    };
+                    let mut qq = qi * qj * p.el_scale;
+                    if code == 3 {
+                        qq *= sp.el14_scale;
+                    }
+                    if lam == 0.0 || (c12 == 0.0 && c6 == 0.0 && qq == 0.0) {
+                        continue;
+                    }
+                    let pair_on = nl.enabled[p.iq][s] || p.jq.is_some_and(|jq| nl.enabled[jq][s]);
+                    let (rsc_lj, rsc_q) = if pair_on {
+                        let (qi_e, qj_e) = (qi / nl.sqrt_cc, qj / nl.sqrt_cc);
+                        if nl.general || code != 1 {
+                            let dec = (1.0 - lam).max(0.0);
+                            (
+                                nl.method.lj_radius(sigma, dec),
+                                nl.method.coulomb_radius(qi_e, qj_e, dec),
+                            )
+                        } else {
+                            (
+                                nl.rsc_table(p.iq, col, s),
+                                nl.q_factor(p.iq, s) * nl.method.charge_factor(qi_e, qj_e),
+                            )
+                        }
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let (rlj2, inv_rlj, k_rep, k_att) = if rsc_lj > 0.0 {
+                        let inv = 1.0 / rsc_lj;
+                        (
+                            f32_chk(rsc_lj * rsc_lj),
+                            f32_chk(inv),
+                            f32_chk(c12 * inv.powi(13)),
+                            f32_chk(c6 * inv.powi(7)),
+                        )
+                    } else {
+                        (0.0, 0.0, 0.0, 0.0)
+                    };
+                    let (rq2, inv_rq, k_el) = if rsc_q > 0.0 {
+                        let inv = 1.0 / rsc_q;
+                        (
+                            f32_chk(rsc_q * rsc_q),
+                            f32_chk(inv),
+                            f32_chk(qq * inv * inv),
+                        )
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    };
+                    let overlap_active = u32::from(lam > 1.0e-12);
+                    qqs.push(AuxQq {
+                        i: i as u32,
+                        j: j as u32,
+                        slot_i: 0,
+                        slot_j: 0,
+                        c12: f32_chk(c12),
+                        c6: f32_chk(c6),
+                        rlj2,
+                        inv_rlj,
+                        k_rep,
+                        k_att,
+                        qq: f32_chk(qq),
+                        rq2,
+                        inv_rq,
+                        k_el,
+                        lam: f32_chk(lam),
+                        overlap_active,
+                    });
+                }
+            }
+        }
+
+        // 2. Input restraints: seq0 + pos -> AuxPos, dist -> AuxDist, angle -> AuxAngle, wall -> AuxWall.
+        let wgt = |s: usize| -> Option<f64> {
+            if s == 0 {
+                Some(1.0)
+            } else {
+                lambdas.get(s - 1).copied()
+            }
+        };
+        let heavy = input.heavy();
+        let xtop = input.xtop();
+        let mut poses: Vec<AuxPos> = Vec::new();
+        for &(a, b, fk, ih, mode) in input.seq() {
+            if mode == 1 || mode == 2 || a > b || b >= n || xtop.len() < 3 * (b + 1) {
+                self.full.aux.key = None;
+                return Ok(false);
+            }
+            let fk_f = f32_chk(fk);
+            for i in a..=b {
+                if heavy[i] || ih {
+                    let (x0_hi, x0_lo) =
+                        split_vec3([xtop[3 * i], xtop[3 * i + 1], xtop[3 * i + 2]], self.origin);
+                    if !x0_hi.iter().chain(&x0_lo).all(|v| v.is_finite()) {
+                        self.full.aux.key = None;
+                        return Ok(false);
+                    }
+                    poses.push(AuxPos {
+                        atom: i as u32,
+                        slot: 0,
+                        x0_hi,
+                        fk_x: fk_f,
+                        x0_lo,
+                        fk_y: fk_f,
+                        fk_z: fk_f,
+                        pad: 0,
+                    });
+                }
+            }
+        }
+        for &(i, x0, fk, s) in input.pos() {
+            let Some(w) = wgt(s) else {
+                self.full.aux.key = None;
+                return Ok(false);
+            };
+            if i >= n {
+                self.full.aux.key = None;
+                return Ok(false);
+            }
+            let (x0_hi, x0_lo) = split_vec3(x0, self.origin);
+            if !x0_hi.iter().chain(&x0_lo).all(|v| v.is_finite()) {
+                self.full.aux.key = None;
+                return Ok(false);
+            }
+            poses.push(AuxPos {
+                atom: i as u32,
+                slot: 0,
+                x0_hi,
+                fk_x: f32_chk(fk[0] * w),
+                x0_lo,
+                fk_y: f32_chk(fk[1] * w),
+                fk_z: f32_chk(fk[2] * w),
+                pad: 0,
+            });
+        }
+
+        let mut dists: Vec<AuxDist> = Vec::new();
+        for &(i, j, d1, d2, fk, s) in input.dist() {
+            let Some(w) = wgt(s) else {
+                self.full.aux.key = None;
+                return Ok(false);
+            };
+            if i >= n || j >= n {
+                self.full.aux.key = None;
+                return Ok(false);
+            }
+            dists.push(AuxDist {
+                i: i as u32,
+                j: j as u32,
+                slot_i: 0,
+                slot_j: 0,
+                d1: f32_chk(d1),
+                d2: f32_chk(d2),
+                fk_w: f32_chk(w * fk),
+                pad: 0,
+            });
+        }
+
+        let deg2rad = f64::from(PI_F32) / 180.0;
+        let mut angles: Vec<AuxAngle> = Vec::new();
+        for &(i, j, k, ang, fk, s) in input.angle() {
+            let Some(w) = wgt(s) else {
+                self.full.aux.key = None;
+                return Ok(false);
+            };
+            if i >= n || j >= n || k >= n {
+                self.full.aux.key = None;
+                return Ok(false);
+            }
+            angles.push(AuxAngle {
+                i: i as u32,
+                j: j as u32,
+                k: k as u32,
+                slot_i: 0,
+                slot_j0: 0,
+                slot_j1: 0,
+                slot_k: 0,
+                ang_rad: f32_chk(ang * deg2rad),
+                fk_w: f32_chk(w * fk),
+                pad: 0,
+            });
+        }
+
+        let mut walls: Vec<AuxWall> = Vec::new();
+        for &(a, b, dw, fk, am, dm, ih) in input.wall() {
+            if a > b || b >= n {
+                self.full.aux.key = None;
+                return Ok(false);
+            }
+            let (dw_f, fk_f, am_f, dm_f) = (f32_chk(dw), f32_chk(fk), f32_chk(am), f32_chk(dm));
+            for i in a..=b {
+                if heavy[i] || ih {
+                    walls.push(AuxWall {
+                        atom: i as u32,
+                        slot: 0,
+                        dw: dw_f,
+                        fk: fk_f,
+                        am: am_f,
+                        dm: dm_f,
+                    });
+                }
+            }
+        }
+
+        let (xwcent_hi, xwcent_lo) = split_vec3(input.xwcent(), self.origin);
+        if !all_finite || !xwcent_hi.iter().chain(&xwcent_lo).all(|v| v.is_finite()) {
+            self.full.aux.key = None;
+            return Ok(false);
+        }
+
+        // Assign contiguous slot indices and build deterministic per-atom CSR.
+        let mut slot_next = 0usize;
+        let mut counts = vec![0u32; n];
+        for t in &mut qqs {
+            t.slot_i = slot_next as u32;
+            t.slot_j = (slot_next + 1) as u32;
+            slot_next += 2;
+            counts[t.i as usize] += 1;
+            counts[t.j as usize] += 1;
+        }
+        for t in &mut poses {
+            t.slot = slot_next as u32;
+            slot_next += 1;
+            counts[t.atom as usize] += 1;
+        }
+        for t in &mut dists {
+            t.slot_i = slot_next as u32;
+            t.slot_j = (slot_next + 1) as u32;
+            slot_next += 2;
+            counts[t.i as usize] += 1;
+            counts[t.j as usize] += 1;
+        }
+        for t in &mut angles {
+            t.slot_i = slot_next as u32;
+            t.slot_j0 = (slot_next + 1) as u32;
+            t.slot_j1 = (slot_next + 2) as u32;
+            t.slot_k = (slot_next + 3) as u32;
+            slot_next += 4;
+            counts[t.i as usize] += 1;
+            counts[t.j as usize] += 2;
+            counts[t.k as usize] += 1;
+        }
+        for t in &mut walls {
+            t.slot = slot_next as u32;
+            slot_next += 1;
+            counts[t.atom as usize] += 1;
+        }
+        let total_slots = slot_next;
+        let round32 = |v: usize| v.div_ceil(32) * 32;
+        let pos_tid0 = round32(qqs.len());
+        let dist_tid0 = pos_tid0 + round32(poses.len());
+        let angle_tid0 = dist_tid0 + round32(dists.len());
+        let wall_tid0 = angle_tid0 + round32(angles.len());
+        let total_tids = if !walls.is_empty() {
+            wall_tid0 + walls.len()
+        } else if !angles.is_empty() {
+            angle_tid0 + angles.len()
+        } else if !dists.is_empty() {
+            dist_tid0 + dists.len()
+        } else if !poses.is_empty() {
+            pos_tid0 + poses.len()
+        } else {
+            qqs.len()
+        };
+        if total_slots > (u32::MAX as usize / 2) || total_tids > (u32::MAX as usize / 2) {
+            self.full.aux.key = None;
+            return Ok(false);
+        }
+
+        let mut atom_offsets = vec![0u32; n + 1];
+        for a in 0..n {
+            atom_offsets[a + 1] = atom_offsets[a] + counts[a];
+        }
+        let mut cursor = atom_offsets[..n].to_vec();
+        let mut atom_slots = vec![0u32; total_slots];
+        let mut push_slot = |atom: u32, slot: u32| {
+            let p = cursor[atom as usize] as usize;
+            atom_slots[p] = slot;
+            cursor[atom as usize] += 1;
+        };
+        for t in &qqs {
+            push_slot(t.i, t.slot_i);
+            push_slot(t.j, t.slot_j);
+        }
+        for t in &poses {
+            push_slot(t.atom, t.slot);
+        }
+        for t in &dists {
+            push_slot(t.i, t.slot_i);
+            push_slot(t.j, t.slot_j);
+        }
+        for t in &angles {
+            push_slot(t.i, t.slot_i);
+            push_slot(t.j, t.slot_j0);
+            push_slot(t.j, t.slot_j1);
+            push_slot(t.k, t.slot_k);
+        }
+        for t in &walls {
+            push_slot(t.atom, t.slot);
+        }
+
+        if self.full.aux.qqs.len < qqs.len() {
+            self.full.aux.qqs = Shared::new(&self.device, qqs.len().max(1))?;
+        }
+        self.full.aux.qqs.as_mut_slice()[..qqs.len()].copy_from_slice(&qqs);
+        if self.full.aux.poses.len < poses.len() {
+            self.full.aux.poses = Shared::new(&self.device, poses.len().max(1))?;
+        }
+        self.full.aux.poses.as_mut_slice()[..poses.len()].copy_from_slice(&poses);
+        if self.full.aux.dists.len < dists.len() {
+            self.full.aux.dists = Shared::new(&self.device, dists.len().max(1))?;
+        }
+        self.full.aux.dists.as_mut_slice()[..dists.len()].copy_from_slice(&dists);
+        if self.full.aux.angles.len < angles.len() {
+            self.full.aux.angles = Shared::new(&self.device, angles.len().max(1))?;
+        }
+        self.full.aux.angles.as_mut_slice()[..angles.len()].copy_from_slice(&angles);
+        if self.full.aux.walls.len < walls.len() {
+            self.full.aux.walls = Shared::new(&self.device, walls.len().max(1))?;
+        }
+        self.full.aux.walls.as_mut_slice()[..walls.len()].copy_from_slice(&walls);
+        if self.full.aux.slots.len < total_slots {
+            self.full.aux.slots = Shared::new(&self.device, total_slots.max(1))?;
+        }
+        self.full
+            .aux
+            .atom_offsets
+            .as_mut_slice()
+            .copy_from_slice(&atom_offsets);
+        if self.full.aux.atom_slots.len < total_slots {
+            self.full.aux.atom_slots = Shared::new(&self.device, total_slots.max(1))?;
+        }
+        self.full.aux.atom_slots.as_mut_slice()[..total_slots].copy_from_slice(&atom_slots);
+
+        let au = AuxUniforms {
+            n_qq: qqs.len() as u32,
+            n_pos: poses.len() as u32,
+            n_dist: dists.len() as u32,
+            n_angle: angles.len() as u32,
+            n_wall: walls.len() as u32,
+            pos_tid0: pos_tid0 as u32,
+            dist_tid0: dist_tid0 as u32,
+            angle_tid0: angle_tid0 as u32,
+            wall_tid0: wall_tid0 as u32,
+            total_tids: total_tids as u32,
+            term_mask: 3,
+            pad0: 0,
+            xwcent_hi,
+            pad1: 0.0,
+            xwcent_lo,
+            pad2: 0.0,
+        };
+        self.full.aux.uni = au;
+        self.full.aux.uniforms.as_mut_slice()[0] = au;
+        self.full.aux.key = Some(key);
+        Ok(true)
+    }
+
+    #[allow(unsafe_code)]
+    fn encode_bonded_phase1_full(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        energies: bool,
+    ) {
+        let Some(gb) = self.bonded.as_ref().and_then(|mb| mb.gpu.as_ref()) else {
+            return;
+        };
+        if gb.uni.total_tids == 0 || gb.uni.n_bonded_atoms == 0 {
+            return;
+        }
+        if !energies {
+            self.encode_bonded_phase1(encoder);
+            return;
+        }
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        encoder.setComputePipelineState(&self.bonded_pipeline_en);
+        let term_buffers = [
+            &self.atoms.buf,
+            &gb.bonds.buf,
+            &gb.angles.buf,
+            &gb.torsions.buf,
+            &gb.impropers.buf,
+            &gb.slots.buf,
+            &gb.uniforms.buf,
+            &gb.tg_energies.buf,
+        ];
+        for (index, buffer) in term_buffers.into_iter().enumerate() {
+            // SAFETY: the eight bindings of `bonded_terms` (`WANT_ENERGIES = 1`),
+            // offset 0, buffers owned by `self`. `tg_energies` has `gb.num_tg`
+            // 8-float records, matching `dispatchThreadgroups(gb.num_tg, 256)`.
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        encoder.dispatchThreadgroups_threadsPerThreadgroup(size(gb.num_tg), size(256));
+    }
+
+    #[allow(unsafe_code)]
+    fn encode_aux_phase1(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        if self.full.aux.uni.total_tids == 0 {
+            return;
+        }
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        encoder.setComputePipelineState(&self.full.aux_pipe);
+        for (index, buffer) in [
+            &self.atoms.buf,
+            &self.full.aux.qqs.buf,
+            &self.full.aux.poses.buf,
+            &self.full.aux.dists.buf,
+            &self.full.aux.angles.buf,
+            &self.full.aux.walls.buf,
+            &self.full.aux.slots.buf,
+            &self.full.nonfinite_flag.buf,
+            &self.full.aux.uniforms.buf,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // SAFETY: the nine bindings of `aux_terms`, offset 0, buffers owned
+            // by `self`. Every atom index `< natom` and every slot index
+            // `< total_slots` was validated in `sync_aux`.
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        encoder.dispatchThreads_threadsPerThreadgroup(
+            size(self.full.aux.uni.total_tids as usize),
+            size(self.full.aux_width),
+        );
+    }
+
+    #[allow(unsafe_code)]
+    fn encode_wpol_orient(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        nwat: usize,
+    ) {
+        if nwat == 0 {
+            return;
+        }
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        encoder.setComputePipelineState(&self.full.wpol_orient_pipe);
+        for (index, buffer) in [
+            &self.atoms.buf,
+            &self.full.fix.fix_atoms.buf,
+            &self.full.wpol.shells.buf,
+            &self.full.wpol.theta.buf,
+            &self.full.wpol.shell_id.buf,
+            &self.full.wpol.out.buf,
+            &self.full.nonfinite_flag.buf,
+            &self.full.wpol.uniforms.buf,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // SAFETY: the eight bindings of `watpol_orient`, offset 0, buffers
+            // owned by `self`. `nwat = (natom - nat_solute) / 3`, so `o + 2 < natom`,
+            // `wpol_out` has `3 * nwat` elements, and `shells` has length 16 >= nsh.
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        encoder
+            .dispatchThreads_threadsPerThreadgroup(size(nwat), size(self.full.wpol_orient_width));
+    }
+
+    #[allow(unsafe_code)]
+    fn encode_wpol_shells(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        nsh: usize,
+    ) {
+        if nsh == 0 {
+            return;
+        }
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        encoder.setComputePipelineState(&self.full.wpol_shells_pipe);
+        for (index, buffer) in [
+            &self.atoms.buf,
+            &self.full.wpol.theta.buf,
+            &self.full.wpol.shell_id.buf,
+            &self.full.wpol.shells.buf,
+            &self.full.wpol.out.buf,
+            &self.full.nonfinite_flag.buf,
+            &self.full.wpol.uniforms.buf,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // SAFETY: the seven bindings of `watpol_shells`, offset 0, buffers
+            // owned by `self`. Dispatches `nsh` (<= 16) 256-thread threadgroups;
+            // each water belongs to at most one shell so writes to `wpol_out`
+            // and `shells[is]` are disjoint.
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        encoder.dispatchThreadgroups_threadsPerThreadgroup(size(nsh), size(256));
+    }
+
+    #[allow(unsafe_code)]
+    fn encode_combine(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        energies: bool,
+    ) {
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        let (b_off, b_as, b_sl) = match self.bonded.as_ref().and_then(|mb| mb.gpu.as_ref()) {
+            Some(gb) => (&gb.atom_offsets.buf, &gb.atom_slots.buf, &gb.slots.buf),
+            None => (
+                &self.full.dummy_u32.buf,
+                &self.full.dummy_u32.buf,
+                &self.full.dummy_f32_3.buf,
+            ),
+        };
+        let pipe = if energies {
+            &self.full.combine_pipe_en
+        } else {
+            &self.full.combine_pipe_grad
+        };
+        encoder.setComputePipelineState(pipe);
+        let base_buffers = [
+            &self.atoms.buf,
+            &self.part.buf,
+            b_off,
+            b_as,
+            b_sl,
+            &self.q.q_out.buf,
+            &self.full.aux.atom_offsets.buf,
+            &self.full.aux.atom_slots.buf,
+            &self.full.aux.slots.buf,
+            &self.full.lrf.atom_group.buf,
+            &self.full.lrf.centre.buf,
+            &self.full.lrf.phi.buf,
+            &self.full.fix.fix_atoms.buf,
+            &self.full.wpol.out.buf,
+            &self.full.f_tot.buf,
+            &self.full.nonfinite_flag.buf,
+            &self.full.combine_uniforms.buf,
+        ];
+        for (index, buffer) in base_buffers.into_iter().enumerate() {
+            // SAFETY: bindings 0..17 of `combine_forces`, offset 0, buffers owned
+            // by `self`. Every optional read is gated by its uniform flag and
+            // validated bounds; writes go only to `f_tot[0..natom]` and relaxed
+            // atomic `nonfinite_flag`.
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        if energies {
+            // SAFETY: binding 17 of `combine_forces` (`WANT_ENERGIES = 1`),
+            // `tg_energies` sized to `combine_num_tg` 20-float records matching
+            // `dispatchThreadgroups(combine_num_tg, 256)`.
+            unsafe {
+                encoder.setBuffer_offset_atIndex(Some(&self.full.tg_energies.buf), 0, 17);
+            }
+            encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                size(self.full.combine_num_tg),
+                size(256),
+            );
+        } else {
+            encoder.dispatchThreads_threadsPerThreadgroup(
+                size(self.natom),
+                size(self.full.combine_grad_width),
+            );
+        }
+    }
+
+    fn upload_wpol_shells_if_needed(&mut self, shells: &[Shell]) {
+        if shells_match(&self.full.wpol.last_shells, shells) {
+            return;
+        }
+        let dst = self.full.wpol.shells.as_mut_slice();
+        for (o, s) in dst.iter_mut().zip(shells) {
+            *o = GpuShell {
+                rout: s.rout,
+                dr: s.dr,
+                cstb: s.cstb,
+                avtheta: s.avtheta,
+                avn_insh: s.avn_insh,
+                theta_corr: s.theta_corr,
+                n_insh: s.n_insh as u32,
+                energy: 0.0,
+            };
+        }
+        self.full.wpol.last_shells.clear();
+        self.full.wpol.last_shells.extend_from_slice(shells);
+    }
+
+    /// Uploads positions once and submits the Increment 6 full-GPU force pass
+    /// in one Metal command buffer (Phase 1 -> Barrier 1 -> Phase 2 ->
+    /// Barrier 2 -> Phase 3 `combine_forces` into `f_tot`).
+    #[allow(unsafe_code, clippy::too_many_arguments)]
+    pub fn submit_full_step(
+        &mut self,
+        x: &[f64],
+        istep: usize,
+        last_tfree: f64,
+        restraints: &SphereRestraints,
+        energies: bool,
+        with_bonded: bool,
+        with_q: bool,
+    ) {
+        assert!(self.pending.is_none(), "Metal: force call already pending");
+        let t = Instant::now();
+        let n = self.natom;
+        let nwat = (self.natom - self.nat_solute) / 3;
+        let run_q = with_q && self.q.active;
+        let n_bonded_atoms = if with_bonded {
+            self.bonded
+                .as_ref()
+                .and_then(|mb| mb.gpu.as_ref())
+                .map_or(0, |gb| gb.uni.n_bonded_atoms)
+        } else {
+            0
+        };
+        let run_bonded = with_bonded
+            && self
+                .bonded
+                .as_ref()
+                .and_then(|mb| mb.gpu.as_ref())
+                .is_some_and(|gb| gb.uni.total_tids > 0 && gb.uni.n_bonded_atoms > 0);
+        let run_aux = self.full.aux.uni.total_tids > 0;
+        let nsh = restraints.shells.len();
+        let run_wpol = restraints.wpol_restr && nwat > 0 && nsh > 0 && nsh <= 16;
+
+        self.full.nonfinite_flag.as_mut_slice()[0] = 0;
+        self.upload_positions(x);
+        if run_aux && self.full.aux.uni.term_mask != 3 {
+            self.full.aux.uni.term_mask = 3;
+            self.full.aux.uniforms.as_mut_slice()[0] = self.full.aux.uni;
+        }
+        if run_wpol {
+            self.upload_wpol_shells_if_needed(&restraints.shells);
+            self.full.wpol.uniforms.as_mut_slice()[0] = WpolUniforms {
+                nwat: nwat as u32,
+                nat_solute: self.nat_solute as u32,
+                nsh: nsh as u32,
+                istep: istep as u32,
+                wpol_frozen: u32::from(restraints.wpol_frozen),
+                fkwpol: restraints.fkwpol as f32,
+                pi_f32: PI_F32,
+                pad0: 0,
+                xwcent_hi: self.full.fix.xwcent_hi,
+                pad1: 0.0,
+                xwcent_lo: self.full.fix.xwcent_lo,
+                pad2: 0.0,
+            };
+        }
+        let shift = if restraints.fk_wsphere != 0.0 {
+            (f64::from(BOLTZ) * last_tfree / restraints.fk_wsphere).sqrt()
+        } else {
+            0.0
+        };
+        let (r_eff_hi, r_eff_lo) = split_hi_lo(restraints.rwat - shift);
+        self.full.combine_uniforms.as_mut_slice()[0] = CombineUniforms {
+            natom: n as u32,
+            nat_solute: self.nat_solute as u32,
+            n_bonded_atoms,
+            pairs_active: 1,
+            bonded_active: u32::from(run_bonded),
+            q_active: u32::from(run_q),
+            aux_active: u32::from(run_aux),
+            has_lrf: u32::from(self.full.lrf.has_lrf),
+            fix_active: 1,
+            wpol_active: u32::from(run_wpol),
+            r_eff_hi,
+            r_eff_lo,
+            fk_wsphere: self.full.fix.fk_wsphere,
+            dwmz: self.full.fix.dwmz,
+            awmz: self.full.fix.awmz,
+            pad0: 0,
+            xwcent_hi: self.full.fix.xwcent_hi,
+            pad1: 0.0,
+            xwcent_lo: self.full.fix.xwcent_lo,
+            pad2: 0.0,
+        };
+
+        let command = self
+            .queue
+            .commandBuffer()
+            .expect("Metal: no command buffer");
+        let encoder = command
+            .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+            .expect("Metal: no compute encoder");
+        let (pair_pipe, width) = if energies {
+            (&self.pipeline, self.width)
+        } else {
+            (&self.pipeline_grad, self.width_grad)
+        };
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+
+        // Phase 1: concurrent term dispatches.
+        encoder.setComputePipelineState(pair_pipe);
+        for (index, buffer) in [
+            &self.atoms.buf,
+            &self.offsets.buf,
+            &self.neigh.buf,
+            &self.lj.buf,
+            &self.part.buf,
+            &self.uniforms.buf,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // SAFETY: the six bindings of `pair_forces`, offset 0, buffers owned
+            // by `self`; indices validated by `NeighbourTable::build_into`.
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        encoder.dispatchThreads_threadsPerThreadgroup(size(n * LANES), size(width));
+        if run_q {
+            self.encode_q_phase1(&encoder);
+        }
+        if run_bonded {
+            self.encode_bonded_phase1_full(&encoder, energies);
+        }
+        if run_aux {
+            self.encode_aux_phase1(&encoder);
+        }
+        if run_wpol {
+            self.encode_wpol_orient(&encoder, nwat);
+        }
+
+        // Barrier 1: Phase 1 writes visible to Phase 2 (and Phase 3).
+        encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+
+        // Phase 2: concurrent Q-atom reduction and water polarisation shells.
+        if run_q || run_wpol {
+            if run_q {
+                self.encode_q_phase2(&encoder);
+            }
+            if run_wpol {
+                self.encode_wpol_shells(&encoder, nsh);
+            }
+            // Barrier 2: Phase 2 writes (`q_out` Q slots, `wpol_out`, `wpol_shells`)
+            // visible to Phase 3 `combine_forces`.
+            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        }
+
+        // Phase 3: fused reduction + inline LRF/fix/shell/radial -> `f_tot`.
+        self.encode_combine(&encoder, energies);
+
+        encoder.endEncoding();
+        command.commit();
+        self.pending = Some(Pending {
+            command,
+            committed: Instant::now(),
+            energies,
+            with_bonded,
+            with_q: run_q,
+            with_wpol: run_wpol,
+            nsh,
+        });
+        self.stats.submit += t.elapsed().as_secs_f64();
+    }
+
+    /// Waits for [`Self::submit_full_step`], checks `nonfinite_flag`, copies
+    /// `f_tot` into `d`, updates `shells` on finite completion, and returns
+    /// GPU non-Q energies on observed steps. Returns `None` on nonfinite
+    /// (leaving `shells` untouched and resetting GPU buffers for clean f64 fallback).
+    pub fn finish_full_step(
+        &mut self,
+        d: &mut [f64],
+        shells: &mut [Shell],
+    ) -> Option<Option<FullGpuEnergies>> {
+        assert_eq!(
+            d.len(),
+            3 * self.natom,
+            "Metal: gradient of the wrong length"
+        );
+        let Pending {
+            command,
+            committed,
+            energies,
+            with_bonded,
+            with_q,
+            with_wpol,
+            nsh,
+        } = self.pending.take().expect("Metal: submit_full_step first");
+        let t = Instant::now();
+        command.waitUntilCompleted();
+        self.stats.wait += t.elapsed().as_secs_f64();
+        self.stats.turnaround += committed.elapsed().as_secs_f64();
+        if command.status() != MTLCommandBufferStatus::Completed {
+            let why = command
+                .error()
+                .map_or_else(String::new, |e| e.localizedDescription().to_string());
+            panic!("Metal: the full-force command buffer failed: {why}");
+        }
+        self.stats.gpu += command.GPUEndTime() - command.GPUStartTime();
+
+        let t_read = Instant::now();
+        self.stats.calls += 1;
+        self.stats.full_calls += 1;
+        if energies {
+            self.stats.full_calls_energies += 1;
+        } else {
+            self.stats.calls_grad_only += 1;
+        }
+        if with_bonded {
+            self.stats.bonded_calls += 1;
+        }
+        if with_q {
+            self.stats.q_calls += 1;
+        }
+
+        let flag = self.full.nonfinite_flag.as_slice()[0];
+        let mut ok = flag == 0;
+        let two = |h: f32, l: f32| f64::from(h) + f64::from(l);
+        if ok {
+            for (r, g) in self
+                .full
+                .f_tot
+                .as_slice()
+                .iter()
+                .zip(d.as_chunks_mut::<3>().0)
+            {
+                let v = [two(r[0], r[3]), two(r[1], r[4]), two(r[2], r[5])];
+                if !(v[0].is_finite() && v[1].is_finite() && v[2].is_finite()) {
+                    ok = false;
+                }
+                *g = v;
+            }
+        }
+        let fe = if ok && energies {
+            let mut acc = [0.0f64; 10];
+            for r in &self.full.tg_energies.as_slice()[..self.full.combine_num_tg] {
+                for c in 0..10 {
+                    acc[c] += two(r[c], r[10 + c]);
+                }
+            }
+            let mut b_acc = [0.0f64; 4];
+            if with_bonded
+                && let Some(gb) = self.bonded.as_ref().and_then(|mb| mb.gpu.as_ref())
+                && gb.num_tg > 0
+            {
+                for r in &gb.tg_energies.as_slice()[..gb.num_tg] {
+                    for c in 0..4 {
+                        b_acc[c] += two(r[c], r[4 + c]);
+                    }
+                }
+            }
+            let mut e_wpol = 0.0f64;
+            if with_wpol {
+                for s in &self.full.wpol.shells.as_slice()[..nsh] {
+                    e_wpol += f64::from(s.energy);
+                }
+            }
+            let fe = FullGpuEnergies {
+                pairs: [
+                    0.5 * acc[0],
+                    0.5 * acc[1],
+                    0.5 * acc[2],
+                    0.5 * acc[3],
+                    0.5 * acc[4],
+                    0.5 * acc[5],
+                ],
+                bonded: b_acc,
+                lrf: acc[6],
+                fix: acc[7],
+                shell: acc[8],
+                radial: acc[9],
+                water_pol: e_wpol,
+            };
+            let all_fin = fe.pairs.iter().all(|v| v.is_finite())
+                && fe.bonded.iter().all(|v| v.is_finite())
+                && fe.lrf.is_finite()
+                && fe.fix.is_finite()
+                && fe.shell.is_finite()
+                && fe.radial.is_finite()
+                && fe.water_pol.is_finite();
+            if !all_fin {
+                ok = false;
+            }
+            Some(fe)
+        } else {
+            None
+        };
+
+        if !ok {
+            self.full.nonfinite_flag.as_mut_slice()[0] = 0;
+            self.q.q_out.as_mut_slice().fill([0.0; 8]);
+            self.full.wpol.last_shells.clear();
+            self.stats.nonfinite += 1;
+            self.stats.full_nonfinite += 1;
+            self.stats.read += t_read.elapsed().as_secs_f64();
+            return None;
+        }
+
+        if with_wpol {
+            let src = &self.full.wpol.shells.as_slice()[..nsh];
+            for (dst, gs) in shells[..nsh].iter_mut().zip(src) {
+                dst.avtheta = gs.avtheta;
+                dst.avn_insh = gs.avn_insh;
+                dst.theta_corr = gs.theta_corr;
+                dst.n_insh = gs.n_insh as usize;
+            }
+            self.full.wpol.last_shells.clear();
+            self.full.wpol.last_shells.extend_from_slice(&shells[..nsh]);
+        }
+        self.stats.read += t_read.elapsed().as_secs_f64();
+        Some(fe)
+    }
+
+    /// Diagnostic hook: runs a single Increment 6 term (`Lrf`, `Restraints`,
+    /// `Watpol`, or `Qq`) through the production `aux_terms` / `watpol_*` /
+    /// `combine_forces` kernels without touching `self.stats`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_full_isolated(
+        &mut self,
+        term: FullTerm,
+        x: &[f64],
+        istep: usize,
+        last_tfree: f64,
+        restraints: &SphereRestraints,
+        d_out: &mut [f64],
+        shells_out: &mut [Shell],
+    ) -> FullGpuEnergies {
+        assert!(self.pending.is_none(), "Metal: check during a force call");
+        assert_eq!(d_out.len(), 3 * self.natom);
+        let n = self.natom;
+        let nwat = (self.natom - self.nat_solute) / 3;
+        let nsh = shells_out.len();
+        self.full.nonfinite_flag.as_mut_slice()[0] = 0;
+        self.upload_positions(x);
+
+        let run_aux =
+            matches!(term, FullTerm::Restraints | FullTerm::Qq) && self.full.aux.uni.total_tids > 0;
+        let run_wpol =
+            term == FullTerm::Watpol && restraints.wpol_restr && nwat > 0 && nsh > 0 && nsh <= 16;
+        if run_aux {
+            let mask = if term == FullTerm::Qq { 1 } else { 2 };
+            self.full.aux.uni.term_mask = mask;
+            self.full.aux.uniforms.as_mut_slice()[0] = self.full.aux.uni;
+        }
+        if run_wpol {
+            self.full.wpol.last_shells.clear();
+            self.upload_wpol_shells_if_needed(shells_out);
+            self.full.wpol.uniforms.as_mut_slice()[0] = WpolUniforms {
+                nwat: nwat as u32,
+                nat_solute: self.nat_solute as u32,
+                nsh: nsh as u32,
+                istep: istep as u32,
+                wpol_frozen: u32::from(restraints.wpol_frozen),
+                fkwpol: restraints.fkwpol as f32,
+                pi_f32: PI_F32,
+                pad0: 0,
+                xwcent_hi: self.full.fix.xwcent_hi,
+                pad1: 0.0,
+                xwcent_lo: self.full.fix.xwcent_lo,
+                pad2: 0.0,
+            };
+        }
+        let shift = if restraints.fk_wsphere != 0.0 {
+            (f64::from(BOLTZ) * last_tfree / restraints.fk_wsphere).sqrt()
+        } else {
+            0.0
+        };
+        let (r_eff_hi, r_eff_lo) = split_hi_lo(restraints.rwat - shift);
+        self.full.combine_uniforms.as_mut_slice()[0] = CombineUniforms {
+            natom: n as u32,
+            nat_solute: self.nat_solute as u32,
+            n_bonded_atoms: 0,
+            pairs_active: 0,
+            bonded_active: 0,
+            q_active: 0,
+            aux_active: u32::from(run_aux),
+            has_lrf: u32::from(term == FullTerm::Lrf && self.full.lrf.has_lrf),
+            fix_active: u32::from(term == FullTerm::Restraints),
+            wpol_active: u32::from(run_wpol),
+            r_eff_hi,
+            r_eff_lo,
+            fk_wsphere: self.full.fix.fk_wsphere,
+            dwmz: self.full.fix.dwmz,
+            awmz: self.full.fix.awmz,
+            pad0: 0,
+            xwcent_hi: self.full.fix.xwcent_hi,
+            pad1: 0.0,
+            xwcent_lo: self.full.fix.xwcent_lo,
+            pad2: 0.0,
+        };
+
+        let command = self
+            .queue
+            .commandBuffer()
+            .expect("Metal: no command buffer");
+        let encoder = command
+            .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+            .expect("Metal: no compute encoder");
+        if run_aux {
+            self.encode_aux_phase1(&encoder);
+        }
+        if run_wpol {
+            self.encode_wpol_orient(&encoder, nwat);
+        }
+        if run_aux || run_wpol {
+            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        }
+        if run_wpol {
+            self.encode_wpol_shells(&encoder, nsh);
+            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        }
+        self.encode_combine(&encoder, true);
+        encoder.endEncoding();
+        command.commit();
+        command.waitUntilCompleted();
+        if command.status() != MTLCommandBufferStatus::Completed {
+            let why = command
+                .error()
+                .map_or_else(String::new, |e| e.localizedDescription().to_string());
+            panic!("Metal: isolated full-force check failed: {why}");
+        }
+        if run_aux {
+            self.full.aux.uni.term_mask = 3;
+            self.full.aux.uniforms.as_mut_slice()[0] = self.full.aux.uni;
+        }
+        let two = |h: f32, l: f32| f64::from(h) + f64::from(l);
+        for (r, g) in self
+            .full
+            .f_tot
+            .as_slice()
+            .iter()
+            .zip(d_out.as_chunks_mut::<3>().0)
+        {
+            *g = [two(r[0], r[3]), two(r[1], r[4]), two(r[2], r[5])];
+        }
+        let mut acc = [0.0f64; 10];
+        for r in &self.full.tg_energies.as_slice()[..self.full.combine_num_tg] {
+            for c in 0..10 {
+                acc[c] += two(r[c], r[10 + c]);
+            }
+        }
+        let mut e_wpol = 0.0f64;
+        if run_wpol {
+            let src = &self.full.wpol.shells.as_slice()[..nsh];
+            for (dst, gs) in shells_out[..nsh].iter_mut().zip(src) {
+                dst.avtheta = gs.avtheta;
+                dst.avn_insh = gs.avn_insh;
+                dst.theta_corr = gs.theta_corr;
+                dst.n_insh = gs.n_insh as usize;
+                e_wpol += f64::from(gs.energy);
+            }
+            self.full.wpol.last_shells.clear();
+        }
+        FullGpuEnergies {
+            pairs: [0.0; 6],
+            bonded: [0.0; 4],
+            lrf: acc[6],
+            fix: acc[7],
+            shell: acc[8],
+            radial: acc[9],
+            water_pol: e_wpol,
         }
     }
 
@@ -3770,7 +6614,8 @@ impl MetalPairs {
              per neighbour-table build and upload (ms): {:.3}; entries: {} atom, {} water\n  \
              force calls with a nonfinite GPU result, recomputed in f64 on the CPU: {}\n  \
              GPU solute bonded: {} calls ({} bonds, {} angles, {} torsions, {} impropers), {} nonfinite fallbacks\n  \
-             GPU Gapsys Q pairs: {} calls ({} solute partners, {} CPU fallback pairs, {} waters), {} nonfinite fallbacks\n",
+             GPU Gapsys Q pairs: {} calls ({} solute partners, {} CPU fallback pairs, {} waters), {} nonfinite fallbacks\n  \
+             GPU full-force steps: {} calls ({} with energies), {} nonfinite fallbacks\n",
             self.device_name(),
             s.calls,
             s.calls_grad_only,
@@ -3796,6 +6641,9 @@ impl MetalPairs {
             s.q_entries.1,
             s.q_entries.2,
             s.q_nonfinite,
+            s.full_calls,
+            s.full_calls_energies,
+            s.full_nonfinite,
         )
     }
 }

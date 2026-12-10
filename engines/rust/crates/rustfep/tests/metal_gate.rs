@@ -1151,12 +1151,14 @@ fn metal_unobserved_steps_match_observed_in_bits() {
         let (mut sys_drv, _, mut x_drv, mut v_drv) = benchmark_thrombin(gapsys, STEPS);
         sys_all.set_metal(true).unwrap();
         sys_drv.set_metal(true).unwrap();
+        sys_all.set_metal_full_forces(false);
         sys_all.set_metal_q(false);
         sys_all.set_metal_bonded(false);
+        sys_drv.set_metal_full_forces(false);
         sys_drv.set_metal_q(false);
         sys_drv.set_metal_bonded(false);
-        assert!(!sys_all.metal_q() && !sys_all.metal_bonded());
-        assert!(!sys_drv.metal_q() && !sys_drv.metal_bonded());
+        assert!(!sys_all.metal_full_forces() && !sys_all.metal_q() && !sys_all.metal_bonded());
+        assert!(!sys_drv.metal_full_forces() && !sys_drv.metal_q() && !sys_drv.metal_bonded());
         sys_all.begin_md_run(&mut v_all);
         sys_all.temperature(&mut v_all);
         sys_drv.begin_md_run(&mut v_drv);
@@ -1288,11 +1290,13 @@ fn metal_unobserved_steps_with_gpu_offload_within_policy() {
                 cp.cpu_energies,
                 &cp,
             );
-            assert_eq!(
-                gpu_energies(&e_drv).map(f64::to_bits),
-                cp.gpu_energies.map(f64::to_bits),
-                "{label}: observed step saw different positions or lists"
-            );
+            for (k, name) in ENERGY_NAMES.iter().enumerate() {
+                let (a, b) = (gpu_energies(&e_drv)[k], cp.gpu_energies[k]);
+                assert!(
+                    (a - b).abs() <= 1e-8 * (1.0 + b.abs()),
+                    "{label}: observed {name} {a} vs metal_check {b}"
+                );
+            }
             let (wq, _, _, _) = within_q_policy(&format!("{label} Q"), &cp);
             let cb = oracle.metal_bonded_check(&x_before).unwrap();
             let (wb, _, _) = check_bonded_policy(&format!("{label} bonded"), &cb);
@@ -1311,14 +1315,31 @@ fn metal_unobserved_steps_with_gpu_offload_within_policy() {
     let (_, rep_all) = sys_all.metal_report().unwrap();
     let (_, rep_drv) = sys_drv.metal_report().unwrap();
     assert!(
-        rep_all.contains("GPU solute bonded: 0 calls")
-            && rep_all.contains("GPU Gapsys Q pairs: 0 calls"),
-        "I5.a(3) G: all-observed run should not offload bonded or Q pairs:\n{rep_all}"
+        rep_all.contains(&format!(
+            "GPU full-force steps: {STEPS} calls ({STEPS} with energies)"
+        )) && rep_all.contains(&format!("GPU solute bonded: {STEPS} calls"))
+            && rep_all.contains(&format!("GPU Gapsys Q pairs: {STEPS} calls")),
+        "I6 G: all-observed run did not run full-GPU forces on every step:\n{rep_all}"
     );
     assert!(
-        rep_drv.contains(&format!("GPU solute bonded: {n_unobs} calls"))
-            && rep_drv.contains(&format!("GPU Gapsys Q pairs: {n_unobs} calls")),
-        "I5.a(3) G: driver run did not run GPU bonded and Q pairs on unobserved steps:\n{rep_drv}"
+        rep_drv.contains(&format!(
+            "GPU full-force steps: {STEPS} calls ({n_obs} with energies)"
+        )) && rep_drv.contains(&format!("GPU solute bonded: {STEPS} calls"))
+            && rep_drv.contains(&format!("GPU Gapsys Q pairs: {STEPS} calls")),
+        "I6 G: driver run did not run full-GPU forces on every step:\n{rep_drv}"
+    );
+    // One consistent GPU Hamiltonian on observed and unobserved G steps:
+    // final coordinates and velocities are bit-identical between all-observed
+    // and driver schedules.
+    assert_eq!(
+        x_drv.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        x_all.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "I6 G: driver-pattern positions differ from all-observed run"
+    );
+    assert_eq!(
+        v_drv.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        v_all.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "I6 G: driver-pattern velocities differ from all-observed run"
     );
     let max_dx = x_drv
         .iter()
@@ -1617,8 +1638,80 @@ fn check_bonded_policy(label: &str, c: &MetalBondedCheck) -> (f64, f64, f64) {
     (worst, worst_abs, net)
 }
 
+/// Q-state energies, input-restraint energies, Born, off-diagonals and foreign
+/// works as bit patterns (evaluated in f64 on CPU on observed G steps in Increment 6).
+fn q_and_foreign_energy_bits(e: &Energies, lambdas: &[f64]) -> Vec<u64> {
+    let mut v = vec![
+        e.w_bond,
+        e.w_angle,
+        e.w_torsion,
+        e.w_improper,
+        e.restraints.protein,
+    ];
+    v.extend(&e.restraints.states);
+    for q in &e.q {
+        v.extend([q.qq_el, q.qq_vdw, q.qp_el, q.qp_vdw]);
+    }
+    for &(el, vdw) in &e.qw {
+        v.extend([el, vdw]);
+    }
+    for qb in &e.q_bonded {
+        v.extend(qb);
+    }
+    v.extend(&e.born);
+    for s in q_state_energies(e, lambdas) {
+        v.push(s.total);
+    }
+    for o in &e.offd {
+        v.extend([o.hij, o.rkl]);
+    }
+    if let Some(fw) = &e.foreign {
+        v.extend(fw.source);
+        v.extend(&fw.work);
+        if let Some(m) = fw.max_difference {
+            v.push(m);
+        }
+    }
+    v.into_iter().map(f64::to_bits).collect()
+}
+
+/// Checks non-Q GPU energies and total potential energy `Upot` within `1e-5`
+/// relative of the CPU f64 reference.
+fn assert_non_q_energies_close(label: &str, em: &Energies, ef: &Energies, lambdas: &[f64]) {
+    let pairs = [
+        ("pp_el", em.pp_el, ef.pp_el),
+        ("pp_vdw", em.pp_vdw, ef.pp_vdw),
+        ("pw_el", em.pw_el, ef.pw_el),
+        ("pw_vdw", em.pw_vdw, ef.pw_vdw),
+        ("ww_el", em.ww_el, ef.ww_el),
+        ("ww_vdw", em.ww_vdw, ef.ww_vdw),
+        ("bond", em.bond, ef.bond),
+        ("angle", em.angle, ef.angle),
+        ("torsion", em.torsion, ef.torsion),
+        ("improper", em.improper, ef.improper),
+        ("lrf", em.lrf, ef.lrf),
+        ("fix", em.fix, ef.fix),
+        ("shell", em.shell, ef.shell),
+        ("radial", em.radial, ef.radial),
+        ("water_pol", em.water_pol, ef.water_pol),
+        (
+            "Upot",
+            em.totals(lambdas).potential,
+            ef.totals(lambdas).potential,
+        ),
+    ];
+    for (name, a, b) in pairs {
+        let diff = (a - b).abs();
+        let bound = 1e-5 * (1.0 + b.abs());
+        assert!(
+            diff <= bound,
+            "{label}: {name}: gpu {a:.9} vs cpu {b:.9} (diff {diff:e} > {bound:e})"
+        );
+    }
+}
+
 /// CPU-computed energies (all bonded, LRF, restraints, Q, QW, Q-bonded, Born,
-/// off-diagonals) and foreign works as bit patterns, for I5.b / P2.
+/// off-diagonals) and foreign works as bit patterns, for I5.b / P2 on L.
 fn cpu_and_foreign_energy_bits(e: &Energies, lambdas: &[f64]) -> Vec<u64> {
     let mut v = vec![
         e.lrf,
@@ -1696,21 +1789,21 @@ fn metal_gapsys_static_within_policy() {
         check.cpu_energies,
         &check,
     );
-    // Observed `pot_energy` runs ordinary pairs on GPU and Q/bonded in f64 on CPU.
-    for k in 0..x.len() {
-        let diff = (dm[k] - df[k]).abs();
-        let bound = 100.0 * U * check.reference.abs[k] + 1e-8;
-        assert!(
-            diff <= bound,
-            "gapsys static observed total gradient {k}: {diff:e} > {bound:e}"
-        );
-    }
-    // P2: all CPU and Q energies are bit-identical to CPU fast mode at the same positions.
-    assert_eq!(
-        cpu_and_foreign_energy_bits(&em, &metal.lambdas),
-        cpu_and_foreign_energy_bits(&ef, &fast.lambdas),
-        "gapsys static: observed CPU/Q energies differ from CPU fast mode"
+    // Observed `pot_energy` on G now runs full GPU forces into `f_tot`, with
+    // f64 Q/input-restraint energies bit-identical to CPU fast mode and non-Q
+    // GPU energies within 1e-5 relative of CPU f64.
+    let diff_vec: Vec<f64> = dm.iter().zip(&df).map(|(a, b)| a - b).collect();
+    let rel_rms = norm(&diff_vec) / norm(&df);
+    assert!(
+        rel_rms <= 1e-5,
+        "gapsys static full-GPU gradient rel RMS {rel_rms:e} > 1e-5"
     );
+    assert_eq!(
+        q_and_foreign_energy_bits(&em, &metal.lambdas),
+        q_and_foreign_energy_bits(&ef, &fast.lambdas),
+        "gapsys static: observed Q/restraint energies differ from CPU fast mode"
+    );
+    assert_non_q_energies_close("gapsys static", &em, &ef, &metal.lambdas);
     // Determinism: repeated check matches bit for bit.
     let repeat = metal.metal_check(&x).unwrap();
     assert_eq!(
@@ -1962,10 +2055,11 @@ fn metal_gapsys_trajectory_and_p2() {
             let mut vc = v_before;
             let (ef, _) = cpu_oracle.step(istep, &mut xc, &mut vc).unwrap();
             assert_eq!(
-                cpu_and_foreign_energy_bits(&em, &sys.lambdas),
-                cpu_and_foreign_energy_bits(&ef, &cpu_oracle.lambdas),
-                "I5.b G step {istep}: CPU energies or foreign works differ from CPU fast mode"
+                q_and_foreign_energy_bits(&em, &sys.lambdas),
+                q_and_foreign_energy_bits(&ef, &cpu_oracle.lambdas),
+                "I6 G step {istep}: Q energies or foreign works differ from CPU fast mode"
             );
+            assert_non_q_energies_close(&format!("I6 G step {istep}"), &em, &ef, &sys.lambdas);
             p2_checked.push(istep);
             n_obs += 1;
             Some(em)
@@ -1992,11 +2086,13 @@ fn metal_gapsys_trajectory_and_p2() {
             q_worst = q_worst.max(qw);
             ord_worst = ord_worst.max(ow);
             if let Some(e) = &obs_e {
-                assert_eq!(
-                    gpu_energies(e).map(f64::to_bits),
-                    c.gpu_energies.map(f64::to_bits),
-                    "{label}: production GPU call saw different positions or lists"
-                );
+                for (k, name) in ENERGY_NAMES.iter().enumerate() {
+                    let (a, b) = (gpu_energies(e)[k], c.gpu_energies[k]);
+                    assert!(
+                        (a - b).abs() <= 1e-8 * (1.0 + b.abs()),
+                        "{label}: production {name} {a} vs metal_check {b}"
+                    );
+                }
             }
             checked.push(istep);
         }
@@ -2005,9 +2101,11 @@ fn metal_gapsys_trajectory_and_p2() {
     assert!(n_obs > 0 && n_unobs > 0);
     let (_, rep) = sys.metal_report().unwrap();
     assert!(
-        rep.contains(&format!("GPU Gapsys Q pairs: {n_unobs} calls"))
-            && rep.contains(&format!("GPU solute bonded: {n_unobs} calls")),
-        "I5.a(1) G: production unobserved steps did not offload Q pairs and bonded:\n{rep}"
+        rep.contains(&format!(
+            "GPU full-force steps: {STEPS} calls ({n_obs} with energies)"
+        )) && rep.contains(&format!("GPU Gapsys Q pairs: {STEPS} calls"))
+            && rep.contains(&format!("GPU solute bonded: {STEPS} calls")),
+        "I6 G: production steps did not run full-GPU forces on every step:\n{rep}"
     );
     println!(
         "I5.a(1)/I5.b gapsys trajectory: checked {checked:?}, P2 bit-exact {p2_checked:?}; \
@@ -2161,12 +2259,18 @@ fn metal_bonded_terms_within_policy() {
         let (_, rep) = sys.metal_report().unwrap();
         if gapsys {
             assert!(
-                rep.contains(&format!("GPU solute bonded: {n_unobs} calls")),
-                "I5.a(2) G: production unobserved steps did not run GPU solute bonded:\n{rep}"
+                rep.contains(&format!(
+                    "GPU full-force steps: {STEPS} calls ({n_obs} with energies)"
+                )),
+                "I6 G: production steps did not run full-GPU forces:\n{rep}"
             );
             assert!(
-                rep.contains(&format!("GPU Gapsys Q pairs: {n_unobs} calls")),
-                "I5.a(2) G: production unobserved steps did not run GPU Gapsys Q pairs:\n{rep}"
+                rep.contains(&format!("GPU solute bonded: {STEPS} calls")),
+                "I6 G: production steps did not run GPU solute bonded:\n{rep}"
+            );
+            assert!(
+                rep.contains(&format!("GPU Gapsys Q pairs: {STEPS} calls")),
+                "I6 G: production steps did not run GPU Gapsys Q pairs:\n{rep}"
             );
         } else {
             assert!(
@@ -2223,11 +2327,25 @@ fn metal_observed_energies_match_fast_in_bits() {
                 let mut xf = x_before;
                 let mut vf = v_before;
                 let (ef, _) = fast.step(istep, &mut xf, &mut vf).unwrap();
-                assert_eq!(
-                    cpu_and_foreign_energy_bits(&em, &sys.lambdas),
-                    cpu_and_foreign_energy_bits(&ef, &fast.lambdas),
-                    "I5.b {name} step {istep}: observed CPU energies or foreign work differ from fast mode"
-                );
+                if gapsys {
+                    assert_eq!(
+                        q_and_foreign_energy_bits(&em, &sys.lambdas),
+                        q_and_foreign_energy_bits(&ef, &fast.lambdas),
+                        "I6 {name} step {istep}: observed Q energies or foreign work differ from fast mode"
+                    );
+                    assert_non_q_energies_close(
+                        &format!("I6 {name} step {istep}"),
+                        &em,
+                        &ef,
+                        &sys.lambdas,
+                    );
+                } else {
+                    assert_eq!(
+                        cpu_and_foreign_energy_bits(&em, &sys.lambdas),
+                        cpu_and_foreign_energy_bits(&ef, &fast.lambdas),
+                        "I5.b {name} step {istep}: observed CPU energies or foreign work differ from fast mode"
+                    );
+                }
                 if em.foreign.is_some() {
                     n_foreign += 1;
                 }
@@ -2245,9 +2363,11 @@ fn metal_observed_energies_match_fast_in_bits() {
         if gapsys {
             assert!(n_foreign > 0, "I5.b G: expected foreign-work rows");
             assert!(
-                rep.contains(&format!("GPU solute bonded: {n_unobs} calls"))
-                    && rep.contains(&format!("GPU Gapsys Q pairs: {n_unobs} calls")),
-                "I5.b G: unobserved steps did not offload bonded and Q pairs:\n{rep}"
+                rep.contains(&format!(
+                    "GPU full-force steps: {STEPS} calls ({n_obs} with energies)"
+                )) && rep.contains(&format!("GPU solute bonded: {STEPS} calls"))
+                    && rep.contains(&format!("GPU Gapsys Q pairs: {STEPS} calls")),
+                "I6 G: steps did not run full-GPU forces on every step:\n{rep}"
             );
         } else {
             assert!(
@@ -2360,6 +2480,8 @@ fn metal_gapsys_fallback_and_coverage() {
     //     `sys_sol_obs` to 1e-9 on every Cartesian component (2b and
     //     `metal_unobserved_bonded_nonfinite_falls_back_to_f64` exercise
     //     concurrent GPU solute bonded alongside GPU Gapsys Q-pairs).
+    sys_sol.set_metal_full_forces(false);
+    sys_sol_obs.set_metal_full_forces(false);
     sys_sol.set_metal_bonded(false);
     let mut xu = x_orig.clone();
     let mut vu = v_orig.clone();
@@ -2455,6 +2577,8 @@ fn metal_gapsys_fallback_and_coverage() {
     );
     sys_wat.set_metal(true).unwrap();
     sys_wat_obs.set_metal(true).unwrap();
+    sys_wat.set_metal_full_forces(false);
+    sys_wat_obs.set_metal_full_forces(false);
     sys_wat.make_pair_lists(&x_orig);
     sys_wat_obs.make_pair_lists(&x_orig);
     assert!(sys_wat.gpu_q_active());
@@ -2600,6 +2724,10 @@ fn metal_unobserved_bonded_nonfinite_falls_back_to_f64() {
     let mut vr = r.v.clone();
     sys_unobs.set_metal(true).unwrap();
     sys_ref.set_metal(true).unwrap();
+    // Isolate Increment 5's individual-buffer bonded fallback here; Increment 6's
+    // fused `f_tot` bonded fallback is tested in `metal_inc6_full_force_fallbacks_and_coverage`.
+    sys_unobs.set_metal_full_forces(false);
+    sys_ref.set_metal_full_forces(false);
     // `sys_ref` runs the exact same GPU ordinary pairs and GPU Gapsys Q-pairs
     // on `step_unobserved`, but evaluates solute bonded on the CPU in f64.
     sys_ref.set_metal_bonded(false);
@@ -2715,5 +2843,734 @@ fn metal_unobserved_bonded_nonfinite_falls_back_to_f64() {
         "I5.e unobserved bonded overlap {i}-{j} at 1e-23 A on G: GPU bonded fell back to f64 \
          while pairs and Gapsys Q-pairs stayed finite; grms {:.3e}",
         sys_unobs.last_grms
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Increment 6 (docs/metal-12x.md): Complete Per-Step GPU Forces (`f_tot`)
+
+fn rel_rms(got: &[f64], want: &[f64]) -> f64 {
+    let diff: Vec<f64> = got.iter().zip(want).map(|(a, b)| a - b).collect();
+    let denom = norm(want);
+    if denom > 0.0 {
+        norm(&diff) / denom
+    } else {
+        norm(&diff)
+    }
+}
+
+fn max_lincs_error(sys: &System, x: &[f64]) -> f64 {
+    let Some(lincs) = &sys.constraints.lincs else {
+        return 0.0;
+    };
+    let mut worst = 0.0f64;
+    for k in 0..lincs.atom_i.len() {
+        let (i, j, r0) = (lincs.atom_i[k], lincs.atom_j[k], lincs.target[k]);
+        let dx = x[3 * j] - x[3 * i];
+        let dy = x[3 * j + 1] - x[3 * i + 1];
+        let dz = x[3 * j + 2] - x[3 * i + 2];
+        let r = (dx * dx + dy * dy + dz * dz).sqrt();
+        worst = worst.max((r - r0).abs() / r0);
+    }
+    worst
+}
+
+fn assert_shells_bits_eq(
+    label: &str,
+    got: &[rustfep::restraints::Shell],
+    want: &[rustfep::restraints::Shell],
+) {
+    assert_eq!(got.len(), want.len(), "{label}: shell count mismatch");
+    for (is, (a, b)) in got.iter().zip(want).enumerate() {
+        assert_eq!(a.n_insh, b.n_insh, "{label}: shell {is} n_insh");
+        assert_eq!(
+            a.avtheta.to_bits(),
+            b.avtheta.to_bits(),
+            "{label}: shell {is} avtheta {} vs {}",
+            a.avtheta,
+            b.avtheta
+        );
+        assert_eq!(
+            a.avn_insh.to_bits(),
+            b.avn_insh.to_bits(),
+            "{label}: shell {is} avn_insh {} vs {}",
+            a.avn_insh,
+            b.avn_insh
+        );
+        assert_eq!(
+            a.theta_corr.to_bits(),
+            b.theta_corr.to_bits(),
+            "{label}: shell {is} theta_corr {} vs {}",
+            a.theta_corr,
+            b.theta_corr
+        );
+    }
+}
+
+/// I6.a: per-term static checks on system G for LRF Taylor, `fix_shell + radial
+/// + input_restraints` (including `pos`, `dist`, `angle`, `wall`), `watpol`
+/// (including step-100 `theta_corr` update parity), and Gapsys `Q–Q`.
+#[test]
+fn metal_inc6_per_term_static_checks() {
+    let (mut sys, x, mut v) = thrombin_nonlinear("GAPSYS");
+    sys.set_metal(true).unwrap();
+    sys.make_pair_lists(&x);
+    sys.begin_md_run(&mut v);
+    sys.temperature(&mut v);
+
+    let c = sys.metal_full_force_check(0, &x).unwrap();
+    assert!(
+        c.full_gpu_active,
+        "I6.a: full_gpu path did not activate on G"
+    );
+    assert_eq!(
+        c.gpu_grad_only
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        c.gpu_grad.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "I6.a: full-GPU gradient-only pass differs in bits from observed pass"
+    );
+
+    let lrf_rms = rel_rms(&c.lrf_gpu, &c.lrf_cpu);
+    assert!(
+        norm(&c.lrf_cpu) > 0.0 && lrf_rms <= 1e-5,
+        "I6.a LRF Taylor rel RMS {lrf_rms:e} > 1e-5"
+    );
+    assert!(
+        (c.lrf_e_gpu - c.lrf_e_cpu).abs() <= 1e-5 * (1.0 + c.lrf_e_cpu.abs()),
+        "I6.a LRF energy {} vs {}",
+        c.lrf_e_gpu,
+        c.lrf_e_cpu
+    );
+
+    let rest_rms = rel_rms(&c.restraints_gpu, &c.restraints_cpu);
+    assert!(
+        norm(&c.restraints_cpu) > 0.0 && rest_rms <= 1e-5,
+        "I6.a fix_shell+radial+input_restraints rel RMS {rest_rms:e} > 1e-5"
+    );
+
+    let wpol_rms = rel_rms(&c.watpol_gpu, &c.watpol_cpu);
+    assert!(
+        norm(&c.watpol_cpu) > 0.0 && wpol_rms <= 1e-5,
+        "I6.a watpol rel RMS {wpol_rms:e} > 1e-5"
+    );
+    assert!(
+        (c.watpol_e_gpu - c.watpol_e_cpu).abs() <= 1e-5 * (1.0 + c.watpol_e_cpu.abs()),
+        "I6.a watpol energy {} vs {}",
+        c.watpol_e_gpu,
+        c.watpol_e_cpu
+    );
+
+    let qq_rms = rel_rms(&c.qq_gpu, &c.qq_cpu);
+    assert!(
+        norm(&c.qq_cpu) > 0.0 && qq_rms <= 1e-5,
+        "I6.a Gapsys Q-Q rel RMS {qq_rms:e} > 1e-5"
+    );
+    let mut qq_net = 0.0f64;
+    for comp in 0..3 {
+        let s: f64 = c.qq_gpu.iter().skip(comp).step_by(3).sum();
+        assert!(s.abs() < 1e-6, "I6.a Gapsys Q-Q net force {comp}: {s:e}");
+        qq_net = qq_net.max(s.abs());
+    }
+
+    // Step-100 `watpol` `theta_corr` update parity with realistic accumulated history.
+    for (is, sh) in sys.restraints.shells.iter_mut().enumerate() {
+        sh.avtheta = 140.0 + 10.0 * is as f32;
+        sh.avn_insh = 20_000.0 + 1_000.0 * is as f32;
+    }
+    let c100 = sys.metal_full_force_check(100, &x).unwrap();
+    assert!(c100.full_gpu_active);
+    let wpol100_rms = rel_rms(&c100.watpol_gpu, &c100.watpol_cpu);
+    assert!(
+        wpol100_rms <= 1e-5,
+        "I6.a watpol step-100 rel RMS {wpol100_rms:e} > 1e-5"
+    );
+    for (is, (gs, cs)) in c100.gpu_shells.iter().zip(&c100.cpu_shells).enumerate() {
+        assert_eq!(gs.n_insh, cs.n_insh, "I6.a step-100 shell {is} n_insh");
+        assert!(
+            (gs.theta_corr - cs.theta_corr).abs() <= 1e-5,
+            "I6.a step-100 shell {is} theta_corr {} vs {}",
+            gs.theta_corr,
+            cs.theta_corr
+        );
+        assert!(
+            (gs.avtheta - cs.avtheta).abs() <= 1e-5 * (1.0 + cs.avtheta.abs()),
+            "I6.a step-100 shell {is} avtheta {} vs {}",
+            gs.avtheta,
+            cs.avtheta
+        );
+    }
+
+    // Exercise `pos`, `dist`, `angle`, and `wall` input-restraint GPU kernels on G.
+    let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+    let fep_g = fep::load(&nonlinear_fep_text("GAPSYS"), &top).unwrap();
+    let base_inp = nonlinear_input_text(60);
+    let extra_inp = format!(
+        "{}\n[atom_restraints]\n1 0.0 0.0 0.0 5.0 6.0 7.0 0\n\
+         [angle_restraints]\n1 2 3 109.5 25.0 2\n\
+         [wall_restraints]\n1 5 5.0 20.0 1.2 0.8 1\n",
+        base_inp.replace(
+            "[distance_restraints]\n",
+            "[distance_restraints]\n1 10 1.0 2.0 15.0 1\n",
+        )
+    );
+    let inp_extra = input::parse(&extra_inp).unwrap();
+    assert!(!inp_extra.atom_restraints.is_empty());
+    assert!(!inp_extra.angle_restraints.is_empty());
+    assert!(
+        inp_extra
+            .wall_restraints
+            .as_ref()
+            .is_some_and(|w| !w.is_empty())
+    );
+    let mut sys_extra = System::new(&top, Some(&fep_g), &inp_extra);
+    sys_extra.set_metal(true).unwrap();
+    sys_extra.make_pair_lists(&x);
+    let mut ve = v.clone();
+    sys_extra.begin_md_run(&mut ve);
+    sys_extra.temperature(&mut ve);
+    let ce = sys_extra.metal_full_force_check(0, &x).unwrap();
+    assert!(
+        ce.full_gpu_active,
+        "I6.a: pos/dist/angle/wall input restraints should be GPU-covered"
+    );
+    let extra_rest_rms = rel_rms(&ce.restraints_gpu, &ce.restraints_cpu);
+    assert!(
+        extra_rest_rms <= 1e-5,
+        "I6.a pos+dist+angle+wall restraints rel RMS {extra_rest_rms:e} > 1e-5"
+    );
+
+    println!(
+        "I6.a per-term static G: LRF {lrf_rms:.3e}, restraints {rest_rms:.3e} \
+         (with pos/dist/angle/wall {extra_rest_rms:.3e}), watpol {wpol_rms:.3e} \
+         (step-100 {wpol100_rms:.3e}), Q-Q {qq_rms:.3e} (net {qq_net:.3e})"
+    );
+}
+
+/// I6.a + I6.b: 500-step G trajectory oracle check across 20 list rebuilds &
+/// 5 `watpol` step-100 updates, plus 500-step unthermostatted NVE check.
+#[test]
+fn metal_inc6_500_step_tier_a_oracle_and_nve() {
+    const STEPS: usize = 500;
+    const CHECKPOINTS: [usize; 8] = [0, 1, 24, 25, 26, 100, 250, 499];
+
+    let (mut sys, inp, mut x, mut v) = benchmark_thrombin(true, STEPS);
+    let (mut oracle, _, _, _) = benchmark_thrombin(true, STEPS);
+    let (mut cpu_fast, _, _, _) = benchmark_thrombin(true, STEPS);
+    sys.set_metal(true).unwrap();
+    oracle.set_metal(true).unwrap();
+    cpu_fast.set_metal(false).unwrap();
+    cpu_fast.set_fast(true);
+
+    sys.begin_md_run(&mut v);
+    sys.temperature(&mut v);
+    let nb = sys.nb_cycle;
+    let (mut n_obs, mut n_unobs) = (0usize, 0usize);
+    let (mut worst_rms, mut worst_net, mut worst_lincs, mut worst_settle) =
+        (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let mut checked = Vec::new();
+
+    for istep in 0..STEPS {
+        let x_before = x.clone();
+        let v_before = v.clone();
+        let tfree_before = sys.last_tfree;
+        let shells_before = sys.restraints.shells.clone();
+        if istep.is_multiple_of(nb) {
+            oracle.make_pair_lists(&x_before);
+            cpu_fast.make_pair_lists(&x_before);
+        }
+        let log_block = rustfep::qgpu_log::wants_block(istep, inp.iout_cycle);
+        let sample =
+            inp.iene_cycle > 0 && istep > 0 && istep.is_multiple_of(inp.iene_cycle as usize);
+        let volume = sys.volume_step(istep);
+        let observed = log_block || sample || volume;
+        let obs_e = if observed {
+            n_obs += 1;
+            Some(sys.step(istep, &mut x, &mut v).unwrap().0)
+        } else {
+            n_unobs += 1;
+            sys.step_unobserved(istep, &mut x, &mut v).unwrap();
+            None
+        };
+
+        if CHECKPOINTS.contains(&istep) {
+            oracle.last_tfree = tfree_before;
+            oracle.restraints.shells = shells_before.clone();
+            let c = oracle.metal_full_force_check(istep, &x_before).unwrap();
+            let label = format!("I6 500-step G step {istep}");
+            assert!(c.full_gpu_active, "{label}: full_gpu inactive");
+            assert_eq!(
+                c.gpu_grad_only
+                    .iter()
+                    .map(|u| u.to_bits())
+                    .collect::<Vec<_>>(),
+                c.gpu_grad.iter().map(|u| u.to_bits()).collect::<Vec<_>>(),
+                "{label}: gradient-only differs from observed gradient"
+            );
+            let rms = rel_rms(&c.gpu_grad, &c.cpu_grad);
+            assert!(
+                rms <= 1e-5,
+                "{label}: ||F_gpu - F_cpu||_2 / ||F_cpu||_2 = {rms:e} > 1e-5"
+            );
+            worst_rms = worst_rms.max(rms);
+
+            // Net internal force (`f_tot` minus external LRF/restraints/watpol) < 1e-5.
+            for comp in 0..3 {
+                let mut total = 0.0f64;
+                for i in 0..sys.natom {
+                    let k = 3 * i + comp;
+                    total += c.gpu_grad[k] - c.lrf_gpu[k] - c.restraints_gpu[k] - c.watpol_gpu[k];
+                }
+                assert!(
+                    total.abs() < 1e-5,
+                    "{label}: net internal force {comp}: {total:e}"
+                );
+                worst_net = worst_net.max(total.abs());
+            }
+
+            // Constraint satisfaction after integration.
+            let lincs_err = max_lincs_error(&sys, &x);
+            let settle_err = sys
+                .constraints
+                .settle
+                .as_ref()
+                .map_or(0.0, |s| s.max_error(&x));
+            assert!(
+                lincs_err <= 1e-6,
+                "{label}: LINCS max relative error {lincs_err:e} > 1e-6"
+            );
+            assert!(
+                settle_err <= 1e-6,
+                "{label}: SETTLE max relative error {settle_err:e} > 1e-6"
+            );
+            worst_lincs = worst_lincs.max(lincs_err);
+            worst_settle = worst_settle.max(settle_err);
+
+            // f64 Q-state energies bit-identical and non-Q GPU energies & Upot within 1e-5.
+            assert_eq!(
+                q_and_foreign_energy_bits(&c.gpu_energies, &sys.lambdas),
+                q_and_foreign_energy_bits(&c.cpu_energies, &sys.lambdas),
+                "{label}: oracle Q energies differ from CPU f64"
+            );
+            assert_non_q_energies_close(&label, &c.gpu_energies, &c.cpu_energies, &sys.lambdas);
+
+            if let Some(em) = &obs_e {
+                cpu_fast.last_tfree = tfree_before;
+                cpu_fast.restraints.shells = shells_before;
+                let mut xf = x_before;
+                let mut vf = v_before;
+                let (ef, _) = cpu_fast.step(istep, &mut xf, &mut vf).unwrap();
+                assert_eq!(
+                    q_and_foreign_energy_bits(em, &sys.lambdas),
+                    q_and_foreign_energy_bits(&ef, &cpu_fast.lambdas),
+                    "{label}: production observed Q energies or foreign works differ from CPU fast"
+                );
+                assert_non_q_energies_close(&label, em, &ef, &sys.lambdas);
+            }
+            checked.push(istep);
+        }
+    }
+    assert_eq!(checked, CHECKPOINTS);
+    let (_, rep) = sys.metal_report().unwrap();
+    assert!(
+        rep.contains(&format!(
+            "GPU full-force steps: {STEPS} calls ({n_obs} with energies), 0 nonfinite fallbacks"
+        )),
+        "I6 500-step G: report does not show {STEPS} full-force calls:\n{rep}"
+    );
+    println!(
+        "I6 500-step G oracle ({n_obs} obs, {n_unobs} unobs): checkpoints {checked:?}; \
+         worst ||dF||/||F|| {worst_rms:.3e}, net internal {worst_net:.3e}, \
+         LINCS {worst_lincs:.3e}, SETTLE {worst_settle:.3e}"
+    );
+
+    // Part 2: 500-step unthermostatted NVE check on G (`bath_coupling = 1e9`).
+    let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+    let fep_g = fep::load(&nonlinear_fep_text("GAPSYS"), &top).unwrap();
+    let nve_text = nonlinear_input_text(STEPS).replace(
+        "bath_coupling             10.0",
+        "bath_coupling             1000000000.0",
+    );
+    assert_ne!(nve_text, nonlinear_input_text(STEPS));
+    let inp_nve = input::parse(&nve_text).unwrap();
+    let data = std::fs::read(fixture("solvated/thrombin_relaxed.re")).unwrap();
+    let mut r0 = restart::Restart::read(&data, top.nat_pro, false).unwrap();
+    let mut sys_m = System::new(&top, Some(&fep_g), &inp_nve);
+    let mut sys_f = System::new(&top, Some(&fep_g), &inp_nve);
+    let nsh = sys_m.restraints.shells.len();
+    if let Some(t) = r0.theta_corr(nsh).unwrap() {
+        for (s, tv) in sys_m.restraints.shells.iter_mut().zip(&t) {
+            s.theta_corr = *tv;
+        }
+        for (s, tv) in sys_f.restraints.shells.iter_mut().zip(&t) {
+            s.theta_corr = *tv;
+        }
+    }
+    sys_m.project_initial(&mut r0.x).unwrap();
+    sys_m.set_metal(true).unwrap();
+    sys_f.set_metal(false).unwrap();
+    sys_f.set_fast(true);
+
+    let (mut xm, mut vm) = (r0.x.clone(), r0.v.clone());
+    let (mut xf, mut vf) = (r0.x.clone(), r0.v.clone());
+    sys_m.begin_md_run(&mut vm);
+    sys_m.temperature(&mut vm);
+    sys_f.begin_md_run(&mut vf);
+    sys_f.temperature(&mut vf);
+
+    let mut utot_m = Vec::with_capacity(STEPS);
+    let mut utot_f = Vec::with_capacity(STEPS);
+    for istep in 0..STEPS {
+        let (em, tm) = sys_m.step(istep, &mut xm, &mut vm).unwrap();
+        let (ef, tf) = sys_f.step(istep, &mut xf, &mut vf).unwrap();
+        let um = em.totals(&sys_m.lambdas).potential + tm.kinetic;
+        let uf = ef.totals(&sys_f.lambdas).potential + tf.kinetic;
+        assert!(
+            um.is_finite(),
+            "I6 NVE Metal nonfinite Utot at step {istep}"
+        );
+        assert!(uf.is_finite(), "I6 NVE CPU nonfinite Utot at step {istep}");
+        utot_m.push(um);
+        utot_f.push(uf);
+    }
+    let max_jump = |u: &[f64]| {
+        u.windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0f64, f64::max)
+    };
+    let jump_m = max_jump(&utot_m);
+    let jump_f = max_jump(&utot_f);
+    assert!(
+        jump_m <= 2.0 * jump_f.max(10.0),
+        "I6 NVE discontinuity: Metal max step jump {jump_m:.3} vs CPU {jump_f:.3}"
+    );
+    let de_m = (utot_m[STEPS - 1] - utot_m[100]).abs();
+    let de_f = (utot_f[STEPS - 1] - utot_f[100]).abs();
+    assert!(
+        de_m <= 1.20 * de_f + 1.0,
+        "I6 NVE energy change steps 100..500: Metal {de_m:.3} kcal/mol > 1.20 * CPU {de_f:.3} + 1.0"
+    );
+    let (_, rep_nve) = sys_m.metal_report().unwrap();
+    assert!(
+        rep_nve.contains(&format!(
+            "GPU full-force steps: {STEPS} calls ({STEPS} with energies), 0 nonfinite fallbacks"
+        )),
+        "I6 NVE: expected {STEPS} full-force calls:\n{rep_nve}"
+    );
+    println!(
+        "I6 NVE G (500 steps): |dUtot(100..500)| Metal {de_m:.3} vs CPU {de_f:.3} kcal/mol; \
+         max step jump Metal {jump_m:.3} vs CPU {jump_f:.3}"
+    );
+}
+
+/// I6.d: full-GPU `f_tot` nonfinite fallback on BOTH unobserved and observed
+/// steps for (a) ordinary pair close contact, (b) Gapsys Q-pair close contact,
+/// (c) Gapsys Q-Q close contact (and exact overlap), and (d) solute bonded
+/// underflow — verifying clean f64 recomputation, exact `watpol` `Shell` state
+/// parity, and recovery on the next step — plus coverage exclusions (`seq` mode
+/// 1, non-empty `q_bonded`, unconstrained water bonds, Beutler, linear).
+#[test]
+fn metal_inc6_full_force_fallbacks_and_coverage() {
+    let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+    let fep_g = fep::load(&nonlinear_fep_text("GAPSYS"), &top).unwrap();
+    // Endpoint lambda = (1, 0) with SETTLE water constraints ON (so `full_gpu`
+    // activates!) and solute H constraints OFF (so integrating synthetic close
+    // contacts / collapsed bonds does not trip LINCS).
+    let inp_text = nonlinear_input_text(60)
+        .replace("[lambdas]\n0.500 0.500\n", "[lambdas]\n1.000 0.000\n")
+        .replace(
+            "[foreign_lambdas]\n0.408\n",
+            "[foreign_lambdas]\n0.000\n0.408\n",
+        )
+        .replace(
+            "constrain_hydrogens       on",
+            "constrain_hydrogens       off",
+        );
+    let inp_ep = input::parse(&inp_text).unwrap();
+    let data = std::fs::read(fixture("solvated/thrombin_relaxed.re")).unwrap();
+    let r = restart::Restart::read(&data, top.nat_pro, false).unwrap();
+    let x_orig = r.x.clone();
+    let v_orig = r.v.clone();
+
+    let run_fallback_case = |label: &str, x_bad: &[f64], rebuild_at_bad: bool| {
+        for observed in [false, true] {
+            let tag = format!(
+                "{label} ({})",
+                if observed { "observed" } else { "unobserved" }
+            );
+            let mut sm = System::new(&top, Some(&fep_g), &inp_ep);
+            let mut sf = System::new(&top, Some(&fep_g), &inp_ep);
+            sm.set_metal(true).unwrap();
+            sf.set_metal(false).unwrap();
+            sf.set_fast(true);
+            if rebuild_at_bad {
+                sm.make_pair_lists(x_bad);
+                sf.make_pair_lists(x_bad);
+            } else {
+                sm.make_pair_lists(&x_orig);
+                sf.make_pair_lists(&x_orig);
+            }
+            let (mut xm, mut vm) = (x_bad.to_vec(), v_orig.clone());
+            let (mut xf, mut vf) = (x_bad.to_vec(), v_orig.clone());
+            sm.begin_md_run(&mut vm);
+            sm.temperature(&mut vm);
+            sf.begin_md_run(&mut vf);
+            sf.temperature(&mut vf);
+
+            let tm = if observed {
+                sm.step(1, &mut xm, &mut vm).unwrap().1
+            } else {
+                sm.step_unobserved(1, &mut xm, &mut vm).unwrap()
+            };
+            let (_, tf) = sf.step(1, &mut xf, &mut vf).unwrap();
+            let (_, rep) = sm.metal_report().unwrap();
+            let expected_en = usize::from(observed);
+            assert!(
+                rep.contains(&format!(
+                    "GPU full-force steps: 1 calls ({expected_en} with energies), 1 nonfinite fallbacks"
+                )),
+                "{tag}: fallback not recorded:\n{rep}"
+            );
+            assert!(
+                xm.iter().all(|u| u.is_finite())
+                    && vm.iter().all(|u| u.is_finite())
+                    && sm.last_grms.is_finite()
+                    && tm.tfree.is_finite(),
+                "{tag}: nonfinite state after fallback"
+            );
+            assert!(
+                (sm.last_grms - sf.last_grms).abs() <= 1e-9 * (1.0 + sf.last_grms.abs()),
+                "{tag}: grms {} vs {}",
+                sm.last_grms,
+                sf.last_grms
+            );
+            for k in 0..xm.len() {
+                assert!(
+                    (xm[k] - xf[k]).abs() <= 1e-9 * (1.0 + xf[k].abs()),
+                    "{tag}: x[{k}] {} vs {}",
+                    xm[k],
+                    xf[k]
+                );
+                assert!(
+                    (vm[k] - vf[k]).abs() <= 1e-9 * (1.0 + vf[k].abs()),
+                    "{tag}: v[{k}] {} vs {}",
+                    vm[k],
+                    vf[k]
+                );
+            }
+            assert!(
+                (tm.tfree - tf.tfree).abs() <= 1e-9 * (1.0 + tf.tfree.abs()),
+                "{tag}: tfree {} vs {}",
+                tm.tfree,
+                tf.tfree
+            );
+            assert_shells_bits_eq(&tag, &sm.restraints.shells, &sf.restraints.shells);
+
+            // Recovery check: next normal step stays on GPU with no additional fallback.
+            let mut x_rec = x_orig.clone();
+            let mut v_rec = v_orig.clone();
+            sm.temperature(&mut v_rec);
+            if observed {
+                sm.step(2, &mut x_rec, &mut v_rec).unwrap();
+            } else {
+                sm.step_unobserved(2, &mut x_rec, &mut v_rec).unwrap();
+            }
+            let (_, rep2) = sm.metal_report().unwrap();
+            let expected_en2 = 2 * usize::from(observed);
+            assert!(
+                rep2.contains(&format!(
+                    "GPU full-force steps: 2 calls ({expected_en2} with energies), 1 nonfinite fallbacks"
+                )),
+                "{tag}: recovery step triggered extra fallback:\n{rep2}"
+            );
+        }
+    };
+
+    // Inspect system for picking target pairs cleanly.
+    let mut probe = System::new(&top, Some(&fep_g), &inp_ep);
+    probe.set_metal(true).unwrap();
+    probe.make_pair_lists(&x_orig);
+
+    // (a) Ordinary pair close contact (5e-4 A).
+    let p0 = probe.pair_lists().0[0];
+    let mut x_ord = x_orig.clone();
+    for c in 0..3 {
+        x_ord[3 * p0.j() + c] = x_orig[3 * p0.i() + c] + if c == 0 { 5e-4 } else { 0.0 };
+    }
+    run_fallback_case("I6.d(a) ordinary pair close contact", &x_ord, true);
+
+    // (b) Gapsys Q-pair close contact (5e-4 A at endpoint lambda = (1, 0)).
+    let (qp, _) = probe.q.as_ref().unwrap();
+    let iq_hc = (0..qp.iqseq.len())
+        .find(|&iq| qp.qavdw[qp.qiac[iq][0]][0] > 0.0 && qp.qbvdw[qp.qiac[iq][0]][0] > 0.0)
+        .expect("no active state-0 Q atom");
+    let qi_atom = qp.iqseq[iq_hc];
+    let j_sol = (0..probe.nat_solute)
+        .find(|&j| {
+            let d2 = (0..3)
+                .map(|c| (x_orig[3 * j + c] - x_orig[3 * qi_atom + c]).powi(2))
+                .sum::<f64>();
+            d2 < 64.0
+                && !probe.sp.is_q[j]
+                && !probe.sp.excl[j]
+                && probe.sp.avdw[probe.sp.iac[j]][0] > 0.0
+                && probe.sp.bvdw[probe.sp.iac[j]][0] > 0.0
+                && (0..qp.iqseq.len())
+                    .all(|q| probe.sp.ljcod[probe.sp.iac[j]][probe.sp.iac[qp.iqseq[q]]] == 1)
+                && (0..2).all(|s| {
+                    (0..qp.iqseq.len())
+                        .all(|q| qp.qconn[(s * probe.nat_solute + j) * qp.iqseq.len() + q] > 4)
+                })
+        })
+        .expect("no eligible solute partner for Q-pair fallback");
+    let mut x_qp = x_orig.clone();
+    for c in 0..3 {
+        x_qp[3 * j_sol + c] = x_orig[3 * qi_atom + c] + if c == 0 { 5e-4 } else { 0.0 };
+    }
+    run_fallback_case("I6.d(b) Gapsys Q-pair close contact", &x_qp, false);
+
+    // (c1) Gapsys Q-Q close contact (5e-4 A at endpoint lambda = (1, 0)).
+    let qq_pair = qp.qq[0]
+        .iter()
+        .find(|p| {
+            let Some(jq) = p.jq else {
+                return false;
+            };
+            let c = usize::from(p.ljcod - 1);
+            let ti = qp.qiac[p.iq][0];
+            let tj = qp.qiac[jq][0];
+            qp.qavdw[ti][c] > 0.0
+                && qp.qbvdw[ti][c] > 0.0
+                && qp.qavdw[tj][c] > 0.0
+                && qp.qbvdw[tj][c] > 0.0
+        })
+        .expect("no active state-0 Q-Q LJ pair");
+    let (qq_i, qq_j) = (qp.iqseq[qq_pair.iq], qq_pair.j);
+    let mut x_qq = x_orig.clone();
+    for c in 0..3 {
+        x_qq[3 * qq_j + c] = x_orig[3 * qq_i + c] + if c == 0 { 5e-4 } else { 0.0 };
+    }
+    run_fallback_case("I6.d(c) Gapsys Q-Q close contact", &x_qq, false);
+
+    // (c2) Exact Q-Q overlap (`r = 0.0`) on unobserved G step triggers `overlap_die`.
+    let (mut sys_qq_ov, mut x_qq_ov, mut v_qq_ov) = thrombin_nonlinear("GAPSYS");
+    sys_qq_ov.set_metal(true).unwrap();
+    sys_qq_ov.begin_md_run(&mut v_qq_ov);
+    sys_qq_ov.temperature(&mut v_qq_ov);
+    sys_qq_ov.make_pair_lists(&x_qq_ov);
+    for c in 0..3 {
+        x_qq_ov[3 * qq_j + c] = x_qq_ov[3 * qq_i + c];
+    }
+    let ov_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        sys_qq_ov.step_unobserved(1, &mut x_qq_ov, &mut v_qq_ov)
+    }));
+    assert!(
+        ov_res.is_err(),
+        "I6.d(c): exact Q-Q overlap on full-GPU step did not trigger overlap_die"
+    );
+
+    // (d) Solute bonded underflow (`1e-23 A` bond length).
+    let x3 = x_orig.as_chunks::<3>().0;
+    let b0 = probe.bonded.bonds[..probe.bonded.nbonds_solute]
+        .iter()
+        .find(|b| !probe.sp.is_q[b.i] && !probe.sp.is_q[b.j])
+        .expect("no non-Q solute bond");
+    let max_y = x3.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+    let pi = [0.0, max_y + 5.0, 0.0];
+    let pj = [1.0e-23, pi[1], pi[2]];
+    let mut x_bnd = x_orig.clone();
+    for c in 0..3 {
+        x_bnd[3 * b0.i + c] = pi[c];
+        x_bnd[3 * b0.j + c] = pj[c];
+    }
+    run_fallback_case("I6.d(d) solute bonded underflow", &x_bnd, true);
+
+    // Coverage exclusions: none of these 5 systems may activate `full_gpu`,
+    // and each must run cleanly on both observed and unobserved steps.
+    let check_uncovered = |name: &str, mut sys: System, mut x: Vec<f64>, mut v: Vec<f64>| {
+        sys.set_metal(true).unwrap();
+        sys.make_pair_lists(&x);
+        sys.begin_md_run(&mut v);
+        sys.temperature(&mut v);
+        let c = sys.metal_full_force_check(0, &x).unwrap();
+        assert!(
+            !c.full_gpu_active,
+            "I6.d coverage: `{name}` unexpectedly activated full_gpu"
+        );
+        sys.step(0, &mut x, &mut v).unwrap();
+        sys.step_unobserved(1, &mut x, &mut v).unwrap();
+        let (_, rep) = sys.metal_report().unwrap();
+        assert!(
+            rep.contains("GPU full-force steps: 0 calls"),
+            "I6.d coverage: `{name}` ran full-GPU steps:\n{rep}"
+        );
+    };
+
+    // 1. `seq` mode 1 (geometric-centre sequence restraint).
+    let seq1_text =
+        nonlinear_input_text(60).replace("4806   4909   10.0 0  0", "4806   4909   10.0 0  1");
+    assert_ne!(seq1_text, nonlinear_input_text(60));
+    let inp_seq1 = input::parse(&seq1_text).unwrap();
+    let mut sys_seq1 = System::new(&top, Some(&fep_g), &inp_seq1);
+    let mut x_seq1 = x_orig.clone();
+    sys_seq1.project_initial(&mut x_seq1).unwrap();
+    check_uncovered("seq mode 1", sys_seq1, x_seq1, v_orig.clone());
+
+    // 2. Non-empty `q_bonded`.
+    let (mut sys_qb, x_qb, v_qb) = thrombin_nonlinear("GAPSYS");
+    if let Some((_, qb)) = &mut sys_qb.q {
+        qb.bond_types.push(fep::QBondType {
+            dmz: 0.0,
+            amz: 0.0,
+            r0: 1.5,
+            fk: 100.0,
+        });
+        qb.bonds.push(rustfep::qbonded::Term {
+            atoms: vec![qq_i, qq_j],
+            cod: vec![1, 1],
+        });
+    }
+    sys_qb.morse = rustfep::qbonded::MorseState::new(1);
+    check_uncovered("non-empty q_bonded", sys_qb, x_qb, v_qb);
+
+    // 3. Unconstrained water bonds (`constrain_solvent off` and `constrain_hydrogens off`).
+    let inp_unwat = input::parse(
+        &nonlinear_input_text(60)
+            .replace(
+                "constrain_solvent         on",
+                "constrain_solvent         off",
+            )
+            .replace(
+                "constrain_hydrogens       on",
+                "constrain_hydrogens       off",
+            ),
+    )
+    .unwrap();
+    let mut sys_unwat = System::new(&top, Some(&fep_g), &inp_unwat);
+    assert!(
+        sys_unwat.bonded.bonds.len() > sys_unwat.bonded.nbonds_solute,
+        "I6.d coverage test expected unconstrained water bonds"
+    );
+    let mut x_unwat = x_orig.clone();
+    sys_unwat.project_initial(&mut x_unwat).unwrap();
+    check_uncovered(
+        "unconstrained water bonds",
+        sys_unwat,
+        x_unwat,
+        v_orig.clone(),
+    );
+
+    // 4. Beutler.
+    let (sys_beut, x_beut, v_beut) = thrombin_nonlinear("BEUTLER");
+    check_uncovered("Beutler", sys_beut, x_beut, v_beut);
+
+    // 5. Linear.
+    let (sys_lin, x_lin, v_lin) = thrombin();
+    check_uncovered("Linear", sys_lin, x_lin, v_lin);
+
+    println!(
+        "I6.d fallbacks & coverage: verified (a) ordinary, (b) Q-pair, (c) Q-Q (+ exact overlap), \
+         (d) bonded fallbacks on obs+unobs with exact watpol Shell parity, and 5 coverage exclusions"
     );
 }
