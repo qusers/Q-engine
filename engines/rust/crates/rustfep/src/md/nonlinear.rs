@@ -254,6 +254,20 @@ pub(super) fn born(
 }
 
 impl System {
+    /// Foreign-Hamiltonian works for `istep`, `x` and `e`, when
+    /// `[foreign_lambdas]` is active. Leaves the system state unchanged.
+    pub fn foreign_work(
+        &mut self,
+        istep: usize,
+        x: &[f64],
+        e: &Energies,
+    ) -> Result<Option<ForeignRow>, String> {
+        if self.foreign.is_none() {
+            return Ok(None);
+        }
+        self.foreign_row(istep, x, e).map(Some)
+    }
+
     /// `write_foreign_hamiltonians` at an energy step: the source→target
     /// works from the positions and energies of this step's `pot_energy`.
     pub(super) fn foreign_row(

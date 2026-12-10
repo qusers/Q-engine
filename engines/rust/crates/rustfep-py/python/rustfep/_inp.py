@@ -98,6 +98,17 @@ def set_section(text, section, body_lines):
     return "\n".join(new) + "\n"
 
 
+def remove_section(text, section):
+    """Removes `section` and its body if present."""
+    lines = text.splitlines()
+    found = _find(lines, section)
+    if found is None:
+        return text
+    i, end = found
+    new = lines[:i] + lines[end:]
+    return ("\n".join(new).rstrip("\n") + "\n") if new else ""
+
+
 def real(x):
     """A real for a Q input: Python's shortest round-trip form (exact)."""
     return repr(float(x))
