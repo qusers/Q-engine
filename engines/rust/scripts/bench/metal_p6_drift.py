@@ -33,10 +33,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import metal_systems as ms  # noqa: E402
 
 ROOT = ms.ROOT
-WORK = ROOT / "build/p6_drift"
+# P6_SYSTEM: gapsys (default; paths and protocol unchanged) or beutler
+# (--system; own work directory and result file). Both write the energy
+# table the gates read.
+SYSTEM = os.environ.get("P6_SYSTEM", "gapsys")
+assert SYSTEM in ("gapsys", "beutler"), SYSTEM
+_TAG = "" if SYSTEM == "gapsys" else f"_{SYSTEM}"
+WORK = ROOT / f"build/p6_drift{_TAG}"
 RUSTFEP = Path(os.environ.get("P6_EXE", ROOT / "target/release/rustfep"))
 SOURCE = os.environ.get("P6_SOURCE")
-RESULT = ROOT / "docs/results/metal_p6_drift.json"
+RESULT = ROOT / f"docs/results/metal_p6_drift{_TAG}.json"
 STEPS = 5000
 DISCARD_STEPS = 1000
 DT_PS = 0.002
@@ -44,7 +50,7 @@ SEEDS = {"fast": list(range(4101, 4109)), "metal": [4101, 4102, 4103]}
 
 
 def input_text(seed):
-    text = ms.input_text("gapsys", STEPS)
+    text = ms.input_text(SYSTEM, STEPS)
     for old, new in (("bath_coupling             10.0", "bath_coupling             1000000000.0"),
                      ("temperature               298.0\n",
                       f"temperature               298.0\nrandom_seed               {seed}\n"
@@ -88,7 +94,7 @@ def run(engine, seed):
         raise SystemExit("uncommitted changes to tracked files; commit first or set P6_SOURCE for a kept binary")
     d.mkdir(parents=True, exist_ok=True)
     (d / "run.inp").write_text(input_text(seed))
-    (d / "system.fep").write_text(ms.fep_text("gapsys"))
+    (d / "system.fep").write_text(ms.fep_text(SYSTEM))
     for name, src in (("system.top", ms.SOLVATED / "thrombin.top"), ("restart.re", ms.SOLVATED / "thrombin_relaxed.re")):
         if not (d / name).exists():
             (d / name).symlink_to(src.resolve())
@@ -126,17 +132,21 @@ def report():
     w = hi - lo
     metal = [i["slope"] for i in got["metal"]]
     met = all(lo - w <= m <= hi + w for m in metal)
-    out = {"criterion": "P6 energy drift on G (docs/metal-12x.md)", "cpu": cpu, "metal": metal,
+    out = {"criterion": "P6 energy drift on " + SYSTEM + " (docs/metal-12x.md)", "cpu": cpu, "metal": metal,
            "allowed": [lo - w, hi + w], "met": met,
            "producers": {e: sorted({(i["producer"]["source"], i["producer"]["executable_sha256"]) for i in v})
                          for e, v in got.items()}}
     RESULT.write_text(json.dumps(out, indent=1) + "\n")
     print(f"CPU slopes [{lo:.3f}, {hi:.3f}], allowed [{lo - w:.3f}, {hi + w:.3f}]; Metal {[round(m, 3) for m in metal]}")
-    print(f"P6 drift on G met: {met}")
+    print(f"P6 drift on {SYSTEM} met: {met}")
     return met
 
 
 def main():
+    if "--system" in sys.argv:  # re-run with P6_SYSTEM set, before the module constants
+        i = sys.argv.index("--system")
+        env = dict(os.environ, P6_SYSTEM=sys.argv[i + 1])
+        sys.exit(subprocess.run([sys.executable, *sys.argv[:i], *sys.argv[i + 2:]], env=env).returncode)
     a = argparse.ArgumentParser()
     a.add_argument("command", choices=["run", "report"])
     a.add_argument("--engine", choices=["fast", "metal"])
