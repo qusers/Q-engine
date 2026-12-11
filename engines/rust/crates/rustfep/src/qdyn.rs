@@ -677,6 +677,8 @@ pub fn run_loaded_configured(
     }
     let start = std::time::Instant::now();
     let mut istep = 0usize;
+    // Steps integrated inside GPU-resident batches (reported in the log).
+    let mut gpu_resident_steps = 0usize;
     while istep < nsteps {
         if sys.can_gpu_batch() && !sys.volume_step(istep) {
             let gpu_rebuild = sys.can_gpu_rebuild();
@@ -891,6 +893,7 @@ pub fn run_loaded_configured(
                         return Err(e);
                     }
                     istep = batch_start + batch_len;
+                    gpu_resident_steps += batch_len;
                     if let Some(p) = next_pending {
                         pending = p;
                     } else {
@@ -1005,6 +1008,24 @@ pub fn run_loaded_configured(
         if let Some((_, report)) = sys.metal_report() {
             eprint!("{report}");
         }
+    }
+    if let Some((_, report)) = sys.metal_report() {
+        // Which steps ran where, so that a campaign can show that no window
+        // fell back to the CPU kernels. Rollbacks are batches replayed on
+        // the CPU after a detected problem. Nothing here may depend on the
+        // batch size or on timing: the log is compared across batch sizes.
+        let rollbacks = report
+            .lines()
+            .find(|l| l.contains("GPU resident batches:"))
+            .and_then(|l| l.rsplit(", ").next())
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        writeln!(
+            log,
+            "Metal GPU-resident steps: {gpu_resident_steps} of {nsteps}; rollbacks: {rollbacks}"
+        )
+        .map_err(logerr)?;
     }
     qgpu_log::md_loop(log, start.elapsed().as_secs_f64() * 1000.0, nsteps).map_err(logerr)?;
     sys.make_pair_lists(&x);
