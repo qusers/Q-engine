@@ -1,8 +1,8 @@
 """Assembler contract/reference for Q's stateful water polarisation setup.
 
-Bend evaluates the per-water energy/gradient. This explicit production-precision
+rustFEP evaluates the per-water energy/gradient. This explicit production-precision
 reference constructs shells, ranks waters and advances Q's F32 correction state.
-It is not wired into the system assembler. Q routines/license: reference/watpol/q6.
+It is not wired into the system assembler. Q license: reference/q6/LICENSE.
 """
 import copy
 import math
@@ -42,7 +42,7 @@ def target(rank,count,cstb):
 
 def orientation(positions,centre):
     o,h1,h2=positions
-    # Q arithmetic (not Bend's deliberately stable difference-of-splits form).
+    # Q arithmetic (not a numerically stabler difference-of-splits form).
     a=[h1[i]+h2[i]-2.*o[i] for i in range(3)]
     b=sub(o,centre);rm,rc=norm(a),norm(b)
     if not rm>0 or not rc>0:raise ValueError('undefined water direction')

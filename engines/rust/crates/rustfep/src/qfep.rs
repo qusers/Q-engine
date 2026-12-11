@@ -21,8 +21,9 @@
 //! - a file that cannot be opened stops the run instead of prompting for
 //!   another name;
 //! - with one file, Parts 4–6 print zeros where Q prints unset memory;
-//! - a BAR iteration that does not converge in 100,000 steps stops the run
-//!   (Q would loop forever);
+//! - a BAR iteration that does not converge in 10,000 steps per window
+//!   keeps its last value and writes a `# WARNING` line, as Q `dev` does
+//!   (Q `main` loops without a cap);
 //! - gap bins beyond Q's 600 are rejected (Q writes past its arrays).
 
 // Index loops mirror qfep's Fortran loops over parallel arrays.

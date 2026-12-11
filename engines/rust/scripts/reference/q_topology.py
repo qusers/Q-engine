@@ -1,4 +1,4 @@
-"""Read the subset of a Q topology file used by bendFEP system inputs.
+"""Read the subset of a Q topology file used by the reference fixtures.
 
 Mirrors the record structure of Q `topo.f90::topo_read` (QGPU revision
 c783d270): each list-directed read starts on a new line, consumes as many

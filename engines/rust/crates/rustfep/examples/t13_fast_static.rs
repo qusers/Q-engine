@@ -7,7 +7,7 @@
 //! and without Q dev's bonded singularity handling (`1ba96fe8`, criterion
 //! B): the largest gradient difference and the bonded energy differences.
 //! With `qdump DUMP` it compares exact mode's first force call at Q's dumped
-//! coordinates (`X` of the first `STEP` of a bendfep dump) with Q's `D`.
+//! coordinates (`X` of the first `STEP` of a `BENDFEP_DUMP` dump) with Q's `D`.
 use rustfep::input;
 use rustfep::md::{Energies, System};
 use rustfep::qdyn::{self, Start};
@@ -174,7 +174,7 @@ fn singularity(dir: &Path, restart: &Path) {
     );
 }
 
-/// The `X` and `D` arrays of the first `STEP` block of a bendfep dump.
+/// The `X` and `D` arrays of the first `STEP` block of a `BENDFEP_DUMP` dump.
 fn dump_arrays(path: &Path) -> (Vec<f64>, Vec<f64>) {
     let text = std::fs::read_to_string(path).unwrap();
     let (mut x, mut d) = (Vec::new(), Vec::new());
