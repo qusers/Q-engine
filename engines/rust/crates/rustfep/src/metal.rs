@@ -71,10 +71,10 @@ unsafe extern "C" {}
 /// time on thrombin (docs/perf-metal.md, D1).
 const LANES: usize = 8;
 
-/// Maximum MD steps encoded into one GPU-resident command buffer (covers `nb_cycle = 25`).
-pub const MAX_BATCH_STEPS: usize = 32;
+/// Maximum MD steps encoded into one GPU-resident command buffer (up to 8 × 25-step epochs).
+pub const MAX_BATCH_STEPS: usize = 200;
 /// Maximum pre-integration observed + post-integration trajectory snapshots in one batch.
-pub const MAX_BATCH_SNAPS: usize = 16;
+pub const MAX_BATCH_SNAPS: usize = 48;
 /// Maximum LINCS constraints, atoms, and sparse couplings in one connected component.
 pub const MAX_COMP_CONSTR: usize = 16;
 pub const MAX_COMP_ATOMS: usize = 17;
@@ -1960,27 +1960,32 @@ kernel void combine_forces(const device Atom *atoms [[buffer(0)]],
             }
         }
 
-        // 5. LRF Taylor expansion.
+        // 5. LRF Taylor expansion (20-component symmetric layout).
         if (cu.has_lrf != 0u) {
             uint g = lrf_atom_group[i];
             if (g != 0xffffffffu) {
                 LrfCentre lc = lrf_centre[g];
                 float3 dr = (float3(lc.hi) - x_hi) + (float3(lc.lo) - x_lo);
-                const device float *p = lrf_phi + 40u * g;
+                const device float *p = lrf_phi + 20u * g;
                 float r2_0 = p[4] * dr.x + p[5] * dr.y + p[6] * dr.z;
-                float r2_1 = p[7] * dr.x + p[8] * dr.y + p[9] * dr.z;
-                float r2_2 = p[10] * dr.x + p[11] * dr.y + p[12] * dr.z;
-                float df_arr[3];
-                for (uint a = 0u; a < 3u; a++) {
-                    uint b3 = 13u + 9u * a;
-                    float r3_0 = p[b3] * dr.x + p[b3 + 1u] * dr.y + p[b3 + 2u] * dr.z;
-                    float r3_1 = p[b3 + 3u] * dr.x + p[b3 + 4u] * dr.y + p[b3 + 5u] * dr.z;
-                    float r3_2 = p[b3 + 6u] * dr.x + p[b3 + 7u] * dr.y + p[b3 + 8u] * dr.z;
-                    float r2_a = (a == 0u) ? r2_0 : ((a == 1u) ? r2_1 : r2_2);
-                    df_arr[a] = p[1u + a] + r2_a
-                              + 0.5f * r3_0 * dr.x + 0.5f * r3_1 * dr.y + 0.5f * r3_2 * dr.z;
-                }
-                sum3(gh, gl, -ai.q * float3(df_arr[0], df_arr[1], df_arr[2]));
+                float r2_1 = p[5] * dr.x + p[7] * dr.y + p[8] * dr.z;
+                float r2_2 = p[6] * dr.x + p[8] * dr.y + p[9] * dr.z;
+                float dx2 = 0.5f * dr.x * dr.x;
+                float dy2 = 0.5f * dr.y * dr.y;
+                float dz2 = 0.5f * dr.z * dr.z;
+                float dxy = dr.x * dr.y;
+                float dxz = dr.x * dr.z;
+                float dyz = dr.y * dr.z;
+                float df0 = p[1] + r2_0
+                          + p[10] * dx2 + p[11] * dxy + p[12] * dxz
+                          + p[13] * dy2 + p[14] * dyz + p[15] * dz2;
+                float df1 = p[2] + r2_1
+                          + p[11] * dx2 + p[13] * dxy + p[14] * dxz
+                          + p[16] * dy2 + p[17] * dyz + p[18] * dz2;
+                float df2 = p[3] + r2_2
+                          + p[12] * dx2 + p[14] * dxy + p[15] * dxz
+                          + p[17] * dy2 + p[18] * dyz + p[19] * dz2;
+                sum3(gh, gl, -ai.q * float3(df0, df1, df2));
 #if WANT_ENERGIES
                 float vij_rest = p[1] * dr.x + p[2] * dr.y + p[3] * dr.z
                                + 0.5f * r2_0 * dr.x + 0.5f * r2_1 * dr.y + 0.5f * r2_2 * dr.z;
@@ -3273,6 +3278,1088 @@ kernel void temp_update(const device float *ke_tg [[buffer(0)]],
 }
 "#;
 
+/// GPU sphere pair-list, per-atom neighbour-table, and 20-component symmetric
+/// LRF multipole-field rebuild kernels (Metal Shading Language, Increment 8).
+/// All kernels are strictly deterministic, symmetric across `(i, j)`, and
+/// encoded directly inside multi-epoch GPU-resident command buffers before
+/// any `istep % nb_cycle == 0` step.
+const REBUILD_SHADER: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+#pragma clang fp contract(off)
+
+struct Atom {
+    packed_float3 hi;
+    float q;
+    packed_float3 lo;
+    uint typ;
+};
+
+struct LrfCentre {
+    packed_float3 hi;
+    float phi0_hi;
+    packed_float3 lo;
+    float phi0_lo;
+};
+
+struct GpuSolGroup {
+    uint switch_atom;
+    uint last_atom;
+    uint atom_start;
+    uint atom_end;
+    uint nonq_start;
+    uint nonq_end;
+    uint excluded;
+    uint pad;
+};
+
+struct GpuGroupBound {
+    packed_float3 lo;
+    float rad;
+    packed_float3 hi;
+    float pad1;
+    packed_float3 c_hi;
+    float pad2;
+    packed_float3 c_lo;
+    float pad3;
+};
+
+struct ListUniforms {
+    uint natom;
+    uint nat_solute;
+    uint nwat;
+    uint ncgp_solute;
+    uint ntypes;
+    uint switch_atoms;
+    uint has_lrf;
+    uint pp_words;
+    uint pw_words;
+    uint neigh_capacity;
+    float rcpp;
+    float rcpp2;
+    float rcpw2;
+    float rcww2;
+    float rclrf2;
+    uint pad0;
+};
+
+struct Ds {
+    float hi;
+    float lo;
+};
+
+static inline Ds two_sum(float a, float b) {
+    float s = a + b;
+    float v = s - a;
+    float e = (a - (s - v)) + (b - v);
+    return Ds{s, e};
+}
+
+static inline Ds ds_add(Ds a, Ds b) {
+    Ds s = two_sum(a.hi, b.hi);
+    Ds t = two_sum(a.lo, b.lo);
+    s.lo += t.hi;
+    s = two_sum(s.hi, s.lo);
+    s.lo += t.lo;
+    return two_sum(s.hi, s.lo);
+}
+
+static inline Ds ds_sub(Ds a, Ds b) {
+    return ds_add(a, Ds{-b.hi, -b.lo});
+}
+
+static inline Ds two_prod(float a, float b) {
+    float p = a * b;
+    float err = fma(a, b, -p);
+    return Ds{p, err};
+}
+
+static inline Ds ds_mul(Ds a, Ds b) {
+    Ds p = two_prod(a.hi, b.hi);
+    p.lo += a.hi * b.lo + a.lo * b.hi;
+    return two_sum(p.hi, p.lo);
+}
+
+static inline Ds ds_sqr(Ds a) {
+    Ds p = two_prod(a.hi, a.hi);
+    p.lo += 2.0f * a.hi * a.lo;
+    return two_sum(p.hi, p.lo);
+}
+
+static inline Ds ds_div(Ds a, Ds b) {
+    float inv_b = 1.0f / b.hi;
+    float q1 = a.hi * inv_b;
+    Ds r = ds_sub(a, ds_mul(b, Ds{q1, 0.0f}));
+    float q2 = r.hi * inv_b;
+    r = ds_sub(r, ds_mul(b, Ds{q2, 0.0f}));
+    float q3 = r.hi * inv_b;
+    Ds s = two_sum(q1, q2);
+    return ds_add(s, Ds{q3, 0.0f});
+}
+
+static inline Ds ds_rsqrt(Ds a) {
+    a = two_sum(a.hi, a.lo);
+    if (a.hi <= 0.0f) {
+        return Ds{0.0f, 0.0f};
+    }
+    float y0 = 1.0f / sqrt(a.hi);
+    Ds r = ds_sub(Ds{1.0f, 0.0f}, ds_mul(a, two_prod(y0, y0)));
+    float dy = 0.5f * y0 * r.hi;
+    return two_sum(y0, dy);
+}
+
+static inline void sum1(thread float &h, thread float &l, float t) {
+    float s = h + t;
+    float b = s - h;
+    l += (h - (s - b)) + (t - b);
+    h = s;
+}
+
+static inline float d2_hi_lo(float3 a_hi, float3 a_lo, float3 b_hi, float3 b_lo) {
+    float3 d = (a_hi - b_hi) + (a_lo - b_lo);
+    return d.x * d.x + d.y * d.y + d.z * d.z;
+}
+
+static inline bool aabb_beyond(float3 p_hi, float3 p_lo, GpuGroupBound b, float rc2) {
+    float3 p = p_hi + p_lo;
+    if (!(isfinite(p.x) && isfinite(p.y) && isfinite(p.z))) {
+        return false;
+    }
+    float3 g = max(max(float3(b.lo) - p, p - float3(b.hi)), float3(0.0f));
+    return (g.x * g.x + g.y * g.y + g.z * g.z) > rc2;
+}
+
+static inline bool has_rel_pair(uint i,
+                                uint j,
+                                uint2 near_mask,
+                                uint long_lo,
+                                uint long_hi,
+                                const device uint *long_partners) {
+    if (j > i) {
+        uint d = j - i;
+        if (d <= 32u) {
+            return (near_mask.y & (1u << (d - 1u))) != 0u;
+        }
+    } else {
+        uint d = i - j;
+        if (d <= 32u) {
+            return (near_mask.x & (1u << (d - 1u))) != 0u;
+        }
+    }
+    uint lo = long_lo;
+    uint hi = long_hi;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1u;
+        uint v = long_partners[mid];
+        if (v == j) {
+            return true;
+        }
+        if (v < j) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return false;
+}
+
+// 1. Charge-group Ds centroids, AABBs, and bounding-sphere radii.
+kernel void rebuild_group_bounds(const device Atom *atoms [[buffer(0)]],
+                                 const device GpuSolGroup *sol_groups [[buffer(1)]],
+                                 const device uint *sol_group_atoms [[buffer(2)]],
+                                 device GpuGroupBound *sol_bounds [[buffer(3)]],
+                                 device LrfCentre *lrf_centre [[buffer(4)]],
+                                 device atomic_uint *batch_error_flag [[buffer(5)]],
+                                 constant ListUniforms &u [[buffer(6)]],
+                                 uint g [[thread_position_in_grid]]) {
+    uint ng_total = u.ncgp_solute + u.nwat;
+    if (g >= ng_total) {
+        return;
+    }
+    if (g < u.ncgp_solute) {
+        GpuSolGroup sg = sol_groups[g];
+        uint n = sg.atom_end - sg.atom_start;
+        Ds sx = Ds{0.0f, 0.0f}, sy = Ds{0.0f, 0.0f}, sz = Ds{0.0f, 0.0f};
+        float3 lo = float3(INFINITY);
+        float3 hi = float3(-INFINITY);
+        for (uint k = sg.atom_start; k < sg.atom_end; k++) {
+            Atom a = atoms[sol_group_atoms[k]];
+            float3 ah = float3(a.hi);
+            float3 al = float3(a.lo);
+            if (!(isfinite(ah.x) && isfinite(ah.y) && isfinite(ah.z)
+                  && isfinite(al.x) && isfinite(al.y) && isfinite(al.z))) {
+                atomic_fetch_or_explicit(batch_error_flag, 1u, memory_order_relaxed);
+            }
+            sx = ds_add(sx, Ds{ah.x, al.x});
+            sy = ds_add(sy, Ds{ah.y, al.y});
+            sz = ds_add(sz, Ds{ah.z, al.z});
+            float3 p = ah + al;
+            lo = min(lo, p);
+            hi = max(hi, p);
+        }
+        Ds fn = Ds{float(n), 0.0f};
+        Ds cx = ds_div(sx, fn);
+        Ds cy = ds_div(sy, fn);
+        Ds cz = ds_div(sz, fn);
+        float3 c_hi = float3(cx.hi, cy.hi, cz.hi);
+        float3 c_lo = float3(cx.lo, cy.lo, cz.lo);
+        lrf_centre[g].hi = packed_float3(c_hi);
+        lrf_centre[g].lo = packed_float3(c_lo);
+        if (u.has_lrf == 0u) {
+            lrf_centre[g].phi0_hi = 0.0f;
+            lrf_centre[g].phi0_lo = 0.0f;
+        }
+        float max_dr2 = 0.0f;
+        for (uint k = sg.atom_start; k < sg.atom_end; k++) {
+            Atom a = atoms[sol_group_atoms[k]];
+            float dr2 = d2_hi_lo(float3(a.hi), float3(a.lo), c_hi, c_lo);
+            if (dr2 > max_dr2) {
+                max_dr2 = dr2;
+            }
+        }
+        // Pad AABB and bounding sphere slightly outward so pre-filters never reject
+        // any pair within the exact hi+lo cutoff (preserves exact (ig, jg) symmetry).
+        float rad = sqrt(max_dr2) * (1.0f + 1.0e-5f) + 1.0e-4f;
+        lo -= float3(1.0e-4f);
+        hi += float3(1.0e-4f);
+        sol_bounds[g] = GpuGroupBound{
+            packed_float3(lo), rad,
+            packed_float3(hi), 0.0f,
+            packed_float3(c_hi), 0.0f,
+            packed_float3(c_lo), 0.0f
+        };
+    } else {
+        uint w = g - u.ncgp_solute;
+        uint o = u.nat_solute + 3u * w;
+        Ds sx = Ds{0.0f, 0.0f}, sy = Ds{0.0f, 0.0f}, sz = Ds{0.0f, 0.0f};
+        for (uint k = 0u; k < 3u; k++) {
+            Atom a = atoms[o + k];
+            float3 ah = float3(a.hi);
+            float3 al = float3(a.lo);
+            if (!(isfinite(ah.x) && isfinite(ah.y) && isfinite(ah.z)
+                  && isfinite(al.x) && isfinite(al.y) && isfinite(al.z))) {
+                atomic_fetch_or_explicit(batch_error_flag, 1u, memory_order_relaxed);
+            }
+            sx = ds_add(sx, Ds{ah.x, al.x});
+            sy = ds_add(sy, Ds{ah.y, al.y});
+            sz = ds_add(sz, Ds{ah.z, al.z});
+        }
+        Ds f3 = Ds{3.0f, 0.0f};
+        Ds cx = ds_div(sx, f3);
+        Ds cy = ds_div(sy, f3);
+        Ds cz = ds_div(sz, f3);
+        lrf_centre[g].hi = packed_float3(cx.hi, cy.hi, cz.hi);
+        lrf_centre[g].lo = packed_float3(cx.lo, cy.lo, cz.lo);
+        if (u.has_lrf == 0u) {
+            lrf_centre[g].phi0_hi = 0.0f;
+            lrf_centre[g].phi0_lo = 0.0f;
+        }
+    }
+}
+
+// 2. Water-water near and LRF-field bitmasks (symmetric).
+kernel void rebuild_ww_shells(const device Atom *atoms [[buffer(0)]],
+                              const device uint *water_excl [[buffer(1)]],
+                              device uint *ww_near [[buffer(2)]],
+                              device uint *ww_field [[buffer(3)]],
+                              constant ListUniforms &u [[buffer(4)]],
+                              uint tid [[thread_position_in_grid]]) {
+    uint total = u.nwat * u.pw_words;
+    if (tid >= total) {
+        return;
+    }
+    uint w = tid / u.pw_words;
+    uint word = tid % u.pw_words;
+    if (water_excl[w] != 0u) {
+        ww_near[tid] = 0u;
+        ww_field[tid] = 0u;
+        return;
+    }
+    Atom ao = atoms[u.nat_solute + 3u * w];
+    float3 hi = float3(ao.hi);
+    float3 lo = float3(ao.lo);
+    uint near_m = 0u;
+    uint field_m = 0u;
+    uint jw0 = word * 32u;
+    uint lim = min(32u, u.nwat - jw0);
+    for (uint b = 0u; b < lim; b++) {
+        uint jw = jw0 + b;
+        if (jw == w || water_excl[jw] != 0u) {
+            continue;
+        }
+        Atom aj = atoms[u.nat_solute + 3u * jw];
+        float r2 = d2_hi_lo(hi, lo, float3(aj.hi), float3(aj.lo));
+        if (r2 <= u.rcww2) {
+            near_m |= (1u << b);
+        } else if (u.has_lrf != 0u && !(r2 > u.rclrf2 || isnan(r2))) {
+            field_m |= (1u << b);
+        }
+    }
+    ww_near[tid] = near_m;
+    ww_field[tid] = field_m;
+}
+
+// 3. Solute-solute charge-group near and LRF-field bitmasks (symmetric, simd_ballot).
+kernel void rebuild_pp_shells(const device Atom *atoms [[buffer(0)]],
+                              const device GpuSolGroup *sol_groups [[buffer(1)]],
+                              const device uint *sol_group_atoms [[buffer(2)]],
+                              const device GpuGroupBound *sol_bounds [[buffer(3)]],
+                              device uint *pp_near [[buffer(4)]],
+                              device uint *pp_field [[buffer(5)]],
+                              constant ListUniforms &u [[buffer(6)]],
+                              uint ig [[threadgroup_position_in_grid]],
+                              uint ltid [[thread_index_in_threadgroup]],
+                              ushort simd_lane [[thread_index_in_simdgroup]]) {
+    threadgroup packed_float3 sh_hi[64];
+    threadgroup packed_float3 sh_lo[64];
+    if (ig >= u.ncgp_solute) {
+        return;
+    }
+    GpuSolGroup gi = sol_groups[ig];
+    if (gi.excluded != 0u) {
+        for (uint w = ltid; w < u.pp_words; w += 256u) {
+            pp_near[ig * u.pp_words + w] = 0u;
+            pp_field[ig * u.pp_words + w] = 0u;
+        }
+        return;
+    }
+    uint n_mi = gi.atom_end - gi.atom_start;
+    bool cached = (u.switch_atoms == 0u && n_mi <= 64u);
+    if (cached) {
+        if (ltid < n_mi) {
+            Atom a = atoms[sol_group_atoms[gi.atom_start + ltid]];
+            sh_hi[ltid] = a.hi;
+            sh_lo[ltid] = a.lo;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    GpuGroupBound bi = sol_bounds[ig];
+    Atom a_si = atoms[gi.switch_atom];
+    Atom a_last_i = atoms[gi.last_atom];
+    float3 si_hi = float3(a_si.hi), si_lo = float3(a_si.lo);
+    float3 li_hi = float3(a_last_i.hi), li_lo = float3(a_last_i.lo);
+
+    for (uint jg_base = 0u; jg_base < u.ncgp_solute; jg_base += 256u) {
+        uint jg = jg_base + ltid;
+        bool is_near = false;
+        bool is_field = false;
+        if (jg < u.ncgp_solute) {
+            GpuSolGroup gj = sol_groups[jg];
+            if (gj.excluded == 0u) {
+                if (jg == ig) {
+                    is_near = true;
+                } else if (u.switch_atoms != 0u) {
+                    Atom a_sj = atoms[gj.switch_atom];
+                    float r2 = d2_hi_lo(si_hi, si_lo, float3(a_sj.hi), float3(a_sj.lo));
+                    is_near = (r2 <= u.rcpp2) || isnan(r2);
+                    is_field = (u.has_lrf != 0u) && !is_near && !(r2 > u.rclrf2 || isnan(r2));
+                } else {
+                    GpuGroupBound bj = sol_bounds[jg];
+                    float lim = u.rcpp + (bi.rad + bj.rad);
+                    float c_r2 = d2_hi_lo(float3(bi.c_hi), float3(bi.c_lo),
+                                          float3(bj.c_hi), float3(bj.c_lo));
+                    if (!(c_r2 > lim * lim)) {
+                        for (uint mk = 0u; mk < n_mi && !is_near; mk++) {
+                            float3 ah, al;
+                            if (cached) {
+                                ah = float3(sh_hi[mk]);
+                                al = float3(sh_lo[mk]);
+                            } else {
+                                Atom a = atoms[sol_group_atoms[gi.atom_start + mk]];
+                                ah = float3(a.hi);
+                                al = float3(a.lo);
+                            }
+                            if (aabb_beyond(ah, al, bj, u.rcpp2)) {
+                                continue;
+                            }
+                            for (uint nk = gj.atom_start; nk < gj.atom_end; nk++) {
+                                Atom b = atoms[sol_group_atoms[nk]];
+                                if (d2_hi_lo(ah, al, float3(b.hi), float3(b.lo)) <= u.rcpp2) {
+                                    is_near = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!is_near && u.has_lrf != 0u) {
+                        Atom a_last_j = atoms[gj.last_atom];
+                        float r2 = d2_hi_lo(li_hi, li_lo, float3(a_last_j.hi), float3(a_last_j.lo));
+                        is_field = !(r2 <= u.rcpp2 || r2 > u.rclrf2 || isnan(r2));
+                    }
+                }
+            }
+        }
+        uint near_bits = uint(simd_vote::vote_t(simd_ballot(is_near)));
+        uint field_bits = uint(simd_vote::vote_t(simd_ballot(is_field)));
+        uint word = jg >> 5u;
+        if (simd_lane == 0u && word < u.pp_words) {
+            pp_near[ig * u.pp_words + word] = near_bits;
+            pp_field[ig * u.pp_words + word] = field_bits;
+        }
+    }
+}
+
+// 4. Solute-water near and LRF-field bitmasks (simd_ballot, TG-cached solute group).
+kernel void rebuild_pw_shells(const device Atom *atoms [[buffer(0)]],
+                              const device GpuSolGroup *sol_groups [[buffer(1)]],
+                              const device uint *sol_group_atoms [[buffer(2)]],
+                              const device GpuGroupBound *sol_bounds [[buffer(3)]],
+                              const device uint *water_excl [[buffer(4)]],
+                              device uint *pw_near [[buffer(5)]],
+                              device uint *pw_field [[buffer(6)]],
+                              constant ListUniforms &u [[buffer(7)]],
+                              uint ig [[threadgroup_position_in_grid]],
+                              uint ltid [[thread_index_in_threadgroup]],
+                              ushort simd_lane [[thread_index_in_simdgroup]]) {
+    threadgroup packed_float3 sh_hi[64];
+    threadgroup packed_float3 sh_lo[64];
+    if (ig >= u.ncgp_solute) {
+        return;
+    }
+    GpuSolGroup gi = sol_groups[ig];
+    if (gi.excluded != 0u) {
+        for (uint w = ltid; w < u.pw_words; w += 256u) {
+            pw_near[ig * u.pw_words + w] = 0u;
+            pw_field[ig * u.pw_words + w] = 0u;
+        }
+        return;
+    }
+    uint n_mi = gi.atom_end - gi.atom_start;
+    bool cached = (u.switch_atoms == 0u && n_mi <= 64u);
+    if (cached) {
+        if (ltid < n_mi) {
+            Atom a = atoms[sol_group_atoms[gi.atom_start + ltid]];
+            sh_hi[ltid] = a.hi;
+            sh_lo[ltid] = a.lo;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    GpuGroupBound bi = sol_bounds[ig];
+    Atom a_si = atoms[gi.switch_atom];
+    Atom a_last_i = atoms[gi.last_atom];
+    float3 si_hi = float3(a_si.hi), si_lo = float3(a_si.lo);
+    float3 li_hi = float3(a_last_i.hi), li_lo = float3(a_last_i.lo);
+
+    for (uint w_base = 0u; w_base < u.nwat; w_base += 256u) {
+        uint w = w_base + ltid;
+        bool is_near = false;
+        bool is_field = false;
+        if (w < u.nwat && water_excl[w] == 0u) {
+            Atom ao = atoms[u.nat_solute + 3u * w];
+            float3 oh = float3(ao.hi), ol = float3(ao.lo);
+            if (u.switch_atoms != 0u) {
+                float r2 = d2_hi_lo(si_hi, si_lo, oh, ol);
+                is_near = (r2 <= u.rcpw2) || isnan(r2);
+                is_field = (u.has_lrf != 0u) && !is_near && !(r2 > u.rclrf2 || isnan(r2));
+            } else {
+                if (!aabb_beyond(oh, ol, bi, u.rcpw2)) {
+                    for (uint mk = 0u; mk < n_mi; mk++) {
+                        float3 ah, al;
+                        if (cached) {
+                            ah = float3(sh_hi[mk]);
+                            al = float3(sh_lo[mk]);
+                        } else {
+                            Atom a = atoms[sol_group_atoms[gi.atom_start + mk]];
+                            ah = float3(a.hi);
+                            al = float3(a.lo);
+                        }
+                        if (d2_hi_lo(ah, al, oh, ol) <= u.rcpw2) {
+                            is_near = true;
+                            break;
+                        }
+                    }
+                }
+                if (!is_near && u.has_lrf != 0u) {
+                    float r2 = d2_hi_lo(li_hi, li_lo, oh, ol);
+                    is_field = !(r2 <= u.rcpw2 || r2 > u.rclrf2 || isnan(r2));
+                }
+            }
+        }
+        uint near_bits = uint(simd_vote::vote_t(simd_ballot(is_near)));
+        uint field_bits = uint(simd_vote::vote_t(simd_ballot(is_field)));
+        uint word = w >> 5u;
+        if (simd_lane == 0u && word < u.pw_words) {
+            pw_near[ig * u.pw_words + word] = near_bits;
+            pw_field[ig * u.pw_words + word] = field_bits;
+        }
+    }
+}
+
+// 5. Transpose solute-water masks into water-solute masks.
+kernel void transpose_pw_to_wp(const device uint *pw_near [[buffer(0)]],
+                               const device uint *pw_field [[buffer(1)]],
+                               device uint *wp_near [[buffer(2)]],
+                               device uint *wp_field [[buffer(3)]],
+                               constant ListUniforms &u [[buffer(4)]],
+                               uint tid [[thread_position_in_grid]]) {
+    uint total = u.nwat * u.pp_words;
+    if (tid >= total) {
+        return;
+    }
+    uint w = tid / u.pp_words;
+    uint word = tid % u.pp_words;
+    uint w_word = w >> 5u;
+    uint w_bit = 1u << (w & 31u);
+    uint ig0 = word * 32u;
+    uint lim = min(32u, u.ncgp_solute - ig0);
+    uint near_m = 0u;
+    uint field_m = 0u;
+    for (uint b = 0u; b < lim; b++) {
+        uint idx = (ig0 + b) * u.pw_words + w_word;
+        if ((pw_near[idx] & w_bit) != 0u) {
+            near_m |= (1u << b);
+        }
+        if (u.has_lrf != 0u && (pw_field[idx] & w_bit) != 0u) {
+            field_m |= (1u << b);
+        }
+    }
+    wp_near[tid] = near_m;
+    if (u.has_lrf != 0u) {
+        wp_field[tid] = field_m;
+    }
+}
+
+// 6. Per-atom Segment A & Segment B neighbour counts.
+kernel void count_neigh(const device Atom *atoms [[buffer(0)]],
+                        const device GpuSolGroup *sol_groups [[buffer(1)]],
+                        const device uint *sol_group_nonq [[buffer(2)]],
+                        const device uint *atom_sol_group [[buffer(3)]],
+                        const device uint *water_excl [[buffer(4)]],
+                        const device uint *atom_iac [[buffer(5)]],
+                        const device uint *ljcod_table [[buffer(6)]],
+                        const device uint2 *excl_near [[buffer(7)]],
+                        const device uint *excl_long_offsets [[buffer(8)]],
+                        const device uint *excl_long_partners [[buffer(9)]],
+                        const device uint *pp_near [[buffer(10)]],
+                        const device uint *pw_near [[buffer(11)]],
+                        const device uint *wp_near [[buffer(12)]],
+                        const device uint *ww_near [[buffer(13)]],
+                        device uint2 *atom_counts [[buffer(14)]],
+                        constant ListUniforms &u [[buffer(15)]],
+                        uint i [[thread_position_in_grid]]) {
+    if (i >= u.natom) {
+        return;
+    }
+    if (i < u.nat_solute) {
+        uint ig = atom_sol_group[i];
+        if (ig == 0xffffffffu) {
+            atom_counts[i] = uint2(0u, 0u);
+            return;
+        }
+        uint ti = atom_iac[i];
+        float qi = atoms[i].q;
+        uint2 ex_m = excl_near[i];
+        uint ex_lo = excl_long_offsets[i];
+        uint ex_hi = excl_long_offsets[i + 1u];
+        uint na = 0u;
+        const device uint *pp_row = pp_near + ig * u.pp_words;
+        for (uint word = 0u; word < u.pp_words; word++) {
+            uint bits = pp_row[word];
+            while (bits != 0u) {
+                uint b = ctz(bits);
+                bits &= (bits - 1u);
+                GpuSolGroup gj = sol_groups[word * 32u + b];
+                for (uint k = gj.nonq_start; k < gj.nonq_end; k++) {
+                    uint j = sol_group_nonq[k];
+                    if (j == i) {
+                        continue;
+                    }
+                    if (u.switch_atoms != 0u) {
+                        uint entry = ljcod_table[ti * u.ntypes + atom_iac[j]];
+                        if ((entry >> 8u) != 0u && qi * atoms[j].q == 0.0f) {
+                            continue;
+                        }
+                    }
+                    if (has_rel_pair(i, j, ex_m, ex_lo, ex_hi, excl_long_partners)) {
+                        continue;
+                    }
+                    na += 1u;
+                }
+            }
+        }
+        uint nb = 0u;
+        const device uint *pw_row = pw_near + ig * u.pw_words;
+        if (u.switch_atoms == 0u) {
+            for (uint word = 0u; word < u.pw_words; word++) {
+                nb += 3u * popcount(pw_row[word]);
+            }
+        } else {
+            for (uint word = 0u; word < u.pw_words; word++) {
+                uint bits = pw_row[word];
+                while (bits != 0u) {
+                    uint b = ctz(bits);
+                    bits &= (bits - 1u);
+                    uint o = u.nat_solute + 3u * (word * 32u + b);
+                    for (uint site = 0u; site < 3u; site++) {
+                        uint j = o + site;
+                        uint entry = ljcod_table[ti * u.ntypes + atom_iac[j]];
+                        if ((entry >> 8u) != 0u && qi * atoms[j].q == 0.0f) {
+                            continue;
+                        }
+                        nb += 1u;
+                    }
+                }
+            }
+        }
+        atom_counts[i] = uint2(na, nb);
+    } else {
+        uint rel = i - u.nat_solute;
+        uint w = rel / 3u;
+        uint k_site = rel % 3u;
+        if (water_excl[w] != 0u) {
+            atom_counts[i] = uint2(0u, 0u);
+            return;
+        }
+        uint na = 0u;
+        const device uint *wp_row = wp_near + w * u.pp_words;
+        if (u.switch_atoms == 0u) {
+            for (uint word = 0u; word < u.pp_words; word++) {
+                uint bits = wp_row[word];
+                while (bits != 0u) {
+                    uint b = ctz(bits);
+                    bits &= (bits - 1u);
+                    GpuSolGroup gs = sol_groups[word * 32u + b];
+                    na += gs.nonq_end - gs.nonq_start;
+                }
+            }
+        } else {
+            uint ti = atom_iac[i];
+            float qi = atoms[i].q;
+            for (uint word = 0u; word < u.pp_words; word++) {
+                uint bits = wp_row[word];
+                while (bits != 0u) {
+                    uint b = ctz(bits);
+                    bits &= (bits - 1u);
+                    GpuSolGroup gs = sol_groups[word * 32u + b];
+                    for (uint m = gs.nonq_start; m < gs.nonq_end; m++) {
+                        uint j = sol_group_nonq[m];
+                        uint entry = ljcod_table[atom_iac[j] * u.ntypes + ti];
+                        if ((entry >> 8u) != 0u && atoms[j].q * qi == 0.0f) {
+                            continue;
+                        }
+                        na += 1u;
+                    }
+                }
+            }
+        }
+        uint nb = 0u;
+        if (k_site == 0u) {
+            const device uint *ww_row = ww_near + w * u.pw_words;
+            for (uint word = 0u; word < u.pw_words; word++) {
+                nb += popcount(ww_row[word]);
+            }
+        }
+        atom_counts[i] = uint2(na, nb);
+    }
+}
+
+// 7. Parallel block prefix sum into `offsets`, keeping each water's 3 atoms in one thread.
+kernel void prefix_sum_offsets(const device uint2 *atom_counts [[buffer(0)]],
+                               device uint4 *offsets [[buffer(1)]],
+                               device atomic_uint *total_neigh [[buffer(2)]],
+                               device atomic_uint *batch_error_flag [[buffer(3)]],
+                               constant ListUniforms &u [[buffer(4)]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint sh_sum[256];
+    threadgroup uint tg_total;
+    uint n_units = u.nat_solute + u.nwat;
+    uint chunk = (n_units + 255u) / 256u;
+    uint u0 = min(tid * chunk, n_units);
+    uint u1 = min(u0 + chunk, n_units);
+    uint local_sum = 0u;
+    for (uint idx = u0; idx < u1; idx++) {
+        if (idx < u.nat_solute) {
+            uint2 c = atom_counts[idx];
+            local_sum += c.x + c.y;
+        } else {
+            uint o = u.nat_solute + 3u * (idx - u.nat_solute);
+            uint2 c0 = atom_counts[o];
+            uint2 c1 = atom_counts[o + 1u];
+            uint2 c2 = atom_counts[o + 2u];
+            local_sum += c0.x + c0.y + c1.x + c2.x;
+        }
+    }
+    sh_sum[tid] = local_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint acc = 0u;
+        for (uint k = 0u; k < 256u; k++) {
+            uint v = sh_sum[k];
+            sh_sum[k] = acc;
+            acc += v;
+        }
+        tg_total = acc;
+        atomic_fetch_max_explicit(total_neigh, acc, memory_order_relaxed);
+        if (acc > u.neigh_capacity) {
+            atomic_fetch_or_explicit(batch_error_flag, 16u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tg_total > u.neigh_capacity) {
+        for (uint idx = u0; idx < u1; idx++) {
+            if (idx < u.nat_solute) {
+                offsets[idx] = uint4(0u);
+            } else {
+                uint o = u.nat_solute + 3u * (idx - u.nat_solute);
+                offsets[o] = uint4(0u);
+                offsets[o + 1u] = uint4(0u);
+                offsets[o + 2u] = uint4(0u);
+            }
+        }
+        return;
+    }
+    uint cur = sh_sum[tid];
+    for (uint idx = u0; idx < u1; idx++) {
+        if (idx < u.nat_solute) {
+            uint2 c = atom_counts[idx];
+            uint a0 = cur;
+            uint a1 = a0 + c.x;
+            uint b1 = a1 + c.y;
+            offsets[idx] = uint4(a0, a1, a1, b1);
+            cur = b1;
+        } else {
+            uint o = u.nat_solute + 3u * (idx - u.nat_solute);
+            uint2 c0 = atom_counts[o];
+            uint2 c1 = atom_counts[o + 1u];
+            uint2 c2 = atom_counts[o + 2u];
+            uint a0 = cur;
+            uint wb0 = a0 + c0.x;
+            uint wb1 = wb0 + c0.y;
+            offsets[o] = uint4(a0, wb0, wb0, wb1);
+            cur = wb1;
+            uint h1_0 = cur;
+            uint h1_1 = h1_0 + c1.x;
+            offsets[o + 1u] = uint4(h1_0, h1_1, wb0, wb1);
+            cur = h1_1;
+            uint h2_0 = cur;
+            uint h2_1 = h2_0 + c2.x;
+            offsets[o + 2u] = uint4(h2_0, h2_1, wb0, wb1);
+            cur = h2_1;
+        }
+    }
+}
+
+static inline Ds simd_sum_ds(Ds v) {
+    for (ushort off = 16u; off > 0u; off >>= 1u) {
+        float oh = simd_shuffle_down(v.hi, off);
+        float ol = simd_shuffle_down(v.lo, off);
+        v = ds_add(v, Ds{oh, ol});
+    }
+    return v;
+}
+
+static inline void simd_reduce1_hl(thread float &h, thread float &l) {
+    for (ushort off = 16u; off > 0u; off >>= 1u) {
+        float oh = simd_shuffle_down(h, off);
+        float ol = simd_shuffle_down(l, off);
+        sum1(h, l, oh);
+        l += ol;
+    }
+}
+
+static inline void lrf_accum_source(Atom src,
+                                    float3 c_hi,
+                                    float3 c_lo,
+                                    thread float &p0h,
+                                    thread float &p0l,
+                                    thread float *p1,
+                                    thread float *p2,
+                                    thread float *p3) {
+    float q = src.q;
+    if (q == 0.0f) {
+        return;
+    }
+    float3 d = (float3(src.hi) - c_hi) + (float3(src.lo) - c_lo);
+    float r2 = d.x * d.x + d.y * d.y + d.z * d.z;
+    float ir = 1.0f / sqrt(r2);
+    float ir2 = ir * ir;
+    sum1(p0h, p0l, q * ir);
+    float f0 = (q * ir) * ir2;
+    float f1 = 3.0f * f0 * ir2;
+    float f2 = -f1 * ir2;
+
+    p1[0] -= f0 * d.x;
+    p1[1] -= f0 * d.y;
+    p1[2] -= f0 * d.z;
+
+    float f1x = f1 * d.x;
+    float f1y = f1 * d.y;
+    p2[0] += f1x * d.x - f0;
+    p2[1] += f1x * d.y;
+    p2[2] += f1x * d.z;
+    p2[3] += f1y * d.y - f0;
+    p2[4] += f1y * d.z;
+    p2[5] += f1 * (d.z * d.z) - f0;
+
+    float x2 = d.x * d.x;
+    float y2 = d.y * d.y;
+    float z2 = d.z * d.z;
+    float sx = f2 * d.x;
+    float sy = f2 * d.y;
+    float sz = f2 * d.z;
+    float f5x2 = 5.0f * x2;
+    float f5y2 = 5.0f * y2;
+    float f5z2 = 5.0f * z2;
+    float r2_3 = 3.0f * r2;
+    p3[0] += sx * (f5x2 - r2_3);
+    p3[1] += sy * (f5x2 - r2);
+    p3[2] += sz * (f5x2 - r2);
+    p3[3] += sx * (f5y2 - r2);
+    p3[4] += sx * (5.0f * d.y * d.z);
+    p3[5] += sx * (f5z2 - r2);
+    p3[6] += sy * (f5y2 - r2_3);
+    p3[7] += sz * (f5y2 - r2);
+    p3[8] += sy * (f5z2 - r2);
+    p3[9] += sz * (f5z2 - r2_3);
+}
+
+// 8. Deterministic 20-component symmetric LRF multipole-field accumulation (128 threads/group).
+kernel void build_lrf_fields(const device Atom *atoms [[buffer(0)]],
+                             const device GpuSolGroup *sol_groups [[buffer(1)]],
+                             const device uint *sol_group_nonq [[buffer(2)]],
+                             const device uint *water_excl [[buffer(3)]],
+                             const device uint *pp_field [[buffer(4)]],
+                             const device uint *pw_field [[buffer(5)]],
+                             const device uint *wp_field [[buffer(6)]],
+                             const device uint *ww_field [[buffer(7)]],
+                             device LrfCentre *lrf_centre [[buffer(8)]],
+                             device float *lrf_phi [[buffer(9)]],
+                             constant ListUniforms &u [[buffer(10)]],
+                             uint g [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             ushort simd_lane [[thread_index_in_simdgroup]],
+                             ushort simd_id [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sh_v[4u * 20u];
+    threadgroup float sh_p0l[4u];
+    uint ng_total = u.ncgp_solute + u.nwat;
+    if (g >= ng_total) {
+        return;
+    }
+    bool excl = (g < u.ncgp_solute)
+        ? (sol_groups[g].excluded != 0u)
+        : (water_excl[g - u.ncgp_solute] != 0u);
+    if (excl) {
+        if (tid == 0u) {
+            lrf_centre[g].phi0_hi = 0.0f;
+            lrf_centre[g].phi0_lo = 0.0f;
+        }
+        if (tid < 20u) {
+            lrf_phi[20u * g + tid] = 0.0f;
+        }
+        return;
+    }
+    LrfCentre lc = lrf_centre[g];
+    float3 c_hi = float3(lc.hi);
+    float3 c_lo = float3(lc.lo);
+
+    float p0h = 0.0f, p0l = 0.0f;
+    float p1[3] = {0.0f, 0.0f, 0.0f};
+    float p2[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float p3[10] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    if (u.ncgp_solute > 0u) {
+        const device uint *s_row = (g < u.ncgp_solute)
+            ? (pp_field + g * u.pp_words)
+            : (wp_field + (g - u.ncgp_solute) * u.pp_words);
+        for (uint sg = tid; sg < u.ncgp_solute; sg += 128u) {
+            if ((s_row[sg >> 5u] & (1u << (sg & 31u))) != 0u) {
+                GpuSolGroup gs = sol_groups[sg];
+                for (uint k = gs.nonq_start; k < gs.nonq_end; k++) {
+                    lrf_accum_source(atoms[sol_group_nonq[k]], c_hi, c_lo,
+                                     p0h, p0l, p1, p2, p3);
+                }
+            }
+        }
+    }
+    if (u.nwat > 0u) {
+        const device uint *w_row = (g < u.ncgp_solute)
+            ? (pw_field + g * u.pw_words)
+            : (ww_field + (g - u.ncgp_solute) * u.pw_words);
+        for (uint sw = tid; sw < u.nwat; sw += 128u) {
+            if ((w_row[sw >> 5u] & (1u << (sw & 31u))) != 0u) {
+                uint o = u.nat_solute + 3u * sw;
+                lrf_accum_source(atoms[o], c_hi, c_lo, p0h, p0l, p1, p2, p3);
+                lrf_accum_source(atoms[o + 1u], c_hi, c_lo, p0h, p0l, p1, p2, p3);
+                lrf_accum_source(atoms[o + 2u], c_hi, c_lo, p0h, p0l, p1, p2, p3);
+            }
+        }
+    }
+
+    simd_reduce1_hl(p0h, p0l);
+    for (uint c = 0u; c < 3u; c++) {
+        p1[c] = simd_sum(p1[c]);
+    }
+    for (uint c = 0u; c < 6u; c++) {
+        p2[c] = simd_sum(p2[c]);
+    }
+    for (uint c = 0u; c < 10u; c++) {
+        p3[c] = simd_sum(p3[c]);
+    }
+    if (simd_lane == 0u) {
+        uint base = uint(simd_id) * 20u;
+        sh_v[base + 0u] = p0h;
+        sh_p0l[simd_id] = p0l;
+        for (uint c = 0u; c < 3u; c++) {
+            sh_v[base + 1u + c] = p1[c];
+        }
+        for (uint c = 0u; c < 6u; c++) {
+            sh_v[base + 4u + c] = p2[c];
+        }
+        for (uint c = 0u; c < 10u; c++) {
+            sh_v[base + 10u + c] = p3[c];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        Ds acc = Ds{sh_v[0], sh_p0l[0]};
+        for (uint s = 1u; s < 4u; s++) {
+            acc = ds_add(acc, Ds{sh_v[s * 20u], sh_p0l[s]});
+        }
+        lrf_centre[g].phi0_hi = acc.hi;
+        lrf_centre[g].phi0_lo = acc.lo;
+        lrf_phi[20u * g + 0u] = acc.hi;
+    } else if (tid < 20u) {
+        float acc = sh_v[tid] + sh_v[20u + tid] + sh_v[40u + tid] + sh_v[60u + tid];
+        lrf_phi[20u * g + tid] = acc;
+    }
+}
+
+// 9. Fill per-atom Segment A & Segment B neighbour entries in deterministic ascending order.
+kernel void fill_neigh(const device Atom *atoms [[buffer(0)]],
+                       const device GpuSolGroup *sol_groups [[buffer(1)]],
+                       const device uint *sol_group_nonq [[buffer(2)]],
+                       const device uint *atom_sol_group [[buffer(3)]],
+                       const device uint *water_excl [[buffer(4)]],
+                       const device uint *atom_iac [[buffer(5)]],
+                       const device uint *ljcod_table [[buffer(6)]],
+                       const device uint2 *excl_near [[buffer(7)]],
+                       const device uint *excl_long_offsets [[buffer(8)]],
+                       const device uint *excl_long_partners [[buffer(9)]],
+                       const device uint2 *p14_near [[buffer(10)]],
+                       const device uint *p14_long_offsets [[buffer(11)]],
+                       const device uint *p14_long_partners [[buffer(12)]],
+                       const device uint *pp_near [[buffer(13)]],
+                       const device uint *pw_near [[buffer(14)]],
+                       const device uint *wp_near [[buffer(15)]],
+                       const device uint *ww_near [[buffer(16)]],
+                       const device uint4 *offsets [[buffer(17)]],
+                       device uint *neigh [[buffer(18)]],
+                       const device atomic_uint *batch_error_flag [[buffer(19)]],
+                       constant ListUniforms &u [[buffer(20)]],
+                       uint i [[thread_position_in_grid]]) {
+    if ((atomic_load_explicit(batch_error_flag, memory_order_relaxed) & 16u) != 0u) {
+        return;
+    }
+    if (i >= u.natom) {
+        return;
+    }
+    uint4 off = offsets[i];
+    if (i < u.nat_solute) {
+        uint ig = atom_sol_group[i];
+        if (ig == 0xffffffffu) {
+            return;
+        }
+        uint ti = atom_iac[i];
+        float qi = atoms[i].q;
+        uint2 ex_m = excl_near[i];
+        uint ex_lo = excl_long_offsets[i];
+        uint ex_hi = excl_long_offsets[i + 1u];
+        uint2 p14_m = p14_near[i];
+        uint p14_lo = p14_long_offsets[i];
+        uint p14_hi = p14_long_offsets[i + 1u];
+
+        uint a_cur = off.x;
+        const device uint *pp_row = pp_near + ig * u.pp_words;
+        for (uint word = 0u; word < u.pp_words; word++) {
+            uint bits = pp_row[word];
+            while (bits != 0u) {
+                uint b = ctz(bits);
+                bits &= (bits - 1u);
+                GpuSolGroup gj = sol_groups[word * 32u + b];
+                for (uint k = gj.nonq_start; k < gj.nonq_end; k++) {
+                    uint j = sol_group_nonq[k];
+                    if (j == i) {
+                        continue;
+                    }
+                    uint entry = ljcod_table[ti * u.ntypes + atom_iac[j]];
+                    if (u.switch_atoms != 0u && (entry >> 8u) != 0u && qi * atoms[j].q == 0.0f) {
+                        continue;
+                    }
+                    if (has_rel_pair(i, j, ex_m, ex_lo, ex_hi, excl_long_partners)) {
+                        continue;
+                    }
+                    uint code = has_rel_pair(i, j, p14_m, p14_lo, p14_hi, p14_long_partners)
+                        ? 3u
+                        : (entry & 0xffu);
+                    neigh[a_cur++] = j | ((code - 1u) << 30u);
+                }
+            }
+        }
+
+        uint b_cur = off.z;
+        const device uint *pw_row = pw_near + ig * u.pw_words;
+        for (uint word = 0u; word < u.pw_words; word++) {
+            uint bits = pw_row[word];
+            while (bits != 0u) {
+                uint b = ctz(bits);
+                bits &= (bits - 1u);
+                uint o = u.nat_solute + 3u * (word * 32u + b);
+                for (uint site = 0u; site < 3u; site++) {
+                    uint j = o + site;
+                    uint entry = ljcod_table[ti * u.ntypes + atom_iac[j]];
+                    if (u.switch_atoms != 0u && (entry >> 8u) != 0u && qi * atoms[j].q == 0.0f) {
+                        continue;
+                    }
+                    uint code = entry & 0xffu;
+                    neigh[b_cur++] = j | ((code - 1u) << 30u);
+                }
+            }
+        }
+    } else {
+        uint rel = i - u.nat_solute;
+        uint w = rel / 3u;
+        uint k_site = rel % 3u;
+        if (water_excl[w] != 0u) {
+            return;
+        }
+        uint ti = atom_iac[i];
+        float qi = atoms[i].q;
+        uint a_cur = off.x;
+        const device uint *wp_row = wp_near + w * u.pp_words;
+        for (uint word = 0u; word < u.pp_words; word++) {
+            uint bits = wp_row[word];
+            while (bits != 0u) {
+                uint b = ctz(bits);
+                bits &= (bits - 1u);
+                GpuSolGroup gs = sol_groups[word * 32u + b];
+                for (uint m = gs.nonq_start; m < gs.nonq_end; m++) {
+                    uint j = sol_group_nonq[m];
+                    uint entry = ljcod_table[atom_iac[j] * u.ntypes + ti];
+                    if (u.switch_atoms != 0u && (entry >> 8u) != 0u && atoms[j].q * qi == 0.0f) {
+                        continue;
+                    }
+                    uint code = entry & 0xffu;
+                    neigh[a_cur++] = j | ((code - 1u) << 30u);
+                }
+            }
+        }
+        if (k_site == 0u) {
+            uint b_cur = off.z;
+            const device uint *ww_row = ww_near + w * u.pw_words;
+            for (uint word = 0u; word < u.pw_words; word++) {
+                uint bits = ww_row[word];
+                while (bits != 0u) {
+                    uint b = ctz(bits);
+                    bits &= (bits - 1u);
+                    neigh[b_cur++] = u.nat_solute + 3u * (word * 32u + b);
+                }
+            }
+        }
+    }
+}
+"#;
+
 /// Element types of [`Shared`] buffers: plain `f32`/`u32` data without
 /// padding, valid for every bit pattern (implemented below only for such
 /// types; the trait is private to this module).
@@ -3280,6 +4367,7 @@ trait Plain: Copy {}
 impl Plain for u32 {}
 impl Plain for i32 {}
 impl Plain for f32 {}
+impl Plain for [u32; 2] {}
 impl Plain for [u32; 4] {}
 impl Plain for [f32; 2] {}
 impl Plain for [f32; 3] {}
@@ -3324,6 +4412,9 @@ impl Plain for GpuLincsConstr {}
 impl Plain for GpuLincsCoup {}
 impl Plain for LincsUniforms {}
 impl Plain for SettleUniforms {}
+impl Plain for GpuSolGroup {}
+impl Plain for GpuGroupBound {}
+impl Plain for ListUniforms {}
 
 /// The shader's `Atom`: position words, charge and type (32 bytes).
 #[repr(C)]
@@ -3879,6 +4970,53 @@ struct SettleUniforms {
     d_hh_lo: f32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct GpuSolGroup {
+    switch_atom: u32,
+    last_atom: u32,
+    atom_start: u32,
+    atom_end: u32,
+    nonq_start: u32,
+    nonq_end: u32,
+    excluded: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct GpuGroupBound {
+    lo: [f32; 3],
+    rad: f32,
+    hi: [f32; 3],
+    pad1: f32,
+    c_hi: [f32; 3],
+    pad2: f32,
+    c_lo: [f32; 3],
+    pad3: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct ListUniforms {
+    natom: u32,
+    nat_solute: u32,
+    nwat: u32,
+    ncgp_solute: u32,
+    ntypes: u32,
+    switch_atoms: u32,
+    has_lrf: u32,
+    pp_words: u32,
+    pw_words: u32,
+    neigh_capacity: u32,
+    rcpp: f32,
+    rcpp2: f32,
+    rcpw2: f32,
+    rcww2: f32,
+    rclrf2: f32,
+    pad0: u32,
+}
+
 // Metal constant-buffer offset alignment (256 bytes on macOS) and struct size checks.
 const _: () = assert!(size_of::<WpolUniforms>() == 128);
 const _: () = assert!(size_of::<WpolUniformSlot>() == 256);
@@ -3889,6 +5027,9 @@ const _: () = assert!(size_of::<IntegratorUniforms>() == 144);
 const _: () = assert!(size_of::<GpuStepTemp>() == 80);
 const _: () = assert!(size_of::<GpuObsEnergies>() == 128);
 const _: () = assert!(size_of::<SettleUniforms>() == 64);
+const _: () = assert!(size_of::<GpuSolGroup>() == 32);
+const _: () = assert!(size_of::<GpuGroupBound>() == 64);
+const _: () = assert!(size_of::<ListUniforms>() == 64);
 
 /// Non-Q potential energies collected on the GPU during an observed full-GPU step.
 #[derive(Debug, Clone, Copy, Default)]
@@ -4007,6 +5148,8 @@ pub struct Stats {
     pub resident_turnaround: f64,
     /// GPU-resident batches rolled back and replayed via single-step path.
     pub resident_rollbacks: usize,
+    /// On-GPU pair-list + neighbour-table + LRF rebuilds executed inside GPU batches (Increment 8).
+    pub gpu_list_rebuilds: usize,
 }
 
 /// Outcome of [`MetalPairs::finish_step`].
@@ -4556,12 +5699,22 @@ struct LrfKey {
     is_q: Vec<bool>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct LrfTopoKey {
+    tables_id: u64,
+    ng: usize,
+    has_lrf: bool,
+    excl: Vec<bool>,
+    is_q: Vec<bool>,
+}
+
 struct LrfState {
     atom_group: Shared<u32>,
     centre: Shared<LrfCentre>,
     phi: Shared<f32>,
     has_lrf: bool,
     key: Option<LrfKey>,
+    topo_key: Option<LrfTopoKey>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -4708,6 +5861,28 @@ pub struct BatchStepRequest {
     pub observed: bool,
     pub want_trj: bool,
     pub want_grms: bool,
+    pub rebuild_lists: bool,
+}
+
+/// Outcome of [`MetalPairs::finish_gpu_batch`].
+pub enum BatchFinish {
+    Ok(BatchOutcome),
+    /// `neigh` buffer capacity was exceeded during a GPU list rebuild; carries
+    /// the maximum required entry count across the batch for transparent growth + retry.
+    CapacityOverflow(usize),
+    /// Physics / nonfinite / constraint / hot-atom error requiring single-step rollback.
+    Error,
+}
+
+/// Diagnostic snapshot returned by [`MetalPairs::rebuild_lists_isolated`].
+#[derive(Debug, Clone)]
+pub struct GpuRebuildCheck {
+    pub offsets: Vec<[u32; 4]>,
+    pub neigh: Vec<u32>,
+    pub total_neigh: usize,
+    pub lrf_centres: Vec<[f64; 3]>,
+    pub lrf_phi0: Vec<f64>,
+    pub lrf_phi20: Vec<[f32; 20]>,
 }
 
 /// Per-step GPU output returned by [`MetalPairs::finish_gpu_batch`].
@@ -4915,6 +6090,75 @@ struct PendingBatch {
     nsh: usize,
     rwat_bits: u64,
     fk_wsphere_bits: u64,
+    gpu_rebuilds: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ListTopoKey {
+    tables_id: u64,
+    natom: usize,
+    nat_solute: usize,
+    nwat: usize,
+    ncgp_solute: usize,
+    ng_total: usize,
+    ntypes: usize,
+    switch_atoms: bool,
+    has_lrf: bool,
+    rcpp: u64,
+    rcpw: u64,
+    rcww: u64,
+    rc_lrf: Option<u64>,
+    excl: Vec<bool>,
+    is_q: Vec<bool>,
+    ljcod: Vec<Vec<u8>>,
+}
+
+/// Static GPU topology tables and dynamic scratch buffers for on-GPU pair-list,
+/// neighbour-table, and 20-component LRF multipole rebuilds (Increment 8).
+struct GpuListState {
+    bounds_pipe: Pipeline,
+    ww_pipe: Pipeline,
+    pp_pipe: Pipeline,
+    pw_pipe: Pipeline,
+    transpose_pipe: Pipeline,
+    count_pipe: Pipeline,
+    prefix_pipe: Pipeline,
+    lrf_pipe: Pipeline,
+    fill_pipe: Pipeline,
+    bounds_width: usize,
+    ww_width: usize,
+    transpose_width: usize,
+    count_width: usize,
+    fill_width: usize,
+    sol_groups: Shared<GpuSolGroup>,
+    sol_group_atoms: Shared<u32>,
+    sol_group_nonq: Shared<u32>,
+    atom_sol_group: Shared<u32>,
+    water_excl: Shared<u32>,
+    atom_iac: Shared<u32>,
+    ljcod_table: Shared<u32>,
+    excl_near: Shared<[u32; 2]>,
+    excl_long_offsets: Shared<u32>,
+    excl_long_partners: Shared<u32>,
+    p14_near: Shared<[u32; 2]>,
+    p14_long_offsets: Shared<u32>,
+    p14_long_partners: Shared<u32>,
+    sol_bounds: Shared<GpuGroupBound>,
+    pp_near: Shared<u32>,
+    pp_field: Shared<u32>,
+    pw_near: Shared<u32>,
+    pw_field: Shared<u32>,
+    wp_near: Shared<u32>,
+    wp_field: Shared<u32>,
+    ww_near: Shared<u32>,
+    ww_field: Shared<u32>,
+    atom_counts: Shared<[u32; 2]>,
+    total_neigh: Shared<u32>,
+    uniforms: Shared<ListUniforms>,
+    uni: ListUniforms,
+    key: Option<ListTopoKey>,
+    active: bool,
+    neigh_cap_pinned: bool,
 }
 
 /// GPU-resident integrator, constraint, thermostat, and batch snapshot state (Increment 7).
@@ -4988,6 +6232,7 @@ pub struct MetalPairs {
     bonded: Option<MetalBonded>,
     full: FullState,
     resident: GpuResident,
+    lists: GpuListState,
     pending: Option<Pending>,
     natom: usize,
     nat_solute: usize,
@@ -5380,13 +6625,38 @@ impl MetalPairs {
         let vel_ekin_pipe = compile_pipe(&resident_lib, "resident", "vel_and_ekin")?;
         let temp_update_pipe = compile_pipe(&resident_lib, "resident", "temp_update")?;
 
+        let rebuild_lib = device
+            .newLibraryWithSource_options_error(&NSString::from_str(REBUILD_SHADER), Some(&options))
+            .map_err(|e| {
+                format!(
+                    "Metal: GPU list/LRF rebuild shader compilation failed: {}",
+                    e.localizedDescription()
+                )
+            })?;
+        let bounds_pipe = compile_pipe(&rebuild_lib, "rebuild", "rebuild_group_bounds")?;
+        let ww_pipe = compile_pipe(&rebuild_lib, "rebuild", "rebuild_ww_shells")?;
+        let pp_pipe = compile_pipe(&rebuild_lib, "rebuild", "rebuild_pp_shells")?;
+        let pw_pipe = compile_pipe(&rebuild_lib, "rebuild", "rebuild_pw_shells")?;
+        let transpose_pipe = compile_pipe(&rebuild_lib, "rebuild", "transpose_pw_to_wp")?;
+        let count_pipe = compile_pipe(&rebuild_lib, "rebuild", "count_neigh")?;
+        let prefix_pipe = compile_pipe(&rebuild_lib, "rebuild", "prefix_sum_offsets")?;
+        let lrf_pipe = compile_pipe(&rebuild_lib, "rebuild", "build_lrf_fields")?;
+        let fill_pipe = compile_pipe(&rebuild_lib, "rebuild", "fill_neigh")?;
+
         assert!(
             bonded_pipeline_en.maxTotalThreadsPerThreadgroup() >= 256
                 && wpol_shells_pipe.maxTotalThreadsPerThreadgroup() >= 256
                 && combine_pipe_en.maxTotalThreadsPerThreadgroup() >= 256
                 && leap_frog_pipe.maxTotalThreadsPerThreadgroup() >= 256
-                && vel_ekin_pipe.maxTotalThreadsPerThreadgroup() >= 256,
-            "Metal: GPU threadgroup limit below 256"
+                && vel_ekin_pipe.maxTotalThreadsPerThreadgroup() >= 256
+                && pp_pipe.maxTotalThreadsPerThreadgroup() >= 256
+                && pw_pipe.maxTotalThreadsPerThreadgroup() >= 256
+                && prefix_pipe.maxTotalThreadsPerThreadgroup() >= 256
+                && lrf_pipe.maxTotalThreadsPerThreadgroup() >= 128
+                && pp_pipe.threadExecutionWidth() == 32
+                && pw_pipe.threadExecutionWidth() == 32
+                && lrf_pipe.threadExecutionWidth() == 32,
+            "Metal: GPU threadgroup or SIMD-width limit incompatible with rebuild kernels"
         );
 
         let width = pipeline.threadExecutionWidth().max(1);
@@ -5398,6 +6668,11 @@ impl MetalPairs {
         let lincs_width = lincs_pipe.threadExecutionWidth().max(1);
         let lincs_small_width = lincs_small_pipe.threadExecutionWidth().max(1);
         let settle_width = settle_pipe.threadExecutionWidth().max(1);
+        let bounds_width = bounds_pipe.threadExecutionWidth().max(1);
+        let ww_width = ww_pipe.threadExecutionWidth().max(1);
+        let transpose_width = transpose_pipe.threadExecutionWidth().max(1);
+        let count_width = count_pipe.threadExecutionWidth().max(1);
+        let fill_width = fill_pipe.threadExecutionWidth().max(1);
 
         let Tables {
             params,
@@ -5463,9 +6738,10 @@ impl MetalPairs {
             lrf: LrfState {
                 atom_group: Shared::new(&device, natom)?,
                 centre: Shared::new(&device, 1)?,
-                phi: Shared::new(&device, 40)?,
+                phi: Shared::new(&device, 20)?,
                 has_lrf: false,
                 key: None,
+                topo_key: None,
             },
             fix: FixState {
                 fix_atoms: Shared::new(&device, natom)?,
@@ -5547,6 +6823,51 @@ impl MetalPairs {
             last_downloaded_thermo: None,
             pending_batch: None,
         };
+        let lists = GpuListState {
+            bounds_pipe,
+            ww_pipe,
+            pp_pipe,
+            pw_pipe,
+            transpose_pipe,
+            count_pipe,
+            prefix_pipe,
+            lrf_pipe,
+            fill_pipe,
+            bounds_width,
+            ww_width,
+            transpose_width,
+            count_width,
+            fill_width,
+            sol_groups: Shared::new(&device, 1)?,
+            sol_group_atoms: Shared::new(&device, 1)?,
+            sol_group_nonq: Shared::new(&device, 1)?,
+            atom_sol_group: Shared::new(&device, 1)?,
+            water_excl: Shared::new(&device, 1)?,
+            atom_iac: Shared::new(&device, 1)?,
+            ljcod_table: Shared::new(&device, 1)?,
+            excl_near: Shared::new(&device, 1)?,
+            excl_long_offsets: Shared::new(&device, 1)?,
+            excl_long_partners: Shared::new(&device, 1)?,
+            p14_near: Shared::new(&device, 1)?,
+            p14_long_offsets: Shared::new(&device, 1)?,
+            p14_long_partners: Shared::new(&device, 1)?,
+            sol_bounds: Shared::new(&device, 1)?,
+            pp_near: Shared::new(&device, 1)?,
+            pp_field: Shared::new(&device, 1)?,
+            pw_near: Shared::new(&device, 1)?,
+            pw_field: Shared::new(&device, 1)?,
+            wp_near: Shared::new(&device, 1)?,
+            wp_field: Shared::new(&device, 1)?,
+            ww_near: Shared::new(&device, 1)?,
+            ww_field: Shared::new(&device, 1)?,
+            atom_counts: Shared::new(&device, natom)?,
+            total_neigh: Shared::new(&device, 1)?,
+            uniforms: Shared::new(&device, 1)?,
+            uni: ListUniforms::default(),
+            key: None,
+            active: false,
+            neigh_cap_pinned: false,
+        };
         let mut pairs = MetalPairs {
             atoms: Shared::new(&device, 2 * natom)?,
             offsets: Shared::new(&device, natom)?,
@@ -5563,6 +6884,7 @@ impl MetalPairs {
             bonded: None,
             full,
             resident,
+            lists,
             device,
             queue,
             pipeline,
@@ -6853,6 +8175,7 @@ impl MetalPairs {
         let Some(lrf) = lrf else {
             self.full.lrf.has_lrf = false;
             self.full.lrf.key = None;
+            self.full.lrf.topo_key = None;
             return Ok(true);
         };
         let ng = lrf.phi.len();
@@ -6911,10 +8234,13 @@ impl MetalPairs {
                 phi0_lo,
             });
         }
-        let mut phi = Vec::with_capacity(ng * 40);
+        const SYM20_IDX: [usize; 20] = [
+            0, 1, 2, 3, 4, 5, 6, 8, 9, 12, 13, 14, 15, 17, 18, 21, 26, 27, 30, 39,
+        ];
+        let mut phi = Vec::with_capacity(ng * 20);
         for row in &lrf.phi {
-            for &v in row {
-                let f = v as f32;
+            for &idx in &SYM20_IDX {
+                let f = row[idx] as f32;
                 if !f.is_finite() {
                     self.full.lrf.has_lrf = false;
                     self.full.lrf.key = None;
@@ -6933,10 +8259,11 @@ impl MetalPairs {
         }
         self.full.lrf.centre.as_mut_slice()[..ng].copy_from_slice(&centres);
         if self.full.lrf.phi.len < phi.len() {
-            self.full.lrf.phi = Shared::new(&self.device, phi.len().max(40))?;
+            self.full.lrf.phi = Shared::new(&self.device, phi.len().max(20))?;
         }
         self.full.lrf.phi.as_mut_slice()[..phi.len()].copy_from_slice(&phi);
         self.full.lrf.has_lrf = true;
+        self.full.lrf.topo_key = None;
         self.full.lrf.key = Some(LrfKey {
             lrf_gen,
             phi_ptr: lrf.phi.as_ptr() as usize,
@@ -6947,6 +8274,685 @@ impl MetalPairs {
             is_q: sp.is_q.clone(),
         });
         Ok(true)
+    }
+
+    /// Uploads only the static LRF `atom_group` map and allocates `lrf.centre`
+    /// (`ng`) and `lrf.phi` (`20 * ng`) without requiring a CPU `Lrf` object,
+    /// so on-GPU rebuilds can populate `lrf.centre` and `lrf.phi` directly.
+    pub fn sync_lrf_topology(&mut self, sp: &SolutePairs, has_lrf: bool) -> Result<bool, String> {
+        assert!(
+            self.pending.is_none() && self.resident.pending_batch.is_none(),
+            "Metal: LRF topology changed during a GPU pass"
+        );
+        let ng = sp.groups.len();
+        if let Some(k) = &self.full.lrf.topo_key
+            && k.tables_id == sp.tables_id()
+            && k.ng == ng
+            && k.has_lrf == has_lrf
+            && k.excl == sp.excl
+            && k.is_q == sp.is_q
+        {
+            self.full.lrf.has_lrf = has_lrf;
+            return Ok(true);
+        }
+        if sp.excl.len() != self.natom || sp.is_q.len() != self.natom || ng > 65_536 {
+            self.full.lrf.has_lrf = false;
+            self.full.lrf.topo_key = None;
+            return Ok(false);
+        }
+        let mut atom_group = vec![u32::MAX; self.natom];
+        if has_lrf {
+            for (g, (_, members)) in sp.groups.iter().enumerate() {
+                for &a in members {
+                    if a >= self.natom {
+                        self.full.lrf.has_lrf = false;
+                        self.full.lrf.topo_key = None;
+                        return Ok(false);
+                    }
+                    if !sp.excl[a] && !sp.is_q[a] {
+                        atom_group[a] = g as u32;
+                    }
+                }
+            }
+        }
+        self.full
+            .lrf
+            .atom_group
+            .as_mut_slice()
+            .copy_from_slice(&atom_group);
+        if self.full.lrf.centre.len < ng {
+            self.full.lrf.centre = Shared::new(&self.device, ng.max(1))?;
+        }
+        let phi_len = ng * 20;
+        if self.full.lrf.phi.len < phi_len {
+            self.full.lrf.phi = Shared::new(&self.device, phi_len.max(20))?;
+        }
+        self.full.lrf.has_lrf = has_lrf;
+        self.full.lrf.key = None;
+        self.full.lrf.topo_key = Some(LrfTopoKey {
+            tables_id: sp.tables_id(),
+            ng,
+            has_lrf,
+            excl: sp.excl.clone(),
+            is_q: sp.is_q.clone(),
+        });
+        Ok(true)
+    }
+
+    /// Uploads static charge-group, exclusion, 1-4, and `ljcod` tables and
+    /// allocates scratch buffers for on-GPU pair-list + LRF rebuilds (cached
+    /// by topology + cutoffs). Returns `Ok(false)` if any structural invariant
+    /// is outside the GPU list-rebuild contract (P7 fallback to CPU lists).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_list_topology(
+        &mut self,
+        sp: &SolutePairs,
+        sv: &Solvent,
+        rcpp: f64,
+        rcpw: f64,
+        rcww: f64,
+        rc_lrf: Option<f64>,
+    ) -> Result<bool, String> {
+        assert!(
+            self.pending.is_none() && self.resident.pending_batch.is_none(),
+            "Metal: list topology changed during a GPU pass"
+        );
+        let n = self.natom;
+        let ns = self.nat_solute;
+        let nwat = sv.nwat;
+        let ncgp_sol = sp.ncgp_solute;
+        let ng_total = sp.groups.len();
+        let ntypes = sp.avdw.len();
+        let has_lrf = rc_lrf.is_some();
+        if let Some(k) = &self.lists.key
+            && k.tables_id == sp.tables_id()
+            && k.natom == n
+            && k.nat_solute == ns
+            && k.nwat == nwat
+            && k.ncgp_solute == ncgp_sol
+            && k.ng_total == ng_total
+            && k.ntypes == ntypes
+            && k.switch_atoms == sp.switch_atoms
+            && k.has_lrf == has_lrf
+            && k.rcpp == rcpp.to_bits()
+            && k.rcpw == rcpw.to_bits()
+            && k.rcww == rcww.to_bits()
+            && k.rc_lrf == rc_lrf.map(f64::to_bits)
+            && k.excl == sp.excl
+            && k.is_q == sp.is_q
+            && k.ljcod == sp.ljcod
+        {
+            if self.lists.uni.neigh_capacity != self.neigh.len as u32 {
+                self.lists.uni.neigh_capacity = self.neigh.len as u32;
+                self.lists.uniforms.as_mut_slice()[0] = self.lists.uni;
+            }
+            return Ok(self.lists.active);
+        }
+
+        let fail = |this: &mut Self| -> Result<bool, String> {
+            this.lists.active = false;
+            this.lists.key = None;
+            Ok(false)
+        };
+        if sp.iac.len() != n
+            || sv.nat_solute != ns
+            || n != ns + 3 * nwat
+            || sp.excl.len() != n
+            || sp.is_q.len() != n
+            || ncgp_sol + nwat != ng_total
+            || ng_total > 65_536
+            || !rcpp.is_finite()
+            || rcpp < 0.0
+            || !rcpw.is_finite()
+            || rcpw < 0.0
+            || !rcww.is_finite()
+            || rcww < 0.0
+            || rc_lrf.is_some_and(|r| !r.is_finite() || r < 0.0)
+        {
+            return fail(self);
+        }
+        let rcpp_f = rcpp as f32;
+        let rcpp2_f = (rcpp * rcpp) as f32;
+        let rcpw2_f = (rcpw * rcpw) as f32;
+        let rcww2_f = (rcww * rcww) as f32;
+        let rclrf2_f = rc_lrf.map_or(0.0f32, |r| (r * r) as f32);
+        if ![rcpp_f, rcpp2_f, rcpw2_f, rcww2_f, rclrf2_f]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return fail(self);
+        }
+
+        // Validate water groups map 1-to-1 to `[ns + 3*w, ns + 3*w + 1, ns + 3*w + 2]`.
+        for w in 0..nwat {
+            let o = ns + 3 * w;
+            let (_, ref members) = sp.groups[ncgp_sol + w];
+            if members.len() != 3 || members[0] != o || members[1] != o + 1 || members[2] != o + 2 {
+                return fail(self);
+            }
+        }
+
+        // Build solute charge-group tables.
+        let mut sol_groups = Vec::with_capacity(ncgp_sol);
+        let mut sol_group_atoms = Vec::with_capacity(ns);
+        let mut sol_group_nonq = Vec::with_capacity(ns);
+        let mut atom_sol_group = vec![u32::MAX; ns];
+        for (g, &(si, ref members)) in sp.groups[..ncgp_sol].iter().enumerate() {
+            if members.is_empty() || si >= ns {
+                return fail(self);
+            }
+            let atom_start = sol_group_atoms.len() as u32;
+            let nonq_start = sol_group_nonq.len() as u32;
+            let excluded = sp.excl[si];
+            let mut nonq_tmp = Vec::with_capacity(members.len());
+            for &a in members {
+                if a >= ns {
+                    return fail(self);
+                }
+                sol_group_atoms.push(a as u32);
+                if !sp.is_q[a] {
+                    nonq_tmp.push(a as u32);
+                    if !excluded {
+                        if atom_sol_group[a] != u32::MAX {
+                            return fail(self);
+                        }
+                        atom_sol_group[a] = g as u32;
+                    }
+                }
+            }
+            nonq_tmp.sort_unstable();
+            sol_group_nonq.extend_from_slice(&nonq_tmp);
+            sol_groups.push(GpuSolGroup {
+                switch_atom: si as u32,
+                last_atom: *members.last().unwrap() as u32,
+                atom_start,
+                atom_end: sol_group_atoms.len() as u32,
+                nonq_start,
+                nonq_end: sol_group_nonq.len() as u32,
+                excluded: u32::from(excluded),
+                pad: 0,
+            });
+        }
+        let water_excl: Vec<u32> = (0..nwat).map(|w| u32::from(sp.excl[ns + 3 * w])).collect();
+        let atom_iac: Vec<u32> = sp.iac.iter().map(|&t| t as u32).collect();
+        let mut ljcod_table = Vec::with_capacity(ntypes * ntypes);
+        for ti in 0..ntypes {
+            for tj in 0..ntypes {
+                let code = sp.ljcod[ti][tj];
+                if !(1..=3).contains(&code) {
+                    return fail(self);
+                }
+                let c = usize::from(code - 1);
+                let lj_zero = sp.avdw[ti][c] * sp.avdw[tj][c] == 0.0
+                    && sp.bvdw[ti][c] * sp.bvdw[tj][c] == 0.0;
+                ljcod_table.push(u32::from(code) | (u32::from(lj_zero) << 8));
+            }
+        }
+        let masks = sp.gpu_excl_and_14();
+
+        // Upload static buffers.
+        let upload_u32 = |buf: &mut Shared<u32>, data: &[u32]| -> Result<(), String> {
+            if buf.len < data.len() {
+                *buf = Shared::new(&self.device, data.len().max(1))?;
+            }
+            buf.as_mut_slice()[..data.len()].copy_from_slice(data);
+            Ok(())
+        };
+        if self.lists.sol_groups.len < sol_groups.len() {
+            self.lists.sol_groups = Shared::new(&self.device, sol_groups.len().max(1))?;
+        }
+        self.lists.sol_groups.as_mut_slice()[..sol_groups.len()].copy_from_slice(&sol_groups);
+        upload_u32(&mut self.lists.sol_group_atoms, &sol_group_atoms)?;
+        upload_u32(&mut self.lists.sol_group_nonq, &sol_group_nonq)?;
+        upload_u32(&mut self.lists.atom_sol_group, &atom_sol_group)?;
+        upload_u32(&mut self.lists.water_excl, &water_excl)?;
+        upload_u32(&mut self.lists.atom_iac, &atom_iac)?;
+        upload_u32(&mut self.lists.ljcod_table, &ljcod_table)?;
+        if self.lists.excl_near.len < masks.excl_near.len() {
+            self.lists.excl_near = Shared::new(&self.device, masks.excl_near.len().max(1))?;
+        }
+        self.lists.excl_near.as_mut_slice()[..masks.excl_near.len()]
+            .copy_from_slice(&masks.excl_near);
+        upload_u32(&mut self.lists.excl_long_offsets, &masks.excl_long_offsets)?;
+        upload_u32(
+            &mut self.lists.excl_long_partners,
+            &masks.excl_long_partners,
+        )?;
+        if self.lists.p14_near.len < masks.p14_near.len() {
+            self.lists.p14_near = Shared::new(&self.device, masks.p14_near.len().max(1))?;
+        }
+        self.lists.p14_near.as_mut_slice()[..masks.p14_near.len()].copy_from_slice(&masks.p14_near);
+        upload_u32(&mut self.lists.p14_long_offsets, &masks.p14_long_offsets)?;
+        upload_u32(&mut self.lists.p14_long_partners, &masks.p14_long_partners)?;
+
+        // Allocate dynamic scratch buffers.
+        let pp_words = ncgp_sol.div_ceil(32);
+        let pw_words = nwat.div_ceil(32);
+        if self.lists.sol_bounds.len < ncgp_sol {
+            self.lists.sol_bounds = Shared::new(&self.device, ncgp_sol.max(1))?;
+        }
+        let ensure_u32 = |buf: &mut Shared<u32>, len: usize| -> Result<(), String> {
+            if buf.len < len {
+                *buf = Shared::new(&self.device, len.max(1))?;
+            }
+            Ok(())
+        };
+        ensure_u32(&mut self.lists.pp_near, ncgp_sol * pp_words)?;
+        ensure_u32(&mut self.lists.pp_field, ncgp_sol * pp_words)?;
+        ensure_u32(&mut self.lists.pw_near, ncgp_sol * pw_words)?;
+        ensure_u32(&mut self.lists.pw_field, ncgp_sol * pw_words)?;
+        ensure_u32(&mut self.lists.wp_near, nwat * pp_words)?;
+        ensure_u32(&mut self.lists.wp_field, nwat * pp_words)?;
+        ensure_u32(&mut self.lists.ww_near, nwat * pw_words)?;
+        ensure_u32(&mut self.lists.ww_field, nwat * pw_words)?;
+        if self.lists.atom_counts.len < n {
+            self.lists.atom_counts = Shared::new(&self.device, n.max(1))?;
+        }
+        if !self.lists.neigh_cap_pinned {
+            let initial_est = (n * 512).max(1 << 16);
+            if self.neigh.len < initial_est {
+                let mut new_neigh = Shared::new(&self.device, initial_est)?;
+                let old_len = self.neigh.len;
+                new_neigh.as_mut_slice()[..old_len].copy_from_slice(self.neigh.as_slice());
+                self.neigh = new_neigh;
+            }
+        }
+        if self.full.lrf.centre.len < ng_total {
+            self.full.lrf.centre = Shared::new(&self.device, ng_total.max(1))?;
+        }
+        if self.full.lrf.phi.len < ng_total * 20 {
+            self.full.lrf.phi = Shared::new(&self.device, (ng_total * 20).max(20))?;
+        }
+
+        let uni = ListUniforms {
+            natom: n as u32,
+            nat_solute: ns as u32,
+            nwat: nwat as u32,
+            ncgp_solute: ncgp_sol as u32,
+            ntypes: ntypes as u32,
+            switch_atoms: u32::from(sp.switch_atoms),
+            has_lrf: u32::from(has_lrf),
+            pp_words: pp_words as u32,
+            pw_words: pw_words as u32,
+            neigh_capacity: self.neigh.len as u32,
+            rcpp: rcpp_f,
+            rcpp2: rcpp2_f,
+            rcpw2: rcpw2_f,
+            rcww2: rcww2_f,
+            rclrf2: rclrf2_f,
+            pad0: 0,
+        };
+        self.lists.uni = uni;
+        self.lists.uniforms.as_mut_slice()[0] = uni;
+        self.lists.active = true;
+        self.lists.key = Some(ListTopoKey {
+            tables_id: sp.tables_id(),
+            natom: n,
+            nat_solute: ns,
+            nwat,
+            ncgp_solute: ncgp_sol,
+            ng_total,
+            ntypes,
+            switch_atoms: sp.switch_atoms,
+            has_lrf,
+            rcpp: rcpp.to_bits(),
+            rcpw: rcpw.to_bits(),
+            rcww: rcww.to_bits(),
+            rc_lrf: rc_lrf.map(f64::to_bits),
+            excl: sp.excl.clone(),
+            is_q: sp.is_q.clone(),
+            ljcod: sp.ljcod.clone(),
+        });
+        Ok(true)
+    }
+
+    /// Grows the shared GPU `neigh` buffer to at least `min_cap` entries and
+    /// refreshes `ListUniforms::neigh_capacity`.
+    pub fn grow_neigh(&mut self, needed: usize) -> Result<(), String> {
+        assert!(
+            self.pending.is_none() && self.resident.pending_batch.is_none(),
+            "Metal: cannot grow neigh buffer during a GPU pass"
+        );
+        let new_cap = ((needed.saturating_mul(3) / 2).max(needed + 1024)).max(1 << 16);
+        self.neigh = Shared::new(&self.device, new_cap)?;
+        self.lists.neigh_cap_pinned = false;
+        self.lists.uni.neigh_capacity = new_cap as u32;
+        self.lists.uniforms.as_mut_slice()[0] = self.lists.uni;
+        Ok(())
+    }
+
+    /// Test helper: sets `neigh` buffer capacity to `cap` (pinned until a
+    /// bit-16 overflow triggers [`Self::grow_neigh`]).
+    pub fn set_neigh_capacity_for_test(&mut self, cap: usize) -> Result<(), String> {
+        assert!(
+            self.pending.is_none() && self.resident.pending_batch.is_none(),
+            "Metal: cannot resize neigh buffer during a GPU pass"
+        );
+        let cap = cap.max(1);
+        self.neigh = Shared::new(&self.device, cap)?;
+        self.lists.neigh_cap_pinned = true;
+        self.lists.uni.neigh_capacity = cap as u32;
+        self.lists.uniforms.as_mut_slice()[0] = self.lists.uni;
+        Ok(())
+    }
+
+    /// Encodes all GPU pair-list, neighbour-table, and LRF rebuild kernels into
+    /// an active concurrent compute encoder (6 barriers, ready for `pair_forces`).
+    #[allow(unsafe_code)]
+    fn encode_gpu_rebuild(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        let u = self.lists.uni;
+        let ng_total = (u.ncgp_solute + u.nwat) as usize;
+        let ncgp_sol = u.ncgp_solute as usize;
+        let nwat = u.nwat as usize;
+        let pp_words = u.pp_words as usize;
+        let pw_words = u.pw_words as usize;
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+
+        // Stage 1 (concurrent): `rebuild_group_bounds` + `rebuild_ww_shells`.
+        if ng_total > 0 {
+            encoder.setComputePipelineState(&self.lists.bounds_pipe);
+            for (index, buffer) in [
+                &self.atoms.buf,
+                &self.lists.sol_groups.buf,
+                &self.lists.sol_group_atoms.buf,
+                &self.lists.sol_bounds.buf,
+                &self.full.lrf.centre.buf,
+                &self.resident.batch_error_flag.buf,
+                &self.lists.uniforms.buf,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // SAFETY: bindings 0..7 of `rebuild_group_bounds`, offset 0, buffers owned by `self`.
+                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+            }
+            encoder.dispatchThreads_threadsPerThreadgroup(
+                size(ng_total),
+                size(self.lists.bounds_width),
+            );
+        }
+        if nwat > 0 && pw_words > 0 {
+            encoder.setComputePipelineState(&self.lists.ww_pipe);
+            for (index, buffer) in [
+                &self.atoms.buf,
+                &self.lists.water_excl.buf,
+                &self.lists.ww_near.buf,
+                &self.lists.ww_field.buf,
+                &self.lists.uniforms.buf,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // SAFETY: bindings 0..5 of `rebuild_ww_shells`, offset 0, buffers owned by `self`.
+                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+            }
+            encoder.dispatchThreads_threadsPerThreadgroup(
+                size(nwat * pw_words),
+                size(self.lists.ww_width),
+            );
+        }
+        encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+
+        // Stage 2 (concurrent): `rebuild_pp_shells` + `rebuild_pw_shells`.
+        if ncgp_sol > 0 {
+            encoder.setComputePipelineState(&self.lists.pp_pipe);
+            for (index, buffer) in [
+                &self.atoms.buf,
+                &self.lists.sol_groups.buf,
+                &self.lists.sol_group_atoms.buf,
+                &self.lists.sol_bounds.buf,
+                &self.lists.pp_near.buf,
+                &self.lists.pp_field.buf,
+                &self.lists.uniforms.buf,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // SAFETY: bindings 0..7 of `rebuild_pp_shells`, offset 0, buffers owned by `self`.
+                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+            }
+            encoder.dispatchThreadgroups_threadsPerThreadgroup(size(ncgp_sol), size(256));
+        }
+        if ncgp_sol > 0 && nwat > 0 {
+            encoder.setComputePipelineState(&self.lists.pw_pipe);
+            for (index, buffer) in [
+                &self.atoms.buf,
+                &self.lists.sol_groups.buf,
+                &self.lists.sol_group_atoms.buf,
+                &self.lists.sol_bounds.buf,
+                &self.lists.water_excl.buf,
+                &self.lists.pw_near.buf,
+                &self.lists.pw_field.buf,
+                &self.lists.uniforms.buf,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // SAFETY: bindings 0..8 of `rebuild_pw_shells`, offset 0, buffers owned by `self`.
+                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+            }
+            encoder.dispatchThreadgroups_threadsPerThreadgroup(size(ncgp_sol), size(256));
+        }
+        encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+
+        // Stage 3: `transpose_pw_to_wp`.
+        if nwat > 0 && pp_words > 0 {
+            encoder.setComputePipelineState(&self.lists.transpose_pipe);
+            for (index, buffer) in [
+                &self.lists.pw_near.buf,
+                &self.lists.pw_field.buf,
+                &self.lists.wp_near.buf,
+                &self.lists.wp_field.buf,
+                &self.lists.uniforms.buf,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // SAFETY: bindings 0..5 of `transpose_pw_to_wp`, offset 0, buffers owned by `self`.
+                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+            }
+            encoder.dispatchThreads_threadsPerThreadgroup(
+                size(nwat * pp_words),
+                size(self.lists.transpose_width),
+            );
+            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        }
+
+        // Stage 4: `count_neigh`.
+        encoder.setComputePipelineState(&self.lists.count_pipe);
+        for (index, buffer) in [
+            &self.atoms.buf,
+            &self.lists.sol_groups.buf,
+            &self.lists.sol_group_nonq.buf,
+            &self.lists.atom_sol_group.buf,
+            &self.lists.water_excl.buf,
+            &self.lists.atom_iac.buf,
+            &self.lists.ljcod_table.buf,
+            &self.lists.excl_near.buf,
+            &self.lists.excl_long_offsets.buf,
+            &self.lists.excl_long_partners.buf,
+            &self.lists.pp_near.buf,
+            &self.lists.pw_near.buf,
+            &self.lists.wp_near.buf,
+            &self.lists.ww_near.buf,
+            &self.lists.atom_counts.buf,
+            &self.lists.uniforms.buf,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // SAFETY: bindings 0..16 of `count_neigh`, offset 0, buffers owned by `self`.
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        encoder
+            .dispatchThreads_threadsPerThreadgroup(size(self.natom), size(self.lists.count_width));
+        encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+
+        // Stage 5 (concurrent): `prefix_sum_offsets` + `build_lrf_fields`.
+        encoder.setComputePipelineState(&self.lists.prefix_pipe);
+        for (index, buffer) in [
+            &self.lists.atom_counts.buf,
+            &self.offsets.buf,
+            &self.lists.total_neigh.buf,
+            &self.resident.batch_error_flag.buf,
+            &self.lists.uniforms.buf,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // SAFETY: bindings 0..5 of `prefix_sum_offsets`, offset 0, buffers owned by `self`.
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        encoder.dispatchThreadgroups_threadsPerThreadgroup(size(1), size(256));
+
+        if u.has_lrf != 0 && ng_total > 0 {
+            encoder.setComputePipelineState(&self.lists.lrf_pipe);
+            for (index, buffer) in [
+                &self.atoms.buf,
+                &self.lists.sol_groups.buf,
+                &self.lists.sol_group_nonq.buf,
+                &self.lists.water_excl.buf,
+                &self.lists.pp_field.buf,
+                &self.lists.pw_field.buf,
+                &self.lists.wp_field.buf,
+                &self.lists.ww_field.buf,
+                &self.full.lrf.centre.buf,
+                &self.full.lrf.phi.buf,
+                &self.lists.uniforms.buf,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // SAFETY: bindings 0..11 of `build_lrf_fields`, offset 0, buffers owned by `self`.
+                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+            }
+            encoder.dispatchThreadgroups_threadsPerThreadgroup(size(ng_total), size(128));
+        }
+        encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+
+        // Stage 6: `fill_neigh`.
+        encoder.setComputePipelineState(&self.lists.fill_pipe);
+        for (index, buffer) in [
+            &self.atoms.buf,
+            &self.lists.sol_groups.buf,
+            &self.lists.sol_group_nonq.buf,
+            &self.lists.atom_sol_group.buf,
+            &self.lists.water_excl.buf,
+            &self.lists.atom_iac.buf,
+            &self.lists.ljcod_table.buf,
+            &self.lists.excl_near.buf,
+            &self.lists.excl_long_offsets.buf,
+            &self.lists.excl_long_partners.buf,
+            &self.lists.p14_near.buf,
+            &self.lists.p14_long_offsets.buf,
+            &self.lists.p14_long_partners.buf,
+            &self.lists.pp_near.buf,
+            &self.lists.pw_near.buf,
+            &self.lists.wp_near.buf,
+            &self.lists.ww_near.buf,
+            &self.offsets.buf,
+            &self.neigh.buf,
+            &self.resident.batch_error_flag.buf,
+            &self.lists.uniforms.buf,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // SAFETY: bindings 0..21 of `fill_neigh`, offset 0, buffers owned by `self`;
+            // writes stay within `offsets[i]` bounded by `neigh_capacity` (checked before
+            // writing via `batch_error_flag & 16u`).
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        encoder
+            .dispatchThreads_threadsPerThreadgroup(size(self.natom), size(self.lists.fill_width));
+        encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+    }
+
+    /// Runs one standalone GPU list + LRF rebuild at `x`, growing `neigh`
+    /// transparently if needed (used both for mid-epoch overflow recovery and
+    /// for [`Self::rebuild_lists_isolated`]).
+    pub fn rebuild_lists_at(&mut self, x: &[f64]) -> Result<usize, String> {
+        assert!(
+            self.pending.is_none() && self.resident.pending_batch.is_none(),
+            "Metal: rebuild_lists_at during a GPU pass"
+        );
+        assert!(
+            self.lists.active,
+            "Metal: sync_list_topology must succeed first"
+        );
+        self.resident.state_resident = false;
+        self.upload_positions(x);
+        for _ in 0..2 {
+            self.resident.batch_error_flag.as_mut_slice()[0] = 0;
+            self.lists.total_neigh.as_mut_slice()[0] = 0;
+            let command = self
+                .queue
+                .commandBuffer()
+                .expect("Metal: no command buffer");
+            let encoder = command
+                .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+                .expect("Metal: no compute encoder");
+            self.encode_gpu_rebuild(&encoder);
+            encoder.endEncoding();
+            command.commit();
+            command.waitUntilCompleted();
+            if command.status() != MTLCommandBufferStatus::Completed {
+                let why = command
+                    .error()
+                    .map_or_else(String::new, |e| e.localizedDescription().to_string());
+                panic!("Metal: GPU list rebuild command buffer failed: {why}");
+            }
+            let flag = self.resident.batch_error_flag.as_slice()[0];
+            let total = self.lists.total_neigh.as_slice()[0] as usize;
+            if (flag & 16) != 0 {
+                self.grow_neigh(total)?;
+                continue;
+            }
+            if flag != 0 {
+                return Err(format!("GPU list rebuild flagged error {flag:#x}"));
+            }
+            return Ok(total);
+        }
+        Err("GPU list rebuild exceeded capacity retry limit".into())
+    }
+
+    /// Diagnostic hook for `I8.a(1)`: runs GPU pair-list + LRF rebuild at `x`
+    /// and returns the resulting `offsets`, `neigh`, and LRF centre/phi buffers.
+    pub fn rebuild_lists_isolated(&mut self, x: &[f64]) -> Result<GpuRebuildCheck, String> {
+        let total_neigh = self.rebuild_lists_at(x)?;
+        let ng_total = (self.lists.uni.ncgp_solute + self.lists.uni.nwat) as usize;
+        let offsets = self.offsets.as_slice()[..self.natom].to_vec();
+        let neigh = self.neigh.as_slice()[..total_neigh].to_vec();
+        let origin = self.origin;
+        let mut lrf_centres = Vec::with_capacity(ng_total);
+        let mut lrf_phi0 = Vec::with_capacity(ng_total);
+        for lc in &self.full.lrf.centre.as_slice()[..ng_total] {
+            lrf_centres.push([
+                f64::from(lc.hi[0]) + f64::from(lc.lo[0]) + origin[0],
+                f64::from(lc.hi[1]) + f64::from(lc.lo[1]) + origin[1],
+                f64::from(lc.hi[2]) + f64::from(lc.lo[2]) + origin[2],
+            ]);
+            lrf_phi0.push(f64::from(lc.phi0_hi) + f64::from(lc.phi0_lo));
+        }
+        let phi_slice = &self.full.lrf.phi.as_slice()[..ng_total * 20];
+        let mut lrf_phi20 = Vec::with_capacity(ng_total);
+        for g in 0..ng_total {
+            let mut row = [0.0f32; 20];
+            row.copy_from_slice(&phi_slice[20 * g..20 * (g + 1)]);
+            lrf_phi20.push(row);
+        }
+        Ok(GpuRebuildCheck {
+            offsets,
+            neigh,
+            total_neigh,
+            lrf_centres,
+            lrf_phi0,
+            lrf_phi20,
+        })
     }
 
     /// Syncs `fix_shell`/`radial` and `aux_terms` (Gapsys `Q–Q` + input
@@ -9053,6 +11059,14 @@ impl MetalPairs {
             pad2: 0.0,
         };
 
+        let gpu_rebuilds = requests.iter().filter(|r| r.rebuild_lists).count();
+        if gpu_rebuilds > 0 {
+            assert!(
+                self.lists.active,
+                "Metal: sync_list_topology must succeed before GPU list rebuilds"
+            );
+            self.lists.total_neigh.as_mut_slice()[0] = 0;
+        }
         self.full.nonfinite_flag.as_mut_slice()[0] = 0;
         self.resident.batch_error_flag.as_mut_slice()[0] = 0;
 
@@ -9075,6 +11089,10 @@ impl MetalPairs {
             let obs = req.observed;
             let step_off = s * size_of::<StepIntUniform>();
             let wpol_off = s * size_of::<WpolUniformSlot>();
+
+            if req.rebuild_lists {
+                self.encode_gpu_rebuild(&encoder);
+            }
 
             // Phase 1: concurrent force terms.
             let (pair_pipe, width, pair_out_buf) = if obs {
@@ -9182,22 +11200,24 @@ impl MetalPairs {
             nsh,
             rwat_bits: restraints.rwat.to_bits(),
             fk_wsphere_bits: restraints.fk_wsphere.to_bits(),
+            gpu_rebuilds,
         });
         self.stats.submit += t.elapsed().as_secs_f64();
         Ok(())
     }
 
-    /// Waits for [`Self::submit_gpu_batch`], checks GPU error/nonfinite flags,
-    /// downloads final `(x, v, thermo_state, shells)` and per-step temperatures
-    /// / snapshots. Returns `None` on any mid-batch error, nonfinite value,
-    /// constraint failure, or hot atom (invalidating resident state and leaving
-    /// caller's `(x, v, shells)` untouched for clean rollback + single-step replay).
+    /// Waits for [`Self::submit_gpu_batch`], checks GPU error/nonfinite/overflow
+    /// flags, downloads final `(x, v, thermo_state, shells)` and per-step
+    /// temperatures / snapshots. Returns [`BatchFinish::CapacityOverflow`] when
+    /// `neigh` capacity was exceeded during a GPU list rebuild (caller grows
+    /// `neigh` and retries), or [`BatchFinish::Error`] on any physics error
+    /// (leaving caller's `(x, v, shells)` untouched for single-step rollback).
     pub fn finish_gpu_batch(
         &mut self,
         x: &mut [f64],
         v: &mut [f64],
         shells: &mut [Shell],
-    ) -> Option<BatchOutcome> {
+    ) -> BatchFinish {
         let PendingBatch {
             command,
             committed,
@@ -9208,6 +11228,7 @@ impl MetalPairs {
             nsh,
             rwat_bits,
             fk_wsphere_bits,
+            gpu_rebuilds,
         } = self
             .resident
             .pending_batch
@@ -9226,8 +11247,23 @@ impl MetalPairs {
         let gpu_s = command.GPUEndTime() - command.GPUStartTime();
         let t_read = Instant::now();
 
-        let err_flags =
-            self.full.nonfinite_flag.as_slice()[0] | self.resident.batch_error_flag.as_slice()[0];
+        let nf_flag = self.full.nonfinite_flag.as_slice()[0];
+        let b_flag = self.resident.batch_error_flag.as_slice()[0];
+        if (b_flag & 16u32) != 0 {
+            let needed = self.lists.total_neigh.as_slice()[0] as usize;
+            self.full.nonfinite_flag.as_mut_slice()[0] = 0;
+            self.resident.batch_error_flag.as_mut_slice()[0] = 0;
+            self.q.q_out.as_mut_slice().fill([0.0; 8]);
+            self.full.wpol.last_shells.clear();
+            self.resident.state_resident = false;
+            self.resident.last_downloaded_thermo = None;
+            self.stats.wait += wait_s;
+            self.stats.turnaround += turnaround_s;
+            self.stats.gpu += gpu_s;
+            self.stats.read += t_read.elapsed().as_secs_f64();
+            return BatchFinish::CapacityOverflow(needed);
+        }
+        let err_flags = nf_flag | b_flag;
         let mut ok = err_flags == 0;
         let two = |h: f32, l: f32| f64::from(h) + f64::from(l);
         let n_steps = steps.len();
@@ -9397,7 +11433,7 @@ impl MetalPairs {
             self.stats.turnaround += turnaround_s;
             self.stats.gpu += gpu_s;
             self.stats.read += t_read.elapsed().as_secs_f64();
-            return None;
+            return BatchFinish::Error;
         }
 
         if with_wpol {
@@ -9417,6 +11453,7 @@ impl MetalPairs {
         self.stats.resident_steps += n_steps;
         self.stats.resident_gpu += gpu_s;
         self.stats.resident_turnaround += turnaround_s;
+        self.stats.gpu_list_rebuilds += gpu_rebuilds;
         self.stats.calls += n_steps;
         self.stats.calls_grad_only += n_steps - n_obs;
         self.stats.full_calls += n_steps;
@@ -9432,7 +11469,7 @@ impl MetalPairs {
         self.stats.gpu += gpu_s;
         self.stats.read += t_read.elapsed().as_secs_f64();
 
-        Some(BatchOutcome {
+        BatchFinish::Ok(BatchOutcome {
             steps: step_outs,
             tscale,
             tscale_excl,
@@ -9960,6 +11997,13 @@ impl MetalPairs {
             self.encode_bonded_phase1_full(enc, false);
             self.encode_aux_phase1(enc);
         }));
+        let t_rebuild = if self.lists.active {
+            time_pass(Box::new(|enc| {
+                self.encode_gpu_rebuild(enc);
+            }))
+        } else {
+            0.0
+        };
         format!(
             "GPU kernel breakdown ({n_rep} reps, ms/call):\n  \
              pair_forces(grad): {t_pair:.4}\n  \
@@ -9975,8 +12019,10 @@ impl MetalPairs {
              settle:            {t_settle:.4}\n  \
              vel_and_ekin:      {t_vel:.4}\n  \
              temp_update:       {t_temp:.4}\n  \
+             gpu_list_lrf_reb:  {t_rebuild:.4} ({:.4} ms/step @ 25)\n  \
              sum_phases:        {:.4}\n",
             self.resident.lincs_all_small,
+            t_rebuild / 25.0,
             t_p1_all
                 + t_q2.max(t_wpol)
                 + t_combine
@@ -9984,6 +12030,7 @@ impl MetalPairs {
                 + t_lincs.max(t_settle)
                 + t_vel
                 + t_temp
+                + t_rebuild / 25.0
         )
     }
 
@@ -10000,7 +12047,8 @@ impl MetalPairs {
              GPU solute bonded: {} calls ({} bonds, {} angles, {} torsions, {} impropers), {} nonfinite fallbacks\n  \
              GPU Gapsys Q pairs: {} calls ({} solute partners, {} CPU fallback pairs, {} waters), {} nonfinite fallbacks\n  \
              GPU full-force steps: {} calls ({} with energies), {} nonfinite fallbacks\n  \
-             GPU resident batches: {} batches ({} steps, {:.3} ms/step GPU, {:.3} ms/batch turnaround), {} rollbacks\n",
+             GPU resident batches: {} batches ({} steps, {:.3} ms/step GPU, {:.3} ms/batch turnaround), {} rollbacks\n  \
+             GPU list+LRF rebuilds: {} rebuilds\n",
             self.device_name(),
             s.calls,
             s.calls_grad_only,
@@ -10034,6 +12082,7 @@ impl MetalPairs {
             per(s.resident_gpu, s.resident_steps),
             per(s.resident_turnaround, s.resident_batches),
             s.resident_rollbacks,
+            s.gpu_list_rebuilds,
         )
     }
 }

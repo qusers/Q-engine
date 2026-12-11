@@ -64,6 +64,17 @@ pub(crate) struct AtomParams {
     pub typ: u32,
 }
 
+/// Solute-atom exclusion and 1-4 lookup tables packed for GPU pair-list rebuilds.
+#[cfg_attr(not(all(feature = "metal", target_os = "macos")), allow(dead_code))]
+pub(crate) struct GpuPairMasks {
+    pub excl_near: Vec<[u32; 2]>,
+    pub excl_long_offsets: Vec<u32>,
+    pub excl_long_partners: Vec<u32>,
+    pub p14_near: Vec<[u32; 2]>,
+    pub p14_long_offsets: Vec<u32>,
+    pub p14_long_partners: Vec<u32>,
+}
+
 /// The mixed LJ factors `[a, b]` (`V_a = a·r⁻¹²`, `V_b = b·r⁻⁶`) as Q's
 /// kernels form them. Geometric: `[A_i·A_j, B_i·B_j]`. Arithmetic: Q's
 /// `b*a*a*r6*r6` is `((b·a)·a)·r6·r6` and `2*b*a*r6` is `((2·b)·a)·r6`,
@@ -326,6 +337,9 @@ impl SolutePairs {
                 self.listexlong.insert(i, j);
             }
         }
+        if !fep.excluded_pairs.is_empty() {
+            self.tables_id = next_tables_id();
+        }
         Ok(())
     }
 
@@ -345,12 +359,84 @@ impl SolutePairs {
         }
     }
 
-    fn excluded(&self, i: usize, j: usize) -> bool {
+    pub(crate) fn excluded(&self, i: usize, j: usize) -> bool {
         self.neighbour(&self.listex, &self.listexlong, i, j)
     }
 
-    fn one_four(&self, i: usize, j: usize) -> bool {
+    pub(crate) fn one_four(&self, i: usize, j: usize) -> bool {
         self.neighbour(&self.list14, &self.list14long, i, j)
+    }
+
+    /// Packs solute-atom exclusions and 1-4 partners into O(1) +/-32 bitmasks
+    /// (`[lo_mask, hi_mask]`) plus sorted CSR arrays for `|j - i| > 32`, for
+    /// GPU pair-list construction (`metal.rs`).
+    #[cfg_attr(not(all(feature = "metal", target_os = "macos")), allow(dead_code))]
+    pub(crate) fn gpu_excl_and_14(&self) -> GpuPairMasks {
+        let pack = |bits: &[[bool; MAX_NBR_RANGE]],
+                    long: &LongPairs|
+         -> (Vec<[u32; 2]>, Vec<u32>, Vec<u32>) {
+            let ns = self.nat_solute;
+            let mut near = vec![[0u32; 2]; ns];
+            let mut long_adj: Vec<Vec<u32>> = vec![Vec::new(); ns];
+            let mut add = |a: usize, b: usize| {
+                if a >= ns || b >= ns || a == b {
+                    return;
+                }
+                if b > a {
+                    let d = b - a;
+                    if d <= 32 {
+                        near[a][1] |= 1u32 << (d - 1);
+                    } else {
+                        long_adj[a].push(b as u32);
+                    }
+                } else {
+                    let d = a - b;
+                    if d <= 32 {
+                        near[a][0] |= 1u32 << (d - 1);
+                    } else {
+                        long_adj[a].push(b as u32);
+                    }
+                }
+            };
+            for (lo, row) in bits.iter().enumerate().take(ns) {
+                for (off, &flag) in row.iter().enumerate() {
+                    if flag {
+                        let hi = lo + off + 1;
+                        if hi < ns {
+                            add(lo, hi);
+                            add(hi, lo);
+                        }
+                    }
+                }
+            }
+            for &(lo, hi) in &long.pairs {
+                if lo < ns && hi < ns && lo != hi {
+                    add(lo, hi);
+                    add(hi, lo);
+                }
+            }
+            let mut offsets = Vec::with_capacity(ns + 1);
+            let mut partners = Vec::new();
+            offsets.push(0u32);
+            for adj in &mut long_adj {
+                adj.sort_unstable();
+                adj.dedup();
+                partners.extend_from_slice(adj);
+                offsets.push(partners.len() as u32);
+            }
+            (near, offsets, partners)
+        };
+        let (excl_near, excl_long_offsets, excl_long_partners) =
+            pack(&self.listex, &self.listexlong);
+        let (p14_near, p14_long_offsets, p14_long_partners) = pack(&self.list14, &self.list14long);
+        GpuPairMasks {
+            excl_near,
+            excl_long_offsets,
+            excl_long_partners,
+            p14_near,
+            p14_long_offsets,
+            p14_long_partners,
+        }
     }
 
     /// Q main's `compute_cgp_bounds` (used without switching atoms): per

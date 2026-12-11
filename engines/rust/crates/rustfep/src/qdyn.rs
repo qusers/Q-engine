@@ -679,15 +679,19 @@ pub fn run_loaded_configured(
     let mut istep = 0usize;
     while istep < nsteps {
         if sys.can_gpu_batch() && !sys.volume_step(istep) {
-            if istep.is_multiple_of(sys.nb_cycle) {
+            let gpu_rebuild = sys.can_gpu_rebuild();
+            if gpu_rebuild {
+                sys.ensure_q_lists_for_gpu(&x);
+            } else if istep.is_multiple_of(sys.nb_cycle) || sys.gpu_lists_dirty {
                 let t_nb = std::time::Instant::now();
                 sys.make_pair_lists(&x);
                 crate::par::profile::add(0, t_nb);
             }
-            let next_rebuild = ((istep / sys.nb_cycle) + 1) * sys.nb_cycle;
-            let mut cap = nsteps
-                .min(next_rebuild)
-                .min(istep + crate::md::MAX_GPU_BATCH_STEPS);
+            let mut cap = nsteps.min(istep + crate::md::MAX_GPU_BATCH_STEPS);
+            if !gpu_rebuild {
+                let next_rebuild = ((istep / sys.nb_cycle) + 1) * sys.nb_cycle;
+                cap = cap.min(next_rebuild);
+            }
             if sys.metal_max_batch > 0 {
                 cap = cap.min(istep + sys.metal_max_batch);
             }
@@ -720,6 +724,7 @@ pub fn run_loaded_configured(
                     foreign,
                     want_trj: is_trj,
                     want_grms: log_block && inp.force_rms,
+                    rebuild_lists: gpu_rebuild && s.is_multiple_of(sys.nb_cycle),
                 });
                 snaps_used += step_snaps;
                 s += 1;
@@ -804,6 +809,11 @@ pub fn run_loaded_configured(
                 }
                 istep += batch_len;
                 continue;
+            }
+            if gpu_rebuild && !istep.is_multiple_of(sys.nb_cycle) && sys.gpu_lists_dirty {
+                let t_nb = std::time::Instant::now();
+                sys.make_pair_lists(&x);
+                crate::par::profile::add(0, t_nb);
             }
         }
         let log_block = qgpu_log::wants_block(istep, inp.iout_cycle);

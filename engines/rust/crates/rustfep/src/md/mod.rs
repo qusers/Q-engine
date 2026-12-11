@@ -68,12 +68,14 @@ use periodic::PbcOptions;
 pub use periodic::{Npt, VolumeMove};
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
-use crate::metal::{BatchStepRequest, Finish, IntegratorParams, MetalPairs};
+use crate::metal::{
+    BatchFinish, BatchStepRequest, Finish, FullGpuEnergies, IntegratorParams, MetalPairs,
+};
 
-/// Maximum MD steps in one GPU-resident batch (`nb_cycle = 25` fits in one batch).
-pub const MAX_GPU_BATCH_STEPS: usize = 32;
+/// Maximum MD steps in one GPU-resident batch (up to 8 × 25-step epochs).
+pub const MAX_GPU_BATCH_STEPS: usize = 200;
 /// Maximum pre-integration observed + post-integration trajectory snapshots in one batch.
-pub const MAX_GPU_BATCH_SNAPS: usize = 16;
+pub const MAX_GPU_BATCH_SNAPS: usize = 48;
 
 /// Per-step observation specification for [`System::step_gpu_batch`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -86,6 +88,8 @@ pub struct GpuBatchStepSpec {
     pub want_trj: bool,
     /// Whether the RMS gradient (`force_rms`) is needed on this step.
     pub want_grms: bool,
+    /// Whether GPU pair-list, neighbour-table, and LRF rebuild kernels must run before this step.
+    pub rebuild_lists: bool,
 }
 
 /// Per-step outcome returned by [`System::step_gpu_batch`].
@@ -115,6 +119,7 @@ mod no_metal {
         pub q_nonfinite: bool,
     }
 
+    #[derive(Clone, Copy)]
     pub struct FullGpuEnergies {
         pub pairs: [f64; 6],
         pub bonded: [f64; 4],
@@ -148,6 +153,13 @@ mod no_metal {
         pub observed: bool,
         pub want_trj: bool,
         pub want_grms: bool,
+        pub rebuild_lists: bool,
+    }
+
+    pub enum BatchFinish {
+        Ok(BatchOutcome),
+        CapacityOverflow(usize),
+        Error,
     }
 
     pub struct BatchStepResult {
@@ -214,6 +226,31 @@ mod no_metal {
             _: &crate::nonbonded::SolutePairs,
             _: u64,
         ) -> Result<bool, String> {
+            match *self {}
+        }
+        pub fn sync_lrf_topology(
+            &mut self,
+            _: &crate::nonbonded::SolutePairs,
+            _: bool,
+        ) -> Result<bool, String> {
+            match *self {}
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub fn sync_list_topology(
+            &mut self,
+            _: &crate::nonbonded::SolutePairs,
+            _: &crate::solvent::Solvent,
+            _: f64,
+            _: f64,
+            _: f64,
+            _: Option<f64>,
+        ) -> Result<bool, String> {
+            match *self {}
+        }
+        pub fn grow_neigh(&mut self, _: usize) -> Result<(), String> {
+            match *self {}
+        }
+        pub fn rebuild_lists_at(&mut self, _: &[f64]) -> Result<usize, String> {
             match *self {}
         }
         #[allow(clippy::too_many_arguments)]
@@ -284,7 +321,7 @@ mod no_metal {
             _: &mut [f64],
             _: &mut [f64],
             _: &mut [crate::restraints::Shell],
-        ) -> Option<BatchOutcome> {
+        ) -> BatchFinish {
             match *self {}
         }
         pub fn report(&self) -> String {
@@ -296,7 +333,9 @@ mod no_metal {
     }
 }
 #[cfg(not(all(feature = "metal", target_os = "macos")))]
-use no_metal::{BatchStepRequest, Finish, IntegratorParams, MetalPairs};
+use no_metal::{
+    BatchFinish, BatchStepRequest, Finish, FullGpuEnergies, IntegratorParams, MetalPairs,
+};
 
 /// Q's `boltz` (default `REAL`).
 pub const BOLTZ: f32 = 0.001986;
@@ -538,8 +577,17 @@ pub struct System {
     /// Whether the Metal path keeps dynamics state GPU-resident across multi-step
     /// batches (default `true`; switchable via [`Self::set_metal_gpu_resident`]).
     pub(crate) metal_gpu_resident: bool,
-    /// Maximum steps per GPU-resident batch (0 = default/unlimited up to `nb_cycle`
-    /// and [`MAX_GPU_BATCH_STEPS`]; switchable via [`Self::set_metal_max_batch`]).
+    /// Whether the Metal path rebuilds sphere pair lists, neighbour tables, and
+    /// 20-component LRF fields directly on the GPU inside multi-epoch batches
+    /// (default `true`; switchable via [`Self::set_metal_gpu_lists`]).
+    pub(crate) metal_gpu_lists: bool,
+    /// `true` once on-GPU list/LRF rebuilds have superseded CPU `pairs`/`pw`/`ww`/`lrf`.
+    pub(crate) gpu_lists_dirty: bool,
+    /// Coordinates of the most recent on-GPU list/LRF rebuild (for exact recovery
+    /// if a mid-epoch batch overflows `neigh` capacity or rolls back).
+    pub(crate) last_gpu_rebuild_x: Option<Vec<f64>>,
+    /// Maximum steps per GPU-resident batch (0 = default/unlimited up to
+    /// [`MAX_GPU_BATCH_STEPS`]; switchable via [`Self::set_metal_max_batch`]).
     pub(crate) metal_max_batch: usize,
 }
 
@@ -1021,6 +1069,122 @@ impl System {
             cpu_temps,
         })
     }
+
+    /// Diagnostic hook for `I8.a(1)`: compares an isolated GPU pair-list +
+    /// neighbour-table + 20-component LRF rebuild at `x` against CPU
+    /// `NeighbourTable::build` and `Lrf::build_with_shells` (plus isolated GPU
+    /// vs CPU LRF force/energy evaluation from the GPU-built LRF fields).
+    pub fn metal_gpu_rebuild_check(&mut self, x: &[f64]) -> Option<MetalGpuRebuildCheck> {
+        let _ = self.gpu.as_ref()?;
+        let saved_stats = self.gpu.as_ref().unwrap().stats;
+        let has_lrf = self.rc_lrf.is_some();
+
+        // 1. CPU reference pair lists, NeighbourTable, and LRF.
+        let (pairs, pw, ww, cpu_lrf) = if let Some(rc) = self.rc_lrf {
+            let pp = crate::nonbonded::PpShells::new(&self.sp, x, self.rcpp, rc);
+            let pw_s = crate::solvent::PwShells::new(&self.sp, &self.sv, x, self.rcpw, rc);
+            let ww_s = crate::solvent::WwShells::new(&self.sp, &self.sv, x, self.rcww, rc);
+            let lrf =
+                crate::lrf::Lrf::build_with_shells(&self.sp, &self.sv, x, &pp, &pw_s, &ww_s, true);
+            (
+                pp.pairs(&self.sp),
+                pw_s.pairs(&self.sp, &self.sv),
+                ww_s.ww_list(&self.sv),
+                Some(lrf),
+            )
+        } else {
+            (
+                self.sp.list(x, self.rcpp),
+                self.sv.pw_list(&self.sp, x, self.rcpw),
+                self.sv.ww_list(&self.sp, x, self.rcww),
+                None,
+            )
+        };
+        let mut cpu_table = crate::neighbours::NeighbourTable::default();
+        cpu_table.build(self.natom, self.nat_solute, &pairs, &pw, &ww);
+        let mut lrf_cpu_grad = vec![0.0; x.len()];
+        let lrf_cpu_energy = cpu_lrf
+            .as_ref()
+            .map_or(0.0, |lrf| lrf.energy(&self.sp, x, &mut lrf_cpu_grad));
+
+        // 2. GPU rebuild (lists + LRF) and isolated LRF force/energy evaluation.
+        let gpu = self.gpu.as_mut().unwrap();
+        gpu.sync(&self.sp, &self.sv)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let topo_ok = gpu
+            .sync_lrf_topology(&self.sp, has_lrf)
+            .unwrap_or_else(|e| panic!("{e}"))
+            && gpu
+                .sync_list_topology(
+                    &self.sp,
+                    &self.sv,
+                    self.rcpp,
+                    self.rcpw,
+                    self.rcww,
+                    self.rc_lrf,
+                )
+                .unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            topo_ok,
+            "metal_gpu_rebuild_check: GPU list topology rejected"
+        );
+        let gpu_reb = gpu
+            .rebuild_lists_isolated(x)
+            .unwrap_or_else(|e| panic!("metal_gpu_rebuild_check GPU rebuild failed: {e}"));
+        let mut lrf_gpu_grad = vec![0.0; x.len()];
+        let mut dummy_shells = self.restraints.shells.clone();
+        let lrf_gpu_energy = if has_lrf {
+            gpu.check_full_isolated(
+                crate::metal::FullTerm::Lrf,
+                x,
+                0,
+                self.last_tfree,
+                &self.restraints,
+                &mut lrf_gpu_grad,
+                &mut dummy_shells,
+            )
+            .lrf
+        } else {
+            0.0
+        };
+        gpu.stats = saved_stats;
+
+        Some(MetalGpuRebuildCheck {
+            gpu: gpu_reb,
+            cpu_offsets: cpu_table.offsets().to_vec(),
+            cpu_neigh: cpu_table.entries().to_vec(),
+            cpu_lrf,
+            lrf_gpu_grad,
+            lrf_cpu_grad,
+            lrf_gpu_energy,
+            lrf_cpu_energy,
+        })
+    }
+
+    /// Test helper: sets the GPU `neigh` buffer capacity (pinned until bit-16
+    /// overflow triggers transparent growth + retry).
+    pub fn set_metal_neigh_capacity_for_test(&mut self, cap: usize) -> Result<(), String> {
+        let gpu = self
+            .gpu
+            .as_mut()
+            .ok_or_else(|| "Metal is not active".to_string())?;
+        gpu.set_neigh_capacity_for_test(cap)
+    }
+}
+
+/// GPU pair-list + LRF rebuild vs CPU oracle check report
+/// ([`System::metal_gpu_rebuild_check`]; Increment 8).
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[derive(Debug, Clone)]
+pub struct MetalGpuRebuildCheck {
+    pub gpu: crate::metal::GpuRebuildCheck,
+    pub cpu_offsets: Vec<[u32; 4]>,
+    pub cpu_neigh: Vec<u32>,
+    pub cpu_lrf: Option<crate::lrf::Lrf>,
+    pub lrf_gpu_grad: Vec<f64>,
+    pub lrf_cpu_grad: Vec<f64>,
+    pub lrf_gpu_energy: f64,
+    pub lrf_cpu_energy: f64,
 }
 
 /// GPU-resident integrator vs CPU f64 `integrate()` check report
@@ -1411,6 +1575,9 @@ impl System {
             metal_q: true,
             metal_full_forces: true,
             metal_gpu_resident: true,
+            metal_gpu_lists: true,
+            gpu_lists_dirty: false,
+            last_gpu_rebuild_x: None,
             metal_max_batch: 0,
             neq: inp.lambda_scaling.as_ref().map(|l| Neq {
                 sigmoidal: l.sigmoidal(),
