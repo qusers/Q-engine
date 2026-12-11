@@ -42,6 +42,27 @@ struct GpuTorsion {
     float fk;
 };
 
+struct GpuTorsionGroup {
+    uint i;
+    uint j;
+    uint k;
+    uint l;
+    uint term_start;
+    uint term_end;
+};
+
+struct GpuTorsionTerm {
+    float rmult;
+    float deltor;
+    float paths;
+    float rmult_fk;
+    float limit_k;
+    float phase_sin;
+    float phase_cos;
+    uint rmult_int;
+    float fk;
+};
+
 struct GpuImproper {
     uint i;
     uint j;
@@ -70,6 +91,10 @@ struct BondedUniforms {
     uint qgpu_singularity;
     float two_pi;
     uint nbonds_true;
+    uint ntors_groups;
+    uint acc_tors_tid0;
+    uint acc_imp_tid0;
+    uint acc_total_tids;
 };
 
 static inline void sum3(thread float3 &h, thread float3 &l, float3 t) {
@@ -457,6 +482,60 @@ static inline void b_acc_add3(device atomic_uint *f_acc, uint atom, long3 q) {
     b_acc_add1(f_acc, base + 2u, q.z);
 }
 
+__attribute__((noinline))
+static void b_spill_bond(float3 fj,
+                         uint bi,
+                         uint bj,
+                         device atomic_uint *f_acc,
+                         device atomic_uint *err_flag) {
+    long3 q_fj;
+    if (!b_quant3(fj, q_fj)) {
+        atomic_fetch_or_explicit(err_flag, 1u, memory_order_relaxed);
+    } else {
+        b_acc_add3(f_acc, bi, -q_fj);
+        b_acc_add3(f_acc, bj, q_fj);
+    }
+}
+
+__attribute__((noinline))
+static void b_spill_angle(float3 gi,
+                          float3 gk,
+                          uint ai,
+                          uint aj,
+                          uint ak,
+                          device atomic_uint *f_acc,
+                          device atomic_uint *err_flag) {
+    long3 q_gi, q_gk;
+    if (!(b_quant3(gi, q_gi) && b_quant3(gk, q_gk))) {
+        atomic_fetch_or_explicit(err_flag, 1u, memory_order_relaxed);
+    } else {
+        b_acc_add3(f_acc, ai, q_gi);
+        b_acc_add3(f_acc, aj, -(q_gi + q_gk));
+        b_acc_add3(f_acc, ak, q_gk);
+    }
+}
+
+__attribute__((noinline))
+static void b_spill_dihedral(float3 fi,
+                             float3 s,
+                             float3 fl,
+                             uint ai,
+                             uint aj,
+                             uint ak,
+                             uint al,
+                             device atomic_uint *f_acc,
+                             device atomic_uint *err_flag) {
+    long3 q_fi, q_s, q_fl;
+    if (!(b_quant3(fi, q_fi) && b_quant3(s, q_s) && b_quant3(fl, q_fl))) {
+        atomic_fetch_or_explicit(err_flag, 1u, memory_order_relaxed);
+        return;
+    }
+    b_acc_add3(f_acc, ai, q_fi);
+    b_acc_add3(f_acc, aj, q_s - q_fi);
+    b_acc_add3(f_acc, ak, -q_s - q_fl);
+    b_acc_add3(f_acc, al, q_fl);
+}
+
 static inline void dihedral_acc(float dv_eff,
                                 float3 rji, float3 rjk, float3 rkl,
                                 float3 rnj, float3 rnk,
@@ -479,33 +558,36 @@ static inline void dihedral_acc(float dv_eff,
         b32_add3(f_acc32, al, q32_fl);
         return;
     }
-    long3 q_fi, q_s, q_fl;
-    if (!(b_quant3(fi, q_fi) && b_quant3(s, q_s) && b_quant3(fl, q_fl))) {
-        atomic_fetch_or_explicit(err_flag, 1u, memory_order_relaxed);
-        return;
-    }
-    b_acc_add3(f_acc, ai, q_fi);
-    b_acc_add3(f_acc, aj, q_s - q_fi);
-    b_acc_add3(f_acc, ak, -q_s - q_fl);
-    b_acc_add3(f_acc, al, q_fl);
+    b_spill_dihedral(fi, s, fl, ai, aj, ak, al, f_acc, err_flag);
+}
+
+static inline void sum1_ds(thread float &h, thread float &l, float t) {
+    float s = h + t;
+    float b = s - h;
+    l += (h - (s - b)) + (t - b);
+    h = s;
 }
 
 // Direct 32-bit fixed-point (with 64-bit `f_acc` spillover) solute bonded kernel for
 // the full-GPU / resident path, compiled with `Safe` + `Fast` math functions:
-// 1 single hardware atomic per component on normal forces, exact zero net force.
+// merged multi-Fourier torsion groups, 1 hardware atomic per component on normal
+// forces, exact zero net force.
 kernel void bonded_terms_acc(const device Atom *atoms [[buffer(0)]],
                              const device GpuBond *bonds [[buffer(1)]],
                              const device GpuAngle *angles [[buffer(2)]],
-                             const device GpuTorsion *torsions [[buffer(3)]],
+                             const device GpuTorsionGroup *tors_groups [[buffer(3)]],
                              const device GpuImproper *impropers [[buffer(4)]],
                              device atomic_uint *f_acc [[buffer(5)]],
                              device atomic_uint *err_flag [[buffer(6)]],
                              constant BondedUniforms &bu [[buffer(7)]],
                              device atomic_int *f_acc32 [[buffer(8)]],
+                             const device GpuTorsionTerm *tors_terms [[buffer(9)]],
 #if WANT_ENERGIES
-                             device float *tg_energies [[buffer(9)]],
+                             device float *tg_energies [[buffer(10)]],
                              uint tg_id [[threadgroup_position_in_grid]],
                              uint ltid [[thread_index_in_threadgroup]],
+                             ushort simd_lane [[thread_index_in_simdgroup]],
+                             ushort simd_id [[simdgroup_index_in_threadgroup]],
 #endif
                              uint tid [[thread_position_in_grid]]) {
 #if WANT_ENERGIES
@@ -525,13 +607,7 @@ kernel void bonded_terms_acc(const device Atom *atoms [[buffer(0)]],
             b32_add3(f_acc32, b.i, -q32);
             b32_add3(f_acc32, b.j, q32);
         } else {
-            long3 q_fj;
-            if (!b_quant3(fj, q_fj)) {
-                atomic_fetch_or_explicit(err_flag, 1u, memory_order_relaxed);
-            } else {
-                b_acc_add3(f_acc, b.i, -q_fj);
-                b_acc_add3(f_acc, b.j, q_fj);
-            }
+            b_spill_bond(fj, b.i, b.j, f_acc, err_flag);
         }
 #if WANT_ENERGIES
         float e_term = 0.5f * b.fk * (db * db);
@@ -588,62 +664,65 @@ kernel void bonded_terms_acc(const device Atom *atoms [[buffer(0)]],
             b32_add3(f_acc32, a.j, -(q32_gi + q32_gk));
             b32_add3(f_acc32, a.k, q32_gk);
         } else {
-            long3 q_gi, q_gk;
-            if (!(b_quant3(gi, q_gi) && b_quant3(gk, q_gk))) {
-                atomic_fetch_or_explicit(err_flag, 1u, memory_order_relaxed);
-            } else {
-                b_acc_add3(f_acc, a.i, q_gi);
-                b_acc_add3(f_acc, a.j, -(q_gi + q_gk));
-                b_acc_add3(f_acc, a.k, q_gk);
-            }
+            b_spill_angle(gi, gk, a.i, a.j, a.k, f_acc, err_flag);
         }
-    } else if (tid >= bu.tors_tid0 && tid < bu.tors_tid0 + bu.ntors) {
-        uint idx = tid - bu.tors_tid0;
-        GpuTorsion t = torsions[idx];
+    } else if (tid >= bu.acc_tors_tid0 && tid < bu.acc_tors_tid0 + bu.ntors_groups) {
+        uint idx = tid - bu.acc_tors_tid0;
+        GpuTorsionGroup g = tors_groups[idx];
         float3 rji, rjk, rkl, rnj, rnk;
         float bj2inv, bk2inv, rjk2inv, rjk_len, scp, sin_phi;
-        dihedral_geom_fast(atoms[t.i], atoms[t.j], atoms[t.k], atoms[t.l],
+        dihedral_geom_fast(atoms[g.i], atoms[g.j], atoms[g.k], atoms[g.l],
                            rji, rjk, rkl, rnj, rnk, bj2inv, bk2inv, rjk2inv, rjk_len, scp, sin_phi);
         float c = clamp_keep_nan(scp, -1.0f, 1.0f);
-        float sin_arg, cos_arg;
-        if (t.rmult_int != 0u) {
-            float sn = sin_phi;
-            float cn = c;
-            for (uint m = 1u; m < t.rmult_int; m++) {
-                float nsn = sn * c + cn * sin_phi;
-                float ncn = cn * c - sn * sin_phi;
-                sn = nsn;
-                cn = ncn;
+        float dv_tot = 0.0f;
+        bool has_phi = false;
+        float phi = 0.0f;
+        for (uint ti = g.term_start; ti < g.term_end; ti++) {
+            GpuTorsionTerm t = tors_terms[ti];
+            float sin_arg, cos_arg;
+            if (t.rmult_int != 0u) {
+                float sn = sin_phi;
+                float cn = c;
+                for (uint m = 1u; m < t.rmult_int; m++) {
+                    float nsn = sn * c + cn * sin_phi;
+                    float ncn = cn * c - sn * sin_phi;
+                    sn = nsn;
+                    cn = ncn;
+                }
+                sin_arg = sn * t.phase_cos - cn * t.phase_sin;
+                cos_arg = cn * t.phase_cos + sn * t.phase_sin;
+            } else {
+                if (!has_phi) {
+                    phi = atan2(sin_phi, c);
+                    has_phi = true;
+                }
+                float arg = t.rmult * phi - t.deltor;
+                sin_arg = sin(arg);
+                cos_arg = cos(arg);
             }
-            sin_arg = sn * t.phase_cos - cn * t.phase_sin;
-            cos_arg = cn * t.phase_cos + sn * t.phase_sin;
-        } else {
-            float phi = atan2(sin_phi, c);
-            float arg = t.rmult * phi - t.deltor;
-            sin_arg = sin(arg);
-            cos_arg = cos(arg);
-        }
 #if WANT_ENERGIES
-        et = t.fk * (1.0f + cos_arg) * t.paths;
+            et += t.fk * (1.0f + cos_arg) * t.paths;
 #endif
-        float dv = -(t.rmult_fk * sin_arg * t.paths);
-        float dv_eff;
-        if (bu.qgpu_singularity != 0u) {
-            if (fabs(sin_phi) < 1.0e-6f) {
-                float c_sgn = (c < 0.0f) ? -1.0f : 1.0f;
-                dv_eff = -(t.limit_k * cos_arg * c_sgn) * sin_phi;
+            float dv = -(t.rmult_fk * sin_arg * t.paths);
+            float dv_eff;
+            if (bu.qgpu_singularity != 0u) {
+                if (fabs(sin_phi) < 1.0e-6f) {
+                    float c_sgn = (c < 0.0f) ? -1.0f : 1.0f;
+                    dv_eff = -(t.limit_k * cos_arg * c_sgn) * sin_phi;
+                } else {
+                    dv_eff = dv;
+                }
+            } else if (fabs(sin_phi) < 1.0e-12f) {
+                dv_eff = dv * (sin_phi / 1.0e-12f);
             } else {
                 dv_eff = dv;
             }
-        } else if (fabs(sin_phi) < 1.0e-12f) {
-            dv_eff = dv * (sin_phi / 1.0e-12f);
-        } else {
-            dv_eff = dv;
+            dv_tot += dv_eff;
         }
-        dihedral_acc(dv_eff, rji, rjk, rkl, rnj, rnk, bj2inv, bk2inv, rjk2inv, rjk_len,
-                     t.i, t.j, t.k, t.l, f_acc32, f_acc, err_flag);
-    } else if (tid >= bu.imp_tid0 && tid < bu.imp_tid0 + bu.nimps) {
-        uint idx = tid - bu.imp_tid0;
+        dihedral_acc(dv_tot, rji, rjk, rkl, rnj, rnk, bj2inv, bk2inv, rjk2inv, rjk_len,
+                     g.i, g.j, g.k, g.l, f_acc32, f_acc, err_flag);
+    } else if (tid >= bu.acc_imp_tid0 && tid < bu.acc_imp_tid0 + bu.nimps) {
+        uint idx = tid - bu.acc_imp_tid0;
         GpuImproper m = impropers[idx];
         float3 rji, rjk, rkl, rnj, rnk;
         float bj2inv, bk2inv, rjk2inv, rjk_len, scp, sin_phi;
@@ -690,21 +769,35 @@ kernel void bonded_terms_acc(const device Atom *atoms [[buffer(0)]],
                      m.i, m.j, m.k, m.l, f_acc32, f_acc, err_flag);
     }
 #if WANT_ENERGIES
-    threadgroup float sh_e[256u * 4u];
-    sh_e[4u * ltid + 0u] = eb;
-    sh_e[4u * ltid + 1u] = ea;
-    sh_e[4u * ltid + 2u] = et;
-    sh_e[4u * ltid + 3u] = ei;
+    threadgroup float sh_eh[8u * 4u];
+    threadgroup float sh_el[8u * 4u];
+    float h0 = eb, l0 = 0.0f;
+    float h1 = ea, l1 = 0.0f;
+    float h2 = et, l2 = 0.0f;
+    float h3 = ei, l3 = 0.0f;
+    for (ushort off = 16u; off > 0u; off >>= 1u) {
+        float oh0 = simd_shuffle_down(h0, off), ol0 = simd_shuffle_down(l0, off);
+        sum1_ds(h0, l0, oh0); l0 += ol0;
+        float oh1 = simd_shuffle_down(h1, off), ol1 = simd_shuffle_down(l1, off);
+        sum1_ds(h1, l1, oh1); l1 += ol1;
+        float oh2 = simd_shuffle_down(h2, off), ol2 = simd_shuffle_down(l2, off);
+        sum1_ds(h2, l2, oh2); l2 += ol2;
+        float oh3 = simd_shuffle_down(h3, off), ol3 = simd_shuffle_down(l3, off);
+        sum1_ds(h3, l3, oh3); l3 += ol3;
+    }
+    if (simd_lane == 0u) {
+        sh_eh[4u * simd_id + 0u] = h0; sh_el[4u * simd_id + 0u] = l0;
+        sh_eh[4u * simd_id + 1u] = h1; sh_el[4u * simd_id + 1u] = l1;
+        sh_eh[4u * simd_id + 2u] = h2; sh_el[4u * simd_id + 2u] = l2;
+        sh_eh[4u * simd_id + 3u] = h3; sh_el[4u * simd_id + 3u] = l3;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (ltid < 4u) {
         float h = 0.0f;
         float l = 0.0f;
-        for (uint k = 0u; k < 256u; k++) {
-            float t = sh_e[4u * k + ltid];
-            float s = h + t;
-            float b = s - h;
-            l += (h - (s - b)) + (t - b);
-            h = s;
+        for (uint k = 0u; k < 8u; k++) {
+            sum1_ds(h, l, sh_eh[4u * k + ltid]);
+            l += sh_el[4u * k + ltid];
         }
         device float *dst = tg_energies + 8u * tg_id;
         dst[ltid] = h;

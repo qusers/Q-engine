@@ -565,3 +565,431 @@ kernel void aux_qq_beutler(const device Atom *atoms [[buffer(0)]],
     f_acc_add3(f_acc, t.i, -qf);
     f_acc_add3(f_acc, t.j, qf);
 }
+
+// ---------------------------------------------------------------------------
+// S3 Stage 1: Single-Pass 64-bit Fixed-Point (`2^35` + `2^28` spill) Beutler Q-Pair Kernels
+// ---------------------------------------------------------------------------
+constant float B_Q_HI_SCALE = 8192.0f;
+constant float B_Q_HI_INV = 1.0f / 8192.0f;
+constant float B_Q35_SCALE = 34359738368.0f;
+constant float B_Q35_INV = 1.0f / 34359738368.0f;
+
+static inline void b_q_write_acc35(device float *q_out, uint atom,
+                                   long3 acc35, bool had_nan) {
+    device float *r = q_out + 8u * atom;
+    if (had_nan) {
+        r[0] = NAN; r[1] = NAN; r[2] = NAN;
+        r[3] = 0.0f; r[4] = 0.0f; r[5] = 0.0f;
+        r[6] = 0.0f; r[7] = 0.0f;
+        return;
+    }
+    float fxf = float(acc35.x), fyf = float(acc35.y), fzf = float(acc35.z);
+    float3 gh = float3(fxf, fyf, fzf) * B_Q35_INV;
+    float3 gl = float3(float(acc35.x - long(fxf)),
+                       float(acc35.y - long(fyf)),
+                       float(acc35.z - long(fzf))) * B_Q35_INV;
+    r[0] = gh.x; r[1] = gh.y; r[2] = gh.z;
+    r[3] = gl.x; r[4] = gl.y; r[5] = gl.z;
+    r[6] = 0.0f; r[7] = 0.0f;
+}
+
+static inline void b_q_flush_acc35(device float *q_out, uint atom,
+                                   long3 acc35, bool first_tile, bool had_nan) {
+    device float *r = q_out + 8u * atom;
+    if (had_nan) {
+        r[0] = NAN; r[1] = NAN; r[2] = NAN;
+        r[3] = 0.0f; r[4] = 0.0f; r[5] = 0.0f;
+        r[6] = 0.0f; r[7] = 0.0f;
+        return;
+    }
+    float fxf = float(acc35.x), fyf = float(acc35.y), fzf = float(acc35.z);
+    float3 ah = float3(fxf, fyf, fzf) * B_Q35_INV;
+    float3 al = float3(float(acc35.x - long(fxf)),
+                       float(acc35.y - long(fyf)),
+                       float(acc35.z - long(fzf))) * B_Q35_INV;
+    if (first_tile) {
+        r[0] = ah.x; r[1] = ah.y; r[2] = ah.z;
+        r[3] = al.x; r[4] = al.y; r[5] = al.z;
+        r[6] = 0.0f; r[7] = 0.0f;
+    } else {
+        float3 gh = float3(r[0], r[1], r[2]);
+        float3 gl = float3(r[3], r[4], r[5]);
+        sum3(gh, gl, ah);
+        gl += al;
+        r[0] = gh.x; r[1] = gh.y; r[2] = gh.z;
+        r[3] = gl.x; r[4] = gl.y; r[5] = gl.z;
+    }
+}
+
+// Cold-path spillover for `|f| > 256` or nonfinite `f`: kept out-of-line so the
+// hot inner loop never pays register pressure for `long(float)` or `f_acc` atomics.
+__attribute__((noinline))
+static bool b_spill_pair(float3 f,
+                         uint atom_j,
+                         uint atom_i,
+                         device atomic_uint *f_acc,
+                         device atomic_uint *nonfinite_flag) {
+    long3 ql;
+    if (!f_quant3(f, ql)) {
+        atomic_fetch_or_explicit(nonfinite_flag, 1u, memory_order_relaxed);
+        return true;
+    }
+    f_acc_add3(f_acc, atom_j, ql);
+    f_acc_add3(f_acc, atom_i, -ql);
+    return false;
+}
+
+__attribute__((noinline))
+static float qw_beutler_h_lj_dv(float r2,
+                                uint k_idx,
+                                const device QwQStateBeutler *qstates,
+                                const device QpLjBeutler *qw_h_lj,
+                                thread bool &ov) {
+    if (qstates[k_idx].h_has_lj == 0u) {
+        return 0.0f;
+    }
+    QpLjBeutler hl = qw_h_lj[k_idx];
+    return beutler_lj_dv(r2, hl.c12, hl.c6, hl.rlj6, ov);
+}
+
+// 1-pass Beutler Q-solute forces (128-thread TG = 4 SIMD groups: 2 partner halves of
+// 32 partners x 2-way split over 128-state Q tile -> 196 warps, 1 tile on thrombin,
+// 49 staggered `q_f_acc` flushes/Q-state; branchless 48-bit `dx`, `2^13 + 2^22 = 2^35`
+// fixed-point with L1 cap `256.0`).
+kernel void qp_forces_beutler_1pass(const device float4 *atoms_f4 [[buffer(0)]],
+                                    const device Atom *atoms [[buffer(1)]],
+                                    const device QpQStateBeutler *qstates [[buffer(2)]],
+                                    const device QpLjBeutler *qp_lj [[buffer(3)]],
+                                    const device QpPartner *partners [[buffer(4)]],
+                                    device float *q_out [[buffer(5)]],
+                                    device atomic_uint *f_acc [[buffer(6)]],
+                                    device atomic_uint *nonfinite_flag [[buffer(7)]],
+                                    constant QUniforms &qu [[buffer(8)]],
+                                    const device ushort *q_atom_reduce_idx [[buffer(9)]],
+                                    device atomic_uint *q_f_acc [[buffer(10)]],
+                                    uint tg_id [[threadgroup_position_in_grid]],
+                                    uint ltid [[thread_index_in_threadgroup]],
+                                    ushort lane [[thread_index_in_simdgroup]],
+                                    ushort sg_id [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float4 sh_hi_q[128u];     // [hi.xyz, q]
+    threadgroup float4 sh_lo_lam[128u];   // [lo.xyz, lam]
+    threadgroup float sh_rq2[128u];
+    threadgroup uint sh_ljrow[128u];
+    threadgroup long sh_qx[2u * 128u];    // reused after tile loop for partner reduction
+    threadgroup long sh_qy[2u * 128u];
+    threadgroup long sh_qz[2u * 128u];
+    threadgroup uchar sh_pnan[128u];
+    (void)atoms_f4;
+
+    uint half_id = uint(sg_id) >> 1u;
+    uint qsplit = uint(sg_id) & 1u;
+    uint tid = tg_id * 64u + half_id * 32u + uint(lane);
+    bool active = tid < qu.n_qp_partners;
+    uint patom = 0u, ctyp = 0u;
+    float qj = 0.0f;
+    float3 hj = float3(0.0f), lj = float3(0.0f);
+    if (active) {
+        QpPartner pt = partners[tid];
+        patom = pt.atom;
+        ctyp = pt.ctyp;
+        Atom aj = atoms[patom];
+        hj = float3(aj.hi);
+        lj = float3(aj.lo);
+        qj = aj.q;
+    }
+    long3 acc_tot = long3(0L);
+    bool had_nan = false;
+
+    for (uint k0 = 0u; k0 < qu.n_qp_q; k0 += 128u) {
+        uint tn = min(128u, qu.n_qp_q - k0);
+        if (ltid < tn) {
+            QpQStateBeutler qa = qstates[k0 + ltid];
+            Atom ai = atoms[qa.atom];
+            sh_ljrow[ltid] = qa.lj_row;
+            sh_hi_q[ltid] = float4(float3(ai.hi), qa.q);
+            sh_lo_lam[ltid] = float4(float3(ai.lo), qa.lam);
+            sh_rq2[ltid] = qa.rq2;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int3 acc_hi = int3(0), acc_lo = int3(0);
+        for (uint m = qsplit; m < tn; m += 2u) {
+            float4 hq = sh_hi_q[m];
+            float4 ll = sh_lo_lam[m];
+            float rq2 = sh_rq2[m];
+            int3 qh = int3(0), ql = int3(0);
+            if (active) {
+                float3 dx = (hj - hq.xyz) + (lj - ll.xyz);
+                float r2 = dx.x * dx.x + dx.y * dx.y + dx.z * dx.z;
+                QpLjBeutler l = qp_lj[sh_ljrow[m] * qu.n_qp_types + ctyp];
+                bool overlap = false;
+                float dv_lj = beutler_lj_dv(r2, l.c12, l.c6, l.rlj6, overlap);
+                float dv_el = beutler_el_dv(r2, hq.w * qj, rq2, overlap);
+                if (overlap) {
+                    had_nan = true;
+                    atomic_fetch_or_explicit(nonfinite_flag, 1u, memory_order_relaxed);
+                } else {
+                    float3 f = ((dv_lj + dv_el) * ll.w) * dx;
+                    if ((fabs(f.x) + fabs(f.y) + fabs(f.z)) <= 256.0f) {
+                        float3 fh = rint(f * B_Q_HI_SCALE);
+                        qh = int3(fh);
+                        ql = int3(rint((f - fh * B_Q_HI_INV) * B_Q35_SCALE));
+                        acc_hi += qh;
+                        acc_lo += ql;
+                    } else {
+                        had_nan |= b_spill_pair(f, patom, qstates[k0 + m].atom, f_acc, nonfinite_flag);
+                    }
+                }
+            }
+            int shx = simd_sum(qh.x), shy = simd_sum(qh.y), shz = simd_sum(qh.z);
+            int slx = simd_sum(ql.x), sly = simd_sum(ql.y), slz = simd_sum(ql.z);
+            if (lane == 0u) {
+                uint slot = half_id * 128u + m;
+                sh_qx[slot] = (long(shx) << 22) + long(slx);
+                sh_qy[slot] = (long(shy) << 22) + long(sly);
+                sh_qz[slot] = (long(shz) << 22) + long(slz);
+            }
+        }
+        acc_tot += (long3(acc_hi) << 22) + long3(acc_lo);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (ltid < tn) {
+            uint m = (ltid + tg_id) % tn;
+            uint qidx = uint(q_atom_reduce_idx[qstates[k0 + m].atom]);
+            long3 tot = long3(sh_qx[m] + sh_qx[128u + m],
+                              sh_qy[m] + sh_qy[128u + m],
+                              sh_qz[m] + sh_qz[128u + m]);
+            f_acc_add3(q_f_acc, qidx, -tot);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    sh_qx[ltid] = acc_tot.x;
+    sh_qy[ltid] = acc_tot.y;
+    sh_qz[ltid] = acc_tot.z;
+    sh_pnan[ltid] = uchar(had_nan);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (qsplit == 0u && active) {
+        uint s0 = half_id * 64u + uint(lane);
+        uint s1 = s0 + 32u;
+        long3 tot = long3(sh_qx[s0] + sh_qx[s1],
+                          sh_qy[s0] + sh_qy[s1],
+                          sh_qz[s0] + sh_qz[s1]);
+        bool any_nan = (sh_pnan[s0] | sh_pnan[s1]) != 0u;
+        b_q_write_acc35(q_out, patom, tot, any_nan);
+    }
+}
+
+// 1-pass whole-water Beutler Q-water forces (128-thread TG = 4 SIMD groups sharing
+// 32 waters, splitting the 128-state Q tile 4 ways -> 128 warps on thrombin instead
+// of 32; post-loop staggered `q_f_acc` flush; reused `sh_qx/qy/qz[128]` for O/H1/H2
+// reduction keeps TG memory <= 10.2 KB for 3 TGs/core occupancy).
+kernel void qw_forces_beutler_1pass(const device float4 *atoms_f4 [[buffer(0)]],
+                                    const device Atom *atoms [[buffer(1)]],
+                                    const device QwQStateBeutler *qstates [[buffer(2)]],
+                                    const device QpLjBeutler *qw_h_lj [[buffer(3)]],
+                                    const device uint *qw_atoms [[buffer(4)]],
+                                    device float *q_out [[buffer(5)]],
+                                    device atomic_uint *f_acc [[buffer(6)]],
+                                    device atomic_uint *nonfinite_flag [[buffer(7)]],
+                                    constant QUniforms &qu [[buffer(8)]],
+                                    const device ushort *q_atom_reduce_idx [[buffer(9)]],
+                                    device atomic_uint *q_f_acc [[buffer(10)]],
+                                    uint tg_id [[threadgroup_position_in_grid]],
+                                    uint ltid [[thread_index_in_threadgroup]],
+                                    ushort lane [[thread_index_in_simdgroup]],
+                                    ushort sg_id [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float4 sh_o_lj[128u];  // [o_c12, o_c6, o_rlj6, lam]
+    threadgroup float4 sh_el[128u];    // [o_qq, o_rq2, h_qq, h_rq2]
+    threadgroup float sh_hix[128u];
+    threadgroup float sh_hiy[128u];
+    threadgroup float sh_hiz[128u];
+    threadgroup float sh_lox[128u];
+    threadgroup float sh_loy[128u];
+    threadgroup float sh_loz[128u];
+    threadgroup long sh_qx[128u];      // Q-atom tile sums, then reused for O/H1/H2 reduction
+    threadgroup long sh_qy[128u];
+    threadgroup long sh_qz[128u];
+    threadgroup uchar sh_wnan[128u];
+    (void)atoms_f4;
+
+    uint w = tg_id * 32u + uint(lane);
+    bool active = w < qu.n_qw_waters;
+    uint o = active ? qw_atoms[w] : 0u;
+    float3 ho = float3(0.0f), lo = float3(0.0f);
+    float3 hh1 = float3(0.0f), lh1 = float3(0.0f);
+    float3 hh2 = float3(0.0f), lh2 = float3(0.0f);
+    if (active) {
+        Atom a0 = atoms[o];
+        Atom a1 = atoms[o + 1u];
+        Atom a2 = atoms[o + 2u];
+        ho = float3(a0.hi); lo = float3(a0.lo);
+        hh1 = float3(a1.hi); lh1 = float3(a1.lo);
+        hh2 = float3(a2.hi); lh2 = float3(a2.lo);
+    }
+    bool any_h_lj = (qu.any_h_has_lj != 0u);
+
+    for (uint k0 = 0u; k0 < qu.n_qw_q; k0 += 128u) {
+        uint tn = min(128u, qu.n_qw_q - k0);
+        if (ltid < tn) {
+            QwQStateBeutler qa = qstates[k0 + ltid];
+            Atom ai = atoms[qa.atom];
+            sh_hix[ltid] = ai.hi.x; sh_hiy[ltid] = ai.hi.y; sh_hiz[ltid] = ai.hi.z;
+            sh_lox[ltid] = ai.lo.x; sh_loy[ltid] = ai.lo.y; sh_loz[ltid] = ai.lo.z;
+            sh_o_lj[ltid] = float4(qa.o_c12, qa.o_c6, qa.o_rlj6, qa.lam);
+            sh_el[ltid] = float4(qa.o_qq, qa.o_rq2, qa.h_qq, qa.h_rq2);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int3 ao_h = int3(0), ao_l = int3(0);
+        int3 ah1_h = int3(0), ah1_l = int3(0);
+        int3 ah2_h = int3(0), ah2_l = int3(0);
+        uchar nan_bits = 0u;
+
+        for (uint m = uint(sg_id); m < tn; m += 4u) {
+            float3 hi = float3(sh_hix[m], sh_hiy[m], sh_hiz[m]);
+            float3 li = float3(sh_lox[m], sh_loy[m], sh_loz[m]);
+            float4 olj = sh_o_lj[m];
+            float4 el = sh_el[m];
+            int3 qht = int3(0), qlt = int3(0);
+            if (active) {
+                // Oxygen site
+                {
+                    float3 dx = (ho - hi) + (lo - li);
+                    float r2 = dx.x * dx.x + dx.y * dx.y + dx.z * dx.z;
+                    bool ov = false;
+                    float dv = beutler_lj_dv(r2, olj.x, olj.y, olj.z, ov)
+                             + beutler_el_dv(r2, el.x, el.y, ov);
+                    if (ov) {
+                        nan_bits |= 1u;
+                        atomic_fetch_or_explicit(nonfinite_flag, 1u, memory_order_relaxed);
+                    } else {
+                        float3 f = (dv * olj.w) * dx;
+                        if ((fabs(f.x) + fabs(f.y) + fabs(f.z)) <= 256.0f) {
+                            float3 fh = rint(f * B_Q_HI_SCALE);
+                            int3 qh = int3(fh);
+                            int3 ql = int3(rint((f - fh * B_Q_HI_INV) * B_Q35_SCALE));
+                            ao_h += qh; ao_l += ql;
+                            qht = qh; qlt = ql;
+                        } else if (b_spill_pair(f, o, qstates[k0 + m].atom, f_acc, nonfinite_flag)) {
+                            nan_bits |= 1u;
+                        }
+                    }
+                }
+                // H1 site
+                {
+                    float3 dx = (hh1 - hi) + (lh1 - li);
+                    float r2 = dx.x * dx.x + dx.y * dx.y + dx.z * dx.z;
+                    bool ov = false;
+                    float dv = beutler_el_dv(r2, el.z, el.w, ov);
+                    if (any_h_lj) {
+                        dv += qw_beutler_h_lj_dv(r2, k0 + m, qstates, qw_h_lj, ov);
+                    }
+                    if (ov) {
+                        nan_bits |= 2u;
+                        atomic_fetch_or_explicit(nonfinite_flag, 1u, memory_order_relaxed);
+                    } else {
+                        float3 f = (dv * olj.w) * dx;
+                        if ((fabs(f.x) + fabs(f.y) + fabs(f.z)) <= 256.0f) {
+                            float3 fh = rint(f * B_Q_HI_SCALE);
+                            int3 qh = int3(fh);
+                            int3 ql = int3(rint((f - fh * B_Q_HI_INV) * B_Q35_SCALE));
+                            ah1_h += qh; ah1_l += ql;
+                            qht += qh; qlt += ql;
+                        } else if (b_spill_pair(f, o + 1u, qstates[k0 + m].atom, f_acc, nonfinite_flag)) {
+                            nan_bits |= 2u;
+                        }
+                    }
+                }
+                // H2 site
+                {
+                    float3 dx = (hh2 - hi) + (lh2 - li);
+                    float r2 = dx.x * dx.x + dx.y * dx.y + dx.z * dx.z;
+                    bool ov = false;
+                    float dv = beutler_el_dv(r2, el.z, el.w, ov);
+                    if (any_h_lj) {
+                        dv += qw_beutler_h_lj_dv(r2, k0 + m, qstates, qw_h_lj, ov);
+                    }
+                    if (ov) {
+                        nan_bits |= 4u;
+                        atomic_fetch_or_explicit(nonfinite_flag, 1u, memory_order_relaxed);
+                    } else {
+                        float3 f = (dv * olj.w) * dx;
+                        if ((fabs(f.x) + fabs(f.y) + fabs(f.z)) <= 256.0f) {
+                            float3 fh = rint(f * B_Q_HI_SCALE);
+                            int3 qh = int3(fh);
+                            int3 ql = int3(rint((f - fh * B_Q_HI_INV) * B_Q35_SCALE));
+                            ah2_h += qh; ah2_l += ql;
+                            qht += qh; qlt += ql;
+                        } else if (b_spill_pair(f, o + 2u, qstates[k0 + m].atom, f_acc, nonfinite_flag)) {
+                            nan_bits |= 4u;
+                        }
+                    }
+                }
+            }
+            int shx = simd_sum(qht.x), shy = simd_sum(qht.y), shz = simd_sum(qht.z);
+            int slx = simd_sum(qlt.x), sly = simd_sum(qlt.y), slz = simd_sum(qlt.z);
+            if (lane == 0u) {
+                sh_qx[m] = (long(shx) << 22) + long(slx);
+                sh_qy[m] = (long(shy) << 22) + long(sly);
+                sh_qz[m] = (long(shz) << 22) + long(slz);
+            }
+        }
+        sh_wnan[ltid] = nan_bits;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (ltid < tn) {
+            uint m = (ltid + tg_id) % tn;
+            uint qidx = uint(q_atom_reduce_idx[qstates[k0 + m].atom]);
+            f_acc_add3(q_f_acc, qidx, -long3(sh_qx[m], sh_qy[m], sh_qz[m]));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        bool first_tile = (k0 == 0u);
+        uchar nmask = (sg_id == 0u)
+            ? (sh_wnan[uint(lane)] | sh_wnan[32u + uint(lane)]
+               | sh_wnan[64u + uint(lane)] | sh_wnan[96u + uint(lane)])
+            : 0u;
+        {
+            long3 v = (long3(ao_h) << 22) + long3(ao_l);
+            sh_qx[ltid] = v.x; sh_qy[ltid] = v.y; sh_qz[ltid] = v.z;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg_id == 0u && active) {
+                uint l = uint(lane);
+                long3 tot = long3(sh_qx[l] + sh_qx[32u + l] + sh_qx[64u + l] + sh_qx[96u + l],
+                                  sh_qy[l] + sh_qy[32u + l] + sh_qy[64u + l] + sh_qy[96u + l],
+                                  sh_qz[l] + sh_qz[32u + l] + sh_qz[64u + l] + sh_qz[96u + l]);
+                b_q_flush_acc35(q_out, o, tot, first_tile, (nmask & 1u) != 0u);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        {
+            long3 v = (long3(ah1_h) << 22) + long3(ah1_l);
+            sh_qx[ltid] = v.x; sh_qy[ltid] = v.y; sh_qz[ltid] = v.z;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg_id == 0u && active) {
+                uint l = uint(lane);
+                long3 tot = long3(sh_qx[l] + sh_qx[32u + l] + sh_qx[64u + l] + sh_qx[96u + l],
+                                  sh_qy[l] + sh_qy[32u + l] + sh_qy[64u + l] + sh_qy[96u + l],
+                                  sh_qz[l] + sh_qz[32u + l] + sh_qz[64u + l] + sh_qz[96u + l]);
+                b_q_flush_acc35(q_out, o + 1u, tot, first_tile, (nmask & 2u) != 0u);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        {
+            long3 v = (long3(ah2_h) << 22) + long3(ah2_l);
+            sh_qx[ltid] = v.x; sh_qy[ltid] = v.y; sh_qz[ltid] = v.z;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg_id == 0u && active) {
+                uint l = uint(lane);
+                long3 tot = long3(sh_qx[l] + sh_qx[32u + l] + sh_qx[64u + l] + sh_qx[96u + l],
+                                  sh_qy[l] + sh_qy[32u + l] + sh_qy[64u + l] + sh_qy[96u + l],
+                                  sh_qz[l] + sh_qz[32u + l] + sh_qz[64u + l] + sh_qz[96u + l]);
+                b_q_flush_acc35(q_out, o + 2u, tot, first_tile, (nmask & 4u) != 0u);
+            }
+            if (k0 + 128u < qu.n_qw_q) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+}

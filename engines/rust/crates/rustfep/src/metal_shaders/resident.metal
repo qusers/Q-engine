@@ -211,6 +211,21 @@ static inline Ds ds_add(Ds a, Ds b) {
     return two_sum(s.hi, s.lo + (a.lo + b.lo));
 }
 
+// Full 20-op Dekker/Shewchuk addition matching `full.metal::ds_add` bit-for-bit,
+// used by `leap_frog_save` so observed steps match `combine_and_leap_grad` in bits.
+static inline Ds ds_add_exact(Ds a, Ds b) {
+    Ds s = two_sum(a.hi, b.hi);
+    Ds t = two_sum(a.lo, b.lo);
+    s.lo += t.hi;
+    s = two_sum(s.hi, s.lo);
+    s.lo += t.lo;
+    return two_sum(s.hi, s.lo);
+}
+
+static inline Ds ds_sub_exact(Ds a, Ds b) {
+    return ds_add_exact(a, Ds{-b.hi, -b.lo});
+}
+
 static inline Ds ds_neg(Ds a) {
     return Ds{-a.hi, -a.lo};
 }
@@ -462,12 +477,12 @@ kernel void leap_frog_save(device Atom *atoms [[buffer(0)]],
         Ds w_dt = ds_mul(Ds{m.winv, 0.0f}, dt);
         float4 vh4 = v_hi[i];
         float4 vl4 = v_lo[i];
-        Ds vx = ds_mul(ds_sub(Ds{vh4.x, vl4.x}, ds_mul(fx, w_dt)), ts);
-        Ds vy = ds_mul(ds_sub(Ds{vh4.y, vl4.y}, ds_mul(fy, w_dt)), ts);
-        Ds vz = ds_mul(ds_sub(Ds{vh4.z, vl4.z}, ds_mul(fz, w_dt)), ts);
-        Ds nx = ds_add(Ds{xh.x, xl.x}, ds_mul(vx, dt));
-        Ds ny = ds_add(Ds{xh.y, xl.y}, ds_mul(vy, dt));
-        Ds nz = ds_add(Ds{xh.z, xl.z}, ds_mul(vz, dt));
+        Ds vx = ds_mul(ds_sub_exact(Ds{vh4.x, vl4.x}, ds_mul(fx, w_dt)), ts);
+        Ds vy = ds_mul(ds_sub_exact(Ds{vh4.y, vl4.y}, ds_mul(fy, w_dt)), ts);
+        Ds vz = ds_mul(ds_sub_exact(Ds{vh4.z, vl4.z}, ds_mul(fz, w_dt)), ts);
+        Ds nx = ds_add_exact(Ds{xh.x, xl.x}, ds_mul(vx, dt));
+        Ds ny = ds_add_exact(Ds{xh.y, xl.y}, ds_mul(vy, dt));
+        Ds nz = ds_add_exact(Ds{xh.z, xl.z}, ds_mul(vz, dt));
         atoms[i].hi = packed_float3(nx.hi, ny.hi, nz.hi);
         atoms[i].lo = packed_float3(nx.lo, ny.lo, nz.lo);
         v_hi[i] = float4(vx.hi, vy.hi, vz.hi, 0.0f);
@@ -1080,86 +1095,40 @@ kernel void lincs_star2_components(device Atom *atoms [[buffer(0)]],
 // Register-slim bit-identical Ds LINCS solver for canonical 3-bond star components
 // (`n_atoms == 4, n_constr == 3, n_couplings == 6`, bonds `(0,1),(0,2),(0,3)`, e.g. CH3/NH3+):
 // reloads static `comp_atoms`/`constrs` from L1 instead of holding 24 extra live registers.
-kernel void lincs_star3_components(device Atom *atoms [[buffer(0)]],
-                                   const device float4 *x_old_hi [[buffer(1)]],
-                                   const device float4 *x_old_lo [[buffer(2)]],
-                                   const device GpuLincsComp *comps [[buffer(3)]],
-                                   const device GpuLincsAtom *comp_atoms [[buffer(4)]],
-                                   const device GpuLincsConstr *constrs [[buffer(5)]],
-                                   const device GpuLincsCoup *coups [[buffer(6)]],
-                                   device atomic_uint *batch_error_flag [[buffer(7)]],
-                                   constant LincsUniforms &lu [[buffer(8)]],
-                                   uint tid [[thread_position_in_grid]]) {
-    if (tid >= lu.n_star3) {
-        return;
-    }
-    GpuLincsComp comp = comps[lu.n_single + lu.n_star2 + tid];
-    uint a_off = comp.atom_offset;
-    uint c_off = comp.constr_offset;
-    Ds3 x0 = load_atom_ds3(atoms, comp_atoms[a_off + 0u].global_atom);
-    Ds3 x1 = load_atom_ds3(atoms, comp_atoms[a_off + 1u].global_atom);
-    Ds3 x2 = load_atom_ds3(atoms, comp_atoms[a_off + 2u].global_atom);
-    Ds3 x3 = load_atom_ds3(atoms, comp_atoms[a_off + 3u].global_atom);
-    Ds3 o0 = load_f4_ds3(x_old_hi, x_old_lo, comp_atoms[a_off + 0u].global_atom);
-    Ds min_pos = Ds{1.0e-30f, 0.0f};
-    Ds3 b_tmp = ds3_sub(o0, load_f4_ds3(x_old_hi, x_old_lo, comp_atoms[a_off + 1u].global_atom));
-    Ds l2_tmp = ds3_dot(b_tmp, b_tmp);
-    if (!ds_isfinite(l2_tmp) || ds_le(l2_tmp, min_pos)) {
-        atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
-        return;
-    }
-    Ds3 d0 = ds3_scale(b_tmp, ds_rsqrt(l2_tmp));
-    b_tmp = ds3_sub(o0, load_f4_ds3(x_old_hi, x_old_lo, comp_atoms[a_off + 2u].global_atom));
-    l2_tmp = ds3_dot(b_tmp, b_tmp);
-    if (!ds_isfinite(l2_tmp) || ds_le(l2_tmp, min_pos)) {
-        atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
-        return;
-    }
-    Ds3 d1 = ds3_scale(b_tmp, ds_rsqrt(l2_tmp));
-    b_tmp = ds3_sub(o0, load_f4_ds3(x_old_hi, x_old_lo, comp_atoms[a_off + 3u].global_atom));
-    l2_tmp = ds3_dot(b_tmp, b_tmp);
-    if (!ds_isfinite(l2_tmp) || ds_le(l2_tmp, min_pos)) {
-        atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
-        return;
-    }
-    Ds3 d2 = ds3_scale(b_tmp, ds_rsqrt(l2_tmp));
-    GpuLincsCoup p01 = coups[constrs[c_off + 0u].coup_start];
-    GpuLincsCoup p02 = coups[constrs[c_off + 0u].coup_start + 1u];
-    GpuLincsCoup p12 = coups[constrs[c_off + 1u].coup_start + 1u];
-    Ds a01 = ds_mul(Ds{p01.pre_hi, p01.pre_lo}, ds3_dot(d0, d1));
-    Ds a02 = ds_mul(Ds{p02.pre_hi, p02.pre_lo}, ds3_dot(d0, d2));
-    Ds a12 = ds_mul(Ds{p12.pre_hi, p12.pre_lo}, ds3_dot(d1, d2));
-    if (!ds_isfinite(a01) || !ds_isfinite(a02) || !ds_isfinite(a12)) {
-        atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
-        return;
-    }
-
-    // Precompute exact 3x3 symmetric inverse of (I - A) for star3; falls back
-    // to Neumann expansion if near-singular.
-    Ds one_v = Ds{1.0f, 0.0f};
+// Cold fallback for near-singular (`|det3| < 0.1`) or non-standard (`max_rotations == 0`
+// or `fatal < tol`) star-3 LINCS components. Kept out-of-line so the common direct-3x3 path
+// keeps register pressure minimal.
+__attribute__((noinline))
+static void lincs_star3_cold(device Atom *atoms,
+                             const device GpuLincsAtom *comp_atoms,
+                             const device GpuLincsConstr *constrs,
+                             device atomic_uint *batch_error_flag,
+                             constant LincsUniforms &lu,
+                             uint a_off,
+                             uint c_off,
+                             Ds3 x0, Ds3 x1, Ds3 x2, Ds3 x3,
+                             Ds3 d0, Ds3 d1, Ds3 d2,
+                             Ds a01, Ds a02, Ds a12,
+                             bool use_direct3,
+                             Ds m00, Ds m11, Ds m22, Ds m01, Ds m02, Ds m12) {
     Ds two = Ds{2.0f, 0.0f};
-    Ds a01_2 = ds_sqr(a01);
-    Ds a02_2 = ds_sqr(a02);
-    Ds a12_2 = ds_sqr(a12);
-    Ds det3 = ds_sub(
-        ds_sub(ds_sub(ds_sub(one_v, a01_2), a02_2), a12_2),
-        ds_mul(two, ds_mul(ds_mul(a01, a02), a12)));
-    bool use_direct3 = isfinite(det3.hi) && fabs(det3.hi) >= 0.1f;
-    Ds inv_det3 = use_direct3 ? ds_div(one_v, det3) : one_v;
-    Ds m00 = ds_mul(ds_sub(one_v, a12_2), inv_det3);
-    Ds m11 = ds_mul(ds_sub(one_v, a02_2), inv_det3);
-    Ds m22 = ds_mul(ds_sub(one_v, a01_2), inv_det3);
-    Ds m01 = ds_mul(ds_add(a01, ds_mul(a02, a12)), inv_det3);
-    Ds m02 = ds_mul(ds_add(a02, ds_mul(a01, a12)), inv_det3);
-    Ds m12 = ds_mul(ds_add(a12, ds_mul(a01, a02)), inv_det3);
-
-    // 1. Linear step.
     GpuLincsConstr c0 = constrs[c_off + 0u];
     GpuLincsConstr c1 = constrs[c_off + 1u];
     GpuLincsConstr c2 = constrs[c_off + 2u];
-    Ds ra0 = ds_mul(Ds{c0.scale_hi, c0.scale_lo}, ds_sub(ds3_dot(d0, ds3_sub(x0, x1)), Ds{c0.target_hi, c0.target_lo}));
-    Ds ra1 = ds_mul(Ds{c1.scale_hi, c1.scale_lo}, ds_sub(ds3_dot(d1, ds3_sub(x0, x2)), Ds{c1.target_hi, c1.target_lo}));
-    Ds ra2 = ds_mul(Ds{c2.scale_hi, c2.scale_lo}, ds_sub(ds3_dot(d2, ds3_sub(x0, x3)), Ds{c2.target_hi, c2.target_lo}));
+    Ds sc0 = Ds{c0.scale_hi, c0.scale_lo};
+    Ds sc1 = Ds{c1.scale_hi, c1.scale_lo};
+    Ds sc2 = Ds{c2.scale_hi, c2.scale_lo};
+    Ds tk0 = Ds{c0.target_hi, c0.target_lo};
+    Ds tk1 = Ds{c1.target_hi, c1.target_lo};
+    Ds tk2 = Ds{c2.target_hi, c2.target_lo};
+    Ds im0 = Ds{comp_atoms[a_off + 0u].inv_m_hi, comp_atoms[a_off + 0u].inv_m_lo};
+    Ds im1 = Ds{comp_atoms[a_off + 1u].inv_m_hi, comp_atoms[a_off + 1u].inv_m_lo};
+    Ds im2 = Ds{comp_atoms[a_off + 2u].inv_m_hi, comp_atoms[a_off + 2u].inv_m_lo};
+    Ds im3 = Ds{comp_atoms[a_off + 3u].inv_m_hi, comp_atoms[a_off + 3u].inv_m_lo};
+
+    Ds ra0 = ds_mul(sc0, ds_sub(ds3_dot(d0, ds3_sub(x0, x1)), tk0));
+    Ds ra1 = ds_mul(sc1, ds_sub(ds3_dot(d1, ds3_sub(x0, x2)), tk1));
+    Ds ra2 = ds_mul(sc2, ds_sub(ds3_dot(d2, ds3_sub(x0, x3)), tk2));
     if (!ds_isfinite(ra0) || !ds_isfinite(ra1) || !ds_isfinite(ra2)) {
         atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
         return;
@@ -1194,58 +1163,54 @@ kernel void lincs_star3_components(device Atom *atoms [[buffer(0)]],
         atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
         return;
     }
-    Ds im0 = Ds{comp_atoms[a_off + 0u].inv_m_hi, comp_atoms[a_off + 0u].inv_m_lo};
-    Ds sf0 = ds_mul(Ds{c0.scale_hi, c0.scale_lo}, s0);
+    Ds sf0 = ds_mul(sc0, s0);
     x0 = ds3_sub(x0, ds3_scale(d0, ds_mul(sf0, im0)));
-    x1 = ds3_add(x1, ds3_scale(d0, ds_mul(sf0, Ds{comp_atoms[a_off + 1u].inv_m_hi, comp_atoms[a_off + 1u].inv_m_lo})));
-    Ds sf1 = ds_mul(Ds{c1.scale_hi, c1.scale_lo}, s1);
+    x1 = ds3_add(x1, ds3_scale(d0, ds_mul(sf0, im1)));
+    Ds sf1 = ds_mul(sc1, s1);
     x0 = ds3_sub(x0, ds3_scale(d1, ds_mul(sf1, im0)));
-    x2 = ds3_add(x2, ds3_scale(d1, ds_mul(sf1, Ds{comp_atoms[a_off + 2u].inv_m_hi, comp_atoms[a_off + 2u].inv_m_lo})));
-    Ds sf2 = ds_mul(Ds{c2.scale_hi, c2.scale_lo}, s2);
+    x2 = ds3_add(x2, ds3_scale(d1, ds_mul(sf1, im2)));
+    Ds sf2 = ds_mul(sc2, s2);
     x0 = ds3_sub(x0, ds3_scale(d2, ds_mul(sf2, im0)));
-    x3 = ds3_add(x3, ds3_scale(d2, ds_mul(sf2, Ds{comp_atoms[a_off + 3u].inv_m_hi, comp_atoms[a_off + 3u].inv_m_lo})));
+    x3 = ds3_add(x3, ds3_scale(d2, ds_mul(sf2, im3)));
 
-    // 2. Rotational corrections.
     Ds tol = Ds{lu.tol_hi, lu.tol_lo};
     Ds fatal = Ds{lu.fatal_hi, lu.fatal_lo};
     Ds final_lim = ds_lt(fatal, tol) ? fatal : tol;
     Ds dom_tol = Ds{1.0e-12f, 0.0f};
     Ds zero = Ds{0.0f, 0.0f};
+    Ds tk0_2 = ds_sqr(tk0), tk1_2 = ds_sqr(tk1), tk2_2 = ds_sqr(tk2);
+    Ds two_tk0_2 = ds_mul(two, tk0_2), two_tk1_2 = ds_mul(two, tk1_2), two_tk2_2 = ds_mul(two, tk2_2);
+    Ds dom0 = ds_neg(ds_mul(dom_tol, tk0_2)), dom1 = ds_neg(ds_mul(dom_tol, tk1_2)), dom2 = ds_neg(ds_mul(dom_tol, tk2_2));
+    Ds tol0 = ds_mul(tol, tk0), tol1 = ds_mul(tol, tk1), tol2 = ds_mul(tol, tk2);
     bool within = false;
     bool finite = true;
     for (uint iter = 1u; iter <= lu.max_rotations; iter++) {
         Ds3 br = ds3_sub(x0, x1);
         Ds cl = ds3_dot(br, br);
-        Ds tk = Ds{constrs[c_off + 0u].target_hi, constrs[c_off + 0u].target_lo};
-        Ds tk2 = ds_sqr(tk);
-        Ds rad = ds_sub(ds_mul(two, tk2), cl);
-        if (!ds_isfinite(cl) || !ds_isfinite(rad) || ds_lt(rad, ds_neg(ds_mul(dom_tol, tk2)))) {
+        Ds rad = ds_sub(two_tk0_2, cl);
+        if (!ds_isfinite(cl) || !ds_isfinite(rad) || ds_lt(rad, dom0)) {
             atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
             return;
         }
-        ra0 = ds_mul(Ds{constrs[c_off + 0u].scale_hi, constrs[c_off + 0u].scale_lo}, ds_sub(tk, ds_sqrt(ds_max_zero(rad))));
+        ra0 = ds_mul(sc0, ds_sub(tk0, ds_sqrt(ds_max_zero(rad))));
 
         br = ds3_sub(x0, x2);
         cl = ds3_dot(br, br);
-        tk = Ds{constrs[c_off + 1u].target_hi, constrs[c_off + 1u].target_lo};
-        tk2 = ds_sqr(tk);
-        rad = ds_sub(ds_mul(two, tk2), cl);
-        if (!ds_isfinite(cl) || !ds_isfinite(rad) || ds_lt(rad, ds_neg(ds_mul(dom_tol, tk2)))) {
+        rad = ds_sub(two_tk1_2, cl);
+        if (!ds_isfinite(cl) || !ds_isfinite(rad) || ds_lt(rad, dom1)) {
             atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
             return;
         }
-        ra1 = ds_mul(Ds{constrs[c_off + 1u].scale_hi, constrs[c_off + 1u].scale_lo}, ds_sub(tk, ds_sqrt(ds_max_zero(rad))));
+        ra1 = ds_mul(sc1, ds_sub(tk1, ds_sqrt(ds_max_zero(rad))));
 
         br = ds3_sub(x0, x3);
         cl = ds3_dot(br, br);
-        tk = Ds{constrs[c_off + 2u].target_hi, constrs[c_off + 2u].target_lo};
-        tk2 = ds_sqr(tk);
-        rad = ds_sub(ds_mul(two, tk2), cl);
-        if (!ds_isfinite(cl) || !ds_isfinite(rad) || ds_lt(rad, ds_neg(ds_mul(dom_tol, tk2)))) {
+        rad = ds_sub(two_tk2_2, cl);
+        if (!ds_isfinite(cl) || !ds_isfinite(rad) || ds_lt(rad, dom2)) {
             atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
             return;
         }
-        ra2 = ds_mul(Ds{constrs[c_off + 2u].scale_hi, constrs[c_off + 2u].scale_lo}, ds_sub(tk, ds_sqrt(ds_max_zero(rad))));
+        ra2 = ds_mul(sc2, ds_sub(tk2, ds_sqrt(ds_max_zero(rad))));
 
         if (use_direct3) {
             s0 = ds_add(ds_add(ds_mul(m00, ra0), ds_mul(m01, ra1)), ds_mul(m02, ra2));
@@ -1276,20 +1241,16 @@ kernel void lincs_star3_components(device Atom *atoms [[buffer(0)]],
             atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
             return;
         }
-        Ds im0_r = Ds{comp_atoms[a_off + 0u].inv_m_hi, comp_atoms[a_off + 0u].inv_m_lo};
-        sf0 = ds_mul(Ds{constrs[c_off + 0u].scale_hi, constrs[c_off + 0u].scale_lo}, s0);
-        x0 = ds3_sub(x0, ds3_scale(d0, ds_mul(sf0, im0_r)));
-        x1 = ds3_add(x1, ds3_scale(d0, ds_mul(sf0, Ds{comp_atoms[a_off + 1u].inv_m_hi, comp_atoms[a_off + 1u].inv_m_lo})));
-        sf1 = ds_mul(Ds{constrs[c_off + 1u].scale_hi, constrs[c_off + 1u].scale_lo}, s1);
-        x0 = ds3_sub(x0, ds3_scale(d1, ds_mul(sf1, im0_r)));
-        x2 = ds3_add(x2, ds3_scale(d1, ds_mul(sf1, Ds{comp_atoms[a_off + 2u].inv_m_hi, comp_atoms[a_off + 2u].inv_m_lo})));
-        sf2 = ds_mul(Ds{constrs[c_off + 2u].scale_hi, constrs[c_off + 2u].scale_lo}, s2);
-        x0 = ds3_sub(x0, ds3_scale(d2, ds_mul(sf2, im0_r)));
-        x3 = ds3_add(x3, ds3_scale(d2, ds_mul(sf2, Ds{comp_atoms[a_off + 3u].inv_m_hi, comp_atoms[a_off + 3u].inv_m_lo})));
+        sf0 = ds_mul(sc0, s0);
+        x0 = ds3_sub(x0, ds3_scale(d0, ds_mul(sf0, im0)));
+        x1 = ds3_add(x1, ds3_scale(d0, ds_mul(sf0, im1)));
+        sf1 = ds_mul(sc1, s1);
+        x0 = ds3_sub(x0, ds3_scale(d1, ds_mul(sf1, im0)));
+        x2 = ds3_add(x2, ds3_scale(d1, ds_mul(sf1, im2)));
+        sf2 = ds_mul(sc2, s2);
+        x0 = ds3_sub(x0, ds3_scale(d2, ds_mul(sf2, im0)));
+        x3 = ds3_add(x3, ds3_scale(d2, ds_mul(sf2, im3)));
         if (iter >= lu.rotations) {
-            Ds t0c = Ds{constrs[c_off + 0u].target_hi, constrs[c_off + 0u].target_lo};
-            Ds t1c = Ds{constrs[c_off + 1u].target_hi, constrs[c_off + 1u].target_lo};
-            Ds t2c = Ds{constrs[c_off + 2u].target_hi, constrs[c_off + 2u].target_lo};
             Ds3 bc0 = ds3_sub(x0, x1);
             Ds3 bc1 = ds3_sub(x0, x2);
             Ds3 bc2 = ds3_sub(x0, x3);
@@ -1302,25 +1263,20 @@ kernel void lincs_star3_components(device Atom *atoms [[buffer(0)]],
                 atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
                 return;
             }
-            Ds df0 = ds_abs(ds_sub(ds_sqrt(l0), t0c));
-            Ds df1 = ds_abs(ds_sub(ds_sqrt(l1), t1c));
-            Ds df2 = ds_abs(ds_sub(ds_sqrt(l2), t2c));
+            Ds df0 = ds_abs(ds_sub(ds_sqrt(l0), tk0));
+            Ds df1 = ds_abs(ds_sub(ds_sqrt(l1), tk1));
+            Ds df2 = ds_abs(ds_sub(ds_sqrt(l2), tk2));
             if (!ds_isfinite(df0) || !ds_isfinite(df1) || !ds_isfinite(df2)) {
                 atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
                 return;
             }
-            within = !ds_gt(df0, ds_mul(tol, t0c))
-                  && !ds_gt(df1, ds_mul(tol, t1c))
-                  && !ds_gt(df2, ds_mul(tol, t2c));
+            within = !ds_gt(df0, tol0) && !ds_gt(df1, tol1) && !ds_gt(df2, tol2);
             if (within) {
                 break;
             }
         }
     }
     if (lu.max_rotations == 0u || ds_lt(fatal, tol)) {
-        Ds t0c = Ds{constrs[c_off + 0u].target_hi, constrs[c_off + 0u].target_lo};
-        Ds t1c = Ds{constrs[c_off + 1u].target_hi, constrs[c_off + 1u].target_lo};
-        Ds t2c = Ds{constrs[c_off + 2u].target_hi, constrs[c_off + 2u].target_lo};
         Ds3 bc0 = ds3_sub(x0, x1);
         Ds3 bc1 = ds3_sub(x0, x2);
         Ds3 bc2 = ds3_sub(x0, x3);
@@ -1332,15 +1288,15 @@ kernel void lincs_star3_components(device Atom *atoms [[buffer(0)]],
             || !ds_isfinite(l2) || ds_lt(l2, zero)) {
             finite = false;
         } else {
-            Ds df0 = ds_abs(ds_sub(ds_sqrt(l0), t0c));
-            Ds df1 = ds_abs(ds_sub(ds_sqrt(l1), t1c));
-            Ds df2 = ds_abs(ds_sub(ds_sqrt(l2), t2c));
+            Ds df0 = ds_abs(ds_sub(ds_sqrt(l0), tk0));
+            Ds df1 = ds_abs(ds_sub(ds_sqrt(l1), tk1));
+            Ds df2 = ds_abs(ds_sub(ds_sqrt(l2), tk2));
             if (!ds_isfinite(df0) || !ds_isfinite(df1) || !ds_isfinite(df2)) {
                 finite = false;
             } else {
-                within = !ds_gt(df0, ds_mul(final_lim, t0c))
-                      && !ds_gt(df1, ds_mul(final_lim, t1c))
-                      && !ds_gt(df2, ds_mul(final_lim, t2c));
+                within = !ds_gt(df0, ds_mul(final_lim, tk0))
+                      && !ds_gt(df1, ds_mul(final_lim, tk1))
+                      && !ds_gt(df2, ds_mul(final_lim, tk2));
             }
         }
     }
@@ -1353,6 +1309,235 @@ kernel void lincs_star3_components(device Atom *atoms [[buffer(0)]],
     uint g1 = comp_atoms[a_off + 1u].global_atom;
     uint g2 = comp_atoms[a_off + 2u].global_atom;
     uint g3 = comp_atoms[a_off + 3u].global_atom;
+    atoms[g0].hi = packed_float3(x0.x.hi, x0.y.hi, x0.z.hi);
+    atoms[g0].lo = packed_float3(x0.x.lo, x0.y.lo, x0.z.lo);
+    atoms[g1].hi = packed_float3(x1.x.hi, x1.y.hi, x1.z.hi);
+    atoms[g1].lo = packed_float3(x1.x.lo, x1.y.lo, x1.z.lo);
+    atoms[g2].hi = packed_float3(x2.x.hi, x2.y.hi, x2.z.hi);
+    atoms[g2].lo = packed_float3(x2.x.lo, x2.y.lo, x2.z.lo);
+    atoms[g3].hi = packed_float3(x3.x.hi, x3.y.hi, x3.z.hi);
+    atoms[g3].lo = packed_float3(x3.x.lo, x3.y.lo, x3.z.lo);
+}
+
+kernel void lincs_star3_components(device Atom *atoms [[buffer(0)]],
+                                   const device float4 *x_old_hi [[buffer(1)]],
+                                   const device float4 *x_old_lo [[buffer(2)]],
+                                   const device GpuLincsComp *comps [[buffer(3)]],
+                                   const device GpuLincsAtom *comp_atoms [[buffer(4)]],
+                                   const device GpuLincsConstr *constrs [[buffer(5)]],
+                                   const device GpuLincsCoup *coups [[buffer(6)]],
+                                   device atomic_uint *batch_error_flag [[buffer(7)]],
+                                   constant LincsUniforms &lu [[buffer(8)]],
+                                   uint tid [[thread_position_in_grid]]) {
+    if (tid >= lu.n_star3) {
+        return;
+    }
+    GpuLincsComp comp = comps[lu.n_single + lu.n_star2 + tid];
+    uint a_off = comp.atom_offset;
+    uint c_off = comp.constr_offset;
+    GpuLincsAtom la0 = comp_atoms[a_off + 0u];
+    GpuLincsAtom la1 = comp_atoms[a_off + 1u];
+    GpuLincsAtom la2 = comp_atoms[a_off + 2u];
+    GpuLincsAtom la3 = comp_atoms[a_off + 3u];
+    uint g0 = la0.global_atom;
+    uint g1 = la1.global_atom;
+    uint g2 = la2.global_atom;
+    uint g3 = la3.global_atom;
+    Ds3 x0 = load_atom_ds3(atoms, g0);
+    Ds3 x1 = load_atom_ds3(atoms, g1);
+    Ds3 x2 = load_atom_ds3(atoms, g2);
+    Ds3 x3 = load_atom_ds3(atoms, g3);
+    Ds3 o0 = load_f4_ds3(x_old_hi, x_old_lo, g0);
+    Ds min_pos = Ds{1.0e-30f, 0.0f};
+    Ds3 b_tmp = ds3_sub(o0, load_f4_ds3(x_old_hi, x_old_lo, g1));
+    Ds l2_tmp = ds3_dot(b_tmp, b_tmp);
+    if (!ds_isfinite(l2_tmp) || ds_le(l2_tmp, min_pos)) {
+        atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
+        return;
+    }
+    Ds3 d0 = ds3_scale(b_tmp, ds_rsqrt(l2_tmp));
+    b_tmp = ds3_sub(o0, load_f4_ds3(x_old_hi, x_old_lo, g2));
+    l2_tmp = ds3_dot(b_tmp, b_tmp);
+    if (!ds_isfinite(l2_tmp) || ds_le(l2_tmp, min_pos)) {
+        atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
+        return;
+    }
+    Ds3 d1 = ds3_scale(b_tmp, ds_rsqrt(l2_tmp));
+    b_tmp = ds3_sub(o0, load_f4_ds3(x_old_hi, x_old_lo, g3));
+    l2_tmp = ds3_dot(b_tmp, b_tmp);
+    if (!ds_isfinite(l2_tmp) || ds_le(l2_tmp, min_pos)) {
+        atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
+        return;
+    }
+    Ds3 d2 = ds3_scale(b_tmp, ds_rsqrt(l2_tmp));
+    GpuLincsConstr c0 = constrs[c_off + 0u];
+    GpuLincsConstr c1 = constrs[c_off + 1u];
+    GpuLincsConstr c2 = constrs[c_off + 2u];
+    GpuLincsCoup p01 = coups[c0.coup_start];
+    GpuLincsCoup p02 = coups[c0.coup_start + 1u];
+    GpuLincsCoup p12 = coups[c1.coup_start + 1u];
+    Ds a01 = ds_mul(Ds{p01.pre_hi, p01.pre_lo}, ds3_dot(d0, d1));
+    Ds a02 = ds_mul(Ds{p02.pre_hi, p02.pre_lo}, ds3_dot(d0, d2));
+    Ds a12 = ds_mul(Ds{p12.pre_hi, p12.pre_lo}, ds3_dot(d1, d2));
+    if (!ds_isfinite(a01) || !ds_isfinite(a02) || !ds_isfinite(a12)) {
+        atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
+        return;
+    }
+
+    // Precompute exact 3x3 symmetric inverse of (I - A) for star3; route near-singular
+    // or non-standard configurations through the out-of-line cold path.
+    Ds one_v = Ds{1.0f, 0.0f};
+    Ds two = Ds{2.0f, 0.0f};
+    Ds a01_2 = ds_sqr(a01);
+    Ds a02_2 = ds_sqr(a02);
+    Ds a12_2 = ds_sqr(a12);
+    Ds det3 = ds_sub(
+        ds_sub(ds_sub(ds_sub(one_v, a01_2), a02_2), a12_2),
+        ds_mul(two, ds_mul(ds_mul(a01, a02), a12)));
+    bool use_direct3 = isfinite(det3.hi) && fabs(det3.hi) >= 0.1f;
+    Ds inv_det3 = use_direct3 ? ds_div(one_v, det3) : one_v;
+    Ds m00 = ds_mul(ds_sub(one_v, a12_2), inv_det3);
+    Ds m11 = ds_mul(ds_sub(one_v, a02_2), inv_det3);
+    Ds m22 = ds_mul(ds_sub(one_v, a01_2), inv_det3);
+    Ds m01 = ds_mul(ds_add(a01, ds_mul(a02, a12)), inv_det3);
+    Ds m02 = ds_mul(ds_add(a02, ds_mul(a01, a12)), inv_det3);
+    Ds m12 = ds_mul(ds_add(a12, ds_mul(a01, a02)), inv_det3);
+
+    Ds tol = Ds{lu.tol_hi, lu.tol_lo};
+    Ds fatal = Ds{lu.fatal_hi, lu.fatal_lo};
+    if (!use_direct3 || lu.max_rotations == 0u || ds_lt(fatal, tol)) {
+        lincs_star3_cold(atoms, comp_atoms, constrs, batch_error_flag, lu,
+                         a_off, c_off, x0, x1, x2, x3, d0, d1, d2,
+                         a01, a02, a12, use_direct3, m00, m11, m22, m01, m02, m12);
+        return;
+    }
+
+    // Hot direct-3x3 path: zero Neumann code, zero repeated global loads.
+    Ds sc0 = Ds{c0.scale_hi, c0.scale_lo};
+    Ds sc1 = Ds{c1.scale_hi, c1.scale_lo};
+    Ds sc2 = Ds{c2.scale_hi, c2.scale_lo};
+    Ds tk0 = Ds{c0.target_hi, c0.target_lo};
+    Ds tk1 = Ds{c1.target_hi, c1.target_lo};
+    Ds tk2 = Ds{c2.target_hi, c2.target_lo};
+    Ds im0 = Ds{la0.inv_m_hi, la0.inv_m_lo};
+    Ds im1 = Ds{la1.inv_m_hi, la1.inv_m_lo};
+    Ds im2 = Ds{la2.inv_m_hi, la2.inv_m_lo};
+    Ds im3 = Ds{la3.inv_m_hi, la3.inv_m_lo};
+
+    // 1. Linear step.
+    Ds ra0 = ds_mul(sc0, ds_sub(ds3_dot(d0, ds3_sub(x0, x1)), tk0));
+    Ds ra1 = ds_mul(sc1, ds_sub(ds3_dot(d1, ds3_sub(x0, x2)), tk1));
+    Ds ra2 = ds_mul(sc2, ds_sub(ds3_dot(d2, ds3_sub(x0, x3)), tk2));
+    if (!ds_isfinite(ra0) || !ds_isfinite(ra1) || !ds_isfinite(ra2)) {
+        atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
+        return;
+    }
+    Ds s0 = ds_add(ds_add(ds_mul(m00, ra0), ds_mul(m01, ra1)), ds_mul(m02, ra2));
+    Ds s1 = ds_add(ds_add(ds_mul(m01, ra0), ds_mul(m11, ra1)), ds_mul(m12, ra2));
+    Ds s2 = ds_add(ds_add(ds_mul(m02, ra0), ds_mul(m12, ra1)), ds_mul(m22, ra2));
+    if (!ds_isfinite(s0) || !ds_isfinite(s1) || !ds_isfinite(s2)) {
+        atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
+        return;
+    }
+    Ds sf0 = ds_mul(sc0, s0);
+    x0 = ds3_sub(x0, ds3_scale(d0, ds_mul(sf0, im0)));
+    x1 = ds3_add(x1, ds3_scale(d0, ds_mul(sf0, im1)));
+    Ds sf1 = ds_mul(sc1, s1);
+    x0 = ds3_sub(x0, ds3_scale(d1, ds_mul(sf1, im0)));
+    x2 = ds3_add(x2, ds3_scale(d1, ds_mul(sf1, im2)));
+    Ds sf2 = ds_mul(sc2, s2);
+    x0 = ds3_sub(x0, ds3_scale(d2, ds_mul(sf2, im0)));
+    x3 = ds3_add(x3, ds3_scale(d2, ds_mul(sf2, im3)));
+
+    // 2. Rotational corrections (invariants hoisted out of loop).
+    Ds dom_tol = Ds{1.0e-12f, 0.0f};
+    Ds zero = Ds{0.0f, 0.0f};
+    Ds tk0_2 = ds_sqr(tk0), tk1_2 = ds_sqr(tk1), tk2_2 = ds_sqr(tk2);
+    Ds two_tk0_2 = ds_mul(two, tk0_2);
+    Ds two_tk1_2 = ds_mul(two, tk1_2);
+    Ds two_tk2_2 = ds_mul(two, tk2_2);
+    Ds dom0 = ds_neg(ds_mul(dom_tol, tk0_2));
+    Ds dom1 = ds_neg(ds_mul(dom_tol, tk1_2));
+    Ds dom2 = ds_neg(ds_mul(dom_tol, tk2_2));
+    Ds tol0 = ds_mul(tol, tk0);
+    Ds tol1 = ds_mul(tol, tk1);
+    Ds tol2 = ds_mul(tol, tk2);
+    bool within = false;
+    for (uint iter = 1u; iter <= lu.max_rotations; iter++) {
+        Ds3 br = ds3_sub(x0, x1);
+        Ds cl = ds3_dot(br, br);
+        Ds rad = ds_sub(two_tk0_2, cl);
+        if (!ds_isfinite(cl) || !ds_isfinite(rad) || ds_lt(rad, dom0)) {
+            atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
+            return;
+        }
+        ra0 = ds_mul(sc0, ds_sub(tk0, ds_sqrt(ds_max_zero(rad))));
+
+        br = ds3_sub(x0, x2);
+        cl = ds3_dot(br, br);
+        rad = ds_sub(two_tk1_2, cl);
+        if (!ds_isfinite(cl) || !ds_isfinite(rad) || ds_lt(rad, dom1)) {
+            atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
+            return;
+        }
+        ra1 = ds_mul(sc1, ds_sub(tk1, ds_sqrt(ds_max_zero(rad))));
+
+        br = ds3_sub(x0, x3);
+        cl = ds3_dot(br, br);
+        rad = ds_sub(two_tk2_2, cl);
+        if (!ds_isfinite(cl) || !ds_isfinite(rad) || ds_lt(rad, dom2)) {
+            atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
+            return;
+        }
+        ra2 = ds_mul(sc2, ds_sub(tk2, ds_sqrt(ds_max_zero(rad))));
+
+        s0 = ds_add(ds_add(ds_mul(m00, ra0), ds_mul(m01, ra1)), ds_mul(m02, ra2));
+        s1 = ds_add(ds_add(ds_mul(m01, ra0), ds_mul(m11, ra1)), ds_mul(m12, ra2));
+        s2 = ds_add(ds_add(ds_mul(m02, ra0), ds_mul(m12, ra1)), ds_mul(m22, ra2));
+        if (!ds_isfinite(s0) || !ds_isfinite(s1) || !ds_isfinite(s2)) {
+            atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
+            return;
+        }
+        sf0 = ds_mul(sc0, s0);
+        x0 = ds3_sub(x0, ds3_scale(d0, ds_mul(sf0, im0)));
+        x1 = ds3_add(x1, ds3_scale(d0, ds_mul(sf0, im1)));
+        sf1 = ds_mul(sc1, s1);
+        x0 = ds3_sub(x0, ds3_scale(d1, ds_mul(sf1, im0)));
+        x2 = ds3_add(x2, ds3_scale(d1, ds_mul(sf1, im2)));
+        sf2 = ds_mul(sc2, s2);
+        x0 = ds3_sub(x0, ds3_scale(d2, ds_mul(sf2, im0)));
+        x3 = ds3_add(x3, ds3_scale(d2, ds_mul(sf2, im3)));
+        if (iter >= lu.rotations) {
+            Ds3 bc0 = ds3_sub(x0, x1);
+            Ds3 bc1 = ds3_sub(x0, x2);
+            Ds3 bc2 = ds3_sub(x0, x3);
+            Ds l0 = ds3_dot(bc0, bc0);
+            Ds l1 = ds3_dot(bc1, bc1);
+            Ds l2 = ds3_dot(bc2, bc2);
+            if (!ds_isfinite(l0) || ds_lt(l0, zero)
+                || !ds_isfinite(l1) || ds_lt(l1, zero)
+                || !ds_isfinite(l2) || ds_lt(l2, zero)) {
+                atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
+                return;
+            }
+            Ds df0 = ds_abs(ds_sub(ds_sqrt(l0), tk0));
+            Ds df1 = ds_abs(ds_sub(ds_sqrt(l1), tk1));
+            Ds df2 = ds_abs(ds_sub(ds_sqrt(l2), tk2));
+            if (!ds_isfinite(df0) || !ds_isfinite(df1) || !ds_isfinite(df2)) {
+                atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
+                return;
+            }
+            within = !ds_gt(df0, tol0) && !ds_gt(df1, tol1) && !ds_gt(df2, tol2);
+            if (within) {
+                break;
+            }
+        }
+    }
+    if (!within
+        || !ds3_isfinite(x0) || !ds3_isfinite(x1) || !ds3_isfinite(x2) || !ds3_isfinite(x3)) {
+        atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
+        return;
+    }
     atoms[g0].hi = packed_float3(x0.x.hi, x0.y.hi, x0.z.hi);
     atoms[g0].lo = packed_float3(x0.x.lo, x0.y.lo, x0.z.lo);
     atoms[g1].hi = packed_float3(x1.x.hi, x1.y.hi, x1.z.hi);

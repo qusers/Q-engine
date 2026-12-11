@@ -198,6 +198,8 @@ impl Plain for QUniforms {}
 impl Plain for GpuBond {}
 impl Plain for GpuAngle {}
 impl Plain for GpuTorsion {}
+impl Plain for GpuTorsionGroup {}
+impl Plain for GpuTorsionTerm {}
 impl Plain for GpuImproper {}
 impl Plain for BondedUniforms {}
 impl Plain for LrfCentre {}
@@ -400,6 +402,31 @@ struct GpuTorsion {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+struct GpuTorsionGroup {
+    i: u32,
+    j: u32,
+    k: u32,
+    l: u32,
+    term_start: u32,
+    term_end: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct GpuTorsionTerm {
+    rmult: f32,
+    deltor: f32,
+    paths: f32,
+    rmult_fk: f32,
+    limit_k: f32,
+    phase_sin: f32,
+    phase_cos: f32,
+    rmult_int: u32,
+    fk: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
 struct GpuImproper {
     i: u32,
     j: u32,
@@ -430,6 +457,10 @@ struct BondedUniforms {
     qgpu_singularity: u32,
     two_pi: f32,
     nbonds_true: u32,
+    ntors_groups: u32,
+    acc_tors_tid0: u32,
+    acc_imp_tid0: u32,
+    acc_total_tids: u32,
 }
 
 #[repr(C)]
@@ -1505,19 +1536,17 @@ struct QState {
     qw_pipe: Pipeline,
     qw_q_pipe: Pipeline,
     q_reduce_pipe: Pipeline,
-    q_reduce_multi_pipe: Pipeline,
-    q_reduce_multi_width: usize,
-    qp_beutler_pipe: Pipeline,
-    qp_q_beutler_pipe: Pipeline,
-    qw_beutler_pipe: Pipeline,
-    qw_q_beutler_pipe: Pipeline,
-    qp_linear_pipe: Pipeline,
-    qp_q_linear_pipe: Pipeline,
-    qw_linear_pipe: Pipeline,
-    qw_q_linear_pipe: Pipeline,
+    qp_1pass_pipe: Pipeline,
+    qw_1pass_pipe: Pipeline,
+    qp_beutler_1pass_pipe: Pipeline,
+    qw_beutler_1pass_pipe: Pipeline,
+    qp_linear_1pass_pipe: Pipeline,
+    qw_linear_1pass_pipe: Pipeline,
     q_out: Shared<[f32; 8]>,
     qp_qstates: Shared<QpQState>,
     qp_lj: Shared<QpLj>,
+    qp_lj2: Shared<[f32; 2]>,
+    qp_rsoft2: Shared<f32>,
     qp_soft: Shared<QpSoft>,
     qp_partners: Shared<QpPartner>,
     qp_part: Shared<[f32; 8]>,
@@ -1535,18 +1564,15 @@ struct QState {
     qw_atoms: Shared<u32>,
     qw_part: Shared<[f32; 8]>,
     /// Compacted Q-atom indices (`n_q_reduce`) and their `[qp0, qp1, qw0, qw1]`
-    /// partial slots (`u32::MAX` if absent), read by `q_reduce_gapsys` and inline
-    /// by `combine_forces` / `combine_and_leap_grad`.
+    /// partial slots (`u32::MAX` if absent), read by legacy `q_reduce_gapsys`.
     q_reduce_atoms: Shared<u32>,
     q_reduce_slots: Shared<[u32; 4]>,
-    /// Per-atom index into `q_reduce_slots` (`u16::MAX` for non-Q atoms, or for all
-    /// atoms when `q_reduce_multi` is active so Phase 3 reads `q_out` written by
-    /// `q_reduce_multi`).
+    /// Per-atom Q-atom dense index: `u16::MAX` for non-Q atoms; `iq as u16`
+    /// (`0..nqat`) indexing `q_f_acc` for every Q-atom.
     q_atom_reduce_idx: Shared<u16>,
-    /// CSR slot lists for `nstates != 2`, read by `q_reduce_multi`.
-    q_reduce_multi_offsets: Shared<u32>,
-    q_reduce_multi_slots: Shared<u32>,
-    q_reduce_multi: bool,
+    /// Compact per-Q-atom 64-bit split fixed-point (`2^35`) accumulator (`nqat` entries)
+    /// written by 1-pass Q kernels and consumed/cleared by `combine_*`.
+    q_f_acc: Shared<[u32; 6]>,
     uniforms: Shared<QUniforms>,
     uni: QUniforms,
     /// Host mirror of GPU-covered solute partners and waters.
@@ -1695,13 +1721,15 @@ struct GpuBonded {
     bonds: Shared<GpuBond>,
     angles: Shared<GpuAngle>,
     torsions: Shared<GpuTorsion>,
+    tors_groups: Shared<GpuTorsionGroup>,
+    tors_terms: Shared<GpuTorsionTerm>,
     impropers: Shared<GpuImproper>,
     slots: Shared<[f32; 3]>,
     atom_offsets: Shared<u32>,
     atom_slots: Shared<u32>,
     out: Shared<[f32; 8]>,
     tg_energies: Shared<[f32; 8]>,
-    num_tg: usize,
+    acc_num_tg: usize,
     uniforms: Shared<BondedUniforms>,
     uni: BondedUniforms,
 }
@@ -1968,6 +1996,56 @@ impl GpuBonded {
             push_slot(t.l, s0 + 5);
         }
 
+        // Group multi-Fourier torsions sharing identical `(i, j, k, l)` in deterministic
+        // first-seen order so `bonded_terms_acc` computes dihedral geometry and `f_acc32`
+        // atomics once per unique quartet.
+        let mut tors_group_idx: std::collections::HashMap<(u32, u32, u32, u32), usize> =
+            std::collections::HashMap::with_capacity(torsions.len());
+        let mut tors_group_keys: Vec<(u32, u32, u32, u32)> = Vec::new();
+        let mut tors_group_buckets: Vec<Vec<GpuTorsionTerm>> = Vec::new();
+        for t in &torsions {
+            let key = (t.i, t.j, t.k, t.l);
+            let term = GpuTorsionTerm {
+                rmult: t.rmult,
+                deltor: t.deltor,
+                paths: t.paths,
+                rmult_fk: t.rmult_fk,
+                limit_k: t.limit_k,
+                phase_sin: t.phase_sin,
+                phase_cos: t.phase_cos,
+                rmult_int: t.rmult_int,
+                fk: t.fk,
+            };
+            if let Some(&gi) = tors_group_idx.get(&key) {
+                tors_group_buckets[gi].push(term);
+            } else {
+                let gi = tors_group_keys.len();
+                tors_group_idx.insert(key, gi);
+                tors_group_keys.push(key);
+                tors_group_buckets.push(vec![term]);
+            }
+        }
+        let mut tors_groups: Vec<GpuTorsionGroup> = Vec::with_capacity(tors_group_keys.len());
+        let mut tors_terms: Vec<GpuTorsionTerm> = Vec::with_capacity(torsions.len());
+        for ((i, j, k, l), bucket) in tors_group_keys.into_iter().zip(tors_group_buckets) {
+            let term_start = tors_terms.len() as u32;
+            tors_terms.extend(bucket);
+            let term_end = tors_terms.len() as u32;
+            tors_groups.push(GpuTorsionGroup {
+                i,
+                j,
+                k,
+                l,
+                term_start,
+                term_end,
+            });
+        }
+        let ntors_groups = tors_groups.len();
+        let acc_tors_tid0 = angle_tid0 + nangles;
+        let acc_imp_tid0 = acc_tors_tid0 + ntors_groups;
+        let acc_total_tids = acc_imp_tid0 + nimps;
+        let acc_num_tg = acc_total_tids.div_ceil(256);
+
         let uni = BondedUniforms {
             nbonds: nbonds as u32,
             nangles: nangles as u32,
@@ -1985,6 +2063,10 @@ impl GpuBonded {
             qgpu_singularity: u32::from(b.qgpu_singularity),
             two_pi: (2.0 * f64::from(PI_F32)) as f32,
             nbonds_true: nbonds_true as u32,
+            ntors_groups: ntors_groups as u32,
+            acc_tors_tid0: acc_tors_tid0 as u32,
+            acc_imp_tid0: acc_imp_tid0 as u32,
+            acc_total_tids: acc_total_tids as u32,
         };
 
         let mut sh_bonds = Shared::new(device, bonds.len())?;
@@ -1993,6 +2075,10 @@ impl GpuBonded {
         sh_angles.as_mut_slice().copy_from_slice(&angles);
         let mut sh_torsions = Shared::new(device, torsions.len())?;
         sh_torsions.as_mut_slice().copy_from_slice(&torsions);
+        let mut sh_tors_groups = Shared::new(device, tors_groups.len())?;
+        sh_tors_groups.as_mut_slice().copy_from_slice(&tors_groups);
+        let mut sh_tors_terms = Shared::new(device, tors_terms.len())?;
+        sh_tors_terms.as_mut_slice().copy_from_slice(&tors_terms);
         let mut sh_impropers = Shared::new(device, impropers.len())?;
         sh_impropers.as_mut_slice().copy_from_slice(&impropers);
         let mut sh_offsets = Shared::new(device, atom_offsets.len())?;
@@ -2001,19 +2087,20 @@ impl GpuBonded {
         sh_atom_slots.as_mut_slice().copy_from_slice(&atom_slots);
         let mut sh_uni = Shared::new(device, 1)?;
         sh_uni.as_mut_slice()[0] = uni;
-        let num_tg = total_tids.div_ceil(256);
 
         Ok(Some(GpuBonded {
             bonds: sh_bonds,
             angles: sh_angles,
             torsions: sh_torsions,
+            tors_groups: sh_tors_groups,
+            tors_terms: sh_tors_terms,
             impropers: sh_impropers,
             slots: Shared::new(device, total_slots)?,
             atom_offsets: sh_offsets,
             atom_slots: sh_atom_slots,
             out: Shared::new(device, n_bonded_atoms)?,
-            tg_energies: Shared::new(device, num_tg.max(1))?,
-            num_tg,
+            tg_energies: Shared::new(device, acc_num_tg.max(1))?,
+            acc_num_tg,
             uniforms: sh_uni,
             uni,
         }))
@@ -2565,6 +2652,7 @@ struct GpuListState {
     count_width: usize,
     sol_groups: Shared<GpuSolGroup>,
     sol_group_atoms: Shared<u32>,
+    sol_group_f4: Shared<[f32; 4]>,
     sol_group_nonq: Shared<u32>,
     sol_nonq_group: Shared<u16>,
     atom_sol_group: Shared<u32>,
@@ -3182,6 +3270,8 @@ impl MetalPairs {
         let qw_pipe = compile_pipe(&q_lib, "Q-pair", "qw_forces_gapsys")?;
         let qw_q_pipe = compile_pipe(&q_lib, "Q-pair", "qw_q_forces_gapsys")?;
         let q_reduce_pipe = compile_pipe(&q_lib, "Q-pair", "q_reduce_gapsys")?;
+        let qp_1pass_pipe = compile_pipe(&q_lib, "Q-pair", "qp_forces_gapsys_1pass")?;
+        let qw_1pass_pipe = compile_pipe(&q_lib, "Q-pair", "qw_forces_gapsys_1pass")?;
 
         let q_beutler_lib = device
             .newLibraryWithSource_options_error(
@@ -3194,11 +3284,22 @@ impl MetalPairs {
                     e.localizedDescription()
                 )
             })?;
-        let qp_beutler_pipe = compile_pipe(&q_beutler_lib, "Q-beutler", "qp_forces_beutler")?;
-        let qp_q_beutler_pipe = compile_pipe(&q_beutler_lib, "Q-beutler", "qp_q_forces_beutler")?;
-        let qw_beutler_pipe = compile_pipe(&q_beutler_lib, "Q-beutler", "qw_forces_beutler")?;
-        let qw_q_beutler_pipe = compile_pipe(&q_beutler_lib, "Q-beutler", "qw_q_forces_beutler")?;
         let aux_qq_beutler_pipe = compile_pipe(&q_beutler_lib, "Q-beutler", "aux_qq_beutler")?;
+        let q_beutler_fast_lib = device
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(Q_BEUTLER_SHADER),
+                Some(&fast_fp_options),
+            )
+            .map_err(|e| {
+                format!(
+                    "Metal: Beutler 1-pass Q-pair shader compilation failed: {}",
+                    e.localizedDescription()
+                )
+            })?;
+        let qp_beutler_1pass_pipe =
+            compile_pipe(&q_beutler_fast_lib, "Q-beutler", "qp_forces_beutler_1pass")?;
+        let qw_beutler_1pass_pipe =
+            compile_pipe(&q_beutler_fast_lib, "Q-beutler", "qw_forces_beutler_1pass")?;
 
         let q_linear_lib = device
             .newLibraryWithSource_options_error(
@@ -3211,11 +3312,22 @@ impl MetalPairs {
                     e.localizedDescription()
                 )
             })?;
-        let qp_linear_pipe = compile_pipe(&q_linear_lib, "Q-linear", "qp_forces_linear")?;
-        let qp_q_linear_pipe = compile_pipe(&q_linear_lib, "Q-linear", "qp_q_forces_linear")?;
-        let qw_linear_pipe = compile_pipe(&q_linear_lib, "Q-linear", "qw_forces_linear")?;
-        let qw_q_linear_pipe = compile_pipe(&q_linear_lib, "Q-linear", "qw_q_forces_linear")?;
         let aux_qq_linear_pipe = compile_pipe(&q_linear_lib, "Q-linear", "aux_qq_linear")?;
+        let q_linear_fast_lib = device
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(Q_LINEAR_SHADER),
+                Some(&fast_fp_options),
+            )
+            .map_err(|e| {
+                format!(
+                    "Metal: linear 1-pass Q-pair shader compilation failed: {}",
+                    e.localizedDescription()
+                )
+            })?;
+        let qp_linear_1pass_pipe =
+            compile_pipe(&q_linear_fast_lib, "Q-linear", "qp_forces_linear_1pass")?;
+        let qw_linear_1pass_pipe =
+            compile_pipe(&q_linear_fast_lib, "Q-linear", "qw_forces_linear_1pass")?;
 
         let shake_lib = device
             .newLibraryWithSource_options_error(&NSString::from_str(SHAKE_SHADER), Some(&options))
@@ -3237,7 +3349,6 @@ impl MetalPairs {
                     e.localizedDescription()
                 )
             })?;
-        let q_reduce_multi_pipe = compile_pipe(&c2_lib, "C2", "q_reduce_multi")?;
         let aux_qq_exp_pipe = compile_pipe(&c2_lib, "C2", "aux_qq_exp")?;
         let aux_seq_center_pipe = compile_pipe(&c2_lib, "C2", "aux_seq_center")?;
         let water_bonded_pipe = compile_pipe(&c2_lib, "C2", "water_bonded_terms")?;
@@ -3419,23 +3530,23 @@ impl MetalPairs {
                 && tile_sol_en_pipe.threadExecutionWidth() == 32
                 && tile_wat_en_pipe.threadExecutionWidth() == 32
                 && qp_pipe.threadExecutionWidth() == 32
-                && qp_beutler_pipe.maxTotalThreadsPerThreadgroup() >= 128
-                && qp_q_beutler_pipe.maxTotalThreadsPerThreadgroup() >= 128
-                && qw_beutler_pipe.maxTotalThreadsPerThreadgroup() >= 128
-                && qw_q_beutler_pipe.maxTotalThreadsPerThreadgroup() >= 256
-                && qp_linear_pipe.maxTotalThreadsPerThreadgroup() >= 128
-                && qp_q_linear_pipe.maxTotalThreadsPerThreadgroup() >= 128
-                && qw_linear_pipe.maxTotalThreadsPerThreadgroup() >= 128
-                && qw_q_linear_pipe.maxTotalThreadsPerThreadgroup() >= 256
+                && qp_1pass_pipe.maxTotalThreadsPerThreadgroup() >= 128
+                && qw_1pass_pipe.maxTotalThreadsPerThreadgroup() >= 128
+                && qp_beutler_1pass_pipe.maxTotalThreadsPerThreadgroup() >= 128
+                && qw_beutler_1pass_pipe.maxTotalThreadsPerThreadgroup() >= 128
+                && qp_linear_1pass_pipe.maxTotalThreadsPerThreadgroup() >= 128
+                && qw_linear_1pass_pipe.maxTotalThreadsPerThreadgroup() >= 128
+                && qp_1pass_pipe.threadExecutionWidth() == 32
+                && qw_1pass_pipe.threadExecutionWidth() == 32
+                && qp_beutler_1pass_pipe.threadExecutionWidth() == 32
+                && qw_beutler_1pass_pipe.threadExecutionWidth() == 32
+                && qp_linear_1pass_pipe.threadExecutionWidth() == 32
+                && qw_linear_1pass_pipe.threadExecutionWidth() == 32
                 && aux_seq_center_pipe.maxTotalThreadsPerThreadgroup() >= 256
                 && aux_seq_center_pipe.threadExecutionWidth() == 32
                 && qp_q_pipe.threadExecutionWidth() == 32
                 && qw_pipe.threadExecutionWidth() == 32
                 && qw_q_pipe.threadExecutionWidth() == 32
-                && qp_q_beutler_pipe.threadExecutionWidth() == 32
-                && qw_q_beutler_pipe.threadExecutionWidth() == 32
-                && qp_q_linear_pipe.threadExecutionWidth() == 32
-                && qw_q_linear_pipe.threadExecutionWidth() == 32
                 && pp_pipe.threadExecutionWidth() == 32
                 && pw_pipe.threadExecutionWidth() == 32
                 && lrf_pipe.threadExecutionWidth() == 32
@@ -3459,7 +3570,6 @@ impl MetalPairs {
         let aux_width = aux_pipe.threadExecutionWidth().max(1);
         let aux_qq_beutler_width = aux_qq_beutler_pipe.threadExecutionWidth().max(1);
         let aux_qq_linear_width = aux_qq_linear_pipe.threadExecutionWidth().max(1);
-        let q_reduce_multi_width = q_reduce_multi_pipe.threadExecutionWidth().max(1);
         let aux_qq_exp_width = aux_qq_exp_pipe.threadExecutionWidth().max(1);
         let water_bonded_width = water_bonded_pipe.threadExecutionWidth().max(1);
         let q_bonded_bonds_width = q_bonded_bonds_pipe.threadExecutionWidth().max(1);
@@ -3507,19 +3617,17 @@ impl MetalPairs {
             qw_pipe,
             qw_q_pipe,
             q_reduce_pipe,
-            q_reduce_multi_pipe,
-            q_reduce_multi_width,
-            qp_beutler_pipe,
-            qp_q_beutler_pipe,
-            qw_beutler_pipe,
-            qw_q_beutler_pipe,
-            qp_linear_pipe,
-            qp_q_linear_pipe,
-            qw_linear_pipe,
-            qw_q_linear_pipe,
+            qp_1pass_pipe,
+            qw_1pass_pipe,
+            qp_beutler_1pass_pipe,
+            qw_beutler_1pass_pipe,
+            qp_linear_1pass_pipe,
+            qw_linear_1pass_pipe,
             q_out: Shared::new(&device, natom)?,
             qp_qstates: Shared::new(&device, 1)?,
             qp_lj: Shared::new(&device, 1)?,
+            qp_lj2: Shared::new(&device, 1)?,
+            qp_rsoft2: Shared::new(&device, 1)?,
             qp_soft: Shared::new(&device, 1)?,
             qp_partners: Shared::new(&device, 1)?,
             qp_part: Shared::new(&device, 1)?,
@@ -3539,9 +3647,7 @@ impl MetalPairs {
             q_reduce_atoms: Shared::new(&device, 1)?,
             q_reduce_slots: Shared::new(&device, 1)?,
             q_atom_reduce_idx,
-            q_reduce_multi_offsets: Shared::new(&device, 1)?,
-            q_reduce_multi_slots: Shared::new(&device, 1)?,
-            q_reduce_multi: false,
+            q_f_acc: Shared::new(&device, 1)?,
             uniforms: q_uniforms,
             uni: q_uni,
             host_qp_partners: Vec::new(),
@@ -3735,6 +3841,7 @@ impl MetalPairs {
             count_width,
             sol_groups: Shared::new(&device, 1)?,
             sol_group_atoms: Shared::new(&device, 1)?,
+            sol_group_f4: Shared::new(&device, 1)?,
             sol_group_nonq: Shared::new(&device, 1)?,
             sol_nonq_group: Shared::new(&device, 1)?,
             atom_sol_group: Shared::new(&device, 1)?,
@@ -4250,10 +4357,13 @@ impl MetalPairs {
         }
         // Sort by `(ctyp, atom)` so lanes in a SIMD share uniform `lj_row[ctyp]` broadcasts.
         qp_partners.sort_unstable_by_key(|p| (p.ctyp, p.atom));
+        let max_qj_abs = qp_partners.iter().map(|p| p.qj_abs).fold(0.0f32, f32::max);
 
         // Build flattened active `(Q atom, state)` records and LJ/soft-interior tables for qp.
         let mut qp_qstates = Vec::new();
         let mut qp_lj = Vec::new();
+        let mut qp_lj2 = Vec::new();
+        let mut qp_rsoft2 = Vec::new();
         let mut qp_soft = Vec::new();
         let mut q_slots = vec![[u32::MAX; 4]; nqat];
         for iq in 0..nqat {
@@ -4283,6 +4393,7 @@ impl MetalPairs {
                 if qcrg != 0.0 && q_lam == 0.0 {
                     underflow = true;
                 }
+                let mut max_rlj2 = 0.0f32;
                 for &jt in &used_types {
                     let (c12, c6, _) = nl.qp_pair(iq, jt, s, 1);
                     let rlj = if on { nl.rsc_table(iq, jt, s) } else { 0.0 };
@@ -4302,14 +4413,25 @@ impl MetalPairs {
                     if (c12 != 0.0 && c12_lam == 0.0) || (c6 != 0.0 && c6_lam == 0.0) {
                         underflow = true;
                     }
+                    if c12_lam != 0.0 || c6_lam != 0.0 {
+                        max_rlj2 = max_rlj2.max(rlj2);
+                    }
                     qp_lj.push(QpLj {
                         c12: c12_lam,
                         c6: c6_lam,
                         rlj2,
                         inv_rlj,
                     });
+                    qp_lj2.push([c12_lam, c6_lam]);
                     qp_soft.push(QpSoft { k_rep, k_att });
                 }
+                let max_rq2 = if q_lam != 0.0 && qf > 0.0 {
+                    let rq = f64::from(qf) * (1.0 + f64::from(sigma_qi) * f64::from(max_qj_abs));
+                    f32_chk((rq * rq) * (1.0 + 1.0e-5))
+                } else {
+                    0.0
+                };
+                qp_rsoft2.push(max_rlj2.max(max_rq2).max(1.0f32));
                 q_slots[iq][s] = lj_row;
                 qp_qstates.push(QpQState {
                     atom: atom as u32,
@@ -4434,20 +4556,18 @@ impl MetalPairs {
             return Ok(());
         }
 
+        assert!(nqat < u16::MAX as usize, "Metal: too many Q atoms");
         let mut q_reduce_atoms = Vec::with_capacity(nqat);
         let mut q_reduce_slots = Vec::with_capacity(nqat);
         let mut q_atom_reduce_idx = vec![u16::MAX; self.natom];
-        for iq in 0..nqat {
+        for (iq, &atom) in qp.iqseq.iter().enumerate() {
+            q_atom_reduce_idx[atom] = iq as u16;
             let mut slots = q_slots[iq];
             if qp_partners.is_empty() {
                 slots[0] = u32::MAX;
                 slots[1] = u32::MAX;
             }
             if slots != [u32::MAX; 4] {
-                let idx = q_reduce_atoms.len();
-                assert!(idx < u16::MAX as usize, "Metal: too many Q atoms");
-                let atom = qp.iqseq[iq];
-                q_atom_reduce_idx[atom] = idx as u16;
                 q_reduce_atoms.push(atom as u32);
                 q_reduce_slots.push(slots);
             }
@@ -4473,19 +4593,27 @@ impl MetalPairs {
                 (0, 0, Vec::new())
             };
 
-        // Zero `q_out` on parameter/list change; active partners, waters and Q atoms
-        // overwrite their disjoint slots on every subsequent step without a per-step zero kernel.
+        // Zero `q_out` and `q_f_acc` on parameter/list change; active partners, waters and Q atoms
+        // overwrite/consume their disjoint slots on every subsequent step without a per-step zero kernel.
         self.q.q_out.as_mut_slice().fill([0.0; 8]);
+        if self.q.q_f_acc.len < nqat {
+            self.q.q_f_acc = Shared::new(&self.device, nqat.max(1))?;
+        }
+        self.q.q_f_acc.as_mut_slice().fill([0; 6]);
 
         if self.q.qp_qstates.len < qp_qstates.len() {
             self.q.qp_qstates = Shared::new(&self.device, qp_qstates.len().max(1))?;
+            self.q.qp_rsoft2 = Shared::new(&self.device, qp_rsoft2.len().max(1))?;
         }
         self.q.qp_qstates.as_mut_slice()[..qp_qstates.len()].copy_from_slice(&qp_qstates);
+        self.q.qp_rsoft2.as_mut_slice()[..qp_rsoft2.len()].copy_from_slice(&qp_rsoft2);
         if self.q.qp_lj.len < qp_lj.len() {
             self.q.qp_lj = Shared::new(&self.device, qp_lj.len().max(1))?;
+            self.q.qp_lj2 = Shared::new(&self.device, qp_lj2.len().max(1))?;
             self.q.qp_soft = Shared::new(&self.device, qp_soft.len().max(1))?;
         }
         self.q.qp_lj.as_mut_slice()[..qp_lj.len()].copy_from_slice(&qp_lj);
+        self.q.qp_lj2.as_mut_slice()[..qp_lj2.len()].copy_from_slice(&qp_lj2);
         self.q.qp_soft.as_mut_slice()[..qp_soft.len()].copy_from_slice(&qp_soft);
         if self.q.qp_partners.len < qp_partners.len() {
             self.q.qp_partners = Shared::new(&self.device, qp_partners.len().max(1))?;
@@ -4544,7 +4672,6 @@ impl MetalPairs {
         self.q.key = Some(key);
         self.q.key_c1 = None;
         self.q.active = true;
-        self.q.q_reduce_multi = false;
         self.q.batch_kind = QKind::Gapsys;
         Ok(())
     }
@@ -4622,8 +4749,8 @@ impl MetalPairs {
         if self.q.key_c1.as_ref() == Some(&key) {
             if self.q.batch_kind != QKind::Beutler {
                 self.q.q_out.as_mut_slice().fill([0.0; 8]);
+                self.q.q_f_acc.as_mut_slice().fill([0; 6]);
                 self.q.batch_kind = QKind::Beutler;
-                self.q.q_reduce_multi = false;
             }
             return Ok(true);
         }
@@ -4673,6 +4800,7 @@ impl MetalPairs {
                 pad: 0,
             });
         }
+        qp_partners.sort_unstable_by_key(|p| (p.ctyp, p.atom));
 
         let mut qp_qstates = Vec::new();
         let mut qp_lj = Vec::new();
@@ -4768,49 +4896,37 @@ impl MetalPairs {
             return Ok(false);
         }
 
-        let mut q_reduce_atoms = Vec::with_capacity(nqat);
-        let mut q_reduce_slots = Vec::with_capacity(nqat);
-        let mut q_atom_reduce_idx = vec![u16::MAX; self.natom];
-        for iq in 0..nqat {
-            let mut slots = q_slots[iq];
-            if qp_partners.is_empty() {
-                slots[0] = u32::MAX;
-                slots[1] = u32::MAX;
-            }
-            if slots != [u32::MAX; 4] {
-                let idx = q_reduce_atoms.len();
-                if idx >= u16::MAX as usize {
-                    self.q.batch_kind = QKind::None;
-                    return Ok(false);
-                }
-                let atom = qp.iqseq[iq];
-                q_atom_reduce_idx[atom] = idx as u16;
-                q_reduce_atoms.push(atom as u32);
-                q_reduce_slots.push(slots);
-            }
+        if nqat >= u16::MAX as usize {
+            self.q.batch_kind = QKind::None;
+            return Ok(false);
         }
+        let mut q_atom_reduce_idx = vec![u16::MAX; self.natom];
+        for (iq, &atom) in qp.iqseq.iter().enumerate() {
+            q_atom_reduce_idx[atom] = iq as u16;
+        }
+        let n_q_reduce = q_slots
+            .iter()
+            .filter(|&&slots| {
+                let mut s = slots;
+                if qp_partners.is_empty() {
+                    s[0] = u32::MAX;
+                    s[1] = u32::MAX;
+                }
+                s != [u32::MAX; 4]
+            })
+            .count();
 
-        const QW_TG: usize = 128;
-        let (n_qw_o_sg, n_qw_sg, qw_atoms) =
-            if !qw_qstates.is_empty() && !self.q.host_qw_waters.is_empty() {
-                let nw = self.q.host_qw_waters.len();
-                let o_sg = nw.div_ceil(QW_TG);
-                let h_sg = (2 * nw).div_ceil(QW_TG);
-                let mut atoms = vec![u32::MAX; (o_sg + h_sg) * QW_TG];
-                for (i, &o) in self.q.host_qw_waters.iter().enumerate() {
-                    atoms[i] = o;
-                }
-                let h_base = o_sg * QW_TG;
-                for (i, &o) in self.q.host_qw_waters.iter().enumerate() {
-                    atoms[h_base + 2 * i] = o + 1;
-                    atoms[h_base + 2 * i + 1] = o + 2;
-                }
-                (o_sg, o_sg + h_sg, atoms)
-            } else {
-                (0, 0, Vec::new())
-            };
+        let qw_atoms = if !qw_qstates.is_empty() && !self.q.host_qw_waters.is_empty() {
+            self.q.host_qw_waters.clone()
+        } else {
+            Vec::new()
+        };
 
         self.q.q_out.as_mut_slice().fill([0.0; 8]);
+        if self.q.q_f_acc.len < nqat {
+            self.q.q_f_acc = Shared::new(&self.device, nqat.max(1))?;
+        }
+        self.q.q_f_acc.as_mut_slice().fill([0; 6]);
         if self.q.qp_qstates_beutler.len < qp_qstates.len() {
             self.q.qp_qstates_beutler = Shared::new(&self.device, qp_qstates.len().max(1))?;
         }
@@ -4823,10 +4939,6 @@ impl MetalPairs {
             self.q.qp_partners = Shared::new(&self.device, qp_partners.len().max(1))?;
         }
         self.q.qp_partners.as_mut_slice()[..qp_partners.len()].copy_from_slice(&qp_partners);
-        let qp_part_len = qp_qstates.len().max(1);
-        if self.q.qp_part.len < qp_part_len {
-            self.q.qp_part = Shared::new(&self.device, qp_part_len)?;
-        }
         if self.q.qw_qstates_beutler.len < qw_qstates.len() {
             self.q.qw_qstates_beutler = Shared::new(&self.device, qw_qstates.len().max(1))?;
             self.q.qw_h_lj_beutler = Shared::new(&self.device, qw_h_lj.len().max(1))?;
@@ -4837,18 +4949,6 @@ impl MetalPairs {
             self.q.qw_atoms = Shared::new(&self.device, qw_atoms.len().max(1))?;
         }
         self.q.qw_atoms.as_mut_slice()[..qw_atoms.len()].copy_from_slice(&qw_atoms);
-        let qw_part_len = qw_qstates.len().max(1);
-        if self.q.qw_part.len < qw_part_len {
-            self.q.qw_part = Shared::new(&self.device, qw_part_len)?;
-        }
-        if self.q.q_reduce_atoms.len < q_reduce_atoms.len() {
-            self.q.q_reduce_atoms = Shared::new(&self.device, q_reduce_atoms.len().max(1))?;
-            self.q.q_reduce_slots = Shared::new(&self.device, q_reduce_slots.len().max(1))?;
-        }
-        self.q.q_reduce_atoms.as_mut_slice()[..q_reduce_atoms.len()]
-            .copy_from_slice(&q_reduce_atoms);
-        self.q.q_reduce_slots.as_mut_slice()[..q_reduce_slots.len()]
-            .copy_from_slice(&q_reduce_slots);
         self.q
             .q_atom_reduce_idx
             .as_mut_slice()
@@ -4862,17 +4962,16 @@ impl MetalPairs {
             n_qp_types: n_qp_types as u32,
             n_qw_q: qw_qstates.len() as u32,
             n_qw_waters: self.q.host_qw_waters.len() as u32,
-            n_qw_o_sg: n_qw_o_sg as u32,
-            n_qw_sg: n_qw_sg as u32,
-            n_q_reduce: q_reduce_atoms.len() as u32,
-            n_qw_h_base: (n_qw_o_sg * QW_TG) as u32,
+            n_qw_o_sg: 0,
+            n_qw_sg: 0,
+            n_q_reduce: n_q_reduce as u32,
+            n_qw_h_base: 0,
             any_h_has_lj,
             pad0: 0,
         };
         self.q.uni = qu;
         self.q.uniforms.as_mut_slice()[0] = qu;
         self.q.key_c1 = Some(key);
-        self.q.q_reduce_multi = false;
         self.q.batch_kind = QKind::Beutler;
         Ok(true)
     }
@@ -4908,8 +5007,8 @@ impl MetalPairs {
         if self.q.key_c1.as_ref() == Some(&key) {
             if self.q.batch_kind != QKind::Linear {
                 self.q.q_out.as_mut_slice().fill([0.0; 8]);
+                self.q.q_f_acc.as_mut_slice().fill([0; 6]);
                 self.q.batch_kind = QKind::Linear;
-                self.q.q_reduce_multi = ns != 2;
             }
             return Ok(true);
         }
@@ -4958,6 +5057,7 @@ impl MetalPairs {
                 pad: 0,
             });
         }
+        qp_partners.sort_unstable_by_key(|p| (p.ctyp, p.atom));
 
         let mut qp_qstates = Vec::new();
         let mut qp_lj = Vec::new();
@@ -5127,62 +5227,41 @@ impl MetalPairs {
             return Ok(false);
         }
 
-        let mut q_reduce_atoms = Vec::with_capacity(nqat);
-        let mut q_reduce_slots = Vec::new();
-        let mut q_reduce_multi_offsets = Vec::new();
-        let mut q_reduce_multi_slots = Vec::new();
-        let mut q_atom_reduce_idx = vec![u16::MAX; self.natom];
-        if ns == 2 {
-            for iq in 0..nqat {
-                let mut slots = q_slots_2[iq];
-                if qp_partners.is_empty() {
-                    slots[0] = u32::MAX;
-                    slots[1] = u32::MAX;
-                }
-                if slots != [u32::MAX; 4] {
-                    let idx = q_reduce_atoms.len();
-                    if idx >= u16::MAX as usize {
-                        self.q.batch_kind = QKind::None;
-                        return Ok(false);
-                    }
-                    let atom = qp.iqseq[iq];
-                    q_atom_reduce_idx[atom] = idx as u16;
-                    q_reduce_atoms.push(atom as u32);
-                    q_reduce_slots.push(slots);
-                }
-            }
-        } else {
-            q_reduce_multi_offsets.push(0u32);
-            for iq in 0..nqat {
-                if !q_slots_multi[iq].is_empty() {
-                    q_reduce_atoms.push(qp.iqseq[iq] as u32);
-                    q_reduce_multi_slots.extend_from_slice(&q_slots_multi[iq]);
-                    q_reduce_multi_offsets.push(q_reduce_multi_slots.len() as u32);
-                }
-            }
+        if nqat >= u16::MAX as usize {
+            self.q.batch_kind = QKind::None;
+            return Ok(false);
         }
+        let mut q_atom_reduce_idx = vec![u16::MAX; self.natom];
+        for (iq, &atom) in qp.iqseq.iter().enumerate() {
+            q_atom_reduce_idx[atom] = iq as u16;
+        }
+        let n_q_reduce = if ns == 2 {
+            q_slots_2
+                .iter()
+                .filter(|&&slots| {
+                    let mut s = slots;
+                    if qp_partners.is_empty() {
+                        s[0] = u32::MAX;
+                        s[1] = u32::MAX;
+                    }
+                    s != [u32::MAX; 4]
+                })
+                .count()
+        } else {
+            q_slots_multi.iter().filter(|v| !v.is_empty()).count()
+        };
 
-        const QW_TG: usize = 128;
-        let (n_qw_o_sg, n_qw_sg, qw_atoms) =
-            if !qw_qstates.is_empty() && !self.q.host_qw_waters.is_empty() {
-                let nw = self.q.host_qw_waters.len();
-                let o_sg = nw.div_ceil(QW_TG);
-                let h_sg = (2 * nw).div_ceil(QW_TG);
-                let mut atoms = vec![u32::MAX; (o_sg + h_sg) * QW_TG];
-                for (i, &o) in self.q.host_qw_waters.iter().enumerate() {
-                    atoms[i] = o;
-                }
-                let h_base = o_sg * QW_TG;
-                for (i, &o) in self.q.host_qw_waters.iter().enumerate() {
-                    atoms[h_base + 2 * i] = o + 1;
-                    atoms[h_base + 2 * i + 1] = o + 2;
-                }
-                (o_sg, o_sg + h_sg, atoms)
-            } else {
-                (0, 0, Vec::new())
-            };
+        let qw_atoms = if !qw_qstates.is_empty() && !self.q.host_qw_waters.is_empty() {
+            self.q.host_qw_waters.clone()
+        } else {
+            Vec::new()
+        };
 
         self.q.q_out.as_mut_slice().fill([0.0; 8]);
+        if self.q.q_f_acc.len < nqat {
+            self.q.q_f_acc = Shared::new(&self.device, nqat.max(1))?;
+        }
+        self.q.q_f_acc.as_mut_slice().fill([0; 6]);
         if self.q.qp_qstates_linear.len < qp_qstates.len() {
             self.q.qp_qstates_linear = Shared::new(&self.device, qp_qstates.len().max(1))?;
         }
@@ -5195,10 +5274,6 @@ impl MetalPairs {
             self.q.qp_partners = Shared::new(&self.device, qp_partners.len().max(1))?;
         }
         self.q.qp_partners.as_mut_slice()[..qp_partners.len()].copy_from_slice(&qp_partners);
-        let qp_part_len = qp_qstates.len().max(1);
-        if self.q.qp_part.len < qp_part_len {
-            self.q.qp_part = Shared::new(&self.device, qp_part_len)?;
-        }
         if self.q.qw_qstates_linear.len < qw_qstates.len() {
             self.q.qw_qstates_linear = Shared::new(&self.device, qw_qstates.len().max(1))?;
             self.q.qw_h_lj_linear = Shared::new(&self.device, qw_h_lj.len().max(1))?;
@@ -5209,35 +5284,6 @@ impl MetalPairs {
             self.q.qw_atoms = Shared::new(&self.device, qw_atoms.len().max(1))?;
         }
         self.q.qw_atoms.as_mut_slice()[..qw_atoms.len()].copy_from_slice(&qw_atoms);
-        let qw_part_len = qw_qstates.len().max(1);
-        if self.q.qw_part.len < qw_part_len {
-            self.q.qw_part = Shared::new(&self.device, qw_part_len)?;
-        }
-        if self.q.q_reduce_atoms.len < q_reduce_atoms.len() {
-            self.q.q_reduce_atoms = Shared::new(&self.device, q_reduce_atoms.len().max(1))?;
-        }
-        self.q.q_reduce_atoms.as_mut_slice()[..q_reduce_atoms.len()]
-            .copy_from_slice(&q_reduce_atoms);
-        if ns == 2 {
-            if self.q.q_reduce_slots.len < q_reduce_slots.len() {
-                self.q.q_reduce_slots = Shared::new(&self.device, q_reduce_slots.len().max(1))?;
-            }
-            self.q.q_reduce_slots.as_mut_slice()[..q_reduce_slots.len()]
-                .copy_from_slice(&q_reduce_slots);
-        } else {
-            if self.q.q_reduce_multi_offsets.len < q_reduce_multi_offsets.len() {
-                self.q.q_reduce_multi_offsets =
-                    Shared::new(&self.device, q_reduce_multi_offsets.len().max(1))?;
-            }
-            self.q.q_reduce_multi_offsets.as_mut_slice()[..q_reduce_multi_offsets.len()]
-                .copy_from_slice(&q_reduce_multi_offsets);
-            if self.q.q_reduce_multi_slots.len < q_reduce_multi_slots.len() {
-                self.q.q_reduce_multi_slots =
-                    Shared::new(&self.device, q_reduce_multi_slots.len().max(1))?;
-            }
-            self.q.q_reduce_multi_slots.as_mut_slice()[..q_reduce_multi_slots.len()]
-                .copy_from_slice(&q_reduce_multi_slots);
-        }
         self.q
             .q_atom_reduce_idx
             .as_mut_slice()
@@ -5251,17 +5297,16 @@ impl MetalPairs {
             n_qp_types: n_qp_types as u32,
             n_qw_q: qw_qstates.len() as u32,
             n_qw_waters: self.q.host_qw_waters.len() as u32,
-            n_qw_o_sg: n_qw_o_sg as u32,
-            n_qw_sg: n_qw_sg as u32,
-            n_q_reduce: q_reduce_atoms.len() as u32,
-            n_qw_h_base: (n_qw_o_sg * QW_TG) as u32,
+            n_qw_o_sg: 0,
+            n_qw_sg: 0,
+            n_q_reduce: n_q_reduce as u32,
+            n_qw_h_base: 0,
             any_h_has_lj,
             pad0: 0,
         };
         self.q.uni = qu;
         self.q.uniforms.as_mut_slice()[0] = qu;
         self.q.key_c1 = Some(key);
-        self.q.q_reduce_multi = ns != 2;
         self.q.batch_kind = QKind::Linear;
         Ok(true)
     }
@@ -5466,195 +5511,172 @@ impl MetalPairs {
         );
     }
 
-    /// Phase 1 Q-pair dispatch for GPU-resident batches (Gapsys, Beutler, or linear).
+    /// Phase 1 single-pass Q-pair dispatch for GPU-resident batches and full-step
+    /// evaluation (Gapsys, Beutler, or linear, any `nstates >= 2`). Writes
+    /// non-Q partner/water forces to `q_out` and accumulates Q-atom forces directly
+    /// into `f_acc` at exact 64-bit `2^28` fixed-point precision (no Phase 2 pass).
     #[allow(unsafe_code)]
     fn encode_q_phase1_batch(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
-        match self.q.batch_kind {
-            QKind::None => return,
-            QKind::Gapsys => {
-                self.encode_q_phase1(encoder);
-                return;
-            }
-            QKind::Beutler | QKind::Linear => {}
-        }
         let size = |width| MTLSize {
             width,
             height: 1,
             depth: 1,
         };
         let qu = self.q.uni;
-        let is_beutler = self.q.batch_kind == QKind::Beutler;
-        if qu.n_qp_q > 0 && qu.n_qp_partners > 0 {
-            let (qp_pipe, qp_q_pipe, qs_buf, lj_buf) = if is_beutler {
-                (
-                    &self.q.qp_beutler_pipe,
-                    &self.q.qp_q_beutler_pipe,
-                    &self.q.qp_qstates_beutler.buf,
-                    &self.q.qp_lj_beutler.buf,
-                )
-            } else {
-                (
-                    &self.q.qp_linear_pipe,
-                    &self.q.qp_q_linear_pipe,
-                    &self.q.qp_qstates_linear.buf,
-                    &self.q.qp_lj_linear.buf,
-                )
-            };
-            encoder.setComputePipelineState(qp_pipe);
-            for (index, buffer) in [
-                &self.atoms.buf,
-                qs_buf,
-                lj_buf,
-                &self.q.qp_partners.buf,
-                &self.q.q_out.buf,
-                &self.q.uniforms.buf,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                // SAFETY: bindings 0..6 of `qp_forces_beutler`/`qp_forces_linear`,
-                // offset 0, buffers owned by `self`. Partner indices validated `< natom`
-                // and non-Q; writes disjoint partner slots of `q_out`.
-                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        match self.q.batch_kind {
+            QKind::None => {}
+            QKind::Gapsys => {
+                if qu.n_qp_q > 0 && qu.n_qp_partners > 0 {
+                    encoder.setComputePipelineState(&self.q.qp_1pass_pipe);
+                    for (index, buffer) in [
+                        &self.atoms_f4.buf,
+                        &self.q.qp_qstates.buf,
+                        &self.q.qp_lj2.buf,
+                        &self.q.qp_rsoft2.buf,
+                        &self.q.qp_lj.buf,
+                        &self.q.qp_soft.buf,
+                        &self.q.qp_partners.buf,
+                        &self.q.q_out.buf,
+                        &self.full.f_acc.buf,
+                        &self.full.nonfinite_flag.buf,
+                        &self.q.uniforms.buf,
+                        &self.q.q_atom_reduce_idx.buf,
+                        &self.q.q_f_acc.buf,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        // SAFETY: bindings 0..13 of `qp_forces_gapsys_1pass`, offset 0,
+                        // buffers owned by `self`. Partner indices validated `< natom`
+                        // and non-Q; writes disjoint partner slots of `q_out` and
+                        // accumulates Q-atom reaction forces into `q_f_acc`/`f_acc`.
+                        unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+                    }
+                    encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                        size((qu.n_qp_partners as usize).div_ceil(64)),
+                        size(128),
+                    );
+                }
+                if qu.n_qw_q > 0 && qu.n_qw_waters > 0 {
+                    encoder.setComputePipelineState(&self.q.qw_1pass_pipe);
+                    for (index, buffer) in [
+                        &self.atoms_f4.buf,
+                        &self.q.qw_qstates.buf,
+                        &self.q.qw_h_lj.buf,
+                        &self.q.qw_h_soft.buf,
+                        &self.q.qw_atoms.buf,
+                        &self.q.q_out.buf,
+                        &self.full.f_acc.buf,
+                        &self.full.nonfinite_flag.buf,
+                        &self.q.uniforms.buf,
+                        &self.q.q_atom_reduce_idx.buf,
+                        &self.q.q_f_acc.buf,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        // SAFETY: bindings 0..11 of `qw_forces_gapsys_1pass`, offset 0,
+                        // buffers owned by `self`. `qw_atoms[..n_qw_waters]` holds
+                        // validated non-Q water oxygen indices; writes disjoint
+                        // `(o, o+1, o+2)` slots of `q_out` and accumulates Q-atom
+                        // reaction forces into `q_f_acc`/`f_acc`.
+                        unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+                    }
+                    encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                        size((qu.n_qw_waters as usize).div_ceil(32)),
+                        size(128),
+                    );
+                }
             }
-            encoder.dispatchThreadgroups_threadsPerThreadgroup(
-                size((qu.n_qp_partners as usize).div_ceil(128)),
-                size(128),
-            );
-
-            encoder.setComputePipelineState(qp_q_pipe);
-            for (index, buffer) in [
-                &self.atoms.buf,
-                qs_buf,
-                lj_buf,
-                &self.q.qp_partners.buf,
-                &self.q.qp_part.buf,
-                &self.q.uniforms.buf,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                // SAFETY: bindings 0..6 of `qp_q_forces_beutler`/`qp_q_forces_linear`,
-                // offset 0, buffers owned by `self`. Writes `qp_part[..n_qp_q]`.
-                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+            QKind::Beutler | QKind::Linear => {
+                let is_beutler = self.q.batch_kind == QKind::Beutler;
+                if qu.n_qp_q > 0 && qu.n_qp_partners > 0 {
+                    let (qp_pipe, qs_buf, lj_buf) = if is_beutler {
+                        (
+                            &self.q.qp_beutler_1pass_pipe,
+                            &self.q.qp_qstates_beutler.buf,
+                            &self.q.qp_lj_beutler.buf,
+                        )
+                    } else {
+                        (
+                            &self.q.qp_linear_1pass_pipe,
+                            &self.q.qp_qstates_linear.buf,
+                            &self.q.qp_lj_linear.buf,
+                        )
+                    };
+                    encoder.setComputePipelineState(qp_pipe);
+                    for (index, buffer) in [
+                        &self.atoms_f4.buf,
+                        &self.atoms.buf,
+                        qs_buf,
+                        lj_buf,
+                        &self.q.qp_partners.buf,
+                        &self.q.q_out.buf,
+                        &self.full.f_acc.buf,
+                        &self.full.nonfinite_flag.buf,
+                        &self.q.uniforms.buf,
+                        &self.q.q_atom_reduce_idx.buf,
+                        &self.q.q_f_acc.buf,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        // SAFETY: bindings 0..11 of `qp_forces_beutler_1pass`/
+                        // `qp_forces_linear_1pass`, offset 0, buffers owned by `self`.
+                        // Partner indices validated `< natom` and non-Q; writes disjoint
+                        // partner slots of `q_out` and accumulates Q-atom forces in `q_f_acc`/`f_acc`.
+                        unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+                    }
+                    encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                        size((qu.n_qp_partners as usize).div_ceil(64)),
+                        size(128),
+                    );
+                }
+                if qu.n_qw_q > 0 && qu.n_qw_waters > 0 {
+                    let (qw_pipe, qs_buf, h_lj_buf) = if is_beutler {
+                        (
+                            &self.q.qw_beutler_1pass_pipe,
+                            &self.q.qw_qstates_beutler.buf,
+                            &self.q.qw_h_lj_beutler.buf,
+                        )
+                    } else {
+                        (
+                            &self.q.qw_linear_1pass_pipe,
+                            &self.q.qw_qstates_linear.buf,
+                            &self.q.qw_h_lj_linear.buf,
+                        )
+                    };
+                    encoder.setComputePipelineState(qw_pipe);
+                    for (index, buffer) in [
+                        &self.atoms_f4.buf,
+                        &self.atoms.buf,
+                        qs_buf,
+                        h_lj_buf,
+                        &self.q.qw_atoms.buf,
+                        &self.q.q_out.buf,
+                        &self.full.f_acc.buf,
+                        &self.full.nonfinite_flag.buf,
+                        &self.q.uniforms.buf,
+                        &self.q.q_atom_reduce_idx.buf,
+                        &self.q.q_f_acc.buf,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        // SAFETY: bindings 0..11 of `qw_forces_beutler_1pass`/
+                        // `qw_forces_linear_1pass`, offset 0, buffers owned by `self`.
+                        // `qw_atoms[..n_qw_waters]` holds validated non-Q water oxygen
+                        // indices; writes disjoint water slots of `q_out` and accumulates
+                        // Q-atom forces in `q_f_acc`/`f_acc`.
+                        unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+                    }
+                    encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                        size((qu.n_qw_waters as usize).div_ceil(32)),
+                        size(128),
+                    );
+                }
             }
-            encoder.dispatchThreadgroups_threadsPerThreadgroup(size(qu.n_qp_q as usize), size(128));
         }
-
-        if qu.n_qw_q > 0 && qu.n_qw_sg > 0 {
-            let (qw_pipe, qw_q_pipe, qs_buf, h_lj_buf) = if is_beutler {
-                (
-                    &self.q.qw_beutler_pipe,
-                    &self.q.qw_q_beutler_pipe,
-                    &self.q.qw_qstates_beutler.buf,
-                    &self.q.qw_h_lj_beutler.buf,
-                )
-            } else {
-                (
-                    &self.q.qw_linear_pipe,
-                    &self.q.qw_q_linear_pipe,
-                    &self.q.qw_qstates_linear.buf,
-                    &self.q.qw_h_lj_linear.buf,
-                )
-            };
-            encoder.setComputePipelineState(qw_pipe);
-            for (index, buffer) in [
-                &self.atoms.buf,
-                qs_buf,
-                h_lj_buf,
-                &self.q.qw_atoms.buf,
-                &self.q.q_out.buf,
-                &self.q.uniforms.buf,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                // SAFETY: bindings 0..6 of `qw_forces_beutler`/`qw_forces_linear`,
-                // offset 0, buffers owned by `self`. Water atom indices validated
-                // `< natom` and non-Q (or `u32::MAX`); writes disjoint water slots of `q_out`.
-                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
-            }
-            encoder
-                .dispatchThreadgroups_threadsPerThreadgroup(size(qu.n_qw_sg as usize), size(128));
-
-            encoder.setComputePipelineState(qw_q_pipe);
-            for (index, buffer) in [
-                &self.atoms.buf,
-                qs_buf,
-                h_lj_buf,
-                &self.q.qw_atoms.buf,
-                &self.q.qw_part.buf,
-                &self.q.uniforms.buf,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                // SAFETY: bindings 0..6 of `qw_q_forces_beutler`/`qw_q_forces_linear`,
-                // offset 0, buffers owned by `self`. Writes `qw_part[..n_qw_q]`.
-                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
-            }
-            encoder.dispatchThreadgroups_threadsPerThreadgroup(size(qu.n_qw_q as usize), size(256));
-        }
-    }
-
-    /// Phase 2 Q-atom reduction for GPU-resident batches (Gapsys, Beutler, or linear).
-    #[allow(unsafe_code)]
-    fn encode_q_phase2_batch(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
-        if self.q.batch_kind == QKind::None || self.q.uni.n_q_reduce == 0 {
-            return;
-        }
-        let size = |width| MTLSize {
-            width,
-            height: 1,
-            depth: 1,
-        };
-        if self.q.q_reduce_multi {
-            encoder.setComputePipelineState(&self.q.q_reduce_multi_pipe);
-            for (index, buffer) in [
-                &self.q.q_reduce_atoms.buf,
-                &self.q.q_reduce_multi_offsets.buf,
-                &self.q.q_reduce_multi_slots.buf,
-                &self.q.qp_part.buf,
-                &self.q.qw_part.buf,
-                &self.q.q_out.buf,
-                &self.q.uniforms.buf,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                // SAFETY: the seven bindings of `q_reduce_multi`, offset 0, buffers
-                // owned by `self`. Reads `qp_part`/`qw_part` written in Phase 1
-                // and writes validated unique Q-atom slots of `q_out`.
-                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
-            }
-            encoder.dispatchThreads_threadsPerThreadgroup(
-                size(self.q.uni.n_q_reduce as usize),
-                size(self.q.q_reduce_multi_width),
-            );
-            return;
-        }
-        let q_red_w = self.q.q_reduce_pipe.threadExecutionWidth().max(1);
-        encoder.setComputePipelineState(&self.q.q_reduce_pipe);
-        for (index, buffer) in [
-            &self.q.q_reduce_slots.buf,
-            &self.q.q_reduce_atoms.buf,
-            &self.q.qp_part.buf,
-            &self.q.qw_part.buf,
-            &self.q.q_out.buf,
-            &self.q.uniforms.buf,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            // SAFETY: the six bindings of `q_reduce_gapsys`, offset 0, buffers
-            // owned by `self`. Reads `qp_part`/`qw_part` written in Phase 1
-            // and writes validated unique Q-atom slots of `q_out`.
-            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
-        }
-        encoder.dispatchThreads_threadsPerThreadgroup(
-            size(self.q.uni.n_q_reduce as usize),
-            size(q_red_w),
-        );
     }
 
     /// Phase 1 solute bonded term dispatch (`bonded_terms` → `gb.slots`).
@@ -6813,6 +6835,9 @@ impl MetalPairs {
         }
         self.lists.sol_groups.as_mut_slice()[..sol_groups.len()].copy_from_slice(&sol_groups);
         upload_u32(&mut self.lists.sol_group_atoms, &sol_group_atoms)?;
+        if self.lists.sol_group_f4.len < sol_group_atoms.len() {
+            self.lists.sol_group_f4 = Shared::new(&self.device, sol_group_atoms.len().max(1))?;
+        }
         upload_u32(&mut self.lists.sol_group_nonq, &sol_group_nonq)?;
         if self.lists.sol_nonq_group.len < sol_nonq_group.len() {
             self.lists.sol_nonq_group = Shared::new(&self.device, sol_nonq_group.len().max(1))?;
@@ -7033,7 +7058,14 @@ impl MetalPairs {
                         nonq.push(a as u32);
                     }
                 }
-                nonq.sort_unstable();
+                // Group zero-LJ atoms (e.g. polar hydrogens with `bvdw == 0`) together
+                // within each charge group so Phase A and Phase C (`pw`) branches are
+                // warp-uniform without breaking per-group contiguity.
+                nonq.sort_unstable_by_key(|&a32| {
+                    let ti = sp.iac[a32 as usize];
+                    let zero_lj = sp.bvdw[ti][0] == 0.0;
+                    (zero_lj, a32)
+                });
                 for a32 in nonq {
                     let a = a32 as usize;
                     if atom_to_packed[a] != u32::MAX {
@@ -7829,11 +7861,12 @@ impl MetalPairs {
             &self.full.lrf.centre.buf,
             &self.resident.batch_error_flag.buf,
             &self.lists.uniforms.buf,
+            &self.lists.sol_group_f4.buf,
         ]
         .into_iter()
         .enumerate()
         {
-            // SAFETY: bindings 0..7 of `rebuild_group_bounds`, offset 0, buffers owned by `self`.
+            // SAFETY: bindings 0..8 of `rebuild_group_bounds`, offset 0, buffers owned by `self`.
             unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
         }
         encoder
@@ -7894,11 +7927,12 @@ impl MetalPairs {
             &self.lists.pp_near.buf,
             &self.lists.pp_field.buf,
             &self.lists.uniforms.buf,
+            &self.lists.sol_group_f4.buf,
         ]
         .into_iter()
         .enumerate()
         {
-            // SAFETY: bindings 0..7 of `rebuild_pp_shells`, offset 0, buffers owned by `self`.
+            // SAFETY: bindings 0..8 of `rebuild_pp_shells`, offset 0, buffers owned by `self`.
             unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
         }
         encoder.dispatchThreadgroups_threadsPerThreadgroup(size(ncgp_sol), size(256));
@@ -7927,11 +7961,13 @@ impl MetalPairs {
             &self.lists.pw_near.buf,
             &self.lists.pw_field.buf,
             &self.lists.uniforms.buf,
+            &self.lists.sol_group_f4.buf,
+            &self.atoms_f4.buf,
         ]
         .into_iter()
         .enumerate()
         {
-            // SAFETY: bindings 0..8 of `rebuild_pw_shells`, offset 0, buffers owned by `self`.
+            // SAFETY: bindings 0..10 of `rebuild_pw_shells`, offset 0, buffers owned by `self`.
             unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
         }
         encoder.dispatchThreadgroups_threadsPerThreadgroup(size(ncgp_sol), size(256));
@@ -9744,7 +9780,7 @@ impl MetalPairs {
         let Some(gb) = self.bonded.as_ref().and_then(|mb| mb.gpu.as_ref()) else {
             return;
         };
-        if gb.uni.total_tids == 0 || gb.uni.n_bonded_atoms == 0 {
+        if gb.uni.acc_total_tids == 0 || gb.uni.n_bonded_atoms == 0 {
             return;
         }
         let size = |width| MTLSize {
@@ -9762,29 +9798,30 @@ impl MetalPairs {
             &self.atoms.buf,
             &gb.bonds.buf,
             &gb.angles.buf,
-            &gb.torsions.buf,
+            &gb.tors_groups.buf,
             &gb.impropers.buf,
             &self.full.f_acc.buf,
             &self.full.nonfinite_flag.buf,
             &gb.uniforms.buf,
             &self.full.f_acc32.buf,
+            &gb.tors_terms.buf,
         ];
         for (index, buffer) in term_buffers.into_iter().enumerate() {
-            // SAFETY: bindings 0..9 of `bonded_terms_acc`, offset 0, buffers owned by
+            // SAFETY: bindings 0..10 of `bonded_terms_acc`, offset 0, buffers owned by
             // `self`. Accumulates normal bonded forces into 32-bit `f_acc32` (with 64-bit
             // `f_acc` spillover for `|f| > 256`) and ORs `nonfinite_flag` on overflow/NaN.
             unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
         }
         if energies {
-            // SAFETY: binding 9 of `bonded_terms_acc` (`WANT_ENERGIES = 1`), `tg_energies`
-            // sized to `gb.num_tg` 8-float records matching `dispatchThreadgroups(gb.num_tg, 256)`.
+            // SAFETY: binding 10 of `bonded_terms_acc` (`WANT_ENERGIES = 1`), `tg_energies`
+            // sized to `gb.acc_num_tg` 8-float records matching `dispatchThreadgroups(gb.acc_num_tg, 256)`.
             unsafe {
-                encoder.setBuffer_offset_atIndex(Some(&gb.tg_energies.buf), 0, 9);
+                encoder.setBuffer_offset_atIndex(Some(&gb.tg_energies.buf), 0, 10);
             }
-            encoder.dispatchThreadgroups_threadsPerThreadgroup(size(gb.num_tg), size(256));
+            encoder.dispatchThreadgroups_threadsPerThreadgroup(size(gb.acc_num_tg), size(256));
         } else {
             encoder.dispatchThreads_threadsPerThreadgroup(
-                size(gb.uni.total_tids as usize),
+                size(gb.uni.acc_total_tids as usize),
                 size(self.bonded_acc_width),
             );
         }
@@ -10208,17 +10245,18 @@ impl MetalPairs {
             &self.full.combine_uniforms.buf,
             &self.resident.thermo_state.buf,
             &self.full.f_acc32.buf,
+            &self.q.q_f_acc.buf,
         ];
         for (index, buffer) in base_buffers.into_iter().enumerate() {
-            // SAFETY: bindings 0..18 of `combine_forces`, offset 0, buffers owned
-            // by `self`. Reads and clears `f_acc32[i]` and `f_acc[i]`, performs inline
-            // Q-atom reduction for Q slots, and writes `f_tot[0..natom]`.
+            // SAFETY: bindings 0..19 of `combine_forces`, offset 0, buffers owned
+            // by `self`. Reads and clears `f_acc32[i]`, `f_acc[i]`, and `q_f_acc[qi]`,
+            // and writes `f_tot[0..natom]`.
             unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
         }
         if energies {
-            // SAFETY: binding 18 (`tg_energies`, `combine_num_tg` 20-float records).
+            // SAFETY: binding 19 (`tg_energies`, `combine_num_tg` 20-float records).
             unsafe {
-                encoder.setBuffer_offset_atIndex(Some(&self.full.tg_energies.buf), 0, 18);
+                encoder.setBuffer_offset_atIndex(Some(&self.full.tg_energies.buf), 0, 19);
             }
             encoder.dispatchThreadgroups_threadsPerThreadgroup(
                 size(self.full.combine_num_tg),
@@ -10264,11 +10302,12 @@ impl MetalPairs {
             &self.resident.atom_meta.buf,
             &self.resident.int_uniforms.buf,
             &self.full.f_acc32.buf,
+            &self.q.q_f_acc.buf,
         ];
         for (index, buffer) in buffers.into_iter().enumerate() {
-            // SAFETY: bindings 0..23 of `combine_and_leap_grad`, offset 0, buffers owned by `self`.
-            // Each thread `i < natom` exclusively reads/clears `f_acc32[i]`/`f_acc[i]`, updates
-            // `atoms`/`x_old`/`v`, and relaxed-ORs `batch_error_flag` on nonfinite gradient.
+            // SAFETY: bindings 0..24 of `combine_and_leap_grad`, offset 0, buffers owned by `self`.
+            // Each thread `i < natom` exclusively reads/clears `f_acc32[i]`/`f_acc[i]`/`q_f_acc[qi]`,
+            // updates `atoms`/`x_old`/`v`, and relaxed-ORs `batch_error_flag` on nonfinite gradient.
             unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
         }
         let tg_w = self.full.combine_leap_width.max(128).min(
@@ -10366,7 +10405,7 @@ impl MetalPairs {
             n_bonded_atoms,
             pairs_active: 1,
             bonded_active: u32::from(run_bonded),
-            q_active: u32::from(run_q),
+            q_active: if run_q { 2 } else { 0 },
             aux_active: u32::from(run_aux),
             has_lrf: u32::from(self.full.lrf.has_lrf),
             fix_active: 1,
@@ -10400,7 +10439,7 @@ impl MetalPairs {
             self.encode_pair_forces(&encoder, energies, true);
         }
         if run_q {
-            self.encode_q_phase1(&encoder);
+            self.encode_q_phase1_batch(&encoder);
         }
         if run_bonded {
             self.encode_bonded_phase1_full(&encoder, energies);
@@ -10510,9 +10549,9 @@ impl MetalPairs {
             let mut b_acc = [0.0f64; 4];
             if with_bonded
                 && let Some(gb) = self.bonded.as_ref().and_then(|mb| mb.gpu.as_ref())
-                && gb.num_tg > 0
+                && gb.acc_num_tg > 0
             {
-                for r in &gb.tg_energies.as_slice()[..gb.num_tg] {
+                for r in &gb.tg_energies.as_slice()[..gb.acc_num_tg] {
                     for c in 0..4 {
                         b_acc[c] += two(r[c], r[4 + c]);
                     }
@@ -10560,6 +10599,7 @@ impl MetalPairs {
             self.full.f_acc.as_mut_slice().fill([0; 6]);
             self.full.f_acc32.as_mut_slice().fill([0; 3]);
             self.q.q_out.as_mut_slice().fill([0.0; 8]);
+            self.q.q_f_acc.as_mut_slice().fill([0; 6]);
             self.full.wpol.last_shells.clear();
             self.stats.nonfinite += 1;
             self.stats.full_nonfinite += 1;
@@ -11561,21 +11601,8 @@ impl MetalPairs {
             }
             encoder.dispatchThreads_threadsPerThreadgroup(size(count), size(tg_w));
         };
-        dispatch_bucket(
-            &self.resident.lincs_single_pipe,
-            self.resident.lincs_single_width,
-            self.resident.n_lincs_single,
-        );
-        dispatch_bucket(
-            &self.resident.lincs_star2_pipe,
-            self.resident.lincs_star2_width,
-            self.resident.n_lincs_star2,
-        );
-        dispatch_bucket(
-            &self.resident.lincs_star3_pipe,
-            self.resident.lincs_star3_width,
-            self.resident.n_lincs_star3,
-        );
+        // Dispatch longest-running buckets first (`other` / `star3`) so the 6-warp
+        // star-3 clusters overlap with `settle`, `star2`, and `single` instead of trailing.
         let n_other = self.resident.n_lincs_comps
             - self.resident.n_lincs_single
             - self.resident.n_lincs_star2
@@ -11591,6 +11618,21 @@ impl MetalPairs {
             };
             dispatch_bucket(pipe, tg_w, n_other);
         }
+        dispatch_bucket(
+            &self.resident.lincs_star3_pipe,
+            self.resident.lincs_star3_width,
+            self.resident.n_lincs_star3,
+        );
+        dispatch_bucket(
+            &self.resident.lincs_star2_pipe,
+            self.resident.lincs_star2_width,
+            self.resident.n_lincs_star2,
+        );
+        dispatch_bucket(
+            &self.resident.lincs_single_pipe,
+            self.resident.lincs_single_width,
+            self.resident.n_lincs_single,
+        );
     }
 
     #[allow(unsafe_code)]
@@ -11835,8 +11877,8 @@ impl MetalPairs {
         let run_q = with_q && self.q.batch_kind != QKind::None;
         let (n_bonded_atoms, run_bonded, bonded_num_tg) =
             match self.bonded.as_ref().and_then(|mb| mb.gpu.as_ref()) {
-                Some(gb) if gb.uni.total_tids > 0 && gb.uni.n_bonded_atoms > 0 => {
-                    (gb.uni.n_bonded_atoms, true, gb.num_tg)
+                Some(gb) if gb.uni.acc_total_tids > 0 && gb.uni.n_bonded_atoms > 0 => {
+                    (gb.uni.n_bonded_atoms, true, gb.acc_num_tg)
                 }
                 _ => (0, false, 0),
             };
@@ -11954,7 +11996,7 @@ impl MetalPairs {
             n_bonded_atoms,
             pairs_active: 1,
             bonded_active: u32::from(run_bonded),
-            q_active: u32::from(run_q),
+            q_active: if run_q { 2 } else { 0 },
             aux_active: u32::from(any_aux),
             has_lrf: u32::from(self.full.lrf.has_lrf),
             fix_active: 1,
@@ -12015,10 +12057,16 @@ impl MetalPairs {
                 }
             }
 
-            // Phase 1: concurrent force terms. Dispatch wide `pair_forces` before
-            // `watpol_shells` so `watpol_shells`'s 20 KB TG allocation does not throttle
-            // `pair_forces` occupancy at t=0, while still overlapping `watpol_shells` in
-            // Phase 1 instead of paying a dedicated Phase 2 pass.
+            // Phase 1: concurrent force terms. Dispatch narrow 3-TG `watpol_shells` first so
+            // its 3 TGs overlap with wide `pair_forces` at t=0 instead of trailing after Phase 1.
+            if run_wpol {
+                self.encode_wpol_shells_at(
+                    &encoder,
+                    nsh,
+                    &self.resident.step_wpol_unis.buf,
+                    wpol_off,
+                );
+            }
             if use_tile {
                 self.encode_pair_forces_tile(&encoder, obs);
             } else {
@@ -12033,27 +12081,13 @@ impl MetalPairs {
             if any_aux {
                 self.encode_aux_phase1_batch(&encoder);
             }
-            if run_wpol {
-                self.encode_wpol_shells_at(
-                    &encoder,
-                    nsh,
-                    &self.resident.step_wpol_unis.buf,
-                    wpol_off,
-                );
-            }
             // Barrier 1: Phase 1 (and overlapped `temp_update(s-1)`) -> Phase 2 / Phase 3.
-            // 2-state Q-atom reduction is fused inline in Phase 3, so Phase 2 + Barrier 2
-            // run only for multi-state Q (`nstates != 2`) or Q-bonded rest terms.
+            // 1-pass Q accumulates Q-atom forces directly into `f_acc` for all `nstates`,
+            // so Phase 2 + Barrier 2 run only for Q-bonded rest terms.
             encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
 
-            let run_q_phase2 = run_q && self.q.q_reduce_multi;
-            if run_q_phase2 || run_qb_rest {
-                if run_q_phase2 {
-                    self.encode_q_phase2_batch(&encoder);
-                }
-                if run_qb_rest {
-                    self.encode_q_bonded_rest_phase2(&encoder);
-                }
+            if run_qb_rest {
+                self.encode_q_bonded_rest_phase2(&encoder);
                 // Barrier 2: Phase 2 -> Phase 3.
                 encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
             }
@@ -12134,6 +12168,7 @@ impl MetalPairs {
             self.full.f_acc.as_mut_slice().fill([0; 6]);
             self.full.f_acc32.as_mut_slice().fill([0; 3]);
             self.q.q_out.as_mut_slice().fill([0.0; 8]);
+            self.q.q_f_acc.as_mut_slice().fill([0; 6]);
             if p.gpu_rebuilds > 0 {
                 self.tile.lists_valid = false;
             }
@@ -12196,6 +12231,7 @@ impl MetalPairs {
             self.full.f_acc.as_mut_slice().fill([0; 6]);
             self.full.f_acc32.as_mut_slice().fill([0; 3]);
             self.q.q_out.as_mut_slice().fill([0.0; 8]);
+            self.q.q_f_acc.as_mut_slice().fill([0; 6]);
             self.tile.lists_valid = false;
             self.full.wpol.last_shells.clear();
             self.resident.state_resident = false;
@@ -12372,6 +12408,7 @@ impl MetalPairs {
             self.full.f_acc.as_mut_slice().fill([0; 6]);
             self.full.f_acc32.as_mut_slice().fill([0; 3]);
             self.q.q_out.as_mut_slice().fill([0.0; 8]);
+            self.q.q_f_acc.as_mut_slice().fill([0; 6]);
             if gpu_rebuilds > 0 {
                 self.tile.lists_valid = false;
             }
@@ -12789,6 +12826,9 @@ impl MetalPairs {
             d_q.fill(0.0);
             return false;
         }
+        self.full.nonfinite_flag.as_mut_slice()[0] = 0;
+        self.full.f_acc.as_mut_slice().fill([0; 6]);
+        self.q.q_f_acc.as_mut_slice().fill([0; 6]);
         self.upload_positions(x);
         let command = self
             .queue
@@ -12798,8 +12838,6 @@ impl MetalPairs {
             .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
             .expect("Metal: no compute encoder");
         self.encode_q_phase1_batch(&encoder);
-        encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-        self.encode_q_phase2_batch(&encoder);
         encoder.endEncoding();
         command.commit();
         command.waitUntilCompleted();
@@ -12809,16 +12847,43 @@ impl MetalPairs {
                 .map_or_else(String::new, |e| e.localizedDescription().to_string());
             panic!("Metal: the C1 Q-pair kernel failed: {why}");
         }
+        let nf = self.full.nonfinite_flag.as_slice()[0];
         let two = |h: f32, l: f32| f64::from(h) + f64::from(l);
-        for (r, g) in self
-            .q
-            .q_out
-            .as_slice()
-            .iter()
-            .zip(d_q.as_chunks_mut::<3>().0)
-        {
-            *g = [two(r[0], r[3]), two(r[1], r[4]), two(r[2], r[5])];
+        const INV_F_ACC: f64 = 1.0 / 268_435_456.0;
+        const INV_Q35: f64 = 1.0 / 34_359_738_368.0;
+        let unpack = |lo: u32, hi: u32, inv: f64| -> f64 {
+            let v = ((u64::from(hi) << 32) | u64::from(lo)) as i64;
+            (v as f64) * inv
+        };
+        let q_out = self.q.q_out.as_slice();
+        let f_acc = self.full.f_acc.as_slice();
+        let q_f_acc = self.q.q_f_acc.as_slice();
+        let q_idx = self.q.q_atom_reduce_idx.as_slice();
+        for (i, g) in d_q.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let qi = q_idx[i];
+            if qi == u16::MAX {
+                let r = q_out[i];
+                let a = f_acc[i];
+                *g = [
+                    two(r[0], r[3]) + unpack(a[0], a[1], INV_F_ACC),
+                    two(r[1], r[4]) + unpack(a[2], a[3], INV_F_ACC),
+                    two(r[2], r[5]) + unpack(a[4], a[5], INV_F_ACC),
+                ];
+            } else if nf != 0 {
+                *g = [f64::NAN; 3];
+            } else {
+                let a = f_acc[i];
+                let q = q_f_acc[qi as usize];
+                *g = [
+                    unpack(q[0], q[1], INV_Q35) + unpack(a[0], a[1], INV_F_ACC),
+                    unpack(q[2], q[3], INV_Q35) + unpack(a[2], a[3], INV_F_ACC),
+                    unpack(q[4], q[5], INV_Q35) + unpack(a[4], a[5], INV_F_ACC),
+                ];
+            }
         }
+        self.full.f_acc.as_mut_slice().fill([0; 6]);
+        self.q.q_f_acc.as_mut_slice().fill([0; 6]);
+        self.full.nonfinite_flag.as_mut_slice()[0] = 0;
         if !d_q.iter().all(|v| v.is_finite()) {
             self.q.q_out.as_mut_slice().fill([0.0; 8]);
         }
@@ -13159,7 +13224,7 @@ impl MetalPairs {
             n_bonded_atoms,
             pairs_active: 1,
             bonded_active: u32::from(run_bonded),
-            q_active: u32::from(run_q),
+            q_active: if run_q { 2 } else { 0 },
             aux_active: u32::from(any_aux),
             has_lrf: u32::from(self.full.lrf.has_lrf),
             fix_active: 1,
@@ -13201,14 +13266,8 @@ impl MetalPairs {
             self.encode_wpol_shells(&encoder, nsh);
         }
         encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-        let run_q_phase2 = run_q && self.q.q_reduce_multi;
-        if run_q_phase2 || run_qb_rest {
-            if run_q_phase2 {
-                self.encode_q_phase2_batch(&encoder);
-            }
-            if run_qb_rest {
-                self.encode_q_bonded_rest_phase2(&encoder);
-            }
+        if run_qb_rest {
+            self.encode_q_bonded_rest_phase2(&encoder);
             encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
         }
         self.encode_combine(&encoder, true);
@@ -13226,6 +13285,7 @@ impl MetalPairs {
             self.full.f_acc.as_mut_slice().fill([0; 6]);
             self.full.f_acc32.as_mut_slice().fill([0; 3]);
             self.q.q_out.as_mut_slice().fill([0.0; 8]);
+            self.q.q_f_acc.as_mut_slice().fill([0; 6]);
             self.full.wpol.last_shells.clear();
             return None;
         }
@@ -13252,7 +13312,7 @@ impl MetalPairs {
                 .as_ref()
                 .and_then(|mb| mb.gpu.as_ref())
                 .expect("GPU bonded");
-            for r in &gb.tg_energies.as_slice()[..gb.num_tg] {
+            for r in &gb.tg_energies.as_slice()[..gb.acc_num_tg] {
                 for c in 0..4 {
                     bonded[c] += two(r[c], r[4 + c]);
                 }
@@ -13645,12 +13705,10 @@ impl MetalPairs {
                 self.encode_q_phase1_batch(enc);
             }),
         );
-        let t_q2 = run_timed(
-            &self.queue,
-            Box::new(|enc| {
-                self.encode_q_phase2_batch(enc);
-            }),
-        );
+        self.full.f_acc.as_mut_slice().fill([0; 6]);
+        self.q.q_f_acc.as_mut_slice().fill([0; 6]);
+        self.full.nonfinite_flag.as_mut_slice()[0] = 0;
+        let t_q2 = 0.0;
         let t_bonded = run_timed(
             &self.queue,
             Box::new(|enc| {
@@ -13713,6 +13771,7 @@ impl MetalPairs {
                 .as_mut_slice()
                 .copy_from_slice(&saved_morse);
             this.full.f_acc.as_mut_slice().fill([0; 6]);
+            this.q.q_f_acc.as_mut_slice().fill([0; 6]);
             this.full.f_acc32.as_mut_slice().fill([0; 3]);
             this.resident.batch_error_flag.as_mut_slice()[0] = 0;
             this.full.nonfinite_flag.as_mut_slice()[0] = 0;
@@ -13726,6 +13785,7 @@ impl MetalPairs {
         let t_p1_with_wpol = run_timed(
             &self.queue,
             Box::new(|enc| {
+                self.encode_wpol_shells_at(enc, nsh, &self.resident.step_wpol_unis.buf, 0);
                 if use_tile {
                     self.encode_pair_forces_tile(enc, false);
                 } else {
@@ -13734,7 +13794,6 @@ impl MetalPairs {
                 self.encode_q_phase1_batch(enc);
                 self.encode_bonded_phase1_full(enc, false);
                 self.encode_aux_phase1_batch(enc);
-                self.encode_wpol_shells_at(enc, nsh, &self.resident.step_wpol_unis.buf, 0);
             }),
         );
         restore(self);
@@ -14087,7 +14146,7 @@ impl MetalPairs {
             }),
         );
         restore(self);
-        let (t_qp_p, t_qp_q, t_qw_p, t_qw_q) = match self.q.batch_kind {
+        let (t_qp_p, t_qw_p) = match self.q.batch_kind {
             QKind::Gapsys => {
                 let qp_p = run_timed(
                     &self.queue,
@@ -14097,56 +14156,35 @@ impl MetalPairs {
                             height: 1,
                             depth: 1,
                         };
-                        let n_qp_tg = (qu.n_qp_partners as usize).div_ceil(64);
-                        enc.setComputePipelineState(&self.q.qp_pipe);
+                        enc.setComputePipelineState(&self.q.qp_1pass_pipe);
                         for (index, buf) in [
                             &self.atoms_f4.buf,
                             &self.q.qp_qstates.buf,
+                            &self.q.qp_lj2.buf,
+                            &self.q.qp_rsoft2.buf,
                             &self.q.qp_lj.buf,
                             &self.q.qp_soft.buf,
                             &self.q.qp_partners.buf,
                             &self.q.q_out.buf,
+                            &self.full.f_acc.buf,
+                            &self.full.nonfinite_flag.buf,
                             &self.q.uniforms.buf,
+                            &self.q.q_atom_reduce_idx.buf,
+                            &self.q.q_f_acc.buf,
                         ]
                         .into_iter()
                         .enumerate()
                         {
-                            // SAFETY: diagnostic timing of `qp_forces_gapsys`.
-                            unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, index) };
-                        }
-                        enc.dispatchThreadgroups_threadsPerThreadgroup(sz(n_qp_tg), sz(64));
-                    }),
-                );
-                let qp_q = run_timed(
-                    &self.queue,
-                    Box::new(|enc| {
-                        let sz = |w| MTLSize {
-                            width: w,
-                            height: 1,
-                            depth: 1,
-                        };
-                        enc.setComputePipelineState(&self.q.qp_q_pipe);
-                        for (index, buf) in [
-                            &self.atoms_f4.buf,
-                            &self.q.qp_qstates.buf,
-                            &self.q.qp_lj.buf,
-                            &self.q.qp_soft.buf,
-                            &self.q.qp_partners.buf,
-                            &self.q.qp_part.buf,
-                            &self.q.uniforms.buf,
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
-                            // SAFETY: diagnostic timing of `qp_q_forces_gapsys`.
+                            // SAFETY: diagnostic timing of `qp_forces_gapsys_1pass`.
                             unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, index) };
                         }
                         enc.dispatchThreadgroups_threadsPerThreadgroup(
-                            sz(qu.n_qp_q as usize),
+                            sz((qu.n_qp_partners as usize).div_ceil(64)),
                             sz(128),
                         );
                     }),
                 );
+                restore(self);
                 let qw_p = run_timed(
                     &self.queue,
                     Box::new(|enc| {
@@ -14155,7 +14193,7 @@ impl MetalPairs {
                             height: 1,
                             depth: 1,
                         };
-                        enc.setComputePipelineState(&self.q.qw_pipe);
+                        enc.setComputePipelineState(&self.q.qw_1pass_pipe);
                         for (index, buf) in [
                             &self.atoms_f4.buf,
                             &self.q.qw_qstates.buf,
@@ -14163,81 +14201,45 @@ impl MetalPairs {
                             &self.q.qw_h_soft.buf,
                             &self.q.qw_atoms.buf,
                             &self.q.q_out.buf,
+                            &self.full.f_acc.buf,
+                            &self.full.nonfinite_flag.buf,
                             &self.q.uniforms.buf,
+                            &self.q.q_atom_reduce_idx.buf,
+                            &self.q.q_f_acc.buf,
                         ]
                         .into_iter()
                         .enumerate()
                         {
-                            // SAFETY: diagnostic timing of `qw_forces_gapsys`.
+                            // SAFETY: diagnostic timing of `qw_forces_gapsys_1pass`.
                             unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, index) };
                         }
                         enc.dispatchThreadgroups_threadsPerThreadgroup(
-                            sz(qu.n_qw_sg as usize),
-                            sz(64),
-                        );
-                    }),
-                );
-                let qw_q = run_timed(
-                    &self.queue,
-                    Box::new(|enc| {
-                        let sz = |w| MTLSize {
-                            width: w,
-                            height: 1,
-                            depth: 1,
-                        };
-                        enc.setComputePipelineState(&self.q.qw_q_pipe);
-                        for (index, buf) in [
-                            &self.atoms_f4.buf,
-                            &self.q.qw_qstates.buf,
-                            &self.q.qw_h_lj.buf,
-                            &self.q.qw_h_soft.buf,
-                            &self.q.qw_atoms.buf,
-                            &self.q.qw_part.buf,
-                            &self.q.uniforms.buf,
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
-                            // SAFETY: diagnostic timing of `qw_q_forces_gapsys`.
-                            unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, index) };
-                        }
-                        enc.dispatchThreadgroups_threadsPerThreadgroup(
-                            sz(qu.n_qw_q as usize),
+                            sz((qu.n_qw_waters as usize).div_ceil(32)),
                             sz(128),
                         );
                     }),
                 );
-                (qp_p, qp_q, qw_p, qw_q)
+                restore(self);
+                (qp_p, qw_p)
             }
             QKind::Beutler | QKind::Linear => {
                 let is_b = self.q.batch_kind == QKind::Beutler;
-                let (qp_pipe, qp_q_pipe, qp_qs, qp_lj, qw_pipe, qw_q_pipe, qw_qs, qw_h_lj) = if is_b
-                {
-                    (
-                        &self.q.qp_beutler_pipe,
-                        &self.q.qp_q_beutler_pipe,
-                        &self.q.qp_qstates_beutler.buf,
-                        &self.q.qp_lj_beutler.buf,
-                        &self.q.qw_beutler_pipe,
-                        &self.q.qw_q_beutler_pipe,
-                        &self.q.qw_qstates_beutler.buf,
-                        &self.q.qw_h_lj_beutler.buf,
-                    )
-                } else {
-                    (
-                        &self.q.qp_linear_pipe,
-                        &self.q.qp_q_linear_pipe,
-                        &self.q.qp_qstates_linear.buf,
-                        &self.q.qp_lj_linear.buf,
-                        &self.q.qw_linear_pipe,
-                        &self.q.qw_q_linear_pipe,
-                        &self.q.qw_qstates_linear.buf,
-                        &self.q.qw_h_lj_linear.buf,
-                    )
-                };
                 let qp_p = run_timed(
                     &self.queue,
                     Box::new(|enc| {
+                        let (qp_pipe, qp_qs, qp_lj) = if is_b {
+                            (
+                                &self.q.qp_beutler_1pass_pipe,
+                                &self.q.qp_qstates_beutler.buf,
+                                &self.q.qp_lj_beutler.buf,
+                            )
+                        } else {
+                            (
+                                &self.q.qp_linear_1pass_pipe,
+                                &self.q.qp_qstates_linear.buf,
+                                &self.q.qp_lj_linear.buf,
+                            )
+                        };
                         let sz = |w| MTLSize {
                             width: w,
                             height: 1,
@@ -14245,57 +14247,47 @@ impl MetalPairs {
                         };
                         enc.setComputePipelineState(qp_pipe);
                         for (index, buf) in [
+                            &self.atoms_f4.buf,
                             &self.atoms.buf,
                             qp_qs,
                             qp_lj,
                             &self.q.qp_partners.buf,
                             &self.q.q_out.buf,
+                            &self.full.f_acc.buf,
+                            &self.full.nonfinite_flag.buf,
                             &self.q.uniforms.buf,
+                            &self.q.q_atom_reduce_idx.buf,
+                            &self.q.q_f_acc.buf,
                         ]
                         .into_iter()
                         .enumerate()
                         {
-                            // SAFETY: diagnostic timing of Beutler/linear `qp_forces`.
+                            // SAFETY: diagnostic timing of Beutler/linear 1-pass `qp`.
                             unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, index) };
                         }
                         enc.dispatchThreadgroups_threadsPerThreadgroup(
-                            sz((qu.n_qp_partners as usize).div_ceil(128)),
+                            sz((qu.n_qp_partners as usize).div_ceil(64)),
                             sz(128),
                         );
                     }),
                 );
-                let qp_q = run_timed(
-                    &self.queue,
-                    Box::new(|enc| {
-                        let sz = |w| MTLSize {
-                            width: w,
-                            height: 1,
-                            depth: 1,
-                        };
-                        enc.setComputePipelineState(qp_q_pipe);
-                        for (index, buf) in [
-                            &self.atoms.buf,
-                            qp_qs,
-                            qp_lj,
-                            &self.q.qp_partners.buf,
-                            &self.q.qp_part.buf,
-                            &self.q.uniforms.buf,
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
-                            // SAFETY: diagnostic timing of Beutler/linear `qp_q_forces`.
-                            unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, index) };
-                        }
-                        enc.dispatchThreadgroups_threadsPerThreadgroup(
-                            sz(qu.n_qp_q as usize),
-                            sz(128),
-                        );
-                    }),
-                );
+                restore(self);
                 let qw_p = run_timed(
                     &self.queue,
                     Box::new(|enc| {
+                        let (qw_pipe, qw_qs, qw_h_lj) = if is_b {
+                            (
+                                &self.q.qw_beutler_1pass_pipe,
+                                &self.q.qw_qstates_beutler.buf,
+                                &self.q.qw_h_lj_beutler.buf,
+                            )
+                        } else {
+                            (
+                                &self.q.qw_linear_1pass_pipe,
+                                &self.q.qw_qstates_linear.buf,
+                                &self.q.qw_h_lj_linear.buf,
+                            )
+                        };
                         let sz = |w| MTLSize {
                             width: w,
                             height: 1,
@@ -14303,57 +14295,34 @@ impl MetalPairs {
                         };
                         enc.setComputePipelineState(qw_pipe);
                         for (index, buf) in [
+                            &self.atoms_f4.buf,
                             &self.atoms.buf,
                             qw_qs,
                             qw_h_lj,
                             &self.q.qw_atoms.buf,
                             &self.q.q_out.buf,
+                            &self.full.f_acc.buf,
+                            &self.full.nonfinite_flag.buf,
                             &self.q.uniforms.buf,
+                            &self.q.q_atom_reduce_idx.buf,
+                            &self.q.q_f_acc.buf,
                         ]
                         .into_iter()
                         .enumerate()
                         {
-                            // SAFETY: diagnostic timing of Beutler/linear `qw_forces`.
+                            // SAFETY: diagnostic timing of Beutler/linear 1-pass `qw`.
                             unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, index) };
                         }
                         enc.dispatchThreadgroups_threadsPerThreadgroup(
-                            sz(qu.n_qw_sg as usize),
+                            sz((qu.n_qw_waters as usize).div_ceil(32)),
                             sz(128),
                         );
                     }),
                 );
-                let qw_q = run_timed(
-                    &self.queue,
-                    Box::new(|enc| {
-                        let sz = |w| MTLSize {
-                            width: w,
-                            height: 1,
-                            depth: 1,
-                        };
-                        enc.setComputePipelineState(qw_q_pipe);
-                        for (index, buf) in [
-                            &self.atoms.buf,
-                            qw_qs,
-                            qw_h_lj,
-                            &self.q.qw_atoms.buf,
-                            &self.q.qw_part.buf,
-                            &self.q.uniforms.buf,
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
-                            // SAFETY: diagnostic timing of Beutler/linear `qw_q_forces`.
-                            unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, index) };
-                        }
-                        enc.dispatchThreadgroups_threadsPerThreadgroup(
-                            sz(qu.n_qw_q as usize),
-                            sz(256),
-                        );
-                    }),
-                );
-                (qp_p, qp_q, qw_p, qw_q)
+                restore(self);
+                (qp_p, qw_p)
             }
-            QKind::None => (0.0, 0.0, 0.0, 0.0),
+            QKind::None => (0.0, 0.0),
         };
         let time_lincs_one = |this: &Self, pipe: &Pipeline, tg_w: usize, count: usize| -> f64 {
             run_timed(
@@ -14483,6 +14452,7 @@ impl MetalPairs {
                             s_ref.encode_gpu_rebuild(enc);
                         }
                     }
+                    s_ref.encode_wpol_shells_at(enc, nsh, &s_ref.resident.step_wpol_unis.buf, 0);
                     if use_tile {
                         s_ref.encode_pair_forces_tile(enc, obs);
                     } else {
@@ -14491,17 +14461,10 @@ impl MetalPairs {
                     s_ref.encode_q_phase1_batch(enc);
                     s_ref.encode_bonded_phase1_full(enc, obs);
                     s_ref.encode_aux_phase1_batch(enc);
-                    s_ref.encode_wpol_shells_at(enc, nsh, &s_ref.resident.step_wpol_unis.buf, 0);
                     enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-                    let run_q_p2 = s_ref.q.batch_kind != QKind::None && s_ref.q.q_reduce_multi;
                     let run_qb_p2 = s_ref.full.aux.qb_uni.rest_total_tids > 0;
-                    if run_q_p2 || run_qb_p2 {
-                        if run_q_p2 {
-                            s_ref.encode_q_phase2_batch(enc);
-                        }
-                        if run_qb_p2 {
-                            s_ref.encode_q_bonded_rest_phase2(enc);
-                        }
+                    if run_qb_p2 {
+                        s_ref.encode_q_bonded_rest_phase2(enc);
                         enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
                     }
                     if !obs {
@@ -14561,7 +14524,7 @@ impl MetalPairs {
         format!(
             "GPU kernel breakdown ({n_rep} reps, ms/call):\n  \
              pair_forces(grad): {t_pair:.4} (packed={use_tile}: sol={t_tile_sol:.4}, wat={t_tile_wat:.4}; leg_sol={t_pair_sol:.4}, leg_wat={t_pair_wat:.4}, std={t_pair_std:.4}, en={t_pair_en:.4}, fast={}, spc_zero_h={})\n  \
-             q_phase1:          {t_q1:.4} (qp_p={t_qp_p:.4}, qp_q={t_qp_q:.4}, qw_p={t_qw_p:.4}, qw_q={t_qw_q:.4})\n  \
+             q_phase1:          {t_q1:.4} (qp_1p={t_qp_p:.4}, qw_1p={t_qw_p:.4})\n  \
              q_phase2(unused):  {t_q2:.4}\n  \
              bonded_terms_acc:  {t_bonded:.4}\n  \
              aux_terms_acc:     {t_aux:.4}\n  \

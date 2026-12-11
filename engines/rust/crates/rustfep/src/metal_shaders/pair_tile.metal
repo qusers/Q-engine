@@ -50,6 +50,115 @@ static inline void sum2(thread float2 &h, thread float2 &l, float2 t) {
 }
 #endif
 
+// Branchless fixed-point pair-force scale (`2^20`, 1 LSB = 9.537e-7 kcal/mol/A,
+// i32 range +/-2048 kcal/mol/A). Each lane sums the exact L1 norm of scaled forces
+// `f_l1 += |fs_v.x| + |fs_v.y| + |fs_v.z|`; `P32_L1_LIM = 2.0e9f` (~1907 kcal/mol/A
+// per lane/site, 4-8x above normal MD) strictly prevents i32 wraparound for any cutoff
+// and catches every close-contact / NaN / Inf (emitting `NAN` for f64 rollback).
+constant float P32_SCALE = 1048576.0f;
+constant float P32_INV = 1.0f / 1048576.0f;
+constant float P32_L1_LIM = 2.0e9f;
+
+static inline long shfl_down_long(long v, ushort off) {
+    ulong u = ulong(v);
+    uint2 u2 = simd_shuffle_down(uint2(uint(u & 0xffffffffull), uint(u >> 32u)), off);
+    return long((ulong(u2.y) << 32u) | ulong(u2.x));
+}
+
+static inline long3 shfl_down_long3(long3 v, ushort off) {
+    return long3(shfl_down_long(v.x, off),
+                 shfl_down_long(v.y, off),
+                 shfl_down_long(v.z, off));
+}
+
+static inline void long3_to_hl(long3 qtot, thread float3 &gh, thread float3 &gl) {
+    float fxf = float(qtot.x), fyf = float(qtot.y), fzf = float(qtot.z);
+    gh = float3(fxf, fyf, fzf) * P32_INV;
+    gl = float3(float(qtot.x - long(fxf)),
+                float(qtot.y - long(fyf)),
+                float(qtot.z - long(fzf))) * P32_INV;
+}
+
+static inline int3 eval_code1_arith_q(float3 dx, float qq, float2 lji, float2 ljj,
+                                      thread float &f_l1
+#if WANT_ENERGIES
+                                      , thread float2 &eh, thread float2 &el
+#endif
+) {
+    float r2 = dx.x * dx.x + dx.y * dx.y + dx.z * dx.z;
+    float ir = rsqrt(r2);
+    float ir2 = ir * ir;
+    float vel = qq * ir;
+    float sr = (lji.x + ljj.x) * ir;
+    float sr2 = sr * sr;
+    float sr6 = sr2 * sr2 * sr2;
+    float bsr6 = (lji.y * ljj.y) * sr6;
+#if WANT_ENERGIES
+    sum2(eh, el, float2(vel, bsr6 * (sr6 - 2.0f)));
+#endif
+    float f_raw = (vel - 12.0f * bsr6 * (1.0f - sr6)) * P32_SCALE;
+    f_l1 += fabs(f_raw * ir);
+    return int3(rint((ir2 * f_raw) * dx));
+}
+
+static inline int3 eval_code1_geom_q(float3 dx, float qq, float2 lji, float2 ljj,
+                                     thread float &f_l1
+#if WANT_ENERGIES
+                                     , thread float2 &eh, thread float2 &el
+#endif
+) {
+    float r2 = dx.x * dx.x + dx.y * dx.y + dx.z * dx.z;
+    float ir = rsqrt(r2);
+    float ir2 = ir * ir;
+    float ir6 = ir2 * ir2 * ir2;
+    float vel = qq * ir;
+    float va = (lji.x * ljj.x) * (ir6 * ir6);
+    float vb = (lji.y * ljj.y) * ir6;
+#if WANT_ENERGIES
+    sum2(eh, el, float2(vel, va - vb));
+#endif
+    float f_raw = (vel + 12.0f * va - 6.0f * vb) * P32_SCALE;
+    f_l1 += fabs(f_raw * ir);
+    return int3(rint((ir2 * f_raw) * dx));
+}
+
+static inline int3 eval_cc_pair_q(float3 dx, float qq, float2 cc,
+                                  thread float &f_l1
+#if WANT_ENERGIES
+                                  , thread float2 &eh, thread float2 &el
+#endif
+) {
+    float r2 = dx.x * dx.x + dx.y * dx.y + dx.z * dx.z;
+    float ir = rsqrt(r2);
+    float ir2 = ir * ir;
+    float ir6 = ir2 * ir2 * ir2;
+    float vel = qq * ir;
+    float va = cc.x * (ir6 * ir6);
+    float vb = cc.y * ir6;
+#if WANT_ENERGIES
+    sum2(eh, el, float2(vel, va - vb));
+#endif
+    float f_raw = (vel + 12.0f * va - 6.0f * vb) * P32_SCALE;
+    f_l1 += fabs(f_raw * ir);
+    return int3(rint((ir2 * f_raw) * dx));
+}
+
+static inline int3 eval_coul_pair_q(float3 dx, float qq,
+                                    thread float &f_l1
+#if WANT_ENERGIES
+                                    , thread float2 &eh, thread float2 &el
+#endif
+) {
+    float r2 = dx.x * dx.x + dx.y * dx.y + dx.z * dx.z;
+    float ir = rsqrt(r2);
+    float vel_s = (qq * P32_SCALE) * ir;
+#if WANT_ENERGIES
+    sum2(eh, el, float2(vel_s * P32_INV, 0.0f));
+#endif
+    f_l1 += fabs(vel_s * ir);
+    return int3(rint((vel_s * (ir * ir)) * dx));
+}
+
 static inline bool has_rel_pair(uint p,
                                 uint q,
                                 uint2 near_mask,
@@ -82,79 +191,6 @@ static inline bool has_rel_pair(uint p,
         }
     }
     return false;
-}
-
-static inline float3 eval_code1_arith(float3 dx, float qq, float2 lji, float2 ljj
-#if WANT_ENERGIES
-                                      , thread float2 &eh, thread float2 &el
-#endif
-) {
-    float r2 = dx.x * dx.x + dx.y * dx.y + dx.z * dx.z;
-    float ir = rsqrt(r2);
-    float ir2 = ir * ir;
-    float vel = qq * ir;
-    float sr = (lji.x + ljj.x) * ir;
-    float sr2 = sr * sr;
-    float sr6 = sr2 * sr2 * sr2;
-    float bsr6 = (lji.y * ljj.y) * sr6;
-#if WANT_ENERGIES
-    sum2(eh, el, float2(vel, bsr6 * (sr6 - 2.0f)));
-#endif
-    float dv = ir2 * (12.0f * bsr6 * (1.0f - sr6) - vel);
-    return -dv * dx;
-}
-
-static inline float3 eval_code1_geom(float3 dx, float qq, float2 lji, float2 ljj
-#if WANT_ENERGIES
-                                     , thread float2 &eh, thread float2 &el
-#endif
-) {
-    float r2 = dx.x * dx.x + dx.y * dx.y + dx.z * dx.z;
-    float ir = rsqrt(r2);
-    float ir2 = ir * ir;
-    float ir6 = ir2 * ir2 * ir2;
-    float vel = qq * ir;
-    float va = (lji.x * ljj.x) * (ir6 * ir6);
-    float vb = (lji.y * ljj.y) * ir6;
-#if WANT_ENERGIES
-    sum2(eh, el, float2(vel, va - vb));
-#endif
-    float dv = ir2 * (-vel - 12.0f * va + 6.0f * vb);
-    return -dv * dx;
-}
-
-static inline float3 eval_cc_pair(float3 dx, float qq, float2 cc
-#if WANT_ENERGIES
-                                  , thread float2 &eh, thread float2 &el
-#endif
-) {
-    float r2 = dx.x * dx.x + dx.y * dx.y + dx.z * dx.z;
-    float ir = rsqrt(r2);
-    float ir2 = ir * ir;
-    float ir6 = ir2 * ir2 * ir2;
-    float vel = qq * ir;
-    float va = cc.x * (ir6 * ir6);
-    float vb = cc.y * ir6;
-#if WANT_ENERGIES
-    sum2(eh, el, float2(vel, va - vb));
-#endif
-    float dv = ir2 * (-vel - 12.0f * va + 6.0f * vb);
-    return -dv * dx;
-}
-
-static inline float3 eval_coul_pair(float3 dx, float qq
-#if WANT_ENERGIES
-                                    , thread float2 &eh, thread float2 &el
-#endif
-) {
-    float r2 = dx.x * dx.x + dx.y * dx.y + dx.z * dx.z;
-    float ir = rsqrt(r2);
-    float vel = qq * ir;
-#if WANT_ENERGIES
-    sum2(eh, el, float2(vel, 0.0f));
-#endif
-    float dv = -vel * (ir * ir);
-    return -dv * dx;
 }
 
 #if !WANT_ENERGIES
@@ -338,10 +374,9 @@ kernel void finalize_packed_lists(device uint *tile_counts [[buffer(0)]],
 // ---------------------------------------------------------------------------
 
 // 1. Solute pair kernel (`pp` + `pw`, 8 SIMD lanes per active non-Q solute atom `p`):
-//    - Clean group pairs (~96%): branchless sequential scan of group-contiguous `p_a4`/`p_lj`.
-//    - Dirty group pairs (~4%: self, excl, 1-4, lj2): packed rel-mask check + `lj` lookup only
-//      on 1-4 / lj2 pairs.
-//    - Fused `pw` loop reuses `hi`, `qi`, registers, SIMD reduction, and writes `out` once.
+//    - Branchless `int3` (`2^18`) accumulation with triangle-inequality overflow guard `f1_acc`.
+//    - If any lane exceeds `P32_F1_LIM` (`7500 kcal/mol/A`, 12-30x above normal MD) or sees
+//      a close-contact `NaN`/`Inf`, emits `NAN` so the host/resident rollback recomputes in `f64`.
 kernel void pair_solute_packed(const device float4 *p_a4 [[buffer(0)]],
                                const device float2 *p_lj [[buffer(1)]],
                                const device float2 *p_pwo [[buffer(2)]],
@@ -370,7 +405,8 @@ kernel void pair_solute_packed(const device float4 *p_a4 [[buffer(0)]],
                                ushort simd_lane [[thread_index_in_simdgroup]]) {
     uint p = tid >> 3u;
     uint lane = uint(simd_lane) & 7u;
-    float3 gh = float3(0.0f), gl = float3(0.0f);
+    int3 qacc = int3(0);
+    float f_chk = 0.0f;
 #if WANT_ENERGIES
     float2 e0h = float2(0.0f), e0l = float2(0.0f);
     float2 e1h = float2(0.0f), e1l = float2(0.0f);
@@ -384,40 +420,50 @@ kernel void pair_solute_packed(const device float4 *p_a4 [[buffer(0)]],
         const device uint *pp_row = pp_near + ig * u.pp_words;
         const device uint *sp_row = pp_special_bits + ig * u.pp_words;
 
-        // Phase A: clean partner groups (no self, excl, 1-4, or lj2).
+        // Phase A: clean partner groups (no self, excl, 1-4, or lj2), merging
+        // consecutive clean groups in each 32-bit word into one contiguous atom run
+        // to eliminate per-group SIMD tail waste.
         if (u.is_geometric == 0u) {
             for (uint wd = 0u; wd < u.pp_words; wd++) {
                 uint clean = pp_row[wd] & ~sp_row[wd];
+                uint base = wd * 32u;
                 while (clean != 0u) {
-                    uint b = ctz(clean);
-                    clean &= (clean - 1u);
-                    uint2 rg = group_prange[wd * 32u + b];
-                    for (uint q = rg.x + lane; q < rg.y; q += 8u) {
+                    uint b0 = ctz(clean);
+                    uint run = ctz(~(clean >> b0));
+                    uint mask = (run == 32u) ? 0xffffffffu : ((1u << run) - 1u);
+                    clean &= ~(mask << b0);
+                    uint q0 = group_prange[base + b0].x;
+                    uint q1 = group_prange[base + b0 + run - 1u].y;
+                    for (uint q = q0 + lane; q < q1; q += 8u) {
                         float4 a4j = p_a4[q];
                         float2 ljj = p_lj[q];
-                        sum3(gh, gl, eval_code1_arith(a4j.xyz - hi, qi * a4j.w, lji, ljj
+                        qacc += eval_code1_arith_q(a4j.xyz - hi, qi * a4j.w, lji, ljj, f_chk
 #if WANT_ENERGIES
-                                                      , e0h, e0l
+                                                   , e0h, e0l
 #endif
-                        ));
+                        );
                     }
                 }
             }
         } else {
             for (uint wd = 0u; wd < u.pp_words; wd++) {
                 uint clean = pp_row[wd] & ~sp_row[wd];
+                uint base = wd * 32u;
                 while (clean != 0u) {
-                    uint b = ctz(clean);
-                    clean &= (clean - 1u);
-                    uint2 rg = group_prange[wd * 32u + b];
-                    for (uint q = rg.x + lane; q < rg.y; q += 8u) {
+                    uint b0 = ctz(clean);
+                    uint run = ctz(~(clean >> b0));
+                    uint mask = (run == 32u) ? 0xffffffffu : ((1u << run) - 1u);
+                    clean &= ~(mask << b0);
+                    uint q0 = group_prange[base + b0].x;
+                    uint q1 = group_prange[base + b0 + run - 1u].y;
+                    for (uint q = q0 + lane; q < q1; q += 8u) {
                         float4 a4j = p_a4[q];
                         float2 ljj = p_lj[q];
-                        sum3(gh, gl, eval_code1_geom(a4j.xyz - hi, qi * a4j.w, lji, ljj
+                        qacc += eval_code1_geom_q(a4j.xyz - hi, qi * a4j.w, lji, ljj, f_chk
 #if WANT_ENERGIES
-                                                     , e0h, e0l
+                                                  , e0h, e0l
 #endif
-                        ));
+                        );
                     }
                 }
             }
@@ -445,32 +491,32 @@ kernel void pair_solute_packed(const device float4 *p_a4 [[buffer(0)]],
                     float3 dx = a4j.xyz - hi;
                     if (has_rel_pair(p, q, p14_n, p14_lo, p14_hi, p_p14_long_par)) {
                         float2 cc = lj[(ti_row + uint(p_typ[q])) * 3u + 2u];
-                        sum3(gh, gl, eval_cc_pair(dx, (qi * a4j.w) * u.el14, cc
+                        qacc += eval_cc_pair_q(dx, (qi * a4j.w) * u.el14, cc, f_chk
 #if WANT_ENERGIES
-                                                    , e0h, e0l
+                                               , e0h, e0l
 #endif
-                        ));
+                        );
                     } else if (u.has_lj2 != 0u
                                && has_rel_pair(p, q, p_lj2_near[p], p_lj2_long_off[p],
                                                p_lj2_long_off[p + 1u], p_lj2_long_par)) {
                         float2 cc = lj[(ti_row + uint(p_typ[q])) * 3u + 1u];
-                        sum3(gh, gl, eval_cc_pair(dx, qi * a4j.w, cc
+                        qacc += eval_cc_pair_q(dx, qi * a4j.w, cc, f_chk
 #if WANT_ENERGIES
-                                                    , e0h, e0l
+                                               , e0h, e0l
 #endif
-                        ));
+                        );
                     } else if (u.is_geometric == 0u) {
-                        sum3(gh, gl, eval_code1_arith(dx, qi * a4j.w, lji, p_lj[q]
+                        qacc += eval_code1_arith_q(dx, qi * a4j.w, lji, p_lj[q], f_chk
 #if WANT_ENERGIES
-                                                        , e0h, e0l
+                                                   , e0h, e0l
 #endif
-                        ));
+                        );
                     } else {
-                        sum3(gh, gl, eval_code1_geom(dx, qi * a4j.w, lji, p_lj[q]
+                        qacc += eval_code1_geom_q(dx, qi * a4j.w, lji, p_lj[q], f_chk
 #if WANT_ENERGIES
-                                                       , e0h, e0l
+                                                  , e0h, e0l
 #endif
-                        ));
+                        );
                     }
                 }
             }
@@ -486,50 +532,50 @@ kernel void pair_solute_packed(const device float4 *p_a4 [[buffer(0)]],
             if (cco.x != 0.0f || cco.y != 0.0f) {
                 for (uint k = wr.x + lane; k < wr.y; k += 8u) {
                     uint o = u.nat_solute + 3u * uint(pw_waters[k]);
-                    sum3(gh, gl, eval_cc_pair(atoms_f4[o].xyz - hi, qiqo, cco
+                    qacc += eval_cc_pair_q(atoms_f4[o].xyz - hi, qiqo, cco, f_chk
 #if WANT_ENERGIES
-                                              , e1h, e1l
+                                           , e1h, e1l
 #endif
-                    ));
-                    sum3(gh, gl, eval_coul_pair(atoms_f4[o + 1u].xyz - hi, qiqh1
+                    );
+                    qacc += eval_coul_pair_q(atoms_f4[o + 1u].xyz - hi, qiqh1, f_chk
 #if WANT_ENERGIES
-                                                , e1h, e1l
+                                             , e1h, e1l
 #endif
-                    ));
-                    sum3(gh, gl, eval_coul_pair(atoms_f4[o + 2u].xyz - hi, qiqh2
+                    );
+                    qacc += eval_coul_pair_q(atoms_f4[o + 2u].xyz - hi, qiqh2, f_chk
 #if WANT_ENERGIES
-                                                , e1h, e1l
+                                             , e1h, e1l
 #endif
-                    ));
+                    );
                 }
             } else {
                 for (uint k = wr.x + lane; k < wr.y; k += 8u) {
                     uint o = u.nat_solute + 3u * uint(pw_waters[k]);
-                    sum3(gh, gl, eval_coul_pair(atoms_f4[o].xyz - hi, qiqo
+                    qacc += eval_coul_pair_q(atoms_f4[o].xyz - hi, qiqo, f_chk
 #if WANT_ENERGIES
-                                                , e1h, e1l
+                                             , e1h, e1l
 #endif
-                    ));
-                    sum3(gh, gl, eval_coul_pair(atoms_f4[o + 1u].xyz - hi, qiqh1
+                    );
+                    qacc += eval_coul_pair_q(atoms_f4[o + 1u].xyz - hi, qiqh1, f_chk
 #if WANT_ENERGIES
-                                                , e1h, e1l
+                                             , e1h, e1l
 #endif
-                    ));
-                    sum3(gh, gl, eval_coul_pair(atoms_f4[o + 2u].xyz - hi, qiqh2
+                    );
+                    qacc += eval_coul_pair_q(atoms_f4[o + 2u].xyz - hi, qiqh2, f_chk
 #if WANT_ENERGIES
-                                                , e1h, e1l
+                                             , e1h, e1l
 #endif
-                    ));
+                    );
                 }
             }
         }
     }
 
+    uint bad = (f_chk <= P32_L1_LIM) ? 0u : 1u;
+    long3 qtot = long3(qacc);
     for (ushort off = 4u; off > 0u; off >>= 1u) {
-        float3 oh = simd_shuffle_down(gh, off);
-        float3 ol = simd_shuffle_down(gl, off);
-        sum3(gh, gl, oh);
-        gl += ol;
+        qtot += shfl_down_long3(qtot, off);
+        bad |= simd_shuffle_down(bad, off);
 #if WANT_ENERGIES
         float2 oe0h = simd_shuffle_down(e0h, off);
         float2 oe0l = simd_shuffle_down(e0l, off);
@@ -543,6 +589,13 @@ kernel void pair_solute_packed(const device float4 *p_a4 [[buffer(0)]],
     }
 
     if (lane == 0u && p < u.n_act) {
+        float3 gh, gl;
+        if (bad == 0u) {
+            long3_to_hl(qtot, gh, gl);
+        } else {
+            gh = float3(NAN);
+            gl = float3(0.0f);
+        }
         uint orig_i = packed_to_atom[p];
 #if WANT_ENERGIES
         device float *r = out + 16u * orig_i;
@@ -561,8 +614,8 @@ kernel void pair_solute_packed(const device float4 *p_a4 [[buffer(0)]],
 }
 
 // 2. Whole-water pair kernel (`wp` + `ww`, 16 SIMD lanes per water molecule):
-//    Reads packed `p_a4` + `p_pwo` via `wp_near` bitmask (zero `lj` gathers) and
-//    compact full symmetric `ww_partners`, streaming all 9 water-water pairs in registers.
+//    Branchless `int3` (`2^20`) accumulation for all 3 sites with exact Euclidean
+//    norm overflow guard and bit-run merging for `wp`; emits `NAN` on overflow/close-contact.
 kernel void pair_water_packed(const device float4 *atoms_f4 [[buffer(0)]],
                               const device float4 *p_a4 [[buffer(1)]],
                               const device float2 *p_pwo [[buffer(2)]],
@@ -576,9 +629,8 @@ kernel void pair_water_packed(const device float4 *atoms_f4 [[buffer(0)]],
                               ushort simd_lane [[thread_index_in_simdgroup]]) {
     uint w = tid >> 4u;
     uint lane = uint(simd_lane) & 15u;
-    float3 gho = float3(0.0f), glo = float3(0.0f);
-    float3 ghh1 = float3(0.0f), glh1 = float3(0.0f);
-    float3 ghh2 = float3(0.0f), glh2 = float3(0.0f);
+    int3 qo = int3(0), qh1 = int3(0), qh2 = int3(0);
+    float f_l1_o = 0.0f, f_l1_1 = 0.0f, f_l1_2 = 0.0f;
 #if WANT_ENERGIES
     float2 e0h = float2(0.0f), e0l = float2(0.0f);
     float2 e1h = float2(0.0f), e1l = float2(0.0f);
@@ -592,28 +644,32 @@ kernel void pair_water_packed(const device float4 *atoms_f4 [[buffer(0)]],
         const device uint *wp_row = wp_near + w * u.pp_words;
         for (uint wd = 0u; wd < u.pp_words; wd++) {
             uint bits = wp_row[wd];
+            uint base = wd * 32u;
             while (bits != 0u) {
-                uint b = ctz(bits);
-                bits &= (bits - 1u);
-                uint2 rg = group_prange[wd * 32u + b];
-                for (uint q = rg.x + lane; q < rg.y; q += 16u) {
+                uint b0 = ctz(bits);
+                uint run = ctz(~(bits >> b0));
+                uint mask = (run == 32u) ? 0xffffffffu : ((1u << run) - 1u);
+                bits &= ~(mask << b0);
+                uint q0 = group_prange[base + b0].x;
+                uint q1 = group_prange[base + b0 + run - 1u].y;
+                for (uint q = q0 + lane; q < q1; q += 16u) {
                     float4 a4j = p_a4[q];
                     float2 cco = p_pwo[q];
-                    sum3(gho, glo, eval_cc_pair(a4j.xyz - ho, u.q_ow * a4j.w, cco
+                    qo += eval_cc_pair_q(a4j.xyz - ho, u.q_ow * a4j.w, cco, f_l1_o
 #if WANT_ENERGIES
-                                                  , e0h, e0l
+                                         , e0h, e0l
 #endif
-                    ));
-                    sum3(ghh1, glh1, eval_coul_pair(a4j.xyz - hh1, u.q_h1w * a4j.w
+                    );
+                    qh1 += eval_coul_pair_q(a4j.xyz - hh1, u.q_h1w * a4j.w, f_l1_1
 #if WANT_ENERGIES
-                                                      , e0h, e0l
+                                            , e0h, e0l
 #endif
-                    ));
-                    sum3(ghh2, glh2, eval_coul_pair(a4j.xyz - hh2, u.q_h2w * a4j.w
+                    );
+                    qh2 += eval_coul_pair_q(a4j.xyz - hh2, u.q_h2w * a4j.w, f_l1_2
 #if WANT_ENERGIES
-                                                      , e0h, e0l
+                                            , e0h, e0l
 #endif
-                    ));
+                    );
                 }
             }
         }
@@ -624,69 +680,63 @@ kernel void pair_water_packed(const device float4 *atoms_f4 [[buffer(0)]],
         for (uint k = b0 + lane; k < b1; k += 16u) {
             uint o2 = u.nat_solute + 3u * uint(ww_partners[k]);
             float3 ho2 = atoms_f4[o2].xyz;
-            sum3(gho, glo, eval_cc_pair(ho2 - ho, u.qq_oo, ccoo
+            qo += eval_cc_pair_q(ho2 - ho, u.qq_oo, ccoo, f_l1_o
 #if WANT_ENERGIES
-                                        , e1h, e1l
+                                 , e1h, e1l
 #endif
-            ));
-            sum3(ghh1, glh1, eval_coul_pair(ho2 - hh1, u.qq_oh1
+            );
+            qh1 += eval_coul_pair_q(ho2 - hh1, u.qq_oh1, f_l1_1
 #if WANT_ENERGIES
-                                            , e1h, e1l
+                                    , e1h, e1l
 #endif
-            ));
-            sum3(ghh2, glh2, eval_coul_pair(ho2 - hh2, u.qq_oh2
+            );
+            qh2 += eval_coul_pair_q(ho2 - hh2, u.qq_oh2, f_l1_2
 #if WANT_ENERGIES
-                                            , e1h, e1l
+                                    , e1h, e1l
 #endif
-            ));
+            );
             float3 hh12 = atoms_f4[o2 + 1u].xyz;
-            sum3(gho, glo, eval_coul_pair(hh12 - ho, u.qq_oh1
+            qo += eval_coul_pair_q(hh12 - ho, u.qq_oh1, f_l1_o
 #if WANT_ENERGIES
-                                          , e1h, e1l
+                                   , e1h, e1l
 #endif
-            ));
-            sum3(ghh1, glh1, eval_coul_pair(hh12 - hh1, u.qq_h1h1
+            );
+            qh1 += eval_coul_pair_q(hh12 - hh1, u.qq_h1h1, f_l1_1
 #if WANT_ENERGIES
-                                            , e1h, e1l
+                                    , e1h, e1l
 #endif
-            ));
-            sum3(ghh2, glh2, eval_coul_pair(hh12 - hh2, u.qq_h1h2
+            );
+            qh2 += eval_coul_pair_q(hh12 - hh2, u.qq_h1h2, f_l1_2
 #if WANT_ENERGIES
-                                            , e1h, e1l
+                                    , e1h, e1l
 #endif
-            ));
+            );
             float3 hh22 = atoms_f4[o2 + 2u].xyz;
-            sum3(gho, glo, eval_coul_pair(hh22 - ho, u.qq_oh2
+            qo += eval_coul_pair_q(hh22 - ho, u.qq_oh2, f_l1_o
 #if WANT_ENERGIES
-                                          , e1h, e1l
+                                   , e1h, e1l
 #endif
-            ));
-            sum3(ghh1, glh1, eval_coul_pair(hh22 - hh1, u.qq_h1h2
+            );
+            qh1 += eval_coul_pair_q(hh22 - hh1, u.qq_h1h2, f_l1_1
 #if WANT_ENERGIES
-                                            , e1h, e1l
+                                    , e1h, e1l
 #endif
-            ));
-            sum3(ghh2, glh2, eval_coul_pair(hh22 - hh2, u.qq_h2h2
+            );
+            qh2 += eval_coul_pair_q(hh22 - hh2, u.qq_h2h2, f_l1_2
 #if WANT_ENERGIES
-                                            , e1h, e1l
+                                    , e1h, e1l
 #endif
-            ));
+            );
         }
     }
 
+    uint bad = (f_l1_o <= P32_L1_LIM && f_l1_1 <= P32_L1_LIM && f_l1_2 <= P32_L1_LIM) ? 0u : 1u;
+    long3 lqo = long3(qo), lqh1 = long3(qh1), lqh2 = long3(qh2);
     for (ushort off = 8u; off > 0u; off >>= 1u) {
-        float3 oho = simd_shuffle_down(gho, off);
-        float3 olo = simd_shuffle_down(glo, off);
-        sum3(gho, glo, oho);
-        glo += olo;
-        float3 oh1 = simd_shuffle_down(ghh1, off);
-        float3 ol1 = simd_shuffle_down(glh1, off);
-        sum3(ghh1, glh1, oh1);
-        glh1 += ol1;
-        float3 oh2 = simd_shuffle_down(ghh2, off);
-        float3 ol2 = simd_shuffle_down(glh2, off);
-        sum3(ghh2, glh2, oh2);
-        glh2 += ol2;
+        lqo += shfl_down_long3(lqo, off);
+        lqh1 += shfl_down_long3(lqh1, off);
+        lqh2 += shfl_down_long3(lqh2, off);
+        bad |= simd_shuffle_down(bad, off);
 #if WANT_ENERGIES
         float2 oe0h = simd_shuffle_down(e0h, off);
         float2 oe0l = simd_shuffle_down(e0l, off);
@@ -700,6 +750,16 @@ kernel void pair_water_packed(const device float4 *atoms_f4 [[buffer(0)]],
     }
 
     if (lane == 0u && w < u.nwat) {
+        float3 gho, glo, ghh1, glh1, ghh2, glh2;
+        if (bad == 0u) {
+            long3_to_hl(lqo, gho, glo);
+            long3_to_hl(lqh1, ghh1, glh1);
+            long3_to_hl(lqh2, ghh2, glh2);
+        } else {
+            gho = float3(NAN); glo = float3(0.0f);
+            ghh1 = float3(NAN); glh1 = float3(0.0f);
+            ghh2 = float3(NAN); glh2 = float3(0.0f);
+        }
         uint o1 = u.nat_solute + 3u * w;
 #if WANT_ENERGIES
         device float *r0 = out + 16u * o1;

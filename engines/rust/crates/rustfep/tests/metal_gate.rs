@@ -9573,3 +9573,409 @@ fn metal_c2_coverage_and_refusals() {
          ForeignMode::Direct, NEQ, nonlinear LJ code-2 Q-Q, and nonlinear >2 states cleanly refused"
     );
 }
+
+/// F2 / R4 / I7: Output-interval invariance across energy intervals (`1`, `10`, `100`),
+/// trajectory intervals (`1`, `10`, `none`), and `force_rms` (`false` / `true`) on
+/// Gapsys (G), Beutler (B), and Linear (L).
+///
+/// Asserts that:
+/// 1. Direct 2-step resident batches with step 1 as `(obs=true, grms=false)`,
+///    `(obs=false, grms=true)`, `(obs=false, grms=false)`, and `(obs=false, trj=true)`
+///    produce bit-identical `x` and `v` (proving neither `WANT_ENERGIES`, nor
+///    `combine_forces + leap_frog_save` vs `combine_and_leap_grad`, nor snapshot
+///    writes can perturb integration).
+/// 2. Full 100-step `qdyn::run_loaded_configured` runs on G, B, and L produce
+///    byte-identical `final.re`, byte-identical energy rows at all common sampled
+///    steps (`energy_table.csv` for G/B/L plus binary `run.en` for L), and
+///    byte-identical `run.dcd` across runs sharing a trajectory interval.
+#[test]
+fn metal_output_interval_invariance() {
+    use std::collections::BTreeMap;
+
+    // Part 1: 2-step isolation on step 1 across G, B, and L.
+    for kind in ["gapsys", "beutler", "linear"] {
+        let run_2step =
+            |step1_obs: bool, step1_grms: bool, step1_trj: bool| -> (Vec<f64>, Vec<f64>) {
+                let (mut sys, _, mut x, mut v) = c1_thrombin_system(kind, 2, str::to_string);
+                sys.set_metal(true).unwrap();
+                sys.begin_md_run(&mut v);
+                sys.temperature(&mut v);
+                let specs = [
+                    rustfep::md::GpuBatchStepSpec {
+                        observed: true,
+                        foreign: false,
+                        want_trj: false,
+                        want_grms: false,
+                        rebuild_lists: true,
+                    },
+                    rustfep::md::GpuBatchStepSpec {
+                        observed: step1_obs,
+                        foreign: false,
+                        want_trj: step1_trj,
+                        want_grms: step1_grms,
+                        rebuild_lists: false,
+                    },
+                ];
+                let res = sys.step_gpu_batch(0, &specs, &mut x, &mut v).unwrap();
+                assert!(res.is_some(), "F2 {kind}: step_gpu_batch returned None");
+                (x, v)
+            };
+        let (x_obs, v_obs) = run_2step(true, false, false);
+        let (x_grms, v_grms) = run_2step(false, true, false);
+        let (x_unobs, v_unobs) = run_2step(false, false, false);
+        let (x_trj, v_trj) = run_2step(false, false, true);
+
+        let diff_stats = |a: &[f64], b: &[f64]| -> (usize, usize, f64) {
+            let mut n_diff = 0usize;
+            let mut first = usize::MAX;
+            let mut max_d = 0.0f64;
+            for (idx, (&u, &w)) in a.iter().zip(b.iter()).enumerate() {
+                if u.to_bits() != w.to_bits() {
+                    if first == usize::MAX {
+                        first = idx;
+                    }
+                    n_diff += 1;
+                    max_d = max_d.max((u - w).abs());
+                }
+            }
+            (n_diff, first, max_d)
+        };
+
+        let (nx_ab, ix_ab, mx_ab) = diff_stats(&x_obs, &x_grms);
+        let (nv_ab, iv_ab, mv_ab) = diff_stats(&v_obs, &v_grms);
+        let (nx_bc, ix_bc, mx_bc) = diff_stats(&x_grms, &x_unobs);
+        let (nv_bc, iv_bc, mv_bc) = diff_stats(&v_grms, &v_unobs);
+        let (nx_cd, ix_cd, mx_cd) = diff_stats(&x_unobs, &x_trj);
+        let (nv_cd, iv_cd, mv_cd) = diff_stats(&v_unobs, &v_trj);
+        println!(
+            "F2 2-step {kind}: A(obs) vs B(grms) x_diff={nx_ab} (first={ix_ab}, max={mx_ab:.3e}) \
+             v_diff={nv_ab} (first={iv_ab}, max={mv_ab:.3e}); \
+             B(grms) vs C(unobs) x_diff={nx_bc} (first={ix_bc}, max={mx_bc:.3e}) \
+             v_diff={nv_bc} (first={iv_bc}, max={mv_bc:.3e}); \
+             C(unobs) vs D(trj) x_diff={nx_cd} (first={ix_cd}, max={mx_cd:.3e}) \
+             v_diff={nv_cd} (first={iv_cd}, max={mv_cd:.3e})"
+        );
+        assert_eq!(
+            (nx_ab, nv_ab),
+            (0, 0),
+            "F2 {kind}: step 1 observed vs want_grms differed (Phase 1/3 WANT_ENERGIES mismatch)"
+        );
+        assert_eq!(
+            (nx_bc, nv_bc),
+            (0, 0),
+            "F2 {kind}: step 1 combine_forces+leap_frog_save vs combine_and_leap_grad differed"
+        );
+        assert_eq!(
+            (nx_cd, nv_cd),
+            (0, 0),
+            "F2 {kind}: step 1 want_trj=true vs false differed"
+        );
+    }
+
+    // Part 2: 101-step (steps 0..=100, so step 100 is sampled by e=1, 10, 100 and t=100)
+    // full `qdyn::run_loaded_configured` across energy & trajectory intervals.
+    const STEPS: usize = 101;
+    let parse_table = |csv: &str| -> (String, BTreeMap<usize, String>) {
+        let mut lines = csv.lines();
+        let header = lines.next().expect("empty energy_table.csv").to_string();
+        let mut by_step = BTreeMap::new();
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            let step: usize = line
+                .split(',')
+                .nth(2)
+                .expect("missing step column")
+                .parse()
+                .expect("invalid step integer");
+            let prev = by_step.insert(step, line.to_string());
+            assert!(prev.is_none(), "duplicate step {step} in energy_table.csv");
+        }
+        (header, by_step)
+    };
+
+    // Split a Q binary `.en` file into its Fortran unformatted records: header + per-sample records.
+    let split_en_records = |bytes: &[u8]| -> Vec<Vec<u8>> {
+        let mut recs = Vec::new();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let n = i32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            let body = bytes[pos + 4..pos + 4 + n].to_vec();
+            let tail =
+                i32::from_le_bytes(bytes[pos + 4 + n..pos + 8 + n].try_into().unwrap()) as usize;
+            assert_eq!(n, tail, "malformed Fortran record in run.en");
+            recs.push(body);
+            pos += n + 8;
+        }
+        recs
+    };
+
+    struct CaseSpec {
+        label: &'static str,
+        ene_every: usize,
+        trj_every: usize, // 0 => no trajectory output
+        force_rms: bool,
+    }
+    let variants = [
+        CaseSpec {
+            label: "e1_t100",
+            ene_every: 1,
+            trj_every: 100,
+            force_rms: false,
+        },
+        CaseSpec {
+            label: "e10_t100",
+            ene_every: 10,
+            trj_every: 100,
+            force_rms: false,
+        },
+        CaseSpec {
+            label: "e100_t100",
+            ene_every: 100,
+            trj_every: 100,
+            force_rms: false,
+        },
+        CaseSpec {
+            label: "e10_t1",
+            ene_every: 10,
+            trj_every: 1,
+            force_rms: false,
+        },
+        CaseSpec {
+            label: "e10_t10",
+            ene_every: 10,
+            trj_every: 10,
+            force_rms: false,
+        },
+        CaseSpec {
+            label: "e10_tnone",
+            ene_every: 10,
+            trj_every: 0,
+            force_rms: false,
+        },
+        CaseSpec {
+            label: "e10_grms",
+            ene_every: 10,
+            trj_every: 100,
+            force_rms: true,
+        },
+    ];
+
+    for (tag, kind) in [("G", "gapsys"), ("B", "beutler"), ("L", "linear")] {
+        let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+        let fep_src = match kind {
+            "gapsys" => nonlinear_fep_text("GAPSYS"),
+            "beutler" => nonlinear_fep_text("BEUTLER"),
+            "linear" => std::fs::read_to_string(fixture("solvated/thrombin_mid.fep")).unwrap(),
+            _ => unreachable!(),
+        };
+        let fep = fep::load(&fep_src, &top).unwrap();
+        let is_nonlinear = kind != "linear";
+        let base_inp_src = if is_nonlinear {
+            nonlinear_input_text(STEPS)
+        } else {
+            let meta: Value = serde_json::from_str(
+                &std::fs::read_to_string(fixture("solvated/thrombin_relaxed.json")).unwrap(),
+            )
+            .unwrap();
+            meta["input"]
+                .as_str()
+                .unwrap()
+                .replace(
+                    "steps                     5001",
+                    &format!("steps                     {STEPS}"),
+                )
+                .replace("output                    1\n", "output                    25\n")
+                .replace("energy                    0", "energy                    10")
+                .replace("trajectory                0", "trajectory                100")
+                .replace(
+                    "final                     final.re",
+                    "final                     final.re\nenergy                    run.en\ntrajectory                run.dcd",
+                )
+        };
+        let loaded = rustfep::qdyn::Loaded {
+            top,
+            fep: Some(fep),
+        };
+        let start_path = fixture("solvated/thrombin_relaxed.re");
+
+        struct RunOut {
+            label: &'static str,
+            ene_every: usize,
+            trj_every: usize,
+            re_bytes: Vec<u8>,
+            header: String,
+            rows: BTreeMap<usize, String>,
+            en_bytes: Option<Vec<u8>>,
+            dcd_bytes: Option<Vec<u8>>,
+        }
+
+        let mut results: Vec<RunOut> = Vec::with_capacity(variants.len());
+        for v in &variants {
+            let mut src = base_inp_src.replace(
+                "energy                    10\n",
+                &format!("energy                    {}\n", v.ene_every),
+            );
+            src = src.replace(
+                "trajectory                100\n",
+                &format!("trajectory                {}\n", v.trj_every),
+            );
+            if v.trj_every == 0 {
+                src = src.replace("\ntrajectory                run.dcd", "");
+            }
+            let mut inp = input::parse(&src).unwrap();
+            inp.force_rms = v.force_rms;
+
+            let dir = std::env::temp_dir().join(format!(
+                "rustfep_f2_inv_{tag}_{}_{}",
+                v.label,
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let out = rustfep::qdyn::Outputs {
+                energy: (!is_nonlinear).then(|| dir.join("run.en")),
+                trajectory: (v.trj_every > 0).then(|| dir.join("run.dcd")),
+                restart: Some(dir.join("final.re")),
+            };
+            let mut tbl_writer = rustfep::energy_table::Writer::open(
+                &dir.join("energy_table.csv"),
+                "run",
+                inp.lambdas.len(),
+                inp.foreign_lambdas.len(),
+                false,
+                rustfep::energy_table::IfExists::Replace,
+            )
+            .unwrap();
+            let mut log_buf = Vec::new();
+            let finished = rustfep::qdyn::run_loaded_configured(
+                &inp,
+                &loaded,
+                rustfep::qdyn::Start::RestartFile {
+                    path: start_path.clone(),
+                    name: "restart.re".into(),
+                },
+                &out,
+                |f| {
+                    let row = rustfep::qdyn::table_frame(&inp, &f);
+                    tbl_writer.write(std::slice::from_ref(&row)).unwrap();
+                },
+                &mut log_buf,
+                |sys| {
+                    sys.set_metal(true)?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            drop(tbl_writer);
+            let (_, rep) = finished.system.metal_report().unwrap();
+            assert!(
+                rep.contains("GPU resident batches:")
+                    && rep.contains(&format!("({STEPS} steps,"))
+                    && rep.contains("GPU list+LRF rebuilds: 5 rebuilds")
+                    && rep.contains("0 rollbacks"),
+                "F2 {tag} {}: unexpected metal report:\n{rep}",
+                v.label
+            );
+
+            let re_bytes = std::fs::read(dir.join("final.re")).unwrap();
+            let csv = std::fs::read_to_string(dir.join("energy_table.csv")).unwrap();
+            let (header, rows) = parse_table(&csv);
+            assert_eq!(
+                rows.len(),
+                (STEPS - 1) / v.ene_every,
+                "F2 {tag} {}: unexpected energy_table row count",
+                v.label
+            );
+            let en_bytes = (!is_nonlinear).then(|| std::fs::read(dir.join("run.en")).unwrap());
+            let dcd_bytes = (v.trj_every > 0).then(|| std::fs::read(dir.join("run.dcd")).unwrap());
+            let _ = std::fs::remove_dir_all(&dir);
+
+            results.push(RunOut {
+                label: v.label,
+                ene_every: v.ene_every,
+                trj_every: v.trj_every,
+                re_bytes,
+                header,
+                rows,
+                en_bytes,
+                dcd_bytes,
+            });
+        }
+
+        let r0 = &results[0]; // e1_t100 (has every step 1..=100)
+        for r in &results[1..] {
+            assert_eq!(
+                r.re_bytes, r0.re_bytes,
+                "F2 {tag}: final.re differs between {} and {}",
+                r0.label, r.label
+            );
+            assert_eq!(
+                r.header, r0.header,
+                "F2 {tag}: energy_table.csv header differs between {} and {}",
+                r0.label, r.label
+            );
+            for (&step, row) in &r.rows {
+                let expected = r0
+                    .rows
+                    .get(&step)
+                    .unwrap_or_else(|| panic!("F2 {tag}: step {step} missing from {}", r0.label));
+                assert_eq!(
+                    row, expected,
+                    "F2 {tag}: energy row at step {step} differs between {} and {}",
+                    r0.label, r.label
+                );
+            }
+            if r.trj_every == r0.trj_every {
+                assert_eq!(
+                    r.dcd_bytes, r0.dcd_bytes,
+                    "F2 {tag}: run.dcd differs between {} and {}",
+                    r0.label, r.label
+                );
+            }
+        }
+
+        // For Linear, also verify binary `run.en` records at all common sampled steps.
+        // Q's `.en` format writes `nstates + 1` Fortran records per energy sample (no file header).
+        if !is_nonlinear {
+            let recs0 = split_en_records(r0.en_bytes.as_ref().unwrap());
+            let n_samples0 = (STEPS - 1) / r0.ene_every;
+            assert!(
+                !recs0.is_empty() && recs0.len().is_multiple_of(n_samples0),
+                "F2 {tag}: unexpected run.en record layout ({} records for {n_samples0} samples)",
+                recs0.len()
+            );
+            let stride = recs0.len() / n_samples0;
+            for r in &results[1..] {
+                let recs = split_en_records(r.en_bytes.as_ref().unwrap());
+                let n_samples = (STEPS - 1) / r.ene_every;
+                assert_eq!(
+                    recs.len(),
+                    n_samples * stride,
+                    "F2 {tag}: unexpected run.en record count for {}",
+                    r.label
+                );
+                for k in 0..n_samples {
+                    let step = (k + 1) * r.ene_every;
+                    let k0 = step - 1;
+                    for j in 0..stride {
+                        assert_eq!(
+                            recs[k * stride + j],
+                            recs0[k0 * stride + j],
+                            "F2 {tag}: run.en record for step {step} sub {j} differs between {} and {}",
+                            r0.label,
+                            r.label
+                        );
+                    }
+                }
+            }
+        }
+
+        println!(
+            "F2 {tag}: 7 interval configs (e=1/10/100, trj=1/10/none, grms=true) -> \
+             final.re, energy rows at all common steps, and matching run.dcd byte-identical"
+        );
+    }
+}

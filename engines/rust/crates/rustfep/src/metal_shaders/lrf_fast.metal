@@ -74,6 +74,7 @@ static inline float lrf_accum_scalar(
     float y2 = d.y * d.y;
     float r2 = x2 + y2 + d.z * d.z;
     float ir = rsqrt(r2);
+    ir = ir * fma(-0.5f * r2, ir * ir, 1.5f);
     float ir2 = ir * ir;
     float qir = q * ir;
     float f0 = qir * ir2;
@@ -95,16 +96,16 @@ static inline float lrf_accum_scalar(
     float sx = f2 * d.x;
     float sy = f2 * d.y;
     float sz = f2 * d.z;
-    float f5x2 = 5.0f * x2;
-    float f5y2 = 5.0f * y2;
-    float r2_3 = 3.0f * r2;
-    p3xxx += sx * (f5x2 - r2_3);
-    p3xxy += sy * (f5x2 - r2);
-    p3xxz += sz * (f5x2 - r2);
-    p3xyy += sx * (f5y2 - r2);
+    float f5x2_r2 = 5.0f * x2 - r2;
+    float f5y2_r2 = 5.0f * y2 - r2;
+    float r2_2 = 2.0f * r2;
+    p3xxx += sx * (f5x2_r2 - r2_2);
+    p3xxy += sy * f5x2_r2;
+    p3xxz += sz * f5x2_r2;
+    p3xyy += sx * f5y2_r2;
     p3xyz += sx * (5.0f * d.y * d.z);
-    p3yyy += sy * (f5y2 - r2_3);
-    p3yyz += sz * (f5y2 - r2);
+    p3yyy += sy * (f5y2_r2 - r2_2);
+    p3yyz += sz * f5y2_r2;
     return qir;
 }
 
@@ -173,19 +174,24 @@ kernel void build_lrf_fields_fast(const device float4 *atoms_f4 [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (active) {
             uint sg_w0 = uint(sh_grp[0]) >> 5u;
+            uint sg_w_last = uint(sh_grp[tile_n - 1u]) >> 5u;
             uint sb0 = s_row[sg_w0];
             uint sb1 = (sg_w0 + 1u < u.pp_words) ? s_row[sg_w0 + 1u] : 0u;
-            for (uint m = lane; m < tile_n; m += 16u) {
-                uint sg = uint(sh_grp[m]);
-                uint wd = sg >> 5u;
-                uint bits = (wd == sg_w0) ? sb0 : ((wd == sg_w0 + 1u) ? sb1 : s_row[wd]);
-                if ((bits & (1u << (sg & 31u))) != 0u) {
-                    float qir = lrf_accum_scalar(
-                        sh_w[m], c_hi,
-                        p1x, p1y, p1z,
-                        p2xx, p2xy, p2xz, p2yy, p2yz,
-                        p3xxx, p3xxy, p3xxz, p3xyy, p3xyz, p3yyy, p3yyz);
-                    sum1(p0h, p0l, qir);
+            bool two_words = (sg_w_last <= sg_w0 + 1u);
+            uint sb_or = (sg_w_last == sg_w0) ? sb0 : (sb0 | sb1);
+            if (!two_words || sb_or != 0u) {
+                for (uint m = lane; m < tile_n; m += 16u) {
+                    uint sg = uint(sh_grp[m]);
+                    uint wd = sg >> 5u;
+                    uint bits = (wd == sg_w0) ? sb0 : ((wd == sg_w0 + 1u) ? sb1 : s_row[wd]);
+                    if ((bits & (1u << (sg & 31u))) != 0u) {
+                        float qir = lrf_accum_scalar(
+                            sh_w[m], c_hi,
+                            p1x, p1y, p1z,
+                            p2xx, p2xy, p2xz, p2yy, p2yz,
+                            p3xxx, p3xxy, p3xxz, p3xyy, p3xyz, p3yyy, p3yyz);
+                        sum1(p0h, p0l, qir);
+                    }
                 }
             }
         }
