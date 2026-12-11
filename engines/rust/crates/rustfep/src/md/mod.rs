@@ -70,7 +70,7 @@ pub use periodic::{Npt, VolumeMove};
 #[cfg(all(feature = "metal", target_os = "macos"))]
 use crate::metal::{
     BatchFinish, BatchOutcome, BatchStepRequest, Finish, FullGpuEnergies, IntegratorParams,
-    MetalPairs,
+    MetalPairs, NeqStepParams,
 };
 
 /// Maximum MD steps in one GPU-resident batch (up to 20 × 25-step epochs).
@@ -93,6 +93,16 @@ pub struct GpuBatchStepSpec {
     pub rebuild_lists: bool,
 }
 
+/// Per-step NEQ switching state snapshot returned on [`GpuBatchStepOut`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NeqStepState {
+    pub work: f64,
+    pub dwork: f64,
+    pub du_dlambda: f64,
+    pub du_dlambda_linear: f64,
+    pub dlambda: f64,
+}
+
 /// Per-step outcome returned by [`System::step_gpu_batch`].
 #[derive(Debug, Clone)]
 pub struct GpuBatchStepOut {
@@ -101,6 +111,7 @@ pub struct GpuBatchStepOut {
     pub trj_x: Option<Vec<f64>>,
     pub grms: f64,
     pub hot_atoms: Vec<(usize, f64)>,
+    pub neq_state: Option<NeqStepState>,
 }
 
 /// Handle to an in-flight GPU-resident batch submitted by [`System::begin_gpu_batch`].
@@ -115,6 +126,7 @@ pub struct PendingGpuBatch {
     pub(super) saved_last_tfree: f64,
     pub(super) saved_shells: Vec<crate::restraints::Shell>,
     pub(super) saved_morse: MorseState,
+    pub(super) saved_neq: NeqStepState,
     pub(super) any_rebuild: bool,
     pub(super) with_q: bool,
 }
@@ -127,6 +139,7 @@ pub enum CompletedGpuBatch {
         start_step: usize,
         specs: Vec<GpuBatchStepSpec>,
         outcome: BatchOutcome,
+        pre_last_tfree: f64,
     },
     Replayed(Vec<GpuBatchStepOut>),
 }
@@ -176,13 +189,22 @@ mod no_metal {
         pub settle: Option<&'a crate::settle::Settle>,
     }
 
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct NeqStepParams {
+        pub lam: [f32; 2],
+        pub lj_scale: [f32; 2],
+        pub q_factor: [f32; 2],
+    }
+
     #[derive(Debug, Clone, Copy)]
     pub struct BatchStepRequest {
         pub istep: usize,
         pub observed: bool,
+        pub want_snap_x: bool,
         pub want_trj: bool,
         pub want_grms: bool,
         pub rebuild_lists: bool,
+        pub neq_step: Option<NeqStepParams>,
         pub inject_error: bool,
     }
 
@@ -256,6 +278,15 @@ mod no_metal {
         ) -> Result<bool, String> {
             match *self {}
         }
+        pub fn sync_q_batch_neq(
+            &mut self,
+            _: &crate::nonbonded::SolutePairs,
+            _: &crate::solvent::Solvent,
+            _: Option<&crate::qnonbonded::QPairs>,
+            _: &[f64],
+        ) -> Result<bool, String> {
+            match *self {}
+        }
         pub fn sync_bonded(&mut self, _: &crate::bonded::BondedTerms) -> Result<bool, String> {
             match *self {}
         }
@@ -306,6 +337,20 @@ mod no_metal {
         }
         #[allow(clippy::too_many_arguments)]
         pub fn sync_full_terms_batch(
+            &mut self,
+            _: &crate::nonbonded::SolutePairs,
+            _: &crate::solvent::Solvent,
+            _: &crate::restraints::SphereRestraints,
+            _: &crate::prestrain::InputRestraints,
+            _: &crate::bonded::BondedTerms,
+            _: Option<&crate::qnonbonded::QPairs>,
+            _: Option<&crate::qbonded::QBonded>,
+            _: &[f64],
+        ) -> Result<bool, String> {
+            match *self {}
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub fn sync_full_terms_batch_neq(
             &mut self,
             _: &crate::nonbonded::SolutePairs,
             _: &crate::solvent::Solvent,
@@ -396,7 +441,7 @@ mod no_metal {
 #[cfg(not(all(feature = "metal", target_os = "macos")))]
 use no_metal::{
     BatchFinish, BatchOutcome, BatchStepRequest, Finish, FullGpuEnergies, IntegratorParams,
-    MetalPairs,
+    MetalPairs, NeqStepParams,
 };
 
 /// Q's `boltz` (default `REAL`).
@@ -1316,6 +1361,7 @@ impl System {
 
         let mut gpu_grad = vec![0.0; n];
         let mut gpu_shells = saved_shells.clone();
+        let neq_step = self.neq_step_params_at(istep);
         let fe = self
             .gpu
             .as_mut()
@@ -1328,10 +1374,28 @@ impl System {
                 &saved_morse,
                 true,
                 self.q.is_some(),
+                neq_step,
                 &mut gpu_grad,
                 &mut gpu_shells,
             )
             .expect("C1 full-force check produced nonfinite");
+        let saved_lambdas = self.lambdas.clone();
+        let saved_nl_lams = self
+            .q
+            .as_ref()
+            .and_then(|(qp, _)| qp.nonlinear.as_deref())
+            .map(|nl| {
+                nl.table_lambdas
+                    .iter()
+                    .copied()
+                    .map(f64::from_bits)
+                    .collect::<Vec<_>>()
+            });
+        if let Some(neq) = self.neq {
+            let lam = neq.schedule(istep, saved_lambdas[0]);
+            self.lambdas = lam.to_vec();
+            self.neq_tables(&lam);
+        }
         let mut gpu_energies = Energies {
             pp_el: fe.pairs[0],
             pp_vdw: fe.pairs[1],
@@ -1378,6 +1442,12 @@ impl System {
         self.morse = saved_morse.clone();
         self.cpu_full_step_fallback(istep, x, &mut cpu_grad, &mut cpu_energies, true);
         let cpu_shells = self.restraints.shells.clone();
+        self.lambdas = saved_lambdas;
+        if self.neq.is_some()
+            && let Some(nl_lams) = saved_nl_lams
+        {
+            self.neq_tables(&nl_lams);
+        }
 
         let mut lrf_gpu = vec![0.0; n];
         let mut lrf_cpu = vec![0.0; n];

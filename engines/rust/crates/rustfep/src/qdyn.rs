@@ -700,11 +700,18 @@ pub fn run_loaded_configured(
                 if sys_ref.metal_max_batch > 0 {
                     cap = cap.min(start + sys_ref.metal_max_batch);
                 }
+                let direct_foreign = sys_ref
+                    .foreign
+                    .as_ref()
+                    .is_some_and(|f| f.mode != crate::input::ForeignMode::Correction);
+                let is_neq = sys_ref.neq.is_some();
                 let mut specs = Vec::with_capacity(cap - start);
                 let mut snaps_used = 0usize;
                 let mut s = start;
                 while s < cap {
-                    if s > start && sys_ref.volume_step(s) {
+                    if s > start
+                        && (sys_ref.volume_step(s) || (direct_foreign && s.is_multiple_of(100)))
+                    {
                         break;
                     }
                     let log_block = qgpu_log::wants_block(s, inp.iout_cycle);
@@ -720,7 +727,7 @@ pub fn run_loaded_configured(
                         && s > 0
                         && s.is_multiple_of(inp.itrj_cycle as usize);
                     let is_backup = has_xfin && s.is_multiple_of(1000);
-                    let step_snaps = usize::from(observed) + usize::from(is_trj);
+                    let step_snaps = usize::from(observed || is_neq) + usize::from(is_trj);
                     if s > start && snaps_used + step_snaps > crate::md::MAX_GPU_BATCH_SNAPS {
                         break;
                     }
@@ -759,13 +766,14 @@ pub fn run_loaded_configured(
                             start_step,
                             specs,
                             outcome,
+                            pre_last_tfree,
                         } => {
                             let next_step = start_step + specs.len();
                             // Overlap Batch k+1 on the Metal GPU with Batch k's CPU
                             // observed-snapshot evaluation and output writing. `x`, `v`,
                             // and `restraints.shells` are untouched until Batch k+1
                             // completes on the next iteration.
-                            let next_pending = if can_pipeline
+                            let mut next_pending = if can_pipeline
                                 && next_step < nsteps
                                 && !sys.volume_step(next_step)
                                 && sys.can_gpu_batch()
@@ -776,16 +784,23 @@ pub fn run_loaded_configured(
                             } else {
                                 None
                             };
-                            let outs =
-                                match sys.eval_gpu_batch_snapshots(start_step, &specs, outcome) {
-                                    Ok(o) => o,
-                                    Err(e) => {
-                                        if let Some(p) = next_pending {
-                                            sys.discard_pending_gpu_batch(p);
-                                        }
-                                        return Err(at_step(start_step, &sys, e));
+                            let outs = match sys.eval_gpu_batch_snapshots(
+                                start_step,
+                                &specs,
+                                outcome,
+                                pre_last_tfree,
+                            ) {
+                                Ok(o) => o,
+                                Err(e) => {
+                                    if let Some(p) = next_pending {
+                                        sys.discard_pending_gpu_batch(p);
                                     }
-                                };
+                                    return Err(at_step(start_step, &sys, e));
+                                }
+                            };
+                            if let Some(p) = next_pending.as_mut() {
+                                sys.sync_pending_post_eval(p);
+                            }
                             (start_step, outs, next_pending)
                         }
                     };
@@ -799,6 +814,13 @@ pub fn run_loaded_configured(
                                 && s.is_multiple_of(inp.iene_cycle as usize);
                             t = out.temperatures;
                             sys.hot_atoms = out.hot_atoms;
+                            if let Some(ns) = out.neq_state {
+                                sys.work = ns.work;
+                                sys.dwork = ns.dwork;
+                                sys.du_dlambda = ns.du_dlambda;
+                                sys.du_dlambda_linear = ns.du_dlambda_linear;
+                                sys.dlambda = ns.dlambda;
+                            }
                             qgpu_log::temperature(log, &sys, &v, &t).map_err(logerr)?;
                             let frame = if let Some(e) = out.energies {
                                 let eq = q_state_energies(&e, &sys.lambdas);

@@ -83,7 +83,11 @@ def main():
             {"RUSTFEP_THREADS": "4", "RUSTFEP_FAST": "1", "RUSTFEP_METAL": "0"},
         )
     else:
-        ene_name = "run.en" if system.startswith("linear") else "energy_table.csv"
+        ene_name = (
+            "run.en"
+            if system.startswith("linear") or system.endswith("_neq")
+            else "energy_table.csv"
+        )
         stamp = time.strftime("%Y%m%d_%H%M%S")
         base_dir = ms.ROOT / "build/metal_check" / f"{system}_{stamp}"
         runs = {

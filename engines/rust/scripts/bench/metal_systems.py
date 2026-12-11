@@ -21,7 +21,20 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SOLVATED = ROOT / "reference/system/solvated"
-SYSTEMS = ("linear", "gapsys", "beutler", "linear_qb", "gapsys_qb", "beutler_qb", "linear_3s")
+SYSTEMS = (
+    "linear",
+    "gapsys",
+    "beutler",
+    "linear_qb",
+    "gapsys_qb",
+    "beutler_qb",
+    "linear_3s",
+    "gapsys_neq",
+    "linear_neq",
+)
+# Note: `beutler_neq` is intentionally absent from `SYSTEMS`: CPU `md/nonlinear.rs`
+# itself refuses Beutler NEQ ("nonlinear softcore NEQ lambda scaling is implemented
+# for GAPSYS only (BEUTLER is not supported)").
 FOREIGN = ("0.408", "0.500", "0.592")
 OUTPUT_INTERVAL = 25
 ENERGY_INTERVAL = 10
@@ -131,7 +144,7 @@ def _linear_3s_fep(text):
 
 
 def fep_text(system):
-    base = system.removesuffix("_qb")
+    base = system.removesuffix("_qb").removesuffix("_neq")
     text = (SOLVATED / "thrombin_mid.fep").read_text()
     if system == "linear_3s":
         return _linear_3s_fep(text)
@@ -156,7 +169,7 @@ def fep_text(system):
     return out + (QB_SECTION if system.endswith("_qb") else "")
 
 
-def input_text(system, steps):
+def input_text(system, steps, *, direction="fwd", seed=None):
     text = json.loads((SOLVATED / "thrombin_relaxed.json").read_text())["input"]
 
     def sub(old, new):
@@ -165,13 +178,35 @@ def input_text(system, steps):
         text = text.replace(old, new)
 
     sub("steps                     5001", f"steps                     {steps}")
+    if seed is not None:
+        sub(
+            "temperature               298.0\n",
+            f"temperature               298.0\ninitial_temperature       298.0\nrandom_seed               {int(seed)}\n",
+        )
     sub("output                    1\n", f"output                    {OUTPUT_INTERVAL}\n")
     sub("energy                    0", f"energy                    {ENERGY_INTERVAL}")
     sub("trajectory                0", f"trajectory                {TRAJECTORY_INTERVAL}")
     sub("final                     final.re",
         "final                     final.re\nenergy                    run.en\ntrajectory                run.dcd")
+    is_neq = system.endswith("_neq")
+    if direction in ("fwd", "forward"):
+        neq_lam = "1.000 0.000"
+    elif direction in ("rev", "backward"):
+        neq_lam = "0.000 1.000"
+    else:
+        raise ValueError(f"unknown direction: {direction!r}")
     if system == "linear_3s":
         sub("[lambdas]\n0.500 0.500\n", "[lambdas]\n0.500 0.300 0.200\n")
+    elif is_neq:
+        if not system.startswith("linear"):
+            sub("stepsize                  1.0", "stepsize                  2.0")
+            sub("shake_solvent             on", "constrain_solvent         on")
+            sub("shake_hydrogens           off", "constrain_hydrogens       on")
+            sub("shake_solute              off", "constraint_algorithm      LINCS SETTLE\nconstrain_solute          off")
+        sub(
+            "[lambdas]\n0.500 0.500\n",
+            f"[lambdas]\n{neq_lam}\n\n[lambda_scaling]\nscaling_parameter         sigmoidal\nL_sigmoid                 8.0\n",
+        )
     elif not system.startswith("linear"):
         # T15's production input (scripts/neq/t15_provenance.py): Q dev's
         # constraint keys, which also select Q dev's constraint rules, as
@@ -184,13 +219,13 @@ def input_text(system, steps):
     return text
 
 
-def prepare(directory, system, steps):
+def prepare(directory, system, steps, *, direction="fwd", seed=None):
     """A new run directory (it must not exist: the energy table refuses a
     repeated run label, and nothing here removes files). The topology and
     the restart are symlinks to the fixtures."""
     assert system in SYSTEMS, system
     directory.mkdir(parents=True, exist_ok=False)
-    (directory / "run.inp").write_text(input_text(system, steps))
+    (directory / "run.inp").write_text(input_text(system, steps, direction=direction, seed=seed))
     (directory / "system.fep").write_text(fep_text(system))
     (directory / "system.top").symlink_to((SOLVATED / "thrombin.top").resolve())
     (directory / "restart.re").symlink_to((SOLVATED / "thrombin_relaxed.re").resolve())

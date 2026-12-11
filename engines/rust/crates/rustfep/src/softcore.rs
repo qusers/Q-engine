@@ -660,6 +660,14 @@ impl Nonlinear {
         self.lj_rsc[(iq * width + col) * self.nstates + s]
     }
 
+    /// Unit-decoupling LJ soft radius (`lj_radius(sigma, 1.0)`) for Gapsys NEQ
+    /// rescaling (`r_sc(λ) = lj_unit * (1 - λ_s)^{1/6}`).
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn lj_unit_table(&self, iq: usize, col: usize, s: usize) -> f64 {
+        let width = self.natyps + self.enabled.len();
+        self.lj_unit[(iq * width + col) * self.nstates + s]
+    }
+
     pub(crate) fn q_factor(&self, iq: usize, s: usize) -> f64 {
         self.q_factor[iq * self.nstates + s]
     }
