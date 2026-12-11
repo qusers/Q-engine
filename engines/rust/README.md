@@ -4,8 +4,10 @@ A Rust implementation of Q's free energy perturbation (FEP) molecular
 dynamics. It is validated against the reference Q (the Fortran in Q `main`, `ebb00769`) and aims
 for Q-level speed on macOS, including a Metal GPU path.
 
-**Status:** Cargo workspace and Q reference pipeline in place; physics not yet implemented. The
-acceptance contract is [docs/goal.md](docs/goal.md); the current state and
+**Status:** Q `main`'s qdyn/qfep features are implemented and validated
+against Q, plus selected features of newer Q branches (LINCS, SETTLE,
+FIRE, nonlinear soft-core, non-equilibrium switching), a Python API and
+an opt-in Metal path. The acceptance contract is [docs/goal.md](docs/goal.md); the current state and
 next action are in [docs/startup-handoff.md](docs/startup-handoff.md).
 
 ## Working with agents
@@ -18,6 +20,10 @@ long-running goals that refer to `docs/goal.md`.
 
 Rust is pinned in `rust-toolchain.toml` and managed by Homebrew's keg-only
 `rustup` (`brew install rustup`), so put it on PATH first:
+
+```sh
+export PATH=/opt/homebrew/opt/rustup/bin:$PATH
+```
 
 The standard verification is one command (details and the decisions
 behind it in [docs/test-infra.md](docs/test-infra.md)):
@@ -35,7 +41,6 @@ fixtures below; without them they fail naming the missing fixture. CI
 fixture-free tests (`scripts/check.sh fixture-free`). Single oracles:
 
 ```sh
-export PATH=/opt/homebrew/opt/rustup/bin:$PATH
 cargo test --release --test dynamics_oracle -- --ignored   # solvated thrombin dynamics (~2 min)
 cargo test --release --test energy_file_oracle            # 35 FEP windows, energy files vs Q
 cargo test --release --test geometric_solvent_oracle -- --include-ignored  # geometric water, SPC and 3-atom
@@ -156,5 +161,5 @@ GPL-3.0, as Q (see [LICENSE](LICENSE), copied from Q `c783d270`).
 ## Related
 
 - Q: `/Users/davidararipe/projects/Q` (reference: `main` `ebb00769`; see `scripts/reference/q_revision.py`).
-- Prior art: `/Users/davidararipe/projects/tools/bendFEP`; see
-  [docs/lessons-from-bendfep.md](docs/lessons-from-bendfep.md).
+- Q's numerical conventions and the validation method:
+  [docs/q-conventions.md](docs/q-conventions.md).

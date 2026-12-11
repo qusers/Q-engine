@@ -1,7 +1,7 @@
 """Binary64 reference for Q's sphere local reaction field (md.f90
 cgp_centers, the field accumulation of nbpplis2_lrf/nbpwlis2_lrf/nbwwlist_lrf
 and their switch-atom counterparts, lrf_taylor), for an all-covering LRF
-cutoff. Q notices/license: reference/system/q6/LICENSE.
+cutoff. Q notices/license: reference/q6/LICENSE.
 
 Fields are built from the positions at a list build and stay frozen; the
 expansion is evaluated at the current positions.

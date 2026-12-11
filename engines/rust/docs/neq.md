@@ -1,6 +1,6 @@
 # Non-equilibrium (NEQ) switching: contract
 
-Branch `feat/neq` (worktree `/root/tp-wt/neq`), from `origin/main` `f2b6430`
+Branch `feat/neq` (merged as PR #33), from `origin/main` `f2b6430`
 (PR #31 and #32 merged). The user set this goal on 2026-12-02. Read this file first
 after every context reset, and keep its Status section and
 `docs/startup-handoff.md` up to date.
