@@ -5296,6 +5296,561 @@ fn metal_inc8_mid_batch_rollback_and_capacity_growth() {
     );
 }
 
+/// I9: validates Increment 9 fast Gapsys pair/Q kernels, fused `combine_and_leap_grad`
+/// on unobserved steps (`!obs && !want_grms`), register-only LINCS star kernels,
+/// fast harmonic LRF + rebuild stages, and 500-step / 80-snapshot single-batch limits:
+/// 1. 500-step single-batch G oracle parity (`1 batch`, `20 GPU rebuilds`, `0 CPU rebuilds`,
+///    checking both observed and unobserved fast-kernel gradients, net internal, LINCS/SETTLE,
+///    `f64` EQ/foreign works, non-Q energies, and `set_metal_gpu_fast_kernels` toggle).
+/// 2. 100-step G batch-size invariance (`force_rms = false`, exercising fused
+///    `combine_and_leap_grad`): `max_batch = 0` vs `25` vs `1` byte-identical across
+///    `final.re`, `energy_table.csv`, `run.dcd`, and log.
+/// 3. 500-step unthermostatted NVE (`bath_coupling = 1e9`) in 1 single 500-step batch
+///    (60 observed snapshots <= 80): continuous `Utot` and `|dUtot(100..500)|` within 20% of CPU.
+/// 4. Hot-atom and close-contact mid-batch rollback with fused `combine_and_leap_grad` active.
+#[test]
+fn metal_inc9_fast_kernels_and_fused_step_parity() {
+    const STEPS: usize = 500;
+    const CHECKPOINTS: [usize; 8] = [0, 1, 24, 25, 26, 100, 250, 499];
+    const CP_EPOCHS: [usize; 5] = [0, 25, 100, 250, 475];
+
+    // 1. 500-step SINGLE-BATCH Gapsys oracle parity + fast_kernels toggle check.
+    let (mut sys, inp, mut x, mut v) = benchmark_thrombin(true, STEPS);
+    let (mut oracle, _, x0, _) = benchmark_thrombin(true, STEPS);
+    let (mut cpu_fast, _, _, _) = benchmark_thrombin(true, STEPS);
+    assert!(
+        sys.metal_gpu_fast_kernels(),
+        "I9: metal_gpu_fast_kernels must default to true"
+    );
+    sys.set_metal(true).unwrap();
+    oracle.set_metal(true).unwrap();
+    cpu_fast.set_metal(false).unwrap();
+    cpu_fast.set_fast(true);
+
+    // Verify `set_metal_gpu_fast_kernels(false)` / `(true)` toggle and single-step fast-kernel parity.
+    oracle.make_pair_lists(&x0);
+    oracle.set_metal_gpu_fast_kernels(false);
+    assert!(!oracle.metal_gpu_fast_kernels());
+    let chk_std = oracle.metal_full_force_check(0, &x0).unwrap();
+    oracle.set_metal_gpu_fast_kernels(true);
+    assert!(oracle.metal_gpu_fast_kernels());
+    let chk_fast = oracle.metal_full_force_check(0, &x0).unwrap();
+    assert!(chk_std.full_gpu_active && chk_fast.full_gpu_active);
+    let rms_fast_step0 = rel_rms(&chk_fast.gpu_grad_only, &chk_fast.cpu_grad);
+    let rms_std_step0 = rel_rms(&chk_std.gpu_grad_only, &chk_std.cpu_grad);
+    assert!(
+        rms_fast_step0 <= 1e-5,
+        "I9 step 0 fast-kernel ||F_gpu - F_cpu||/||F_cpu|| = {rms_fast_step0:e} > 1e-5"
+    );
+    assert!(
+        rms_std_step0 <= 1e-5,
+        "I9 step 0 std-kernel ||F_gpu - F_cpu||/||F_cpu|| = {rms_std_step0:e} > 1e-5"
+    );
+    assert_ne!(
+        chk_fast.gpu_grad_only, chk_std.gpu_grad_only,
+        "I9: fast_kernels toggle did not switch unobserved pair kernel"
+    );
+
+    sys.begin_md_run(&mut v);
+    sys.temperature(&mut v);
+    let nb = sys.nb_cycle;
+    let x_start = x.clone();
+    let tfree_start = sys.last_tfree;
+    let shells_before = sys.restraints.shells.clone();
+
+    let mut specs500 = Vec::with_capacity(STEPS);
+    for s in 0..STEPS {
+        let log_block = rustfep::qgpu_log::wants_block(s, inp.iout_cycle);
+        let sample = inp.iene_cycle > 0 && s > 0 && s.is_multiple_of(inp.iene_cycle as usize);
+        let is_cp = CHECKPOINTS.contains(&s);
+        let next_is_cp = s + 1 < STEPS && CHECKPOINTS.contains(&(s + 1));
+        let next_is_cp_ep = s + 1 < STEPS && CP_EPOCHS.contains(&(s + 1));
+        let want_trj = (is_cp || next_is_cp || next_is_cp_ep) && s + 1 < STEPS;
+        specs500.push(rustfep::md::GpuBatchStepSpec {
+            observed: log_block || sample || is_cp,
+            foreign: sample,
+            want_trj,
+            want_grms: false,
+            rebuild_lists: s.is_multiple_of(nb),
+        });
+    }
+    let outs = sys
+        .step_gpu_batch(0, &specs500, &mut x, &mut v)
+        .unwrap()
+        .expect("I9 500-step G: single 500-step GPU batch did not activate");
+    assert_eq!(outs.len(), STEPS);
+    let shells_after = sys.restraints.shells.clone();
+
+    let x_snap_at = |target_s: usize| -> Vec<f64> {
+        if target_s == 0 {
+            x_start
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .flat_map(|p| {
+                    (0..3).map(move |c| {
+                        let rel = p[c] - sys.xpcent[c];
+                        let hi = rel as f32;
+                        let lo = (rel - f64::from(hi)) as f32;
+                        f64::from(hi) + f64::from(lo) + sys.xpcent[c]
+                    })
+                })
+                .collect()
+        } else {
+            outs[target_s - 1]
+                .trj_x
+                .clone()
+                .expect("previous step snapshot for checkpoint or epoch start")
+        }
+    };
+
+    let (mut worst_rms_obs, mut worst_rms_fast, mut worst_net, mut worst_lincs, mut worst_settle) =
+        (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for &s in &CHECKPOINTS {
+        let ep = (s / nb) * nb;
+        let x_ep = x_snap_at(ep);
+        let x_before = x_snap_at(s);
+        let x_after: &[f64] = if s + 1 == STEPS {
+            &x
+        } else {
+            outs[s]
+                .trj_x
+                .as_deref()
+                .expect("checkpoint post-integration snapshot")
+        };
+        let tfree_before = if s == 0 {
+            tfree_start
+        } else {
+            outs[s - 1].temperatures.tfree
+        };
+        let exact_shells = if s < 100 {
+            Some(shells_before.clone())
+        } else if s >= 400 {
+            Some(shells_after.clone())
+        } else {
+            None
+        };
+
+        oracle.make_pair_lists(&x_ep);
+        oracle.last_tfree = tfree_before;
+        oracle.restraints.shells = exact_shells.clone().unwrap_or_else(|| shells_after.clone());
+        let c = oracle.metal_full_force_check(s, &x_before).unwrap();
+        let label = format!("I9 500-step G step {s}");
+        assert!(c.full_gpu_active, "{label}: full_gpu inactive");
+        let rms_obs = rel_rms(&c.gpu_grad, &c.cpu_grad);
+        let rms_fast = rel_rms(&c.gpu_grad_only, &c.cpu_grad);
+        assert!(
+            rms_obs <= 1e-5,
+            "{label}: observed ||F_gpu - F_cpu||/||F_cpu|| = {rms_obs:e} > 1e-5"
+        );
+        assert!(
+            rms_fast <= 1e-5,
+            "{label}: fast-kernel ||F_gpu - F_cpu||/||F_cpu|| = {rms_fast:e} > 1e-5"
+        );
+        worst_rms_obs = worst_rms_obs.max(rms_obs);
+        worst_rms_fast = worst_rms_fast.max(rms_fast);
+
+        for comp in 0..3 {
+            let mut tot_fast = 0.0f64;
+            for i in 0..sys.natom {
+                let k = 3 * i + comp;
+                tot_fast +=
+                    c.gpu_grad_only[k] - c.lrf_gpu[k] - c.restraints_gpu[k] - c.watpol_gpu[k];
+            }
+            assert!(
+                tot_fast.abs() < 1e-5,
+                "{label}: fast-kernel net internal force {comp}: {tot_fast:e}"
+            );
+            worst_net = worst_net.max(tot_fast.abs());
+        }
+
+        let lincs_err = max_lincs_error(&sys, x_after);
+        let settle_err = sys
+            .constraints
+            .settle
+            .as_ref()
+            .map_or(0.0, |st| st.max_error(x_after));
+        assert!(lincs_err <= 1e-6, "{label}: LINCS {lincs_err:e} > 1e-6");
+        assert!(settle_err <= 1e-6, "{label}: SETTLE {settle_err:e} > 1e-6");
+        worst_lincs = worst_lincs.max(lincs_err);
+        worst_settle = worst_settle.max(settle_err);
+
+        let em = outs[s]
+            .energies
+            .as_ref()
+            .expect("checkpoint energies missing");
+        cpu_fast.make_pair_lists(&x_ep);
+        cpu_fast.last_tfree = tfree_before;
+        cpu_fast.restraints.shells = exact_shells.clone().unwrap_or_else(|| shells_after.clone());
+        let mut xf = x_before.clone();
+        let mut vf = vec![0.0; v.len()];
+        let (ec, _) = cpu_fast.step(s, &mut xf, &mut vf).unwrap();
+        assert_eq!(
+            q_and_foreign_energy_bits(em, &sys.lambdas),
+            q_and_foreign_energy_bits(&ec, &cpu_fast.lambdas),
+            "{label}: single-batch Q energies or foreign works differ from CPU fast mode"
+        );
+        if exact_shells.is_some() {
+            assert_non_q_energies_close(&label, em, &ec, &sys.lambdas);
+        }
+    }
+
+    let (_, rep500) = sys.metal_report().unwrap();
+    assert!(
+        rep500.contains("0 list rebuilds")
+            && rep500.contains(&format!("GPU resident batches: 1 batches ({STEPS} steps,"))
+            && rep500.contains("0 rollbacks")
+            && rep500.contains("GPU list+LRF rebuilds: 20 rebuilds"),
+        "I9 500-step G: report does not confirm 1 single batch, 20 GPU rebuilds, 0 CPU rebuilds:\n{rep500}"
+    );
+    let gpu_ms_line = rep500
+        .lines()
+        .find(|l| l.contains("GPU resident batches:"))
+        .unwrap_or("")
+        .trim();
+    println!(
+        "I9(1) 500-step single-batch G oracle: {gpu_ms_line}; \
+         worst ||dF||/||F|| obs={worst_rms_obs:.3e} fast={worst_rms_fast:.3e} \
+         (step0 std={rms_std_step0:.3e} fast={rms_fast_step0:.3e}), \
+         net={worst_net:.3e}, LINCS={worst_lincs:.3e}, SETTLE={worst_settle:.3e}"
+    );
+
+    // 2. 100-step G batch-size invariance with fused `combine_and_leap_grad` (`force_rms = false`).
+    const INV_STEPS: usize = 100;
+    let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+    let fep_g = fep::load(&nonlinear_fep_text("GAPSYS"), &top).unwrap();
+    let inp_text = nonlinear_input_text(INV_STEPS).replace(
+        "trajectory                100",
+        "trajectory                20",
+    );
+    let inp_inv = input::parse(&inp_text).unwrap();
+    assert!(
+        !inp_inv.force_rms,
+        "I9(2): force_rms must be false so unobserved steps run fused combine_and_leap_grad"
+    );
+    let loaded = rustfep::qdyn::Loaded {
+        top: top.clone(),
+        fep: Some(fep_g.clone()),
+    };
+    let start_path = fixture("solvated/thrombin_relaxed.re");
+    let run_inv = |tag: &str, max_batch: usize| -> (Vec<u8>, Vec<u8>, Vec<u8>, String, String) {
+        let dir =
+            std::env::temp_dir().join(format!("rustfep_i9_invar_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let re_path = dir.join("final.re");
+        let dcd_path = dir.join("run.dcd");
+        let tbl_path = dir.join("energy_table.csv");
+        let outputs = rustfep::qdyn::Outputs {
+            energy: None,
+            trajectory: Some(dcd_path.clone()),
+            restart: Some(re_path.clone()),
+        };
+        let mut writer = rustfep::energy_table::Writer::open(
+            &tbl_path,
+            "run",
+            inp_inv.lambdas.len(),
+            inp_inv.foreign_lambdas.len(),
+            false,
+            rustfep::energy_table::IfExists::Replace,
+        )
+        .unwrap();
+        let mut log_buf = Vec::new();
+        let fin = rustfep::qdyn::run_loaded_configured(
+            &inp_inv,
+            &loaded,
+            rustfep::qdyn::Start::RestartFile {
+                path: start_path.clone(),
+                name: "thrombin_relaxed.re".into(),
+            },
+            &outputs,
+            |f| {
+                let row = rustfep::qdyn::table_frame(&inp_inv, &f);
+                writer.write(std::slice::from_ref(&row)).unwrap();
+            },
+            &mut log_buf,
+            |s| {
+                s.set_metal(true)?;
+                s.set_metal_gpu_lists(true);
+                s.set_metal_gpu_fast_kernels(true);
+                s.set_metal_max_batch(max_batch);
+                Ok(())
+            },
+        )
+        .unwrap();
+        drop(writer);
+        let (_, report) = fin.system.metal_report().unwrap();
+        let re_bytes = std::fs::read(&re_path).unwrap();
+        let dcd_bytes = std::fs::read(&dcd_path).unwrap();
+        let tbl_bytes = std::fs::read(&tbl_path).unwrap();
+        let log_text = String::from_utf8(log_buf).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        (re_bytes, dcd_bytes, tbl_bytes, log_text, report)
+    };
+    let (re_m, dcd_m, tbl_m, log_m, rep_m) = run_inv("batch100", 0);
+    let (re_25, dcd_25, tbl_25, log_25, rep_25) = run_inv("batch25", 25);
+    let (re_1, dcd_1, tbl_1, log_1, rep_1) = run_inv("batch1", 1);
+    assert!(
+        rep_m.contains("GPU resident batches: 2 batches (100 steps,")
+            && rep_m.contains("0 rollbacks")
+            && rep_m.contains("GPU list+LRF rebuilds: 4 rebuilds"),
+        "I9(2): unexpected batch-100 report:\n{rep_m}"
+    );
+    assert!(
+        rep_25.contains("GPU resident batches: 5 batches (100 steps,")
+            && rep_1.contains("GPU resident batches: 100 batches (100 steps,"),
+        "I9(2): unexpected batch-25/batch-1 reports:\n{rep_25}\n{rep_1}"
+    );
+    fn strip_timing(s: &str) -> Vec<&str> {
+        s.lines().filter(|l| !l.starts_with("MD loop:")).collect()
+    }
+    assert_eq!(re_m, re_25, "I9(2): final.re batch-100 vs batch-25");
+    assert_eq!(re_m, re_1, "I9(2): final.re batch-100 vs batch-1");
+    assert_eq!(tbl_m, tbl_25, "I9(2): energy_table batch-100 vs batch-25");
+    assert_eq!(tbl_m, tbl_1, "I9(2): energy_table batch-100 vs batch-1");
+    assert_eq!(dcd_m, dcd_25, "I9(2): run.dcd batch-100 vs batch-25");
+    assert_eq!(dcd_m, dcd_1, "I9(2): run.dcd batch-100 vs batch-1");
+    assert_eq!(
+        strip_timing(&log_m),
+        strip_timing(&log_25),
+        "I9(2): log batch-100 vs batch-25"
+    );
+    assert_eq!(
+        strip_timing(&log_m),
+        strip_timing(&log_1),
+        "I9(2): log batch-100 vs batch-1"
+    );
+    println!(
+        "I9(2) fused combine_and_leap_grad batch invariance (100 steps G, force_rms=false): \
+         batch-100 == batch-25 == batch-1 byte-identical across final.re ({} B), \
+         energy_table.csv ({} B), run.dcd ({} B), and log",
+        re_m.len(),
+        tbl_m.len(),
+        dcd_m.len()
+    );
+
+    // 3. 500-step NVE (`bath_coupling = 1e9`) in 1 SINGLE 500-step GPU batch (60 snaps <= 80).
+    let nve_text = nonlinear_input_text(STEPS).replace(
+        "bath_coupling             10.0",
+        "bath_coupling             1000000000.0",
+    );
+    let inp_nve = input::parse(&nve_text).unwrap();
+    let data = std::fs::read(&start_path).unwrap();
+    let mut r0 = restart::Restart::read(&data, top.nat_pro, false).unwrap();
+    let mut sys_m = System::new(&top, Some(&fep_g), &inp_nve);
+    let mut sys_f = System::new(&top, Some(&fep_g), &inp_nve);
+    let nsh = sys_m.restraints.shells.len();
+    if let Some(t) = r0.theta_corr(nsh).unwrap() {
+        for (s, tv) in sys_m.restraints.shells.iter_mut().zip(&t) {
+            s.theta_corr = *tv;
+        }
+        for (s, tv) in sys_f.restraints.shells.iter_mut().zip(&t) {
+            s.theta_corr = *tv;
+        }
+    }
+    sys_m.project_initial(&mut r0.x).unwrap();
+    sys_m.set_metal(true).unwrap();
+    sys_f.set_metal(false).unwrap();
+    sys_f.set_fast(true);
+    let (mut xm, mut vm) = (r0.x.clone(), r0.v.clone());
+    let (mut xf, mut vf) = (r0.x.clone(), r0.v.clone());
+    sys_m.begin_md_run(&mut vm);
+    sys_m.temperature(&mut vm);
+    sys_f.begin_md_run(&mut vf);
+    sys_f.temperature(&mut vf);
+
+    let nve_specs: Vec<_> = (0..STEPS)
+        .map(|s| rustfep::md::GpuBatchStepSpec {
+            observed: s.is_multiple_of(nb) || (s % nb == 1) || (s % nb == nb - 1),
+            foreign: false,
+            want_trj: false,
+            want_grms: false,
+            rebuild_lists: s.is_multiple_of(nb),
+        })
+        .collect();
+    let nve_outs = sys_m
+        .step_gpu_batch(0, &nve_specs, &mut xm, &mut vm)
+        .unwrap()
+        .expect("I9 NVE: single 500-step GPU batch did not activate");
+    let mut utot_m = vec![f64::NAN; STEPS];
+    for (s, out) in nve_outs.iter().enumerate() {
+        if let Some(em) = &out.energies {
+            let um = em.totals(&sys_m.lambdas).potential + out.temperatures.kinetic;
+            assert!(um.is_finite(), "I9 NVE Metal nonfinite Utot at step {s}");
+            utot_m[s] = um;
+        }
+    }
+    let mut utot_f = Vec::with_capacity(STEPS);
+    for s in 0..STEPS {
+        let (ef, tf) = sys_f.step(s, &mut xf, &mut vf).unwrap();
+        let uf = ef.totals(&sys_f.lambdas).potential + tf.kinetic;
+        assert!(uf.is_finite(), "I9 NVE CPU nonfinite Utot at step {s}");
+        utot_f.push(uf);
+    }
+    let jump_f = utot_f
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0f64, f64::max);
+    let mut jump_m = 0.0f64;
+    for s in 1..STEPS {
+        if utot_m[s - 1].is_finite() && utot_m[s].is_finite() {
+            jump_m = jump_m.max((utot_m[s] - utot_m[s - 1]).abs());
+        }
+    }
+    assert!(
+        jump_m <= 2.0 * jump_f.max(10.0),
+        "I9 NVE boundary discontinuity: Metal {jump_m:.3} vs CPU {jump_f:.3}"
+    );
+    let de_m = (utot_m[STEPS - 1] - utot_m[100]).abs();
+    let de_f = (utot_f[STEPS - 1] - utot_f[100]).abs();
+    assert!(
+        de_m <= 1.20 * de_f + 1.0,
+        "I9 NVE |dUtot(100..500)|: Metal {de_m:.3} > 1.20 * CPU {de_f:.3} + 1.0"
+    );
+    let (_, rep_nve) = sys_m.metal_report().unwrap();
+    assert!(
+        rep_nve.contains("0 list rebuilds")
+            && rep_nve.contains(&format!("GPU resident batches: 1 batches ({STEPS} steps,"))
+            && rep_nve.contains("0 rollbacks")
+            && rep_nve.contains("GPU list+LRF rebuilds: 20 rebuilds"),
+        "I9 NVE: report does not confirm 1 single 500-step batch, 20 GPU rebuilds:\n{rep_nve}"
+    );
+    println!(
+        "I9(3) 500-step single-batch NVE G (1 batch, 20 GPU rebuilds, 60 obs snaps): \
+         |dUtot(100..500)| Metal {de_m:.3} vs CPU {de_f:.3} kcal/mol; \
+         max jump Metal {jump_m:.3} vs CPU {jump_f:.3}"
+    );
+
+    // 4. Close-contact & hot-atom mid-batch rollback with fused `combine_and_leap_grad` active.
+    // (a) Hot-atom rollback on an unobserved fused step (step 1 of a 50-step batch).
+    let (mut sys_hb, _, x_r0, v_r0) = benchmark_thrombin(true, 100);
+    let (mut sys_hs, _, _, _) = benchmark_thrombin(true, 100);
+    sys_hb.set_metal(true).unwrap();
+    sys_hs.set_metal(true).unwrap();
+    let (mut xhb, mut vhb) = (x_r0.clone(), v_r0.clone());
+    let (mut xhs, mut vhs) = (x_r0.clone(), v_r0.clone());
+    sys_hb.begin_md_run(&mut vhb);
+    sys_hb.temperature(&mut vhb);
+    sys_hs.begin_md_run(&mut vhs);
+    sys_hs.temperature(&mut vhs);
+    let hot_atom = (0..sys_hb.nat_solute)
+        .find(|&a| {
+            !sys_hb.sp.excl[a]
+                && sys_hb
+                    .constraints
+                    .lincs
+                    .as_ref()
+                    .is_none_or(|l| !l.atom_i.contains(&a) && !l.atom_j.contains(&a))
+        })
+        .expect("no unconstrained non-excluded solute atom");
+    let v_hot = (2.0 * 3.0 * sys_hb.ekinmax() / sys_hb.mass[hot_atom]).sqrt();
+    vhb[3 * hot_atom] = v_hot;
+    vhs[3 * hot_atom] = v_hot;
+    let specs_fused: Vec<_> = (0usize..50)
+        .map(|s| rustfep::md::GpuBatchStepSpec {
+            observed: s == 25 || s == 49, // step 0..24 unobserved -> fused combine_and_leap_grad
+            foreign: false,
+            want_trj: false,
+            want_grms: false,
+            rebuild_lists: s.is_multiple_of(nb),
+        })
+        .collect();
+    let outs_hb = sys_hb
+        .step_gpu_batch(0, &specs_fused, &mut xhb, &mut vhb)
+        .unwrap()
+        .expect("I9(4a): fused rollback batch did not activate");
+    assert_eq!(outs_hb.len(), 50);
+    assert!(outs_hb[0].hot_atoms.iter().any(|&(a, _)| a == hot_atom));
+    for (s, sp) in specs_fused.iter().enumerate() {
+        if sp.observed {
+            sys_hs.step(s, &mut xhs, &mut vhs).unwrap();
+        } else {
+            sys_hs.step_unobserved(s, &mut xhs, &mut vhs).unwrap();
+        }
+    }
+    assert_eq!(xhb, xhs, "I9(4a): fused hot-atom rollback x mismatch");
+    assert_eq!(vhb, vhs, "I9(4a): fused hot-atom rollback v mismatch");
+    let (_, rep_hb) = sys_hb.metal_report().unwrap();
+    assert!(
+        rep_hb.contains("1 rollbacks"),
+        "I9(4a): expected 1 rollback in report:\n{rep_hb}"
+    );
+
+    // (b) Close-contact nonfinite force on unobserved fused step (`batch_error_flag |= 1`).
+    // Place two non-excluded, unconstrained solute atoms within `1e-3 A` so f32 `r^-12` overflows
+    // in `pair_solute_fast` -> `combine_and_leap_grad` flags bit 1 -> rollback replays cleanly.
+    let (mut sys_cb, _, x_c0, v_c0) = benchmark_thrombin(true, 100);
+    let (mut sys_cs, _, _, _) = benchmark_thrombin(true, 100);
+    sys_cb.set_metal(true).unwrap();
+    sys_cs.set_metal(true).unwrap();
+    let (mut xcb, mut vcb) = (x_c0.clone(), v_c0.clone());
+    let (mut xcs, mut vcs) = (x_c0.clone(), v_c0.clone());
+    sys_cb.begin_md_run(&mut vcb);
+    sys_cb.temperature(&mut vcb);
+    sys_cs.begin_md_run(&mut vcs);
+    sys_cs.temperature(&mut vcs);
+    // Find two distinct non-Q, non-excluded solute atoms in different groups (so they are not excluded).
+    let (a_cc, b_cc) = {
+        let mut found = None;
+        'outer: for i in 0..sys_cb.nat_solute {
+            if sys_cb.sp.is_q[i] || sys_cb.sp.excl[i] {
+                continue;
+            }
+            for j in (i + 50)..sys_cb.nat_solute {
+                if sys_cb.sp.is_q[j] || sys_cb.sp.excl[j] {
+                    continue;
+                }
+                let ti = sys_cb.sp.iac[i];
+                let tj = sys_cb.sp.iac[j];
+                if sys_cb.sp.avdw[ti][0] > 0.0 && sys_cb.sp.avdw[tj][0] > 0.0 {
+                    found = Some((i, j));
+                    break 'outer;
+                }
+            }
+        }
+        found.expect("no LJ solute pair for close-contact rollback test")
+    };
+    for c in 0..3 {
+        let pos = xcb[3 * a_cc + c] + if c == 0 { 1.0e-4 } else { 0.0 };
+        xcb[3 * b_cc + c] = pos;
+        xcs[3 * b_cc + c] = pos;
+    }
+    let specs_cc: Vec<_> = (0usize..3)
+        .map(|s| rustfep::md::GpuBatchStepSpec {
+            observed: false,
+            foreign: false,
+            want_trj: false,
+            want_grms: false,
+            rebuild_lists: s == 0,
+        })
+        .collect();
+    let res_cb = sys_cb.step_gpu_batch(0, &specs_cc, &mut xcb, &mut vcb);
+    let mut res_cs = Ok(());
+    for s in 0..3 {
+        if let Err(e) = sys_cs.step_unobserved(s, &mut xcs, &mut vcs) {
+            res_cs = Err(e);
+            break;
+        }
+    }
+    let (_, rep_cb) = sys_cb.metal_report().unwrap();
+    assert!(
+        rep_cb.contains("1 rollbacks"),
+        "I9(4b): expected close-contact rollback in fused batch:\n{rep_cb}"
+    );
+    match (&res_cb, &res_cs) {
+        (Ok(Some(_)), Ok(())) => {
+            assert_eq!(xcb, xcs, "I9(4b): close-contact rollback x mismatch");
+            assert_eq!(vcb, vcs, "I9(4b): close-contact rollback v mismatch");
+        }
+        (Err(_), Err(_)) => {} // both cleanly errored on identical extreme contact after rollback
+        _ => panic!("I9(4b): batch rollback outcome ({res_cb:?}) != single-step ({res_cs:?})"),
+    }
+    println!(
+        "I9(4) fused rollback: hot-atom (atom {hot_atom}, 50-step multi-epoch) bit-identical + \
+         close-contact (atoms {a_cc}-{b_cc}) triggered bit-1 rollback cleanly"
+    );
+}
+
 #[test]
 #[ignore = "diagnostic: prints per-kernel GPU breakdown on Gapsys"]
 fn metal_gpu_phase_breakdown() {
@@ -5314,4 +5869,28 @@ fn metal_gpu_phase_breakdown() {
         .collect();
     sys.step_gpu_batch(0, &specs, &mut x, &mut v).unwrap();
     println!("{}", sys.metal_phase_breakdown(100).unwrap());
+
+    // End-to-end 500-step single-batch GPU throughput (20 GPU rebuilds, production cadence).
+    let (mut sys500, inp500, mut x500, mut v500) = benchmark_thrombin(true, 500);
+    sys500.set_metal(true).unwrap();
+    sys500.begin_md_run(&mut v500);
+    sys500.temperature(&mut v500);
+    let nb = sys500.nb_cycle;
+    let specs500: Vec<_> = (0..500)
+        .map(|s| rustfep::md::GpuBatchStepSpec {
+            observed: rustfep::qgpu_log::wants_block(s, inp500.iout_cycle)
+                || (inp500.iene_cycle > 0 && s > 0 && s.is_multiple_of(inp500.iene_cycle as usize)),
+            foreign: inp500.iene_cycle > 0 && s > 0 && s.is_multiple_of(inp500.iene_cycle as usize),
+            want_trj: false,
+            want_grms: false,
+            rebuild_lists: s.is_multiple_of(nb),
+        })
+        .collect();
+    let t0 = std::time::Instant::now();
+    sys500
+        .step_gpu_batch(0, &specs500, &mut x500, &mut v500)
+        .unwrap();
+    let wall_ms = t0.elapsed().as_secs_f64() * 1000.0 / 500.0;
+    let (_, rep) = sys500.metal_report().unwrap();
+    println!("End-to-end 500-step production Gapsys batch: {wall_ms:.4} ms/step wall\n{rep}");
 }

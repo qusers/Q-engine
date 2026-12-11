@@ -2538,6 +2538,21 @@ impl System {
         }
     }
 
+    /// Whether the Increment 9 fast Gapsys GPU force kernels (`pair_forces_fast`)
+    /// are enabled (default `true`).
+    pub fn metal_gpu_fast_kernels(&self) -> bool {
+        self.metal_gpu_fast_kernels
+    }
+
+    /// Enables or disables the Increment 9 fast Gapsys GPU force kernels
+    /// (default `true`). Leaving `submit_step` (Beutler / linear) untouched.
+    pub fn set_metal_gpu_fast_kernels(&mut self, on: bool) {
+        self.metal_gpu_fast_kernels = on;
+        if let Some(gpu) = &mut self.gpu {
+            gpu.set_fast_kernels(on);
+        }
+    }
+
     /// Maximum steps per GPU-resident batch (0 = default/unlimited up to
     /// `nb_cycle` and [`MAX_GPU_BATCH_STEPS`]).
     pub fn metal_max_batch(&self) -> usize {
@@ -2569,6 +2584,7 @@ impl System {
         if self.gpu.is_none() {
             self.ensure_legacy_lists();
             let mut gpu = Self::new_gpu(&self.sp, &self.sv, self.xpcent)?;
+            gpu.set_fast_kernels(self.metal_gpu_fast_kernels);
             // The current lists go to the GPU before it takes over, so a
             // step before the next rebuild has all its pair terms (before
             // the first rebuild the lists are empty, as the table is).

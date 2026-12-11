@@ -72,10 +72,10 @@ use crate::metal::{
     BatchFinish, BatchStepRequest, Finish, FullGpuEnergies, IntegratorParams, MetalPairs,
 };
 
-/// Maximum MD steps in one GPU-resident batch (up to 8 × 25-step epochs).
-pub const MAX_GPU_BATCH_STEPS: usize = 200;
+/// Maximum MD steps in one GPU-resident batch (up to 20 × 25-step epochs).
+pub const MAX_GPU_BATCH_STEPS: usize = 500;
 /// Maximum pre-integration observed + post-integration trajectory snapshots in one batch.
-pub const MAX_GPU_BATCH_SNAPS: usize = 48;
+pub const MAX_GPU_BATCH_SNAPS: usize = 80;
 
 /// Per-step observation specification for [`System::step_gpu_batch`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -322,6 +322,9 @@ mod no_metal {
             _: &mut [f64],
             _: &mut [crate::restraints::Shell],
         ) -> BatchFinish {
+            match *self {}
+        }
+        pub fn set_fast_kernels(&mut self, _: bool) {
             match *self {}
         }
         pub fn report(&self) -> String {
@@ -581,6 +584,10 @@ pub struct System {
     /// 20-component LRF fields directly on the GPU inside multi-epoch batches
     /// (default `true`; switchable via [`Self::set_metal_gpu_lists`]).
     pub(crate) metal_gpu_lists: bool,
+    /// Whether the Metal path uses fast Gapsys GPU force kernels (`pair_forces_fast`,
+    /// fused `combine_and_leap_grad`, etc.; default `true`, switchable via
+    /// [`Self::set_metal_gpu_fast_kernels`]).
+    pub(crate) metal_gpu_fast_kernels: bool,
     /// `true` once on-GPU list/LRF rebuilds have superseded CPU `pairs`/`pw`/`ww`/`lrf`.
     pub(crate) gpu_lists_dirty: bool,
     /// Coordinates of the most recent on-GPU list/LRF rebuild (for exact recovery
@@ -655,13 +662,6 @@ impl System {
             let gpu = self.gpu.as_mut()?;
             gpu.sync(&self.sp, &self.sv)
                 .unwrap_or_else(|e| panic!("{e}"));
-            gpu.submit(x, true);
-            let gpu_energies = gpu.finish(&mut g).flatten().unwrap_or([f64::NAN; 6]);
-            gpu.submit(x, false);
-            if gpu.finish(&mut gpu_gradient_only).is_none() {
-                gpu_gradient_only.fill(f64::NAN);
-            }
-            let reference = gpu.reference(x);
             gpu.sync_q(
                 &self.sp,
                 &self.sv,
@@ -670,6 +670,13 @@ impl System {
             )
             .unwrap_or_else(|e| panic!("{e}"));
             let q_active = gpu.q_active();
+            gpu.submit_check(x, true, q_active);
+            let gpu_energies = gpu.finish(&mut g).flatten().unwrap_or([f64::NAN; 6]);
+            gpu.submit_check(x, false, q_active);
+            if gpu.finish(&mut gpu_gradient_only).is_none() {
+                gpu_gradient_only.fill(f64::NAN);
+            }
+            let reference = gpu.reference(x);
             let q_reference = if q_active {
                 let _ = gpu.check_q(x, &mut q_gpu);
                 let (qp, _) = self.q.as_ref().expect("Q atoms");
@@ -1576,6 +1583,7 @@ impl System {
             metal_full_forces: true,
             metal_gpu_resident: true,
             metal_gpu_lists: true,
+            metal_gpu_fast_kernels: true,
             gpu_lists_dirty: false,
             last_gpu_rebuild_x: None,
             metal_max_batch: 0,
