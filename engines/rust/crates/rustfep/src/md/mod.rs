@@ -69,7 +69,8 @@ pub use periodic::{Npt, VolumeMove};
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 use crate::metal::{
-    BatchFinish, BatchStepRequest, Finish, FullGpuEnergies, IntegratorParams, MetalPairs,
+    BatchFinish, BatchOutcome, BatchStepRequest, Finish, FullGpuEnergies, IntegratorParams,
+    MetalPairs,
 };
 
 /// Maximum MD steps in one GPU-resident batch (up to 20 × 25-step epochs).
@@ -102,6 +103,33 @@ pub struct GpuBatchStepOut {
     pub hot_atoms: Vec<(usize, f64)>,
 }
 
+/// Handle to an in-flight GPU-resident batch submitted by [`System::begin_gpu_batch`].
+pub struct PendingGpuBatch {
+    pub(super) start_step: usize,
+    pub(super) specs: Vec<GpuBatchStepSpec>,
+    pub(super) requests: Vec<BatchStepRequest>,
+    pub(super) saved_x: Vec<f64>,
+    pub(super) saved_v: Vec<f64>,
+    pub(super) saved_tscale: (f64, f64),
+    pub(super) saved_tscale_excl: f64,
+    pub(super) saved_last_tfree: f64,
+    pub(super) saved_shells: Vec<crate::restraints::Shell>,
+    pub(super) any_rebuild: bool,
+    pub(super) with_q: bool,
+}
+
+/// Result of [`System::complete_gpu_batch`]: either raw GPU snapshots awaiting
+/// CPU observed evaluation (can overlap with the next GPU batch), or already
+/// replayed single-step outputs after a mid-batch rollback.
+pub enum CompletedGpuBatch {
+    Raw {
+        start_step: usize,
+        specs: Vec<GpuBatchStepSpec>,
+        outcome: BatchOutcome,
+    },
+    Replayed(Vec<GpuBatchStepOut>),
+}
+
 /// Without the `metal` feature (or off macOS) the GPU path does not exist:
 /// an uninhabited stand-in keeps the call sites free of `cfg`, and
 /// `Option<MetalPairs>` is always `None`.
@@ -119,7 +147,7 @@ mod no_metal {
         pub q_nonfinite: bool,
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Default)]
     pub struct FullGpuEnergies {
         pub pairs: [f64; 6],
         pub bonded: [f64; 4],
@@ -154,6 +182,7 @@ mod no_metal {
         pub want_trj: bool,
         pub want_grms: bool,
         pub rebuild_lists: bool,
+        pub inject_error: bool,
     }
 
     pub enum BatchFinish {
@@ -217,6 +246,15 @@ mod no_metal {
         ) -> Result<(), String> {
             match *self {}
         }
+        pub fn sync_q_batch(
+            &mut self,
+            _: &crate::nonbonded::SolutePairs,
+            _: &crate::solvent::Solvent,
+            _: Option<&crate::qnonbonded::QPairs>,
+            _: &[f64],
+        ) -> Result<bool, String> {
+            match *self {}
+        }
         pub fn sync_bonded(&mut self, _: &crate::bonded::BondedTerms) -> Result<bool, String> {
             match *self {}
         }
@@ -255,6 +293,18 @@ mod no_metal {
         }
         #[allow(clippy::too_many_arguments)]
         pub fn sync_full_terms(
+            &mut self,
+            _: &crate::nonbonded::SolutePairs,
+            _: &crate::solvent::Solvent,
+            _: &crate::restraints::SphereRestraints,
+            _: &crate::prestrain::InputRestraints,
+            _: Option<&crate::qnonbonded::QPairs>,
+            _: &[f64],
+        ) -> Result<bool, String> {
+            match *self {}
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub fn sync_full_terms_batch(
             &mut self,
             _: &crate::nonbonded::SolutePairs,
             _: &crate::solvent::Solvent,
@@ -333,11 +383,15 @@ mod no_metal {
         pub fn device_name(&self) -> String {
             match *self {}
         }
+        pub fn discard_pending_gpu_batch(&mut self) {
+            match *self {}
+        }
     }
 }
 #[cfg(not(all(feature = "metal", target_os = "macos")))]
 use no_metal::{
-    BatchFinish, BatchStepRequest, Finish, FullGpuEnergies, IntegratorParams, MetalPairs,
+    BatchFinish, BatchOutcome, BatchStepRequest, Finish, FullGpuEnergies, IntegratorParams,
+    MetalPairs,
 };
 
 /// Q's `boltz` (default `REAL`).
@@ -596,6 +650,8 @@ pub struct System {
     /// Maximum steps per GPU-resident batch (0 = default/unlimited up to
     /// [`MAX_GPU_BATCH_STEPS`]; switchable via [`Self::set_metal_max_batch`]).
     pub(crate) metal_max_batch: usize,
+    /// Test-only one-shot rollback injection step (R3b); always `None` in production.
+    pub(crate) metal_inject_batch_error_step: Option<usize>,
 }
 
 /// The Metal path against the CPU kernels on the same positions and lists
@@ -1177,6 +1233,311 @@ impl System {
             .ok_or_else(|| "Metal is not active".to_string())?;
         gpu.set_neigh_capacity_for_test(cap)
     }
+
+    /// C1 diagnostic hook: evaluates the GPU Q-pair kernels (Beutler, linear, or
+    /// Gapsys) against the f64 CPU oracle and returns the a priori f32 error
+    /// bound (`QReference`) without mutating `System` stats or single-step state.
+    pub fn metal_c1_q_check(&mut self, x: &[f64]) -> Option<MetalC1QCheck> {
+        let _ = self.gpu.as_ref()?;
+        let (qp, _) = self.q.as_ref()?;
+        let saved_stats = self.gpu.as_ref().unwrap().stats;
+        let gpu = self.gpu.as_mut().unwrap();
+        gpu.sync(&self.sp, &self.sv)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let active = gpu
+            .sync_q_batch(&self.sp, &self.sv, Some(qp), &self.lambdas)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let n = 3 * self.natom;
+        let mut gpu_grad = vec![0.0; n];
+        let mut cpu_grad = vec![0.0; n];
+        let reference = if active {
+            assert!(gpu.check_q_batch(x, &mut gpu_grad));
+            gpu.q_reference_c1(qp, &self.sp, &self.sv, &self.lambdas, x)
+        } else {
+            crate::metal::QReference::default()
+        };
+        if active {
+            self.cpu_gpu_q_terms(x, &mut cpu_grad);
+        }
+        self.gpu.as_mut().unwrap().stats = saved_stats;
+        Some(MetalC1QCheck {
+            active,
+            gpu_grad,
+            cpu_grad,
+            reference,
+        })
+    }
+
+    /// C1 diagnostic hook: runs the full GPU-resident force + non-Q energy pass
+    /// and isolated term checks (`Lrf`, `Restraints`, `Watpol`, `Qq`) for
+    /// Beutler, linear, or Gapsys systems against the f64 CPU oracle, restoring
+    /// all `System` state and `gpu.stats`.
+    pub fn metal_c1_force_check(&mut self, istep: usize, x: &[f64]) -> Option<MetalFullForceCheck> {
+        let _ = self.gpu.as_ref()?;
+        let saved_shells = self.restraints.shells.clone();
+        let saved_stats = self.gpu.as_ref().unwrap().stats;
+        let n = 3 * self.natom;
+        let ns = self.lambdas.len();
+
+        let active = self.prepare_full_gpu_inner(true, false, true);
+        if !active {
+            self.restraints.shells = saved_shells;
+            self.gpu.as_mut().unwrap().stats = saved_stats;
+            return Some(MetalFullForceCheck {
+                full_gpu_active: false,
+                gpu_grad: vec![0.0; n],
+                gpu_grad_only: vec![0.0; n],
+                cpu_grad: vec![0.0; n],
+                gpu_energies: Energies::default(),
+                cpu_energies: Energies::default(),
+                gpu_shells: Vec::new(),
+                cpu_shells: Vec::new(),
+                lrf_gpu: vec![0.0; n],
+                lrf_cpu: vec![0.0; n],
+                lrf_e_gpu: 0.0,
+                lrf_e_cpu: 0.0,
+                restraints_gpu: vec![0.0; n],
+                restraints_cpu: vec![0.0; n],
+                watpol_gpu: vec![0.0; n],
+                watpol_cpu: vec![0.0; n],
+                watpol_e_gpu: 0.0,
+                watpol_e_cpu: 0.0,
+                qq_gpu: vec![0.0; n],
+                qq_cpu: vec![0.0; n],
+            });
+        }
+
+        let mut gpu_grad = vec![0.0; n];
+        let mut gpu_shells = saved_shells.clone();
+        let fe = self
+            .gpu
+            .as_mut()
+            .unwrap()
+            .check_c1_full_force(
+                x,
+                istep,
+                self.last_tfree,
+                &self.restraints,
+                true,
+                self.q.is_some(),
+                &mut gpu_grad,
+                &mut gpu_shells,
+            )
+            .expect("C1 full-force check produced nonfinite");
+        let mut gpu_energies = Energies {
+            pp_el: fe.pairs[0],
+            pp_vdw: fe.pairs[1],
+            pw_el: fe.pairs[2],
+            pw_vdw: fe.pairs[3],
+            ww_el: fe.pairs[4],
+            ww_vdw: fe.pairs[5],
+            bond: fe.bonded[0],
+            angle: fe.bonded[1],
+            torsion: fe.bonded[2],
+            improper: fe.bonded[3],
+            lrf: fe.lrf,
+            fix: fe.fix,
+            shell: fe.shell,
+            radial: fe.radial,
+            water_pol: fe.water_pol,
+            q: vec![QEnergies::default(); ns],
+            qw: vec![(0.0, 0.0); ns],
+            born: self.born.clone(),
+            ..Energies::default()
+        };
+        self.eval_f64_q_and_restraint_energies(x, &mut gpu_energies);
+        gpu_energies.offd = self.offdiag(x);
+        if self
+            .foreign
+            .as_ref()
+            .is_some_and(|f| istep > 0 && istep.is_multiple_of(f.iene_cycle))
+        {
+            gpu_energies.foreign = Some(
+                self.foreign_row(istep, x, &gpu_energies)
+                    .unwrap_or_else(|e| panic!("metal_c1_force_check foreign_row failed: {e}")),
+            );
+        }
+
+        let mut cpu_grad = vec![0.0; n];
+        let mut cpu_energies = Energies {
+            q: vec![QEnergies::default(); ns],
+            qw: vec![(0.0, 0.0); ns],
+            born: self.born.clone(),
+            ..Energies::default()
+        };
+        self.restraints.shells = saved_shells.clone();
+        self.cpu_full_step_fallback(istep, x, &mut cpu_grad, &mut cpu_energies, true);
+        let cpu_shells = self.restraints.shells.clone();
+
+        let mut lrf_gpu = vec![0.0; n];
+        let mut lrf_cpu = vec![0.0; n];
+        let mut dummy_sh = saved_shells.clone();
+        let lrf_fe = self.gpu.as_mut().unwrap().check_c1_isolated(
+            crate::metal::FullTerm::Lrf,
+            x,
+            istep,
+            self.last_tfree,
+            &self.restraints,
+            &mut lrf_gpu,
+            &mut dummy_sh,
+        );
+        let lrf_e_cpu = self
+            .lrf
+            .as_ref()
+            .map_or(0.0, |lrf| lrf.energy(&self.sp, x, &mut lrf_cpu));
+
+        let mut restraints_gpu = vec![0.0; n];
+        let mut restraints_cpu = vec![0.0; n];
+        let mut dummy_sh = saved_shells.clone();
+        let _ = self.gpu.as_mut().unwrap().check_c1_isolated(
+            crate::metal::FullTerm::Restraints,
+            x,
+            istep,
+            self.last_tfree,
+            &self.restraints,
+            &mut restraints_gpu,
+            &mut dummy_sh,
+        );
+        let _ = self.restraints.fix_shell(x, &mut restraints_cpu);
+        let _ = self
+            .input_restraints
+            .energy(&self.lambdas, x, &mut restraints_cpu);
+        if self.sv.nwat > 0 {
+            let _ = self
+                .restraints
+                .radial(self.last_tfree, x, &mut restraints_cpu);
+        }
+
+        let mut watpol_gpu = vec![0.0; n];
+        let mut watpol_cpu = vec![0.0; n];
+        let mut wpol_sh_gpu = saved_shells.clone();
+        let wpol_fe = self.gpu.as_mut().unwrap().check_c1_isolated(
+            crate::metal::FullTerm::Watpol,
+            x,
+            istep,
+            self.last_tfree,
+            &self.restraints,
+            &mut watpol_gpu,
+            &mut wpol_sh_gpu,
+        );
+        self.restraints.shells = saved_shells.clone();
+        let watpol_e_cpu = if self.sv.nwat > 0 && self.restraints.wpol_restr {
+            self.restraints.watpol(istep, x, &mut watpol_cpu)
+        } else {
+            0.0
+        };
+
+        let mut qq_gpu = vec![0.0; n];
+        let mut qq_cpu = vec![0.0; n];
+        let mut dummy_sh = saved_shells.clone();
+        let _ = self.gpu.as_mut().unwrap().check_c1_isolated(
+            crate::metal::FullTerm::Qq,
+            x,
+            istep,
+            self.last_tfree,
+            &self.restraints,
+            &mut qq_gpu,
+            &mut dummy_sh,
+        );
+        if let Some((qp, _)) = &self.q {
+            let mut eq = vec![QEnergies::default(); ns];
+            qp.qq_energy(&self.sp, &self.lambdas, x, &mut qq_cpu, &mut eq);
+            if !self.par.gpu_qp_cpu_fallback.is_empty() {
+                qp.qp_energy(
+                    &self.sp,
+                    &self.par.gpu_qp_cpu_fallback,
+                    None,
+                    &self.lambdas,
+                    x,
+                    &mut qq_cpu,
+                    &mut eq,
+                );
+            }
+        }
+
+        self.restraints.shells = saved_shells;
+        self.gpu.as_mut().unwrap().stats = saved_stats;
+
+        Some(MetalFullForceCheck {
+            full_gpu_active: true,
+            gpu_grad_only: gpu_grad.clone(),
+            gpu_grad,
+            cpu_grad,
+            gpu_energies,
+            cpu_energies,
+            gpu_shells,
+            cpu_shells,
+            lrf_gpu,
+            lrf_cpu,
+            lrf_e_gpu: lrf_fe.lrf,
+            lrf_e_cpu,
+            restraints_gpu,
+            restraints_cpu,
+            watpol_gpu,
+            watpol_cpu,
+            watpol_e_gpu: wpol_fe.water_pol,
+            watpol_e_cpu,
+            qq_gpu,
+            qq_cpu,
+        })
+    }
+
+    /// C1 diagnostic hook: runs isolated GPU SHAKE vs f64 CPU `Shake::shake`
+    /// on `(x_old, x_unconstrained)` and returns both positions and iteration
+    /// counts, without modifying `System` state.
+    pub fn metal_c1_shake_check(
+        &mut self,
+        x_old: &[f64],
+        x_unconstrained: &[f64],
+    ) -> Option<Result<MetalC1ShakeCheck, String>> {
+        let _ = self.gpu.as_ref()?;
+        let saved_stats = self.gpu.as_ref().unwrap().stats;
+        if !self.sync_gpu_integrator() {
+            self.gpu.as_mut().unwrap().stats = saved_stats;
+            return None;
+        }
+        let gpu_res = self
+            .gpu
+            .as_mut()
+            .unwrap()
+            .check_shake_step(x_old, x_unconstrained);
+        self.gpu.as_mut().unwrap().stats = saved_stats;
+        let (gpu_x, gpu_comp_iters) = match gpu_res {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut cpu_x = x_unconstrained.to_vec();
+        let cpu_total_iters = match self.shake.shake(x_old, &mut cpu_x) {
+            Ok(n) => n,
+            Err(e) => return Some(Err(format!("CPU SHAKE failed: {e}"))),
+        };
+        Some(Ok(MetalC1ShakeCheck {
+            gpu_x,
+            cpu_x,
+            gpu_comp_iters,
+            cpu_total_iters,
+        }))
+    }
+}
+
+/// C1 GPU Q-pair validation report ([`System::metal_c1_q_check`]).
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[derive(Debug, Clone)]
+pub struct MetalC1QCheck {
+    pub active: bool,
+    pub gpu_grad: Vec<f64>,
+    pub cpu_grad: Vec<f64>,
+    pub reference: crate::metal::QReference,
+}
+
+/// C1 GPU SHAKE validation report ([`System::metal_c1_shake_check`]).
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[derive(Debug, Clone)]
+pub struct MetalC1ShakeCheck {
+    pub gpu_x: Vec<f64>,
+    pub cpu_x: Vec<f64>,
+    pub gpu_comp_iters: Vec<u32>,
+    pub cpu_total_iters: usize,
 }
 
 /// GPU pair-list + LRF rebuild vs CPU oracle check report
@@ -1587,6 +1948,7 @@ impl System {
             gpu_lists_dirty: false,
             last_gpu_rebuild_x: None,
             metal_max_batch: 0,
+            metal_inject_batch_error_step: None,
             neq: inp.lambda_scaling.as_ref().map(|l| Neq {
                 sigmoidal: l.sigmoidal(),
                 l_sigmoid: l.l_sigmoid,

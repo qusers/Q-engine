@@ -930,10 +930,15 @@ impl System {
     /// non-empty `q_bonded`, unconstrained water bonds, `ForeignMode::Direct` /
     /// `Validate` on observed steps, or `set_metal_full_forces(false)`).
     pub(super) fn prepare_full_gpu(&mut self, need_energies: bool) -> bool {
-        self.prepare_full_gpu_inner(need_energies, false)
+        self.prepare_full_gpu_inner(need_energies, false, false)
     }
 
-    fn prepare_full_gpu_inner(&mut self, need_energies: bool, gpu_lists: bool) -> bool {
+    pub(super) fn prepare_full_gpu_inner(
+        &mut self,
+        need_energies: bool,
+        gpu_lists: bool,
+        allow_c1: bool,
+    ) -> bool {
         if self.gpu.is_none()
             || self.pbc.is_some()
             || !(self.metal_full_forces && self.metal_q && self.metal_bonded)
@@ -969,8 +974,7 @@ impl System {
             return false;
         }
         if let Some((qp, qb)) = &self.q {
-            if !self.par.gpu_qp_cpu_fallback.is_empty()
-                || !self.par.gpu_qw_cpu_fallback.is_empty()
+            if !self.par.gpu_qw_cpu_fallback.is_empty()
                 || !qb.bonds.is_empty()
                 || !qb.angles.is_empty()
                 || !qb.torsions.is_empty()
@@ -986,7 +990,30 @@ impl System {
                     && self.lambdas.len() == 2
                     && !qp.iqseq.is_empty()
             });
-            if !gapsys_ok {
+            let c1_ok = allow_c1
+                && (qp.nonlinear.as_deref().is_some_and(|nl| {
+                    matches!(nl.method, crate::fep::SoftcoreMethod::Beutler { .. })
+                        && !nl.general
+                        && nl.nstates == 2
+                        && self.lambdas.len() == 2
+                        && !qp.iqseq.is_empty()
+                }) || (qp.nonlinear.is_none()
+                    && qp.nstates == 2
+                    && self.lambdas.len() == 2
+                    && !qp.iqseq.is_empty()));
+            if !gapsys_ok && !c1_ok {
+                return false;
+            }
+            if !c1_ok && !self.par.gpu_qp_cpu_fallback.is_empty() {
+                return false;
+            }
+            if c1_ok
+                && self
+                    .par
+                    .gpu_qp_cpu_fallback
+                    .iter()
+                    .any(|p| p.ljcod == 2 || p.ljcod < 1 || p.ljcod > 3)
+            {
                 return false;
             }
         }
@@ -994,11 +1021,24 @@ impl System {
         gpu.sync(&self.sp, &self.sv)
             .unwrap_or_else(|e| panic!("{e}"));
         if let Some((qp, _)) = &self.q {
-            gpu.sync_q(&self.sp, &self.sv, Some(qp), &self.lambdas)
-                .unwrap_or_else(|e| panic!("{e}"));
-            if !gpu.q_active() {
-                return false;
+            if allow_c1 {
+                if !gpu
+                    .sync_q_batch(&self.sp, &self.sv, Some(qp), &self.lambdas)
+                    .unwrap_or_else(|e| panic!("{e}"))
+                {
+                    return false;
+                }
+            } else {
+                gpu.sync_q(&self.sp, &self.sv, Some(qp), &self.lambdas)
+                    .unwrap_or_else(|e| panic!("{e}"));
+                if !gpu.q_active() {
+                    return false;
+                }
             }
+        } else if allow_c1 {
+            let _ = gpu
+                .sync_q_batch(&self.sp, &self.sv, None, &self.lambdas)
+                .unwrap_or_else(|e| panic!("{e}"));
         }
         if !gpu
             .sync_bonded(&self.bonded)
@@ -1032,10 +1072,9 @@ impl System {
         {
             return false;
         }
-        self.gpu
-            .as_mut()
-            .unwrap()
-            .sync_full_terms(
+        let gpu = self.gpu.as_mut().unwrap();
+        if allow_c1 {
+            gpu.sync_full_terms_batch(
                 &self.sp,
                 &self.sv,
                 &self.restraints,
@@ -1044,6 +1083,17 @@ impl System {
                 &self.lambdas,
             )
             .unwrap_or_else(|e| panic!("{e}"))
+        } else {
+            gpu.sync_full_terms(
+                &self.sp,
+                &self.sv,
+                &self.restraints,
+                &self.input_restraints,
+                self.q.as_ref().map(|(qp, _)| qp),
+                &self.lambdas,
+            )
+            .unwrap_or_else(|e| panic!("{e}"))
+        }
     }
 
     /// Fast structural pre-check for GPU-resident multi-step batching (does not
@@ -1056,7 +1106,6 @@ impl System {
             || self.neq.is_some()
             || self.min_bonded_only
             || self.restraints.foreign
-            || self.shake.constraints() != 0
             || self
                 .foreign
                 .as_ref()
@@ -1090,14 +1139,20 @@ impl System {
             {
                 return false;
             }
-            let gapsys_ok = qp.nonlinear.as_deref().is_some_and(|nl| {
-                matches!(nl.method, crate::fep::SoftcoreMethod::Gapsys { .. })
-                    && !nl.general
-                    && nl.nstates == 2
-                    && self.lambdas.len() == 2
-                    && !qp.iqseq.is_empty()
-            });
-            if !gapsys_ok {
+            let q_ok = match qp.nonlinear.as_deref() {
+                Some(nl) => {
+                    matches!(
+                        nl.method,
+                        crate::fep::SoftcoreMethod::Gapsys { .. }
+                            | crate::fep::SoftcoreMethod::Beutler { .. }
+                    ) && !nl.general
+                        && nl.nstates == 2
+                        && self.lambdas.len() == 2
+                        && !qp.iqseq.is_empty()
+                }
+                None => qp.nstates == 2 && self.lambdas.len() == 2 && !qp.iqseq.is_empty(),
+            };
+            if !q_ok {
                 return false;
             }
         }
@@ -1120,7 +1175,7 @@ impl System {
     /// onto the GPU. Returns `false` if any parameter or component bound is
     /// outside the GPU-resident contract.
     pub(super) fn sync_gpu_integrator(&mut self) -> bool {
-        if self.gpu.is_none() || self.shake.constraints() != 0 {
+        if self.gpu.is_none() {
             return false;
         }
         let split_excl = self.nexats > 0 && self.excluded_thermostat != ExcludedThermostat::Legacy;
@@ -1150,7 +1205,6 @@ impl System {
     /// Full coverage gate for Increment 7/8 GPU-resident multi-step batching.
     fn prepare_gpu_batch(&mut self, gpu_lists: bool) -> bool {
         if !self.metal_gpu_resident
-            || self.shake.constraints() != 0
             || self
                 .foreign
                 .as_ref()
@@ -1158,7 +1212,7 @@ impl System {
         {
             return false;
         }
-        if !self.prepare_full_gpu_inner(false, gpu_lists) {
+        if !self.prepare_full_gpu_inner(false, gpu_lists, true) {
             return false;
         }
         self.sync_gpu_integrator()
@@ -1186,6 +1240,7 @@ impl System {
         fe: FullGpuEnergies,
         snap_x: &[f64],
         want_foreign: bool,
+        rest_d: &mut [f64],
     ) -> Result<Energies, String> {
         let nb = crate::par::blocks();
         let block = crate::par::block_range;
@@ -1211,8 +1266,7 @@ impl System {
             born: born.to_vec(),
             ..Energies::default()
         };
-        let mut rest_d = vec![0.0; snap_x.len()];
-        e.restraints = input_restraints.energy(lambdas, snap_x, &mut rest_d);
+        e.restraints = input_restraints.energy(lambdas, snap_x, rest_d);
         for k in 0..nb {
             let mut o_q = vec![QEnergies::default(); ns];
             nl.qp_energies_only_fast(
@@ -1246,7 +1300,7 @@ impl System {
             }
         }
         let mut er_q = vec![QEnergies::default(); ns];
-        qp.qq_energy(sp, lambdas, snap_x, &mut rest_d, &mut er_q);
+        qp.qq_energy(sp, lambdas, snap_x, rest_d, &mut er_q);
         for (a, v) in e.q.iter_mut().zip(&er_q) {
             (a.qq_el, a.qq_vdw) = (v.qq_el, v.qq_vdw);
             a.qp_el += v.qp_el;
@@ -1273,18 +1327,32 @@ impl System {
                 .iter()
                 .map(|s| s.total)
                 .collect();
-            let work = nl.correction_work(
-                qp,
-                sp,
-                sv,
-                qp_list,
-                qw_list,
-                lambdas,
-                &totals,
-                &fw.targets,
-                snap_x,
-                fast,
-            );
+            let work = if fast {
+                nl.correction_work_serial_blocks(
+                    qp,
+                    sp,
+                    sv,
+                    qp_list,
+                    qw_list,
+                    lambdas,
+                    &totals,
+                    &fw.targets,
+                    snap_x,
+                )
+            } else {
+                nl.correction_work(
+                    qp,
+                    sp,
+                    sv,
+                    qp_list,
+                    qw_list,
+                    lambdas,
+                    &totals,
+                    &fw.targets,
+                    snap_x,
+                    false,
+                )
+            };
             if !work.iter().all(|v| v.is_finite()) {
                 return Err("non-finite foreign Hamiltonian work".into());
             }
@@ -1297,25 +1365,118 @@ impl System {
         Ok(e)
     }
 
-    /// Executes `specs.len()` (`1 <= K <= MAX_GPU_BATCH_STEPS`) consecutive MD
-    /// steps inside ONE GPU-resident Metal command buffer, optionally spanning
-    /// multiple pair-list epochs via on-GPU list + LRF rebuilds (`spec.rebuild_lists`).
-    ///
-    /// Returns `Ok(None)` when GPU-resident batching does not cover this system
-    /// (caller runs the single-step path). On bit-16 `neigh` capacity overflow,
-    /// grows `neigh` transparently and retries once. On any mid-batch physics
-    /// error (nonfinite value, constraint failure, or hot atom), rolls back
-    /// cleanly to pre-batch state and replays the `K` steps one by one on the
-    /// single-step path.
-    pub fn step_gpu_batch(
+    /// Pure snapshot evaluator for parallel post-batch Rayon processing on
+    /// linear Q-atom systems (empty `q_bonded`, no foreign work or Correction):
+    /// runs the exact `0..nb` block loop of `qp_energy_fast` and `qw_energy_fast`
+    /// in fixed block order so `e.q`, `e.qw`, and `e.restraints` are bit-identical
+    /// to CPU fast mode across CPU thread counts (`m1` == `m4` == `m10`).
+    #[allow(clippy::too_many_arguments)]
+    fn eval_observed_snapshot_linear_sync(
+        sp: &SolutePairs,
+        sv: &Solvent,
+        qp: &QPairs,
+        qp_list: &[crate::qnonbonded::QPPair],
+        qw_list: &[usize],
+        lambdas: &[f64],
+        input_restraints: &crate::prestrain::InputRestraints,
+        born: &[f64],
+        off_diagonals: &[(i32, i32, usize, usize, f64, f64)],
+        fe: FullGpuEnergies,
+        snap_x: &[f64],
+        scratch_d: &mut [f64],
+    ) -> Energies {
+        let nb = crate::par::blocks();
+        let block = crate::par::block_range;
+        let ns = lambdas.len();
+        let mut e = Energies {
+            pp_el: fe.pairs[0],
+            pp_vdw: fe.pairs[1],
+            pw_el: fe.pairs[2],
+            pw_vdw: fe.pairs[3],
+            ww_el: fe.pairs[4],
+            ww_vdw: fe.pairs[5],
+            bond: fe.bonded[0],
+            angle: fe.bonded[1],
+            torsion: fe.bonded[2],
+            improper: fe.bonded[3],
+            lrf: fe.lrf,
+            fix: fe.fix,
+            shell: fe.shell,
+            radial: fe.radial,
+            water_pol: fe.water_pol,
+            q: vec![QEnergies::default(); ns],
+            qw: vec![(0.0, 0.0); ns],
+            born: born.to_vec(),
+            ..Energies::default()
+        };
+        e.restraints = input_restraints.energy(lambdas, snap_x, scratch_d);
+        for k in 0..nb {
+            let mut o_q = vec![QEnergies::default(); ns];
+            qp.qp_energy_fast(
+                sp,
+                &qp_list[block(qp_list.len(), k)],
+                lambdas,
+                snap_x,
+                scratch_d,
+                &mut o_q,
+            );
+            let o_qw = if sv.nwat > 0 {
+                sv.qw_energy_fast(
+                    sp,
+                    qp,
+                    &qw_list[block(qw_list.len(), k)],
+                    lambdas,
+                    snap_x,
+                    scratch_d,
+                )
+            } else {
+                vec![(0.0, 0.0); ns]
+            };
+            for (a, v) in e.q.iter_mut().zip(&o_q) {
+                a.qp_el += v.qp_el;
+                a.qp_vdw += v.qp_vdw;
+            }
+            for (a, v) in e.qw.iter_mut().zip(&o_qw) {
+                a.0 += v.0;
+                a.1 += v.1;
+            }
+        }
+        let mut er_q = vec![QEnergies::default(); ns];
+        qp.qq_energy(sp, lambdas, snap_x, scratch_d, &mut er_q);
+        for (a, v) in e.q.iter_mut().zip(&er_q) {
+            (a.qq_el, a.qq_vdw) = (v.qq_el, v.qq_vdw);
+            a.qp_el += v.qp_el;
+            a.qp_vdw += v.qp_vdw;
+        }
+        e.q_bonded.resize(ns, [0.0; 4]);
+        e.offd = off_diagonals
+            .iter()
+            .map(|&(i, j, k, l, a, mu)| {
+                let d = |c: usize| snap_x[3 * l + c] - snap_x[3 * k + c];
+                let r = (d(0) * d(0) + d(1) * d(1) + d(2) * d(2)).sqrt();
+                crate::energy_file::OffDiagonal {
+                    i,
+                    j,
+                    hij: a * (-mu * r).exp(),
+                    rkl: r,
+                }
+            })
+            .collect();
+        e
+    }
+
+    /// Submits `specs` (`1 <= K <= MAX_GPU_BATCH_STEPS`) to the Metal GPU
+    /// asynchronously and returns immediately after `command.commit()`. Call
+    /// [`Self::complete_gpu_batch`] to wait for completion and download final state.
+    pub fn begin_gpu_batch(
         &mut self,
         start_step: usize,
-        specs: &[GpuBatchStepSpec],
-        x: &mut [f64],
-        v: &mut [f64],
-    ) -> Result<Option<Vec<GpuBatchStepOut>>, String> {
+        specs: Vec<GpuBatchStepSpec>,
+        x: &[f64],
+        v: &[f64],
+    ) -> Result<Option<PendingGpuBatch>, String> {
         if specs.is_empty() {
-            return Ok(Some(Vec::new()));
+            return Ok(None);
         }
         let any_rebuild = specs.iter().any(|s| s.rebuild_lists);
         if any_rebuild && !self.can_gpu_rebuild() {
@@ -1338,6 +1499,7 @@ impl System {
         let saved_last_tfree = self.last_tfree;
         let saved_shells = self.restraints.shells.clone();
 
+        let inject_at = self.metal_inject_batch_error_step.take();
         let requests: Vec<BatchStepRequest> = specs
             .iter()
             .enumerate()
@@ -1347,14 +1509,76 @@ impl System {
                 want_trj: sp.want_trj,
                 want_grms: sp.want_grms,
                 rebuild_lists: sp.rebuild_lists,
+                inject_error: inject_at == Some(s),
             })
             .collect();
         let with_q = self.q.is_some();
 
+        {
+            let gpu = self.gpu.as_mut().expect("Metal active");
+            gpu.submit_gpu_batch(
+                x,
+                v,
+                self.tscale,
+                self.tscale_excl,
+                self.last_tfree,
+                &self.restraints,
+                with_q,
+                &requests,
+            )?;
+        }
+        Ok(Some(PendingGpuBatch {
+            start_step,
+            specs,
+            requests,
+            saved_x,
+            saved_v,
+            saved_tscale,
+            saved_tscale_excl,
+            saved_last_tfree,
+            saved_shells,
+            any_rebuild,
+            with_q,
+        }))
+    }
+
+    /// Discards an in-flight GPU batch cleanly (only used on error paths during
+    /// overlapped CPU snapshot evaluation or I/O).
+    pub fn discard_pending_gpu_batch(&mut self, _pending: PendingGpuBatch) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.discard_pending_gpu_batch();
+        }
+    }
+
+    /// Waits for a batch submitted by [`Self::begin_gpu_batch`], updates `(x, v)`
+    /// and thermostat/shell state, handling `neigh` capacity overflow and mid-batch
+    /// rollback transparently. On success returns [`CompletedGpuBatch::Raw`] so the
+    /// caller may immediately submit the next GPU batch before evaluating CPU
+    /// observed snapshots via [`Self::eval_gpu_batch_snapshots`].
+    pub fn complete_gpu_batch(
+        &mut self,
+        pending: PendingGpuBatch,
+        x: &mut [f64],
+        v: &mut [f64],
+    ) -> Result<CompletedGpuBatch, String> {
+        let PendingGpuBatch {
+            start_step,
+            specs,
+            requests,
+            saved_x,
+            saved_v,
+            saved_tscale,
+            saved_tscale_excl,
+            saved_last_tfree,
+            saved_shells,
+            any_rebuild,
+            with_q,
+        } = pending;
+
         let t_gpu = std::time::Instant::now();
         let mut outcome_opt = None;
         for attempt in 0..2 {
-            {
+            if attempt > 0 {
                 let gpu = self.gpu.as_mut().expect("Metal active");
                 gpu.submit_gpu_batch(
                     x,
@@ -1414,11 +1638,16 @@ impl System {
             self.last_tfree = saved_last_tfree;
             self.restraints.shells = saved_shells;
             self.hot_atoms.clear();
-            if self.gpu_lists_dirty && !specs[0].rebuild_lists {
-                let ex = self
-                    .last_gpu_rebuild_x
-                    .clone()
-                    .unwrap_or_else(|| saved_x.clone());
+            if (self.gpu_lists_dirty || any_rebuild) && !specs[0].rebuild_lists {
+                let ex = if self.gpu_lists_dirty {
+                    self.last_gpu_rebuild_x
+                        .clone()
+                        .unwrap_or_else(|| saved_x.clone())
+                } else if !self.par.list_x.is_empty() {
+                    self.par.list_x.clone()
+                } else {
+                    saved_x.clone()
+                };
                 self.make_pair_lists(&ex);
             }
             let mut outs = Vec::with_capacity(specs.len());
@@ -1436,7 +1665,7 @@ impl System {
                     hot_atoms,
                 });
             }
-            return Ok(Some(outs));
+            return Ok(CompletedGpuBatch::Replayed(outs));
         };
 
         self.tscale = outcome.tscale;
@@ -1457,13 +1686,28 @@ impl System {
                 self.last_grms = res.grms;
             }
         }
+        Ok(CompletedGpuBatch::Raw {
+            start_step,
+            specs,
+            outcome,
+        })
+    }
 
+    /// Evaluates CPU f64 observed energies and foreign works for a raw GPU batch
+    /// outcome (bit-identical to CPU fast mode across thread counts; safe to run
+    /// concurrently while the next GPU batch executes on Metal).
+    pub fn eval_gpu_batch_snapshots(
+        &mut self,
+        start_step: usize,
+        specs: &[GpuBatchStepSpec],
+        outcome: BatchOutcome,
+    ) -> Result<Vec<GpuBatchStepOut>, String> {
         let obs_indices: Vec<usize> = specs
             .iter()
             .enumerate()
             .filter_map(|(s, sp)| (sp.observed || sp.foreign).then_some(s))
             .collect();
-        let can_par_obs = obs_indices.len() > 1
+        let can_par_obs_nl = obs_indices.len() > 1
             && crate::par::threads() > 1
             && self.q.as_ref().is_some_and(|(qp, qb)| {
                 qp.nonlinear.as_deref().is_some_and(|nl| !nl.general)
@@ -1476,8 +1720,19 @@ impl System {
                 .foreign
                 .as_ref()
                 .is_none_or(|f| f.mode == crate::input::ForeignMode::Correction);
+        let can_par_obs_lin = obs_indices.len() > 1
+            && crate::par::threads() > 1
+            && self.foreign.is_none()
+            && self.q.as_ref().is_some_and(|(qp, qb)| {
+                qp.nonlinear.is_none()
+                    && qb.bonds.is_empty()
+                    && qb.angles.is_empty()
+                    && qb.torsions.is_empty()
+                    && qb.impropers.is_empty()
+            });
 
-        if can_par_obs {
+        let n_coords = 3 * self.natom;
+        if can_par_obs_nl {
             use rayon::prelude::*;
             let t_obs = std::time::Instant::now();
             let steps = outcome.steps;
@@ -1497,28 +1752,32 @@ impl System {
             let fast = self.fast();
             let eval_results: Result<Vec<(usize, Energies)>, String> = obs_indices
                 .into_par_iter()
-                .map(|s| {
-                    let fe = steps[s].energies.expect("GPU observed energies");
-                    let snap_x = steps[s].obs_x.as_deref().expect("GPU observed snapshot");
-                    let e = Self::eval_observed_snapshot_sync(
-                        sp,
-                        sv,
-                        qp,
-                        nl,
-                        qp_list,
-                        qw_list,
-                        lambdas,
-                        input_restraints,
-                        born,
-                        off_diagonals,
-                        foreign,
-                        fast,
-                        fe,
-                        snap_x,
-                        specs[s].foreign,
-                    )?;
-                    Ok((s, e))
-                })
+                .map_init(
+                    || vec![0.0; n_coords],
+                    |rest_d, s| {
+                        let fe = steps[s].energies.expect("GPU observed energies");
+                        let snap_x = steps[s].obs_x.as_deref().expect("GPU observed snapshot");
+                        let e = Self::eval_observed_snapshot_sync(
+                            sp,
+                            sv,
+                            qp,
+                            nl,
+                            qp_list,
+                            qw_list,
+                            lambdas,
+                            input_restraints,
+                            born,
+                            off_diagonals,
+                            foreign,
+                            fast,
+                            fe,
+                            snap_x,
+                            specs[s].foreign,
+                            rest_d,
+                        )?;
+                        Ok((s, e))
+                    },
+                )
                 .collect();
             profile::add(4, t_obs);
             let mut obs_map: Vec<Option<Energies>> = vec![None; specs.len()];
@@ -1536,7 +1795,66 @@ impl System {
                     hot_atoms: Vec::new(),
                 })
                 .collect();
-            return Ok(Some(outs));
+            return Ok(outs);
+        }
+
+        if can_par_obs_lin {
+            use rayon::prelude::*;
+            let t_obs = std::time::Instant::now();
+            let steps = outcome.steps;
+            let (sp, sv, lambdas, qp_list, qw_list, input_restraints, born, off_diagonals) = (
+                &self.sp,
+                &self.sv,
+                &self.lambdas,
+                &self.qp_list,
+                &self.qw_list,
+                &self.input_restraints,
+                &self.born,
+                &self.off_diagonals,
+            );
+            let (qp, _) = self.q.as_ref().expect("Q atoms");
+            let eval_results: Vec<(usize, Energies)> = obs_indices
+                .into_par_iter()
+                .map_init(
+                    || vec![0.0; n_coords],
+                    |scratch_d, s| {
+                        let fe = steps[s].energies.expect("GPU observed energies");
+                        let snap_x = steps[s].obs_x.as_deref().expect("GPU observed snapshot");
+                        let e = Self::eval_observed_snapshot_linear_sync(
+                            sp,
+                            sv,
+                            qp,
+                            qp_list,
+                            qw_list,
+                            lambdas,
+                            input_restraints,
+                            born,
+                            off_diagonals,
+                            fe,
+                            snap_x,
+                            scratch_d,
+                        );
+                        (s, e)
+                    },
+                )
+                .collect();
+            profile::add(4, t_obs);
+            let mut obs_map: Vec<Option<Energies>> = vec![None; specs.len()];
+            for (s, e) in eval_results {
+                obs_map[s] = Some(e);
+            }
+            let outs = steps
+                .into_iter()
+                .zip(obs_map)
+                .map(|(res, energies)| GpuBatchStepOut {
+                    energies,
+                    temperatures: res.temperatures,
+                    trj_x: res.trj_x,
+                    grms: res.grms,
+                    hot_atoms: Vec::new(),
+                })
+                .collect();
+            return Ok(outs);
         }
 
         let ns = self.lambdas.len();
@@ -1589,7 +1907,42 @@ impl System {
                 hot_atoms: Vec::new(),
             });
         }
-        Ok(Some(outs))
+        Ok(outs)
+    }
+
+    /// Executes `specs.len()` (`1 <= K <= MAX_GPU_BATCH_STEPS`) consecutive MD
+    /// steps inside ONE GPU-resident Metal command buffer, optionally spanning
+    /// multiple pair-list epochs via on-GPU list + LRF rebuilds (`spec.rebuild_lists`).
+    ///
+    /// Returns `Ok(None)` when GPU-resident batching does not cover this system
+    /// (caller runs the single-step path). On bit-16 `neigh` capacity overflow,
+    /// grows `neigh` transparently and retries once. On any mid-batch physics
+    /// error (nonfinite value, constraint failure, or hot atom), rolls back
+    /// cleanly to pre-batch state and replays the `K` steps one by one on the
+    /// single-step path.
+    pub fn step_gpu_batch(
+        &mut self,
+        start_step: usize,
+        specs: &[GpuBatchStepSpec],
+        x: &mut [f64],
+        v: &mut [f64],
+    ) -> Result<Option<Vec<GpuBatchStepOut>>, String> {
+        if specs.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let Some(pending) = self.begin_gpu_batch(start_step, specs.to_vec(), x, v)? else {
+            return Ok(None);
+        };
+        match self.complete_gpu_batch(pending, x, v)? {
+            CompletedGpuBatch::Replayed(outs) => Ok(Some(outs)),
+            CompletedGpuBatch::Raw {
+                start_step,
+                specs,
+                outcome,
+            } => Ok(Some(
+                self.eval_gpu_batch_snapshots(start_step, &specs, outcome)?,
+            )),
+        }
     }
 
     fn poison_unobserved_energies(e: &mut Energies) {
@@ -1624,7 +1977,7 @@ impl System {
     /// (bit-identical to CPU fast mode at the same positions), leaving the GPU
     /// gradient `d` untouched. For nonlinear soft-core (`!general`), uses the
     /// energy-only `qp`/`qw` kernels with zero gradient-buffer zeroing or scatter.
-    fn eval_f64_q_and_restraint_energies(&mut self, x: &[f64], e: &mut Energies) {
+    pub(super) fn eval_f64_q_and_restraint_energies(&mut self, x: &[f64], e: &mut Energies) {
         let nb = crate::par::blocks();
         let block = crate::par::block_range;
         let ns = self.lambdas.len();
@@ -2563,6 +2916,248 @@ impl System {
     /// `1` = 1-step GPU-resident batches for batch-size invariance checks).
     pub fn set_metal_max_batch(&mut self, max_steps: usize) {
         self.metal_max_batch = max_steps;
+    }
+
+    /// Test-only deterministic mid-batch rollback injection hook (R3b): arms the
+    /// next [`Self::step_gpu_batch`] call to raise the GPU `batch_error_flag` at
+    /// local step `local_step` (`0 <= local_step < specs.len()`), then disarms
+    /// itself automatically. Inert and zero-cost in production.
+    #[doc(hidden)]
+    pub fn metal_arm_inject_batch_error_at(&mut self, local_step: usize) {
+        self.metal_inject_batch_error_step = Some(local_step);
+    }
+
+    /// Diagnostic breakdown of observed-snapshot CPU evaluation (C1b).
+    #[doc(hidden)]
+    pub fn metal_c1b_obs_breakdown(&self, x: &[f64], n_snaps: usize) -> String {
+        use rayon::prelude::*;
+        use std::time::Instant;
+        let nb = crate::par::blocks();
+        let block = crate::par::block_range;
+        let ns = self.lambdas.len();
+        let (qp, _) = self.q.as_ref().expect("Q atoms");
+        let reps = 10usize;
+        let (mut t_rest, mut t_qp, mut t_qw, mut t_qq) = (0.0, 0.0, 0.0, 0.0);
+        let (mut t_fw_blocks, mut t_fw_serial) = (0.0, 0.0);
+        let totals = vec![0.0; ns];
+
+        for _ in 0..reps {
+            let t0 = Instant::now();
+            let mut scratch_d = vec![0.0; x.len()];
+            let _ = self
+                .input_restraints
+                .energy(&self.lambdas, x, &mut scratch_d);
+            t_rest += t0.elapsed().as_secs_f64();
+
+            let mut eq = vec![QEnergies::default(); ns];
+            let mut eqw = vec![(0.0, 0.0); ns];
+            if let Some(nl) = qp.nonlinear.as_deref() {
+                let t0 = Instant::now();
+                for k in 0..nb {
+                    let mut oq = vec![QEnergies::default(); ns];
+                    nl.qp_energies_only_fast(
+                        qp,
+                        &self.sp,
+                        &self.qp_list[block(self.qp_list.len(), k)],
+                        &qp.has_q14,
+                        &self.lambdas,
+                        x,
+                        &mut oq,
+                    );
+                    for (a, b) in eq.iter_mut().zip(&oq) {
+                        a.qp_el += b.qp_el;
+                        a.qp_vdw += b.qp_vdw;
+                    }
+                }
+                t_qp += t0.elapsed().as_secs_f64();
+
+                let t0 = Instant::now();
+                for k in 0..nb {
+                    let oqw = nl.qw_energies_only_fast(
+                        qp,
+                        &self.sp,
+                        &self.sv,
+                        &self.qw_list[block(self.qw_list.len(), k)],
+                        &self.lambdas,
+                        x,
+                    );
+                    for (a, b) in eqw.iter_mut().zip(&oqw) {
+                        a.0 += b.0;
+                        a.1 += b.1;
+                    }
+                }
+                t_qw += t0.elapsed().as_secs_f64();
+            } else {
+                let t0 = Instant::now();
+                for k in 0..nb {
+                    let mut oq = vec![QEnergies::default(); ns];
+                    qp.qp_energy_fast(
+                        &self.sp,
+                        &self.qp_list[block(self.qp_list.len(), k)],
+                        &self.lambdas,
+                        x,
+                        &mut scratch_d,
+                        &mut oq,
+                    );
+                    for (a, b) in eq.iter_mut().zip(&oq) {
+                        a.qp_el += b.qp_el;
+                        a.qp_vdw += b.qp_vdw;
+                    }
+                }
+                t_qp += t0.elapsed().as_secs_f64();
+
+                let t0 = Instant::now();
+                for k in 0..nb {
+                    let oqw = self.sv.qw_energy_fast(
+                        &self.sp,
+                        qp,
+                        &self.qw_list[block(self.qw_list.len(), k)],
+                        &self.lambdas,
+                        x,
+                        &mut scratch_d,
+                    );
+                    for (a, b) in eqw.iter_mut().zip(&oqw) {
+                        a.0 += b.0;
+                        a.1 += b.1;
+                    }
+                }
+                t_qw += t0.elapsed().as_secs_f64();
+            }
+
+            let t0 = Instant::now();
+            let mut er_q = vec![QEnergies::default(); ns];
+            qp.qq_energy(&self.sp, &self.lambdas, x, &mut scratch_d, &mut er_q);
+            t_qq += t0.elapsed().as_secs_f64();
+
+            if let (Some(nl), Some(fw)) = (qp.nonlinear.as_deref(), self.foreign.as_ref()) {
+                let t0 = Instant::now();
+                let _ = nl.correction_work(
+                    qp,
+                    &self.sp,
+                    &self.sv,
+                    &self.qp_list,
+                    &self.qw_list,
+                    &self.lambdas,
+                    &totals,
+                    &fw.targets,
+                    x,
+                    true,
+                );
+                t_fw_blocks += t0.elapsed().as_secs_f64();
+
+                let t0 = Instant::now();
+                let _ = nl.correction_work(
+                    qp,
+                    &self.sp,
+                    &self.sv,
+                    &self.qp_list,
+                    &self.qw_list,
+                    &self.lambdas,
+                    &totals,
+                    &fw.targets,
+                    x,
+                    false,
+                );
+                t_fw_serial += t0.elapsed().as_secs_f64();
+            }
+        }
+        let ms = |s: f64| 1000.0 * s / reps as f64;
+        let (
+            sp,
+            sv,
+            lambdas,
+            qp_list,
+            qw_list,
+            input_restraints,
+            born,
+            off_diagonals,
+            foreign,
+            fast,
+        ) = (
+            &self.sp,
+            &self.sv,
+            &self.lambdas,
+            &self.qp_list,
+            &self.qw_list,
+            &self.input_restraints,
+            &self.born,
+            &self.off_diagonals,
+            self.foreign.as_ref(),
+            self.par.fast,
+        );
+        let t_par = Instant::now();
+        let fe = FullGpuEnergies::default();
+        let n_coords = x.len();
+        if let Some(nl) = qp.nonlinear.as_deref() {
+            let _: Vec<_> = (0..n_snaps)
+                .into_par_iter()
+                .map_init(
+                    || vec![0.0; n_coords],
+                    |rest_d, idx| {
+                        Self::eval_observed_snapshot_sync(
+                            sp,
+                            sv,
+                            qp,
+                            nl,
+                            qp_list,
+                            qw_list,
+                            lambdas,
+                            input_restraints,
+                            born,
+                            off_diagonals,
+                            foreign,
+                            fast,
+                            fe,
+                            x,
+                            idx < 50 && foreign.is_some(),
+                            rest_d,
+                        )
+                        .unwrap()
+                    },
+                )
+                .collect();
+        } else {
+            let _: Vec<_> = (0..n_snaps)
+                .into_par_iter()
+                .map_init(
+                    || vec![0.0; n_coords],
+                    |scratch_d, _| {
+                        Self::eval_observed_snapshot_linear_sync(
+                            sp,
+                            sv,
+                            qp,
+                            qp_list,
+                            qw_list,
+                            lambdas,
+                            input_restraints,
+                            born,
+                            off_diagonals,
+                            fe,
+                            x,
+                            scratch_d,
+                        )
+                    },
+                )
+                .collect();
+        }
+        let par_ms = t_par.elapsed().as_secs_f64() * 1000.0;
+        format!(
+            "  single-snap (ms/obs_step, qp_list={}, qw_list={}): rest={:.3}, qp={:.3}, qw={:.3}, \
+             qq={:.3}, fw(blocks=true)={:.3}, fw(blocks=false)={:.3}\n  \
+             {n_snaps}-snap parallel batch (threads={}, nb={nb}): total={par_ms:.2} ms \
+             ({:.3} ms/obs_step, {:.3} ms/MD_step @ 500 steps)",
+            self.qp_list.len(),
+            self.qw_list.len(),
+            ms(t_rest),
+            ms(t_qp),
+            ms(t_qw),
+            ms(t_qq),
+            ms(t_fw_blocks),
+            ms(t_fw_serial),
+            crate::par::threads(),
+            par_ms / n_snaps as f64,
+            par_ms / 500.0,
+        )
     }
 
     /// Switches the Metal path (default: `par::metal`), which implies the
