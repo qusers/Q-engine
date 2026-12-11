@@ -145,10 +145,20 @@ const REBUILD_SHADER: &str = include_str!("metal_shaders/rebuild.metal");
 /// preserves compensated `phi0` accuracy (`phi0_rel <= 1e-6`, `LRF force rel <= 1e-5`).
 const LRF_FAST_SHADER: &str = include_str!("metal_shaders/lrf_fast.metal");
 
+/// Beutler soft-core Q-atom pair and Q-Q compute kernels (Increment 10 / C1).
+const Q_BEUTLER_SHADER: &str = include_str!("metal_shaders/q_beutler.metal");
+
+/// Linear (plain + per-pair softcore table) Q-atom pair and Q-Q compute kernels (Increment 10 / C1).
+const Q_LINEAR_SHADER: &str = include_str!("metal_shaders/q_linear.metal");
+
+/// Double-single (`Ds`) SHAKE constraint kernels for Q main and Q dev strict rules (Increment 10 / C1).
+const SHAKE_SHADER: &str = include_str!("metal_shaders/shake.metal");
+
 /// Element types of [`Shared`] buffers: plain `f32`/`u32` data without
 /// padding, valid for every bit pattern (implemented below only for such
 /// types; the trait is private to this module).
 trait Plain: Copy {}
+impl Plain for u8 {}
 impl Plain for u16 {}
 impl Plain for u32 {}
 impl Plain for i32 {}
@@ -201,6 +211,20 @@ impl Plain for SettleUniforms {}
 impl Plain for GpuSolGroup {}
 impl Plain for GpuGroupBound {}
 impl Plain for ListUniforms {}
+impl Plain for QpQStateBeutler {}
+impl Plain for QpLjBeutler {}
+impl Plain for QwQStateBeutler {}
+impl Plain for AuxQqBeutler {}
+impl Plain for QpQStateLinear {}
+impl Plain for QpLjLinear {}
+impl Plain for QwQStateLinear {}
+impl Plain for AuxQqLinear {}
+impl Plain for AuxQqC1Uniforms {}
+impl Plain for GpuShakeComp {}
+impl Plain for GpuShakeMol {}
+impl Plain for GpuShakeAtom {}
+impl Plain for GpuShakeConstr {}
+impl Plain for ShakeUniforms {}
 
 /// The shader's `Atom`: position words, charge and type (32 bytes).
 #[repr(C)]
@@ -822,6 +846,213 @@ const _: () = assert!(size_of::<GpuSolGroup>() == 32);
 const _: () = assert!(size_of::<GpuGroupBound>() == 64);
 const _: () = assert!(size_of::<ListUniforms>() == 64);
 
+/// Beutler active `(Q atom, state)` record (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct QpQStateBeutler {
+    atom: u32,
+    lj_row: u32,
+    q: f32,
+    lam: f32,
+    rq2: f32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
+/// Beutler per-(Q-state, compacted solute type) LJ entry (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct QpLjBeutler {
+    c12: f32,
+    c6: f32,
+    rlj6: f32,
+    pad: f32,
+}
+
+/// Beutler active `(Q atom, state)` water record (48 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct QwQStateBeutler {
+    atom: u32,
+    h_has_lj: u32,
+    lam: f32,
+    pad0: u32,
+    o_c12: f32,
+    o_c6: f32,
+    o_rlj6: f32,
+    o_qq: f32,
+    o_rq2: f32,
+    h_qq: f32,
+    h_rq2: f32,
+    pad1: u32,
+}
+
+/// Beutler Q-Q / Q-solute fallback term (48 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct AuxQqBeutler {
+    i: u32,
+    j: u32,
+    slot_i: u32,
+    slot_j: u32,
+    c12: f32,
+    c6: f32,
+    rlj6: f32,
+    qq: f32,
+    rq2: f32,
+    lam: f32,
+    overlap_active: u32,
+    pad: u32,
+}
+
+/// Linear active `(Q atom, state)` record (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct QpQStateLinear {
+    atom: u32,
+    lj_row: u32,
+    q: f32,
+    lam: f32,
+}
+
+/// Linear per-(Q-state, compacted solute type) LJ + softcore entry (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct QpLjLinear {
+    c12: f32,
+    c6: f32,
+    sc: f32,
+    pad: f32,
+}
+
+/// Linear active `(Q atom, state)` water record (48 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct QwQStateLinear {
+    atom: u32,
+    h_has_lj: u32,
+    lam: f32,
+    pad0: u32,
+    o_c12: f32,
+    o_c6: f32,
+    o_sc: f32,
+    o_qq: f32,
+    h_qq: f32,
+    pad1: u32,
+    pad2: u32,
+    pad3: u32,
+}
+
+/// Linear Q-Q / Q-solute fallback term (48 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct AuxQqLinear {
+    i: u32,
+    j: u32,
+    slot_i: u32,
+    slot_j: u32,
+    c12: f32,
+    c6: f32,
+    sc: f32,
+    qq: f32,
+    lam: f32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
+/// Uniforms for `aux_qq_beutler` / `aux_qq_linear` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct AuxQqC1Uniforms {
+    n_qq: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
+/// Connected-component descriptor for GPU SHAKE (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct GpuShakeComp {
+    atom_offset: u32,
+    n_atoms: u32,
+    constr_offset: u32,
+    n_constr: u32,
+}
+
+/// Molecule slice inside a general SHAKE cluster (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct GpuShakeMol {
+    constr_offset: u32,
+    n_constr: u32,
+    pad0: u32,
+    pad1: u32,
+}
+
+/// Local atom entry for `shake_small_components` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct GpuShakeAtom {
+    global_atom: u32,
+    winv: f32,
+    pad0: u32,
+    pad1: u32,
+}
+
+/// Precomputed SHAKE constraint entry in `Ds` precision (64 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct GpuShakeConstr {
+    local_i: u32,
+    local_j: u32,
+    global_i: u32,
+    global_j: u32,
+    winv_i: f32,
+    winv_j: f32,
+    dist2_hi: f32,
+    dist2_lo: f32,
+    tol_dist2_hi: f32,
+    tol_dist2_lo: f32,
+    two_inv_msum_hi: f32,
+    two_inv_msum_lo: f32,
+    min_proj_hi: f32,
+    min_proj_lo: f32,
+    pad0: u32,
+    pad1: u32,
+}
+
+/// Uniforms for GPU SHAKE kernels (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct ShakeUniforms {
+    n_small: u32,
+    n_general: u32,
+    strict: u32,
+    max_iter: u32,
+    record_iters: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
+const _: () = assert!(size_of::<QpQStateBeutler>() == 32);
+const _: () = assert!(size_of::<QpLjBeutler>() == 16);
+const _: () = assert!(size_of::<QwQStateBeutler>() == 48);
+const _: () = assert!(size_of::<AuxQqBeutler>() == 48);
+const _: () = assert!(size_of::<QpQStateLinear>() == 16);
+const _: () = assert!(size_of::<QpLjLinear>() == 16);
+const _: () = assert!(size_of::<QwQStateLinear>() == 48);
+const _: () = assert!(size_of::<AuxQqLinear>() == 48);
+const _: () = assert!(size_of::<AuxQqC1Uniforms>() == 16);
+const _: () = assert!(size_of::<GpuShakeComp>() == 16);
+const _: () = assert!(size_of::<GpuShakeMol>() == 16);
+const _: () = assert!(size_of::<GpuShakeAtom>() == 16);
+const _: () = assert!(size_of::<GpuShakeConstr>() == 64);
+const _: () = assert!(size_of::<ShakeUniforms>() == 32);
+
 /// Non-Q potential energies collected on the GPU during an observed full-GPU step.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FullGpuEnergies {
@@ -982,13 +1213,47 @@ struct QKey {
     list_gen: u64,
 }
 
-/// GPU-side Gapsys Q-atom pair pipelines, buffers and host mirrors.
+/// Which Q-atom nonbonded kernel family is active on the GPU-resident batch path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QKind {
+    None,
+    Gapsys,
+    Beutler,
+    Linear,
+}
+
+/// Cache key for Beutler and linear GPU Q-pair parameter tables (`sync_q_batch`).
+#[derive(Debug, Clone, PartialEq)]
+struct QKeyC1 {
+    kind: QKind,
+    tables_id: u64,
+    nat_solute: usize,
+    natom: usize,
+    geometric: bool,
+    three_atom: bool,
+    qvdw_flag: bool,
+    crg_ow: u32,
+    crg_hw: u32,
+    lambdas: [u64; 2],
+    table_lambdas: Vec<u64>,
+    list_gen: u64,
+}
+
+/// GPU-side Q-atom pair pipelines, buffers and host mirrors.
 struct QState {
     qp_pipe: Pipeline,
     qp_q_pipe: Pipeline,
     qw_pipe: Pipeline,
     qw_q_pipe: Pipeline,
     q_reduce_pipe: Pipeline,
+    qp_beutler_pipe: Pipeline,
+    qp_q_beutler_pipe: Pipeline,
+    qw_beutler_pipe: Pipeline,
+    qw_q_beutler_pipe: Pipeline,
+    qp_linear_pipe: Pipeline,
+    qp_q_linear_pipe: Pipeline,
+    qw_linear_pipe: Pipeline,
+    qw_q_linear_pipe: Pipeline,
     q_out: Shared<[f32; 8]>,
     qp_qstates: Shared<QpQState>,
     qp_lj: Shared<QpLj>,
@@ -998,6 +1263,14 @@ struct QState {
     qw_qstates: Shared<QwQState>,
     qw_h_lj: Shared<QpLj>,
     qw_h_soft: Shared<QpSoft>,
+    qp_qstates_beutler: Shared<QpQStateBeutler>,
+    qp_lj_beutler: Shared<QpLjBeutler>,
+    qw_qstates_beutler: Shared<QwQStateBeutler>,
+    qw_h_lj_beutler: Shared<QpLjBeutler>,
+    qp_qstates_linear: Shared<QpQStateLinear>,
+    qp_lj_linear: Shared<QpLjLinear>,
+    qw_qstates_linear: Shared<QwQStateLinear>,
+    qw_h_lj_linear: Shared<QpLjLinear>,
     qw_atoms: Shared<u32>,
     qw_part: Shared<[f32; 8]>,
     /// Compacted Q-atom indices (`n_q_reduce`) and their `[qp0, qp1, qw0, qw1]`
@@ -1009,10 +1282,13 @@ struct QState {
     /// Host mirror of GPU-covered solute partners and waters.
     host_qp_partners: Vec<u32>,
     host_qw_waters: Vec<u32>,
+    host_cpu_qp: Vec<QPPair>,
     cpu_qp_fallback_len: usize,
     list_gen: u64,
     key: Option<QKey>,
+    key_c1: Option<QKeyC1>,
     active: bool,
+    batch_kind: QKind,
 }
 
 /// Cheap bit-exact identity of `BondedTerms` checked before every force call
@@ -1536,6 +1812,12 @@ struct FixState {
 
 #[derive(Debug, Clone, PartialEq)]
 struct AuxKey {
+    allow_c1: bool,
+    q_kind: QKind,
+    q_list_gen: u64,
+    qvdw_flag: bool,
+    lib_charges: bool,
+    qsolute_atom_type: bool,
     tables_id: u64,
     el14: u64,
     lambdas: Vec<u64>,
@@ -1551,6 +1833,11 @@ struct AuxKey {
 
 struct AuxState {
     qqs: Shared<AuxQq>,
+    qqs_beutler: Shared<AuxQqBeutler>,
+    qqs_linear: Shared<AuxQqLinear>,
+    c1_uniforms: Shared<AuxQqC1Uniforms>,
+    c1_kind: QKind,
+    c1_n_qq: usize,
     poses: Shared<AuxPos>,
     dists: Shared<AuxDist>,
     angles: Shared<AuxAngle>,
@@ -1572,6 +1859,8 @@ struct WpolState {
 
 struct FullState {
     aux_pipe: Pipeline,
+    aux_qq_beutler_pipe: Pipeline,
+    aux_qq_linear_pipe: Pipeline,
     wpol_shells_pipe: Pipeline,
     combine_pipe_grad: Pipeline,
     combine_leap_pipe: Pipeline,
@@ -1588,6 +1877,8 @@ struct FullState {
     wpol: WpolState,
     combine_num_tg: usize,
     aux_width: usize,
+    aux_qq_beutler_width: usize,
+    aux_qq_linear_width: usize,
     combine_grad_width: usize,
     combine_leap_width: usize,
 }
@@ -1655,6 +1946,8 @@ pub struct BatchStepRequest {
     pub want_trj: bool,
     pub want_grms: bool,
     pub rebuild_lists: bool,
+    /// Test-only deterministic rollback injection (R3b); always `false` in production.
+    pub inject_error: bool,
 }
 
 /// Outcome of [`MetalPairs::finish_gpu_batch`].
@@ -1716,6 +2009,12 @@ struct SettleKey {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+struct ShakeKey {
+    strict: bool,
+    molecules: Vec<Vec<(usize, usize, u64)>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 struct IntegratorKey {
     scalars: [u64; 6],
     flags: [bool; 4],
@@ -1725,6 +2024,7 @@ struct IntegratorKey {
     excl: Vec<bool>,
     lincs: Option<LincsKey>,
     settle: Option<SettleKey>,
+    shake: Option<ShakeKey>,
 }
 
 impl IntegratorKey {
@@ -1816,6 +2116,24 @@ impl IntegratorKey {
             }
             _ => return false,
         }
+        match (&self.shake, (p.shake.constraints() > 0).then_some(p.shake)) {
+            (None, None) => {}
+            (Some(k), Some(sh)) => {
+                if k.strict != sh.strict || k.molecules.len() != sh.molecules.len() {
+                    return false;
+                }
+                for (km, sm) in k.molecules.iter().zip(&sh.molecules) {
+                    if km.len() != sm.len()
+                        || !km.iter().zip(sm).all(|(&(ki, kj, kd), c)| {
+                            ki == c.i && kj == c.j && kd == c.dist2.to_bits()
+                        })
+                    {
+                        return false;
+                    }
+                }
+            }
+            _ => return false,
+        }
         true
     }
 
@@ -1869,6 +2187,15 @@ impl IntegratorKey {
                     ],
                     oxygens: s.oxygens.clone(),
                 }),
+            shake: (p.shake.constraints() > 0).then(|| ShakeKey {
+                strict: p.shake.strict,
+                molecules: p
+                    .shake
+                    .molecules
+                    .iter()
+                    .map(|m| m.iter().map(|c| (c.i, c.j, c.dist2.to_bits())).collect())
+                    .collect(),
+            }),
         }
     }
 }
@@ -2003,6 +2330,21 @@ struct GpuResident {
     settle_oxygens: Shared<u32>,
     settle_uniforms: Shared<SettleUniforms>,
     n_settle_waters: usize,
+    shake_small_pipe: Pipeline,
+    shake_general_pipe: Pipeline,
+    inject_batch_error_pipe: Pipeline,
+    shake_small_width: usize,
+    shake_general_width: usize,
+    shake_comps: Shared<GpuShakeComp>,
+    shake_mols: Shared<GpuShakeMol>,
+    shake_atoms: Shared<GpuShakeAtom>,
+    shake_constrs: Shared<GpuShakeConstr>,
+    shake_ready: Shared<u8>,
+    shake_iters: Shared<u32>,
+    shake_uniforms: Shared<ShakeUniforms>,
+    shake_uni: ShakeUniforms,
+    n_shake_small: usize,
+    n_shake_general: usize,
     key: Option<IntegratorKey>,
     active: bool,
     state_resident: bool,
@@ -2446,6 +2788,52 @@ impl MetalPairs {
         let qw_q_pipe = compile_pipe(&q_lib, "Q-pair", "qw_q_forces_gapsys")?;
         let q_reduce_pipe = compile_pipe(&q_lib, "Q-pair", "q_reduce_gapsys")?;
 
+        let q_beutler_lib = device
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(Q_BEUTLER_SHADER),
+                Some(&options),
+            )
+            .map_err(|e| {
+                format!(
+                    "Metal: Beutler Q-pair shader compilation failed: {}",
+                    e.localizedDescription()
+                )
+            })?;
+        let qp_beutler_pipe = compile_pipe(&q_beutler_lib, "Q-beutler", "qp_forces_beutler")?;
+        let qp_q_beutler_pipe = compile_pipe(&q_beutler_lib, "Q-beutler", "qp_q_forces_beutler")?;
+        let qw_beutler_pipe = compile_pipe(&q_beutler_lib, "Q-beutler", "qw_forces_beutler")?;
+        let qw_q_beutler_pipe = compile_pipe(&q_beutler_lib, "Q-beutler", "qw_q_forces_beutler")?;
+        let aux_qq_beutler_pipe = compile_pipe(&q_beutler_lib, "Q-beutler", "aux_qq_beutler")?;
+
+        let q_linear_lib = device
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(Q_LINEAR_SHADER),
+                Some(&options),
+            )
+            .map_err(|e| {
+                format!(
+                    "Metal: linear Q-pair shader compilation failed: {}",
+                    e.localizedDescription()
+                )
+            })?;
+        let qp_linear_pipe = compile_pipe(&q_linear_lib, "Q-linear", "qp_forces_linear")?;
+        let qp_q_linear_pipe = compile_pipe(&q_linear_lib, "Q-linear", "qp_q_forces_linear")?;
+        let qw_linear_pipe = compile_pipe(&q_linear_lib, "Q-linear", "qw_forces_linear")?;
+        let qw_q_linear_pipe = compile_pipe(&q_linear_lib, "Q-linear", "qw_q_forces_linear")?;
+        let aux_qq_linear_pipe = compile_pipe(&q_linear_lib, "Q-linear", "aux_qq_linear")?;
+
+        let shake_lib = device
+            .newLibraryWithSource_options_error(&NSString::from_str(SHAKE_SHADER), Some(&options))
+            .map_err(|e| {
+                format!(
+                    "Metal: SHAKE shader compilation failed: {}",
+                    e.localizedDescription()
+                )
+            })?;
+        let shake_small_pipe = compile_pipe(&shake_lib, "SHAKE", "shake_small_components")?;
+        let shake_general_pipe = compile_pipe(&shake_lib, "SHAKE", "shake_general_components")?;
+        let inject_batch_error_pipe = compile_pipe(&shake_lib, "SHAKE", "inject_batch_error")?;
+
         let bonded_src_grad = format!("#define WANT_ENERGIES 0\n{BONDED_SHADER}");
         let bonded_lib = device
             .newLibraryWithSource_options_error(
@@ -2563,8 +2951,20 @@ impl MetalPairs {
                 && qp_q_pipe.maxTotalThreadsPerThreadgroup() >= 128
                 && qw_pipe.maxTotalThreadsPerThreadgroup() >= 128
                 && qw_q_pipe.maxTotalThreadsPerThreadgroup() >= 256
+                && qp_beutler_pipe.maxTotalThreadsPerThreadgroup() >= 128
+                && qp_q_beutler_pipe.maxTotalThreadsPerThreadgroup() >= 128
+                && qw_beutler_pipe.maxTotalThreadsPerThreadgroup() >= 128
+                && qw_q_beutler_pipe.maxTotalThreadsPerThreadgroup() >= 256
+                && qp_linear_pipe.maxTotalThreadsPerThreadgroup() >= 128
+                && qp_q_linear_pipe.maxTotalThreadsPerThreadgroup() >= 128
+                && qw_linear_pipe.maxTotalThreadsPerThreadgroup() >= 128
+                && qw_q_linear_pipe.maxTotalThreadsPerThreadgroup() >= 256
                 && qp_q_pipe.threadExecutionWidth() == 32
                 && qw_q_pipe.threadExecutionWidth() == 32
+                && qp_q_beutler_pipe.threadExecutionWidth() == 32
+                && qw_q_beutler_pipe.threadExecutionWidth() == 32
+                && qp_q_linear_pipe.threadExecutionWidth() == 32
+                && qw_q_linear_pipe.threadExecutionWidth() == 32
                 && pp_pipe.threadExecutionWidth() == 32
                 && pw_pipe.threadExecutionWidth() == 32
                 && lrf_pipe.threadExecutionWidth() == 32
@@ -2585,6 +2985,8 @@ impl MetalPairs {
         let bonded_width = bonded_pipeline.threadExecutionWidth().max(1);
         let bonded_reduce_width = bonded_reduce.threadExecutionWidth().max(1);
         let aux_width = aux_pipe.threadExecutionWidth().max(1);
+        let aux_qq_beutler_width = aux_qq_beutler_pipe.threadExecutionWidth().max(1);
+        let aux_qq_linear_width = aux_qq_linear_pipe.threadExecutionWidth().max(1);
         let combine_grad_width = combine_pipe_grad.threadExecutionWidth().max(1);
         let combine_leap_width = combine_leap_pipe.threadExecutionWidth().max(1);
         let lincs_width = lincs_pipe.threadExecutionWidth().max(1);
@@ -2593,6 +2995,8 @@ impl MetalPairs {
         let lincs_star3_width = lincs_star3_pipe.threadExecutionWidth().max(1);
         let lincs_small_width = lincs_small_pipe.threadExecutionWidth().max(1);
         let settle_width = settle_pipe.threadExecutionWidth().max(1);
+        let shake_small_width = shake_small_pipe.threadExecutionWidth().max(1);
+        let shake_general_width = shake_general_pipe.threadExecutionWidth().max(1);
         let bounds_width = bounds_pipe.threadExecutionWidth().max(1);
         let ww_width = ww_pipe.threadExecutionWidth().max(1);
         let transpose_width = transpose_pipe.threadExecutionWidth().max(1);
@@ -2624,6 +3028,14 @@ impl MetalPairs {
             qw_pipe,
             qw_q_pipe,
             q_reduce_pipe,
+            qp_beutler_pipe,
+            qp_q_beutler_pipe,
+            qw_beutler_pipe,
+            qw_q_beutler_pipe,
+            qp_linear_pipe,
+            qp_q_linear_pipe,
+            qw_linear_pipe,
+            qw_q_linear_pipe,
             q_out: Shared::new(&device, natom)?,
             qp_qstates: Shared::new(&device, 1)?,
             qp_lj: Shared::new(&device, 1)?,
@@ -2633,6 +3045,14 @@ impl MetalPairs {
             qw_qstates: Shared::new(&device, 1)?,
             qw_h_lj: Shared::new(&device, 1)?,
             qw_h_soft: Shared::new(&device, 1)?,
+            qp_qstates_beutler: Shared::new(&device, 1)?,
+            qp_lj_beutler: Shared::new(&device, 1)?,
+            qw_qstates_beutler: Shared::new(&device, 1)?,
+            qw_h_lj_beutler: Shared::new(&device, 1)?,
+            qp_qstates_linear: Shared::new(&device, 1)?,
+            qp_lj_linear: Shared::new(&device, 1)?,
+            qw_qstates_linear: Shared::new(&device, 1)?,
+            qw_h_lj_linear: Shared::new(&device, 1)?,
             qw_atoms: Shared::new(&device, 1)?,
             qw_part: Shared::new(&device, 1)?,
             q_reduce_atoms: Shared::new(&device, 1)?,
@@ -2641,15 +3061,20 @@ impl MetalPairs {
             uni: q_uni,
             host_qp_partners: Vec::new(),
             host_qw_waters: Vec::new(),
+            host_cpu_qp: Vec::new(),
             cpu_qp_fallback_len: 0,
             list_gen: 0,
             key: None,
+            key_c1: None,
             active: false,
+            batch_kind: QKind::None,
         };
         let nwat = (natom - ns) / 3;
         let combine_num_tg = natom.div_ceil(256);
         let full = FullState {
             aux_pipe,
+            aux_qq_beutler_pipe,
+            aux_qq_linear_pipe,
             wpol_shells_pipe,
             combine_pipe_grad,
             combine_leap_pipe,
@@ -2679,6 +3104,11 @@ impl MetalPairs {
             },
             aux: AuxState {
                 qqs: Shared::new(&device, 1)?,
+                qqs_beutler: Shared::new(&device, 1)?,
+                qqs_linear: Shared::new(&device, 1)?,
+                c1_uniforms: Shared::new(&device, 1)?,
+                c1_kind: QKind::None,
+                c1_n_qq: 0,
                 poses: Shared::new(&device, 1)?,
                 dists: Shared::new(&device, 1)?,
                 angles: Shared::new(&device, 1)?,
@@ -2698,6 +3128,8 @@ impl MetalPairs {
             },
             combine_num_tg,
             aux_width,
+            aux_qq_beutler_width,
+            aux_qq_linear_width,
             combine_grad_width,
             combine_leap_width,
         };
@@ -2750,6 +3182,21 @@ impl MetalPairs {
             settle_oxygens: Shared::new(&device, 1)?,
             settle_uniforms: Shared::new(&device, 1)?,
             n_settle_waters: 0,
+            shake_small_pipe,
+            shake_general_pipe,
+            inject_batch_error_pipe,
+            shake_small_width,
+            shake_general_width,
+            shake_comps: Shared::new(&device, 1)?,
+            shake_mols: Shared::new(&device, 1)?,
+            shake_atoms: Shared::new(&device, 1)?,
+            shake_constrs: Shared::new(&device, 1)?,
+            shake_ready: Shared::new(&device, 1)?,
+            shake_iters: Shared::new(&device, 1)?,
+            shake_uniforms: Shared::new(&device, 1)?,
+            shake_uni: ShakeUniforms::default(),
+            n_shake_small: 0,
+            n_shake_general: 0,
             key: None,
             active: false,
             state_resident: false,
@@ -3104,9 +3551,12 @@ impl MetalPairs {
         }
         self.q.host_qp_partners = partners;
         self.q.host_qw_waters = waters;
+        self.q.host_cpu_qp = cpu_qp.clone();
         self.q.cpu_qp_fallback_len = cpu_qp.len();
         self.q.list_gen += 1;
         self.q.key = None;
+        self.q.key_c1 = None;
+        self.q.batch_kind = QKind::None;
         self.stats.q_entries = (
             self.q.host_qp_partners.len(),
             self.q.cpu_qp_fallback_len,
@@ -3484,7 +3934,639 @@ impl MetalPairs {
         self.q.uniforms.as_mut_slice()[0] = qu;
         self.q.key = Some(key);
         self.q.active = true;
+        self.q.batch_kind = QKind::Gapsys;
         Ok(())
+    }
+
+    /// Refreshes GPU Q-pair parameter tables for the GPU-resident batch path,
+    /// supporting Gapsys, Beutler, and linear (plain + softcore table) Q atoms.
+    /// Leaves `self.q.active` unchanged (Gapsys-only) so single-step behavior
+    /// is preserved, and sets `self.q.batch_kind`.
+    pub fn sync_q_batch(
+        &mut self,
+        sp: &SolutePairs,
+        sv: &Solvent,
+        qp: Option<&QPairs>,
+        lambdas: &[f64],
+    ) -> Result<bool, String> {
+        assert!(
+            self.pending.is_none() && self.resident.pending_batch.is_none(),
+            "Metal: Q parameters changed during a force call"
+        );
+        let Some(qp) = qp else {
+            self.q.batch_kind = QKind::None;
+            return Ok(true);
+        };
+        if let Some(nl) = qp.nonlinear.as_deref() {
+            match nl.method {
+                SoftcoreMethod::Gapsys { .. } => {
+                    self.sync_q(sp, sv, Some(qp), lambdas)?;
+                    self.q.batch_kind = if self.q.active {
+                        QKind::Gapsys
+                    } else {
+                        QKind::None
+                    };
+                    return Ok(self.q.active);
+                }
+                SoftcoreMethod::Beutler { .. } => {
+                    return self.sync_q_beutler(sp, sv, qp, nl, lambdas);
+                }
+                SoftcoreMethod::Standard => {
+                    self.q.batch_kind = QKind::None;
+                    return Ok(false);
+                }
+            }
+        }
+        self.sync_q_linear(sp, sv, qp, lambdas)
+    }
+
+    fn sync_q_beutler(
+        &mut self,
+        sp: &SolutePairs,
+        sv: &Solvent,
+        qp: &QPairs,
+        nl: &crate::softcore::Nonlinear,
+        lambdas: &[f64],
+    ) -> Result<bool, String> {
+        self.q.active = false;
+        self.q.key = None;
+        if nl.general || nl.nstates != 2 || lambdas.len() != 2 || qp.iqseq.is_empty() {
+            self.q.batch_kind = QKind::None;
+            return Ok(false);
+        }
+        let key = QKeyC1 {
+            kind: QKind::Beutler,
+            tables_id: sp.tables_id(),
+            nat_solute: sp.nat_solute,
+            natom: sp.iac.len(),
+            geometric: sp.geometric,
+            three_atom: sv.three_atom,
+            qvdw_flag: qp.qvdw_flag,
+            crg_ow: sv.crg_ow.to_bits(),
+            crg_hw: sv.crg_hw.to_bits(),
+            lambdas: [lambdas[0].to_bits(), lambdas[1].to_bits()],
+            table_lambdas: nl.table_lambdas.clone(),
+            list_gen: self.q.list_gen,
+        };
+        if self.q.key_c1.as_ref() == Some(&key) {
+            if self.q.batch_kind != QKind::Beutler {
+                self.q.q_out.as_mut_slice().fill([0.0; 8]);
+                self.q.batch_kind = QKind::Beutler;
+            }
+            return Ok(true);
+        }
+
+        let nqat = qp.iqseq.len();
+        let mut seen_q_atom = vec![false; self.natom];
+        for &atom in &qp.iqseq {
+            if atom >= self.natom || !sp.is_q[atom] || seen_q_atom[atom] {
+                self.q.batch_kind = QKind::None;
+                return Ok(false);
+            }
+            seen_q_atom[atom] = true;
+        }
+        let natyps = nl.natyps;
+        let mut type_map = vec![u32::MAX; natyps];
+        let mut used_types = Vec::new();
+        for &j in &self.q.host_qp_partners {
+            let jt = sp.iac[j as usize];
+            if jt >= natyps {
+                return Err(format!(
+                    "Metal: Q partner atom {j} has type {jt} beyond {natyps}"
+                ));
+            }
+            if type_map[jt] == u32::MAX {
+                type_map[jt] = used_types.len() as u32;
+                used_types.push(jt);
+            }
+        }
+        let n_qp_types = used_types.len();
+
+        let mut all_finite = true;
+        let mut f32_chk = |v: f64| -> f32 {
+            let f = v as f32;
+            if !f.is_finite() {
+                all_finite = false;
+            }
+            f
+        };
+
+        let mut qp_partners = Vec::with_capacity(self.q.host_qp_partners.len());
+        for &j in &self.q.host_qp_partners {
+            let ju = j as usize;
+            qp_partners.push(QpPartner {
+                atom: j,
+                ctyp: type_map[sp.iac[ju]],
+                qj_abs: 0.0,
+                pad: 0,
+            });
+        }
+
+        let mut qp_qstates = Vec::new();
+        let mut qp_lj = Vec::new();
+        let mut q_slots = vec![[u32::MAX; 4]; nqat];
+        for iq in 0..nqat {
+            let atom = qp.iqseq[iq];
+            for s in 0..2 {
+                if lambdas[s] == 0.0 {
+                    continue;
+                }
+                let qcrg = qp.qcrg[iq][s];
+                let any_lj = used_types.iter().any(|&jt| {
+                    let (c12, c6, _) = nl.qp_pair(iq, jt, s, 1);
+                    c12 != 0.0 || c6 != 0.0
+                });
+                if qcrg == 0.0 && !any_lj {
+                    continue;
+                }
+                let lj_row = qp_qstates.len() as u32;
+                let on = nl.enabled[iq][s];
+                let rq = if on { nl.q_factor(iq, s) } else { 0.0 };
+                let rq2 = f32_chk(rq * rq);
+                for &jt in &used_types {
+                    let (c12, c6, _) = nl.qp_pair(iq, jt, s, 1);
+                    let rlj = if on { nl.rsc_table(iq, jt, s) } else { 0.0 };
+                    qp_lj.push(QpLjBeutler {
+                        c12: f32_chk(c12),
+                        c6: f32_chk(c6),
+                        rlj6: f32_chk(rlj.powi(6)),
+                        pad: 0.0,
+                    });
+                }
+                q_slots[iq][s] = lj_row;
+                qp_qstates.push(QpQStateBeutler {
+                    atom: atom as u32,
+                    lj_row,
+                    q: qcrg,
+                    lam: f32_chk(lambdas[s]),
+                    rq2,
+                    pad0: 0,
+                    pad1: 0,
+                    pad2: 0,
+                });
+            }
+        }
+
+        let mut qw_qstates = Vec::new();
+        let mut qw_h_lj = Vec::new();
+        if sv.nwat > 0 && !self.q.host_qw_waters.is_empty() {
+            let wp = nl.water_params(qp, sp, sv, lambdas);
+            for iq in 0..nqat {
+                let atom = qp.iqseq[iq];
+                for s in 0..2 {
+                    if lambdas[s] == 0.0 {
+                        continue;
+                    }
+                    let w = &wp[iq * 2 + s];
+                    let zero = |ws: &crate::softcore::WaterSite| {
+                        ws.c12 == 0.0 && ws.c6 == 0.0 && ws.qq == 0.0
+                    };
+                    if zero(&w[0]) && zero(&w[1]) {
+                        continue;
+                    }
+                    let h_has_lj = u32::from(w[1].c12 != 0.0 || w[1].c6 != 0.0);
+                    let slot = qw_qstates.len() as u32;
+                    q_slots[iq][2 + s] = slot;
+                    qw_h_lj.push(QpLjBeutler {
+                        c12: f32_chk(w[1].c12),
+                        c6: f32_chk(w[1].c6),
+                        rlj6: f32_chk(w[1].rlj.powi(6)),
+                        pad: 0.0,
+                    });
+                    qw_qstates.push(QwQStateBeutler {
+                        atom: atom as u32,
+                        h_has_lj,
+                        lam: f32_chk(lambdas[s]),
+                        pad0: 0,
+                        o_c12: f32_chk(w[0].c12),
+                        o_c6: f32_chk(w[0].c6),
+                        o_rlj6: f32_chk(w[0].rlj.powi(6)),
+                        o_qq: f32_chk(w[0].qq),
+                        o_rq2: f32_chk(w[0].rq * w[0].rq),
+                        h_qq: f32_chk(w[1].qq),
+                        h_rq2: f32_chk(w[1].rq * w[1].rq),
+                        pad1: 0,
+                    });
+                }
+            }
+        }
+
+        if !all_finite {
+            self.q.batch_kind = QKind::None;
+            return Ok(false);
+        }
+
+        let mut q_reduce_atoms = Vec::with_capacity(nqat);
+        let mut q_reduce_slots = Vec::with_capacity(nqat);
+        for iq in 0..nqat {
+            if q_slots[iq] != [u32::MAX; 4] {
+                q_reduce_atoms.push(qp.iqseq[iq] as u32);
+                q_reduce_slots.push(q_slots[iq]);
+            }
+        }
+
+        const QW_TG: usize = 128;
+        let (n_qw_o_sg, n_qw_sg, qw_atoms) =
+            if !qw_qstates.is_empty() && !self.q.host_qw_waters.is_empty() {
+                let nw = self.q.host_qw_waters.len();
+                let o_sg = nw.div_ceil(QW_TG);
+                let h_sg = (2 * nw).div_ceil(QW_TG);
+                let mut atoms = vec![u32::MAX; (o_sg + h_sg) * QW_TG];
+                for (i, &o) in self.q.host_qw_waters.iter().enumerate() {
+                    atoms[i] = o;
+                }
+                let h_base = o_sg * QW_TG;
+                for (i, &o) in self.q.host_qw_waters.iter().enumerate() {
+                    atoms[h_base + 2 * i] = o + 1;
+                    atoms[h_base + 2 * i + 1] = o + 2;
+                }
+                (o_sg, o_sg + h_sg, atoms)
+            } else {
+                (0, 0, Vec::new())
+            };
+
+        self.q.q_out.as_mut_slice().fill([0.0; 8]);
+        if self.q.qp_qstates_beutler.len < qp_qstates.len() {
+            self.q.qp_qstates_beutler = Shared::new(&self.device, qp_qstates.len().max(1))?;
+        }
+        self.q.qp_qstates_beutler.as_mut_slice()[..qp_qstates.len()].copy_from_slice(&qp_qstates);
+        if self.q.qp_lj_beutler.len < qp_lj.len() {
+            self.q.qp_lj_beutler = Shared::new(&self.device, qp_lj.len().max(1))?;
+        }
+        self.q.qp_lj_beutler.as_mut_slice()[..qp_lj.len()].copy_from_slice(&qp_lj);
+        if self.q.qp_partners.len < qp_partners.len() {
+            self.q.qp_partners = Shared::new(&self.device, qp_partners.len().max(1))?;
+        }
+        self.q.qp_partners.as_mut_slice()[..qp_partners.len()].copy_from_slice(&qp_partners);
+        let qp_part_len = qp_qstates.len().max(1);
+        if self.q.qp_part.len < qp_part_len {
+            self.q.qp_part = Shared::new(&self.device, qp_part_len)?;
+        }
+        if self.q.qw_qstates_beutler.len < qw_qstates.len() {
+            self.q.qw_qstates_beutler = Shared::new(&self.device, qw_qstates.len().max(1))?;
+            self.q.qw_h_lj_beutler = Shared::new(&self.device, qw_h_lj.len().max(1))?;
+        }
+        self.q.qw_qstates_beutler.as_mut_slice()[..qw_qstates.len()].copy_from_slice(&qw_qstates);
+        self.q.qw_h_lj_beutler.as_mut_slice()[..qw_h_lj.len()].copy_from_slice(&qw_h_lj);
+        if self.q.qw_atoms.len < qw_atoms.len() {
+            self.q.qw_atoms = Shared::new(&self.device, qw_atoms.len().max(1))?;
+        }
+        self.q.qw_atoms.as_mut_slice()[..qw_atoms.len()].copy_from_slice(&qw_atoms);
+        let qw_part_len = qw_qstates.len().max(1);
+        if self.q.qw_part.len < qw_part_len {
+            self.q.qw_part = Shared::new(&self.device, qw_part_len)?;
+        }
+        if self.q.q_reduce_atoms.len < q_reduce_atoms.len() {
+            self.q.q_reduce_atoms = Shared::new(&self.device, q_reduce_atoms.len().max(1))?;
+            self.q.q_reduce_slots = Shared::new(&self.device, q_reduce_slots.len().max(1))?;
+        }
+        self.q.q_reduce_atoms.as_mut_slice()[..q_reduce_atoms.len()]
+            .copy_from_slice(&q_reduce_atoms);
+        self.q.q_reduce_slots.as_mut_slice()[..q_reduce_slots.len()]
+            .copy_from_slice(&q_reduce_slots);
+
+        let any_h_has_lj = u32::from(qw_qstates.iter().any(|s| s.h_has_lj != 0));
+        let qu = QUniforms {
+            natom: self.natom as u32,
+            n_qp_q: qp_qstates.len() as u32,
+            n_qp_partners: qp_partners.len() as u32,
+            n_qp_types: n_qp_types as u32,
+            n_qw_q: qw_qstates.len() as u32,
+            n_qw_waters: self.q.host_qw_waters.len() as u32,
+            n_qw_o_sg: n_qw_o_sg as u32,
+            n_qw_sg: n_qw_sg as u32,
+            n_q_reduce: q_reduce_atoms.len() as u32,
+            n_qw_h_base: (n_qw_o_sg * QW_TG) as u32,
+            any_h_has_lj,
+            pad2: 0,
+        };
+        self.q.uni = qu;
+        self.q.uniforms.as_mut_slice()[0] = qu;
+        self.q.key_c1 = Some(key);
+        self.q.batch_kind = QKind::Beutler;
+        Ok(true)
+    }
+
+    fn sync_q_linear(
+        &mut self,
+        sp: &SolutePairs,
+        sv: &Solvent,
+        qp: &QPairs,
+        lambdas: &[f64],
+    ) -> Result<bool, String> {
+        self.q.active = false;
+        self.q.key = None;
+        if qp.nstates != 2 || lambdas.len() != 2 || qp.iqseq.is_empty() {
+            self.q.batch_kind = QKind::None;
+            return Ok(false);
+        }
+        let key = QKeyC1 {
+            kind: QKind::Linear,
+            tables_id: sp.tables_id(),
+            nat_solute: sp.nat_solute,
+            natom: sp.iac.len(),
+            geometric: sp.geometric,
+            three_atom: sv.three_atom,
+            qvdw_flag: qp.qvdw_flag,
+            crg_ow: sv.crg_ow.to_bits(),
+            crg_hw: sv.crg_hw.to_bits(),
+            lambdas: [lambdas[0].to_bits(), lambdas[1].to_bits()],
+            table_lambdas: Vec::new(),
+            list_gen: self.q.list_gen,
+        };
+        if self.q.key_c1.as_ref() == Some(&key) {
+            if self.q.batch_kind != QKind::Linear {
+                self.q.q_out.as_mut_slice().fill([0.0; 8]);
+                self.q.batch_kind = QKind::Linear;
+            }
+            return Ok(true);
+        }
+
+        let nqat = qp.iqseq.len();
+        let mut seen_q_atom = vec![false; self.natom];
+        for &atom in &qp.iqseq {
+            if atom >= self.natom || !sp.is_q[atom] || seen_q_atom[atom] {
+                self.q.batch_kind = QKind::None;
+                return Ok(false);
+            }
+            seen_q_atom[atom] = true;
+        }
+        let natyps = qp.natyps;
+        let mut type_map = vec![u32::MAX; natyps];
+        let mut used_types = Vec::new();
+        for &j in &self.q.host_qp_partners {
+            let jt = sp.iac[j as usize];
+            if jt >= natyps {
+                return Err(format!(
+                    "Metal: Q partner atom {j} has type {jt} beyond {natyps}"
+                ));
+            }
+            if type_map[jt] == u32::MAX {
+                type_map[jt] = used_types.len() as u32;
+                used_types.push(jt);
+            }
+        }
+        let n_qp_types = used_types.len();
+
+        let mut all_finite = true;
+        let mut f32_chk = |v: f64| -> f32 {
+            let f = v as f32;
+            if !f.is_finite() {
+                all_finite = false;
+            }
+            f
+        };
+
+        let mut qp_partners = Vec::with_capacity(self.q.host_qp_partners.len());
+        for &j in &self.q.host_qp_partners {
+            qp_partners.push(QpPartner {
+                atom: j,
+                ctyp: type_map[sp.iac[j as usize]],
+                qj_abs: 0.0,
+                pad: 0,
+            });
+        }
+
+        let mut qp_qstates = Vec::new();
+        let mut qp_lj = Vec::new();
+        let mut q_slots = vec![[u32::MAX; 4]; nqat];
+        for iq in 0..nqat {
+            let atom = qp.iqseq[iq];
+            for s in 0..2 {
+                if lambdas[s] == 0.0 {
+                    continue;
+                }
+                let state = qp.state(iq, s);
+                let any_lj = used_types.iter().any(|&jt| {
+                    let [a, b] = if qp.qvdw_flag {
+                        qp.q_lj(state.typ, jt as u32, 1)
+                    } else {
+                        sp.mixed(state.typ, jt as u32, 1)
+                    };
+                    a != 0.0 || b != 0.0
+                });
+                if state.crg == 0.0 && !any_lj {
+                    continue;
+                }
+                let lj_row = qp_qstates.len() as u32;
+                for &jt in &used_types {
+                    let ([a, b], sc) = if qp.qvdw_flag {
+                        (qp.q_lj(state.typ, jt as u32, 1), qp.sc(iq, jt, s))
+                    } else {
+                        (sp.mixed(state.typ, jt as u32, 1), 0.0)
+                    };
+                    qp_lj.push(QpLjLinear {
+                        c12: f32_chk(a),
+                        c6: f32_chk(b),
+                        sc: f32_chk(sc),
+                        pad: 0.0,
+                    });
+                }
+                q_slots[iq][s] = lj_row;
+                qp_qstates.push(QpQStateLinear {
+                    atom: atom as u32,
+                    lj_row,
+                    q: state.crg,
+                    lam: f32_chk(lambdas[s]),
+                });
+            }
+        }
+
+        let mut qw_qstates = Vec::new();
+        let mut qw_h_lj = Vec::new();
+        if sv.nwat > 0 && !self.q.host_qw_waters.is_empty() {
+            let ns_sol = sp.nat_solute;
+            for iq in 0..nqat {
+                let atom = qp.iqseq[iq];
+                for s in 0..2 {
+                    if lambdas[s] == 0.0 {
+                        continue;
+                    }
+                    let qcrg = qp.state(iq, s).crg;
+                    let (o_lj, h_lj, o_qq, h_qq) = if !sp.geometric {
+                        let w = qp.water_params(iq, s);
+                        let o = if qp.qvdw_flag {
+                            w[0]
+                        } else {
+                            [w[0][0], w[0][1], 0.0]
+                        };
+                        let h = if qp.qvdw_flag {
+                            w[1]
+                        } else {
+                            [w[1][0], w[1][1], 0.0]
+                        };
+                        (
+                            o,
+                            h,
+                            f64::from(sv.crg_ow * qcrg),
+                            f64::from(sv.crg_hw * qcrg),
+                        )
+                    } else if !sv.three_atom {
+                        let w0 = if qp.qvdw_flag {
+                            qp.water_params(iq, s)[0]
+                        } else {
+                            let p = qp.water_params(iq, 0)[0];
+                            [p[0], p[1], 0.0]
+                        };
+                        (
+                            w0,
+                            [0.0; 3],
+                            f64::from(sv.crg_ow * qcrg),
+                            f64::from(sv.crg_hw * qcrg),
+                        )
+                    } else {
+                        let q_sites = [sp.crg[ns_sol], sp.crg[ns_sol + 1], sp.crg[ns_sol + 2]];
+                        let w = if qp.qvdw_flag {
+                            *qp.water_params(iq, s)
+                        } else {
+                            let p = qp.water_params(iq, 0);
+                            [
+                                [p[0][0], p[0][1], 0.0],
+                                [p[1][0], p[1][1], 0.0],
+                                [p[2][0], p[2][1], 0.0],
+                            ]
+                        };
+                        if q_sites[1] != q_sites[2] || w[1] != w[2] {
+                            self.q.batch_kind = QKind::None;
+                            return Ok(false);
+                        }
+                        (
+                            w[0],
+                            w[1],
+                            f64::from(q_sites[0] * qcrg),
+                            f64::from(q_sites[1] * qcrg),
+                        )
+                    };
+                    if o_lj[0] == 0.0
+                        && o_lj[1] == 0.0
+                        && h_lj[0] == 0.0
+                        && h_lj[1] == 0.0
+                        && o_qq == 0.0
+                        && h_qq == 0.0
+                    {
+                        continue;
+                    }
+                    let h_has_lj = u32::from(h_lj[0] != 0.0 || h_lj[1] != 0.0);
+                    let slot = qw_qstates.len() as u32;
+                    q_slots[iq][2 + s] = slot;
+                    qw_h_lj.push(QpLjLinear {
+                        c12: f32_chk(h_lj[0]),
+                        c6: f32_chk(h_lj[1]),
+                        sc: f32_chk(h_lj[2]),
+                        pad: 0.0,
+                    });
+                    qw_qstates.push(QwQStateLinear {
+                        atom: atom as u32,
+                        h_has_lj,
+                        lam: f32_chk(lambdas[s]),
+                        pad0: 0,
+                        o_c12: f32_chk(o_lj[0]),
+                        o_c6: f32_chk(o_lj[1]),
+                        o_sc: f32_chk(o_lj[2]),
+                        o_qq: f32_chk(o_qq),
+                        h_qq: f32_chk(h_qq),
+                        pad1: 0,
+                        pad2: 0,
+                        pad3: 0,
+                    });
+                }
+            }
+        }
+
+        if !all_finite {
+            self.q.batch_kind = QKind::None;
+            return Ok(false);
+        }
+
+        let mut q_reduce_atoms = Vec::with_capacity(nqat);
+        let mut q_reduce_slots = Vec::with_capacity(nqat);
+        for iq in 0..nqat {
+            if q_slots[iq] != [u32::MAX; 4] {
+                q_reduce_atoms.push(qp.iqseq[iq] as u32);
+                q_reduce_slots.push(q_slots[iq]);
+            }
+        }
+
+        const QW_TG: usize = 128;
+        let (n_qw_o_sg, n_qw_sg, qw_atoms) =
+            if !qw_qstates.is_empty() && !self.q.host_qw_waters.is_empty() {
+                let nw = self.q.host_qw_waters.len();
+                let o_sg = nw.div_ceil(QW_TG);
+                let h_sg = (2 * nw).div_ceil(QW_TG);
+                let mut atoms = vec![u32::MAX; (o_sg + h_sg) * QW_TG];
+                for (i, &o) in self.q.host_qw_waters.iter().enumerate() {
+                    atoms[i] = o;
+                }
+                let h_base = o_sg * QW_TG;
+                for (i, &o) in self.q.host_qw_waters.iter().enumerate() {
+                    atoms[h_base + 2 * i] = o + 1;
+                    atoms[h_base + 2 * i + 1] = o + 2;
+                }
+                (o_sg, o_sg + h_sg, atoms)
+            } else {
+                (0, 0, Vec::new())
+            };
+
+        self.q.q_out.as_mut_slice().fill([0.0; 8]);
+        if self.q.qp_qstates_linear.len < qp_qstates.len() {
+            self.q.qp_qstates_linear = Shared::new(&self.device, qp_qstates.len().max(1))?;
+        }
+        self.q.qp_qstates_linear.as_mut_slice()[..qp_qstates.len()].copy_from_slice(&qp_qstates);
+        if self.q.qp_lj_linear.len < qp_lj.len() {
+            self.q.qp_lj_linear = Shared::new(&self.device, qp_lj.len().max(1))?;
+        }
+        self.q.qp_lj_linear.as_mut_slice()[..qp_lj.len()].copy_from_slice(&qp_lj);
+        if self.q.qp_partners.len < qp_partners.len() {
+            self.q.qp_partners = Shared::new(&self.device, qp_partners.len().max(1))?;
+        }
+        self.q.qp_partners.as_mut_slice()[..qp_partners.len()].copy_from_slice(&qp_partners);
+        let qp_part_len = qp_qstates.len().max(1);
+        if self.q.qp_part.len < qp_part_len {
+            self.q.qp_part = Shared::new(&self.device, qp_part_len)?;
+        }
+        if self.q.qw_qstates_linear.len < qw_qstates.len() {
+            self.q.qw_qstates_linear = Shared::new(&self.device, qw_qstates.len().max(1))?;
+            self.q.qw_h_lj_linear = Shared::new(&self.device, qw_h_lj.len().max(1))?;
+        }
+        self.q.qw_qstates_linear.as_mut_slice()[..qw_qstates.len()].copy_from_slice(&qw_qstates);
+        self.q.qw_h_lj_linear.as_mut_slice()[..qw_h_lj.len()].copy_from_slice(&qw_h_lj);
+        if self.q.qw_atoms.len < qw_atoms.len() {
+            self.q.qw_atoms = Shared::new(&self.device, qw_atoms.len().max(1))?;
+        }
+        self.q.qw_atoms.as_mut_slice()[..qw_atoms.len()].copy_from_slice(&qw_atoms);
+        let qw_part_len = qw_qstates.len().max(1);
+        if self.q.qw_part.len < qw_part_len {
+            self.q.qw_part = Shared::new(&self.device, qw_part_len)?;
+        }
+        if self.q.q_reduce_atoms.len < q_reduce_atoms.len() {
+            self.q.q_reduce_atoms = Shared::new(&self.device, q_reduce_atoms.len().max(1))?;
+            self.q.q_reduce_slots = Shared::new(&self.device, q_reduce_slots.len().max(1))?;
+        }
+        self.q.q_reduce_atoms.as_mut_slice()[..q_reduce_atoms.len()]
+            .copy_from_slice(&q_reduce_atoms);
+        self.q.q_reduce_slots.as_mut_slice()[..q_reduce_slots.len()]
+            .copy_from_slice(&q_reduce_slots);
+
+        let any_h_has_lj = u32::from(qw_qstates.iter().any(|s| s.h_has_lj != 0));
+        let qu = QUniforms {
+            natom: self.natom as u32,
+            n_qp_q: qp_qstates.len() as u32,
+            n_qp_partners: qp_partners.len() as u32,
+            n_qp_types: n_qp_types as u32,
+            n_qw_q: qw_qstates.len() as u32,
+            n_qw_waters: self.q.host_qw_waters.len() as u32,
+            n_qw_o_sg: n_qw_o_sg as u32,
+            n_qw_sg: n_qw_sg as u32,
+            n_q_reduce: q_reduce_atoms.len() as u32,
+            n_qw_h_base: (n_qw_o_sg * QW_TG) as u32,
+            any_h_has_lj,
+            pad2: 0,
+        };
+        self.q.uni = qu;
+        self.q.uniforms.as_mut_slice()[0] = qu;
+        self.q.key_c1 = Some(key);
+        self.q.batch_kind = QKind::Linear;
+        Ok(true)
     }
 
     /// Refreshes the GPU solute bonded tables and deterministic atom CSR from
@@ -3684,6 +4766,172 @@ impl MetalPairs {
             // owned by `self`. Reads `qp_part`/`qw_part` written in Phase 1
             // (after the buffer barrier) and writes only validated unique Q-atom
             // slots of `q_out`, strictly disjoint from partner/water slots.
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        encoder.dispatchThreads_threadsPerThreadgroup(
+            size(self.q.uni.n_q_reduce as usize),
+            size(q_red_w),
+        );
+    }
+
+    /// Phase 1 Q-pair dispatch for GPU-resident batches (Gapsys, Beutler, or linear).
+    #[allow(unsafe_code)]
+    fn encode_q_phase1_batch(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        match self.q.batch_kind {
+            QKind::None => return,
+            QKind::Gapsys => {
+                self.encode_q_phase1(encoder);
+                return;
+            }
+            QKind::Beutler | QKind::Linear => {}
+        }
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        let qu = self.q.uni;
+        let is_beutler = self.q.batch_kind == QKind::Beutler;
+        if qu.n_qp_q > 0 && qu.n_qp_partners > 0 {
+            let (qp_pipe, qp_q_pipe, qs_buf, lj_buf) = if is_beutler {
+                (
+                    &self.q.qp_beutler_pipe,
+                    &self.q.qp_q_beutler_pipe,
+                    &self.q.qp_qstates_beutler.buf,
+                    &self.q.qp_lj_beutler.buf,
+                )
+            } else {
+                (
+                    &self.q.qp_linear_pipe,
+                    &self.q.qp_q_linear_pipe,
+                    &self.q.qp_qstates_linear.buf,
+                    &self.q.qp_lj_linear.buf,
+                )
+            };
+            encoder.setComputePipelineState(qp_pipe);
+            for (index, buffer) in [
+                &self.atoms.buf,
+                qs_buf,
+                lj_buf,
+                &self.q.qp_partners.buf,
+                &self.q.q_out.buf,
+                &self.q.uniforms.buf,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // SAFETY: bindings 0..6 of `qp_forces_beutler`/`qp_forces_linear`,
+                // offset 0, buffers owned by `self`. Partner indices validated `< natom`
+                // and non-Q; writes disjoint partner slots of `q_out`.
+                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+            }
+            encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                size((qu.n_qp_partners as usize).div_ceil(128)),
+                size(128),
+            );
+
+            encoder.setComputePipelineState(qp_q_pipe);
+            for (index, buffer) in [
+                &self.atoms.buf,
+                qs_buf,
+                lj_buf,
+                &self.q.qp_partners.buf,
+                &self.q.qp_part.buf,
+                &self.q.uniforms.buf,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // SAFETY: bindings 0..6 of `qp_q_forces_beutler`/`qp_q_forces_linear`,
+                // offset 0, buffers owned by `self`. Writes `qp_part[..n_qp_q]`.
+                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+            }
+            encoder.dispatchThreadgroups_threadsPerThreadgroup(size(qu.n_qp_q as usize), size(128));
+        }
+
+        if qu.n_qw_q > 0 && qu.n_qw_sg > 0 {
+            let (qw_pipe, qw_q_pipe, qs_buf, h_lj_buf) = if is_beutler {
+                (
+                    &self.q.qw_beutler_pipe,
+                    &self.q.qw_q_beutler_pipe,
+                    &self.q.qw_qstates_beutler.buf,
+                    &self.q.qw_h_lj_beutler.buf,
+                )
+            } else {
+                (
+                    &self.q.qw_linear_pipe,
+                    &self.q.qw_q_linear_pipe,
+                    &self.q.qw_qstates_linear.buf,
+                    &self.q.qw_h_lj_linear.buf,
+                )
+            };
+            encoder.setComputePipelineState(qw_pipe);
+            for (index, buffer) in [
+                &self.atoms.buf,
+                qs_buf,
+                h_lj_buf,
+                &self.q.qw_atoms.buf,
+                &self.q.q_out.buf,
+                &self.q.uniforms.buf,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // SAFETY: bindings 0..6 of `qw_forces_beutler`/`qw_forces_linear`,
+                // offset 0, buffers owned by `self`. Water atom indices validated
+                // `< natom` and non-Q (or `u32::MAX`); writes disjoint water slots of `q_out`.
+                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+            }
+            encoder
+                .dispatchThreadgroups_threadsPerThreadgroup(size(qu.n_qw_sg as usize), size(128));
+
+            encoder.setComputePipelineState(qw_q_pipe);
+            for (index, buffer) in [
+                &self.atoms.buf,
+                qs_buf,
+                h_lj_buf,
+                &self.q.qw_atoms.buf,
+                &self.q.qw_part.buf,
+                &self.q.uniforms.buf,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // SAFETY: bindings 0..6 of `qw_q_forces_beutler`/`qw_q_forces_linear`,
+                // offset 0, buffers owned by `self`. Writes `qw_part[..n_qw_q]`.
+                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+            }
+            encoder.dispatchThreadgroups_threadsPerThreadgroup(size(qu.n_qw_q as usize), size(256));
+        }
+    }
+
+    /// Phase 2 Q-atom reduction for GPU-resident batches (Gapsys, Beutler, or linear).
+    #[allow(unsafe_code)]
+    fn encode_q_phase2_batch(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        if self.q.batch_kind == QKind::None || self.q.uni.n_q_reduce == 0 {
+            return;
+        }
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        let q_red_w = self.q.q_reduce_pipe.threadExecutionWidth().max(1);
+        encoder.setComputePipelineState(&self.q.q_reduce_pipe);
+        for (index, buffer) in [
+            &self.q.q_reduce_slots.buf,
+            &self.q.q_reduce_atoms.buf,
+            &self.q.qp_part.buf,
+            &self.q.qw_part.buf,
+            &self.q.q_out.buf,
+            &self.q.uniforms.buf,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // SAFETY: the six bindings of `q_reduce_gapsys`, offset 0, buffers
+            // owned by `self`. Reads `qp_part`/`qw_part` written in Phase 1
+            // and writes validated unique Q-atom slots of `q_out`.
             unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
         }
         encoder.dispatchThreads_threadsPerThreadgroup(
@@ -3945,6 +5193,238 @@ impl MetalPairs {
                             accum_term(
                                 i, h, lambdas[s], w[1].c12, w[1].c6, w[1].rlj, w[1].qq, w[1].rq,
                             );
+                        }
+                    }
+                }
+            }
+        }
+        qr
+    }
+
+    /// A priori f64 bound quantities (`S_k`, `Σ 2t²`, and soft-core pair-state
+    /// count) over the GPU's Q-pair terms (Gapsys, Beutler, or linear) at `x`
+    /// (`docs/metal-12x.md`, C1 validation).
+    pub fn q_reference_c1(
+        &self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        sv: &Solvent,
+        lambdas: &[f64],
+        x: &[f64],
+    ) -> QReference {
+        if let Some(nl) = qp.nonlinear.as_deref()
+            && matches!(nl.method, SoftcoreMethod::Gapsys { .. })
+        {
+            return self.q_reference(qp, sp, sv, lambdas, x);
+        }
+        let mut qr = QReference {
+            abs: vec![0.0; 3 * self.natom],
+            squares: 0.0,
+            soft_count: 0,
+        };
+        let x3 = x.as_chunks::<3>().0;
+        let nqat = qp.iqseq.len();
+        let ns = lambdas.len();
+
+        if let Some(nl) = qp.nonlinear.as_deref() {
+            let SoftcoreMethod::Beutler { .. } = nl.method else {
+                return qr;
+            };
+            let mut accum =
+                |i: usize, j: usize, lam: f64, c12: f64, c6: f64, rlj: f64, qq: f64, rq: f64| {
+                    if lam == 0.0 || (c12 == 0.0 && c6 == 0.0 && qq == 0.0) {
+                        return;
+                    }
+                    let dx = [
+                        x3[j][0] - x3[i][0],
+                        x3[j][1] - x3[i][1],
+                        x3[j][2] - x3[i][2],
+                    ];
+                    let r2 = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
+                    let r4 = r2 * r2;
+                    let d_lj = r4 * r2 + rlj.powi(6);
+                    let d_q = r2 + rq * rq;
+                    if rlj > 0.0 || rq > 0.0 {
+                        qr.soft_count += 1;
+                    }
+                    let f_el = if qq == 0.0 || d_q <= 0.0 {
+                        0.0
+                    } else {
+                        qq.abs() / (d_q * d_q.sqrt())
+                    };
+                    let (f_rep, f_att) = if (c12 == 0.0 && c6 == 0.0) || d_lj <= 0.0 {
+                        (0.0, 0.0)
+                    } else {
+                        let inv = 1.0 / d_lj;
+                        (
+                            12.0 * c12.abs() * r4 * inv * inv * inv,
+                            6.0 * c6.abs() * r4 * inv * inv,
+                        )
+                    };
+                    let mag = lam * (f_el + f_rep + f_att);
+                    for c in 0..3 {
+                        let t = mag * dx[c].abs();
+                        qr.abs[3 * i + c] += t;
+                        qr.abs[3 * j + c] += t;
+                        qr.squares += 2.0 * t * t;
+                    }
+                };
+            for &j_u32 in &self.q.host_qp_partners {
+                let j = j_u32 as usize;
+                let jt = sp.iac[j];
+                let crg_j = sp.atoms[j].crg;
+                for iq in 0..nqat {
+                    let i = qp.iqseq[iq];
+                    for s in 0..ns {
+                        let (c12, c6, _) = nl.qp_pair(iq, jt, s, 1);
+                        let qq = f64::from(qp.qcrg[iq][s] * crg_j);
+                        let (rlj, rq) = if nl.enabled[iq][s] {
+                            (nl.rsc_table(iq, jt, s), nl.q_factor(iq, s))
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        accum(i, j, lambdas[s], c12, c6, rlj, qq, rq);
+                    }
+                }
+            }
+            if sv.nwat > 0 && !self.q.host_qw_waters.is_empty() {
+                let wp = nl.water_params(qp, sp, sv, lambdas);
+                for &o_u32 in &self.q.host_qw_waters {
+                    let o = o_u32 as usize;
+                    for iq in 0..nqat {
+                        let i = qp.iqseq[iq];
+                        for s in 0..ns {
+                            let w = &wp[iq * ns + s];
+                            accum(
+                                i, o, lambdas[s], w[0].c12, w[0].c6, w[0].rlj, w[0].qq, w[0].rq,
+                            );
+                            for h in [o + 1, o + 2] {
+                                accum(
+                                    i, h, lambdas[s], w[1].c12, w[1].c6, w[1].rlj, w[1].qq, w[1].rq,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            return qr;
+        }
+
+        // Linear (plain LJ/Coulomb + per-pair softcore table `sc`).
+        let mut accum_lin = |i: usize, j: usize, lam: f64, c12: f64, c6: f64, sc: f64, qq: f64| {
+            if lam == 0.0 || (c12 == 0.0 && c6 == 0.0 && qq == 0.0) {
+                return;
+            }
+            let dx = [
+                x3[j][0] - x3[i][0],
+                x3[j][1] - x3[i][1],
+                x3[j][2] - x3[i][2],
+            ];
+            let r2 = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
+            if !r2.is_finite() || r2 <= 0.0 {
+                return;
+            }
+            if sc > 0.0 && (c12 != 0.0 || c6 != 0.0) {
+                qr.soft_count += 1;
+            }
+            let r = r2.sqrt();
+            let f_el = if qq == 0.0 { 0.0 } else { qq.abs() / (r * r2) };
+            let (f_rep, f_att) = if c12 == 0.0 && c6 == 0.0 {
+                (0.0, 0.0)
+            } else {
+                let r4 = r2 * r2;
+                let inv = 1.0 / (r4 * r2 + sc);
+                (
+                    12.0 * c12.abs() * r4 * inv * inv * inv,
+                    6.0 * c6.abs() * r4 * inv * inv,
+                )
+            };
+            let mag = lam * (f_el + f_rep + f_att);
+            for c in 0..3 {
+                let t = mag * dx[c].abs();
+                qr.abs[3 * i + c] += t;
+                qr.abs[3 * j + c] += t;
+                qr.squares += 2.0 * t * t;
+            }
+        };
+        for &j_u32 in &self.q.host_qp_partners {
+            let j = j_u32 as usize;
+            let jt = sp.iac[j];
+            let crg_j = sp.atoms[j].crg;
+            for iq in 0..nqat {
+                let i = qp.iqseq[iq];
+                for s in 0..ns {
+                    let st = qp.state(iq, s);
+                    let ([a, b], sc) = if qp.qvdw_flag {
+                        (qp.q_lj(st.typ, jt as u32, 1), qp.sc(iq, jt, s))
+                    } else {
+                        (sp.mixed(st.typ, jt as u32, 1), 0.0)
+                    };
+                    let qq = f64::from(st.crg) * f64::from(crg_j);
+                    accum_lin(i, j, lambdas[s], a, b, sc, qq);
+                }
+            }
+        }
+        if sv.nwat > 0 && !self.q.host_qw_waters.is_empty() {
+            let ns_sol = sp.nat_solute;
+            for &o_u32 in &self.q.host_qw_waters {
+                let o = o_u32 as usize;
+                for iq in 0..nqat {
+                    let i = qp.iqseq[iq];
+                    for s in 0..ns {
+                        let qcrg = qp.state(iq, s).crg;
+                        let (o_lj, h_lj, o_qq, h_qq) = if !sp.geometric {
+                            let w = qp.water_params(iq, s);
+                            let ol = if qp.qvdw_flag {
+                                w[0]
+                            } else {
+                                [w[0][0], w[0][1], 0.0]
+                            };
+                            let hl = if qp.qvdw_flag {
+                                w[1]
+                            } else {
+                                [w[1][0], w[1][1], 0.0]
+                            };
+                            (
+                                ol,
+                                hl,
+                                f64::from(sv.crg_ow * qcrg),
+                                f64::from(sv.crg_hw * qcrg),
+                            )
+                        } else if !sv.three_atom {
+                            let w0 = if qp.qvdw_flag {
+                                qp.water_params(iq, s)[0]
+                            } else {
+                                let p = qp.water_params(iq, 0)[0];
+                                [p[0], p[1], 0.0]
+                            };
+                            (
+                                w0,
+                                [0.0; 3],
+                                f64::from(sv.crg_ow * qcrg),
+                                f64::from(sv.crg_hw * qcrg),
+                            )
+                        } else {
+                            let w = if qp.qvdw_flag {
+                                *qp.water_params(iq, s)
+                            } else {
+                                let p = qp.water_params(iq, 0);
+                                [
+                                    [p[0][0], p[0][1], 0.0],
+                                    [p[1][0], p[1][1], 0.0],
+                                    [p[2][0], p[2][1], 0.0],
+                                ]
+                            };
+                            (
+                                w[0],
+                                w[1],
+                                f64::from(sp.crg[ns_sol] * qcrg),
+                                f64::from(sp.crg[ns_sol + 1] * qcrg),
+                            )
+                        };
+                        accum_lin(i, o, lambdas[s], o_lj[0], o_lj[1], o_lj[2], o_qq);
+                        for h in [o + 1, o + 2] {
+                            accum_lin(i, h, lambdas[s], h_lj[0], h_lj[1], h_lj[2], h_qq);
                         }
                     }
                 }
@@ -5189,7 +6669,29 @@ impl MetalPairs {
         if !self.sync_fix_and_radial(sv, restraints)? {
             return Ok(false);
         }
-        self.sync_aux(sp, input, qp, lambdas)
+        self.sync_aux_inner(sp, input, qp, lambdas, false)
+    }
+
+    /// Syncs `fix_shell`/`radial` and `aux_terms` (including Beutler and linear
+    /// `Q–Q` + code-1/3 `Q–solute` fallback pairs) for the GPU-resident batch path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_full_terms_batch(
+        &mut self,
+        sp: &SolutePairs,
+        sv: &Solvent,
+        restraints: &SphereRestraints,
+        input: &InputRestraints,
+        qp: Option<&QPairs>,
+        lambdas: &[f64],
+    ) -> Result<bool, String> {
+        assert!(
+            self.pending.is_none() && self.resident.pending_batch.is_none(),
+            "Metal: full-force parameters changed during a force call"
+        );
+        if !self.sync_fix_and_radial(sv, restraints)? {
+            return Ok(false);
+        }
+        self.sync_aux_inner(sp, input, qp, lambdas, true)
     }
 
     fn sync_fix_and_radial(
@@ -5298,17 +6800,29 @@ impl MetalPairs {
         Ok(true)
     }
 
-    fn sync_aux(
+    fn sync_aux_inner(
         &mut self,
         sp: &SolutePairs,
         input: &InputRestraints,
         qp: Option<&QPairs>,
         lambdas: &[f64],
+        allow_c1: bool,
     ) -> Result<bool, String> {
         if !input.gpu_covered() {
             self.full.aux.key = None;
             return Ok(false);
         }
+        let q_kind = match qp {
+            None => QKind::None,
+            Some(q) => match q.nonlinear.as_deref() {
+                Some(nl) => match nl.method {
+                    SoftcoreMethod::Gapsys { .. } => QKind::Gapsys,
+                    SoftcoreMethod::Beutler { .. } => QKind::Beutler,
+                    SoftcoreMethod::Standard => QKind::None,
+                },
+                None => QKind::Linear,
+            },
+        };
         let nl_table_lambdas = qp
             .and_then(|q| q.nonlinear.as_deref())
             .map(|nl| nl.table_lambdas.clone())
@@ -5321,6 +6835,12 @@ impl MetalPairs {
             })
             .unwrap_or_default();
         let key = AuxKey {
+            allow_c1,
+            q_kind,
+            q_list_gen: self.q.list_gen,
+            qvdw_flag: qp.is_some_and(|q| q.qvdw_flag),
+            lib_charges: qp.is_some_and(|q| q.lib_charges),
+            qsolute_atom_type: qp.is_some_and(|q| q.qsolute_atom_type),
             tables_id: sp.tables_id(),
             el14: sp.el14_scale.to_bits(),
             lambdas: lambdas.iter().map(|v| v.to_bits()).collect(),
@@ -5377,128 +6897,386 @@ impl MetalPairs {
             f
         };
 
-        // 1. Gapsys Q-Q / Q-solute-in-qq terms.
+        // 1. Q-Q / Q-solute-in-qq terms (Gapsys, or Beutler/linear on the C1 batch path).
         let mut qqs: Vec<AuxQq> = Vec::new();
+        let mut qqs_beutler: Vec<AuxQqBeutler> = Vec::new();
+        let mut qqs_linear: Vec<AuxQqLinear> = Vec::new();
+        let mut c1_kind = QKind::None;
         if let Some(qp) = qp {
-            let Some(nl) = qp.nonlinear.as_deref() else {
-                self.full.aux.key = None;
-                return Ok(false);
-            };
-            let SoftcoreMethod::Gapsys { .. } = nl.method else {
-                self.full.aux.key = None;
-                return Ok(false);
-            };
-            if nl.general || nl.nstates != lambdas.len() {
-                self.full.aux.key = None;
-                return Ok(false);
-            }
-            for s in 0..nl.nstates {
-                let lam = lambdas[s];
-                for p in &qp.qq[s] {
-                    if p.ljcod == 2 || p.ljcod < 1 || p.ljcod > 3 {
+            match q_kind {
+                QKind::Gapsys => {
+                    let nl = qp.nonlinear.as_deref().unwrap();
+                    if nl.general || nl.nstates != lambdas.len() {
                         self.full.aux.key = None;
                         return Ok(false);
                     }
-                    let i = qp.iqseq[p.iq];
-                    let j = p.j;
-                    if i >= n || j >= n {
-                        self.full.aux.key = None;
-                        return Ok(false);
-                    }
-                    let code = p.ljcod;
-                    let c = usize::from(code - 1);
-                    let ti = qp.qiac[p.iq][s];
-                    let qi = f64::from(qp.qcrg[p.iq][s]);
-                    let (c12, c6, sigma, qj, col) = match p.jq {
-                        Some(jq) => {
-                            let tj = qp.qiac[jq][s];
-                            let (a, b, sg) = lj_pair(
-                                sp.geometric,
-                                qp.qavdw[ti][c],
-                                qp.qbvdw[ti][c],
-                                qp.qavdw[tj][c],
-                                qp.qbvdw[tj][c],
-                            );
-                            (a, b, sg, f64::from(qp.qcrg[jq][s]), nl.natyps + jq)
+                    for s in 0..nl.nstates {
+                        let lam = lambdas[s];
+                        for p in &qp.qq[s] {
+                            if p.ljcod == 2 || p.ljcod < 1 || p.ljcod > 3 {
+                                self.full.aux.key = None;
+                                return Ok(false);
+                            }
+                            let i = qp.iqseq[p.iq];
+                            let j = p.j;
+                            if i >= n || j >= n {
+                                self.full.aux.key = None;
+                                return Ok(false);
+                            }
+                            let code = p.ljcod;
+                            let c = usize::from(code - 1);
+                            let ti = qp.qiac[p.iq][s];
+                            let qi = f64::from(qp.qcrg[p.iq][s]);
+                            let (c12, c6, sigma, qj, col) = match p.jq {
+                                Some(jq) => {
+                                    let tj = qp.qiac[jq][s];
+                                    let (a, b, sg) = lj_pair(
+                                        sp.geometric,
+                                        qp.qavdw[ti][c],
+                                        qp.qbvdw[ti][c],
+                                        qp.qavdw[tj][c],
+                                        qp.qbvdw[tj][c],
+                                    );
+                                    (a, b, sg, f64::from(qp.qcrg[jq][s]), nl.natyps + jq)
+                                }
+                                None => {
+                                    let tj = sp.iac[j];
+                                    let (a, b, sg) = lj_pair(
+                                        sp.geometric,
+                                        qp.qavdw[ti][c],
+                                        qp.qbvdw[ti][c],
+                                        sp.avdw[tj][c],
+                                        sp.bvdw[tj][c],
+                                    );
+                                    (a, b, sg, f64::from(sp.atoms[j].crg), tj)
+                                }
+                            };
+                            let mut qq = qi * qj * p.el_scale;
+                            if code == 3 {
+                                qq *= sp.el14_scale;
+                            }
+                            if lam == 0.0 || (c12 == 0.0 && c6 == 0.0 && qq == 0.0) {
+                                continue;
+                            }
+                            let pair_on =
+                                nl.enabled[p.iq][s] || p.jq.is_some_and(|jq| nl.enabled[jq][s]);
+                            let (rsc_lj, rsc_q) = if pair_on {
+                                let (qi_e, qj_e) = (qi / nl.sqrt_cc, qj / nl.sqrt_cc);
+                                if nl.general || code != 1 {
+                                    let dec = (1.0 - lam).max(0.0);
+                                    (
+                                        nl.method.lj_radius(sigma, dec),
+                                        nl.method.coulomb_radius(qi_e, qj_e, dec),
+                                    )
+                                } else {
+                                    (
+                                        nl.rsc_table(p.iq, col, s),
+                                        nl.q_factor(p.iq, s) * nl.method.charge_factor(qi_e, qj_e),
+                                    )
+                                }
+                            } else {
+                                (0.0, 0.0)
+                            };
+                            let (rlj2, inv_rlj, k_rep, k_att) = if rsc_lj > 0.0 {
+                                let inv = 1.0 / rsc_lj;
+                                (
+                                    f32_chk(rsc_lj * rsc_lj),
+                                    f32_chk(inv),
+                                    f32_chk(c12 * inv.powi(13)),
+                                    f32_chk(c6 * inv.powi(7)),
+                                )
+                            } else {
+                                (0.0, 0.0, 0.0, 0.0)
+                            };
+                            let (rq2, inv_rq, k_el) = if rsc_q > 0.0 {
+                                let inv = 1.0 / rsc_q;
+                                (
+                                    f32_chk(rsc_q * rsc_q),
+                                    f32_chk(inv),
+                                    f32_chk(qq * inv * inv),
+                                )
+                            } else {
+                                (0.0, 0.0, 0.0)
+                            };
+                            let overlap_active = u32::from(lam > 1.0e-12);
+                            qqs.push(AuxQq {
+                                i: i as u32,
+                                j: j as u32,
+                                slot_i: 0,
+                                slot_j: 0,
+                                c12: f32_chk(c12),
+                                c6: f32_chk(c6),
+                                rlj2,
+                                inv_rlj,
+                                k_rep,
+                                k_att,
+                                qq: f32_chk(qq),
+                                rq2,
+                                inv_rq,
+                                k_el,
+                                lam: f32_chk(lam),
+                                overlap_active,
+                            });
                         }
-                        None => {
-                            let tj = sp.iac[j];
-                            let (a, b, sg) = lj_pair(
-                                sp.geometric,
-                                qp.qavdw[ti][c],
-                                qp.qbvdw[ti][c],
-                                sp.avdw[tj][c],
-                                sp.bvdw[tj][c],
-                            );
-                            (a, b, sg, f64::from(sp.atoms[j].crg), tj)
-                        }
-                    };
-                    let mut qq = qi * qj * p.el_scale;
-                    if code == 3 {
-                        qq *= sp.el14_scale;
                     }
-                    if lam == 0.0 || (c12 == 0.0 && c6 == 0.0 && qq == 0.0) {
-                        continue;
-                    }
-                    let pair_on = nl.enabled[p.iq][s] || p.jq.is_some_and(|jq| nl.enabled[jq][s]);
-                    let (rsc_lj, rsc_q) = if pair_on {
-                        let (qi_e, qj_e) = (qi / nl.sqrt_cc, qj / nl.sqrt_cc);
-                        if nl.general || code != 1 {
-                            let dec = (1.0 - lam).max(0.0);
-                            (
-                                nl.method.lj_radius(sigma, dec),
-                                nl.method.coulomb_radius(qi_e, qj_e, dec),
-                            )
-                        } else {
-                            (
-                                nl.rsc_table(p.iq, col, s),
-                                nl.q_factor(p.iq, s) * nl.method.charge_factor(qi_e, qj_e),
-                            )
-                        }
-                    } else {
-                        (0.0, 0.0)
-                    };
-                    let (rlj2, inv_rlj, k_rep, k_att) = if rsc_lj > 0.0 {
-                        let inv = 1.0 / rsc_lj;
-                        (
-                            f32_chk(rsc_lj * rsc_lj),
-                            f32_chk(inv),
-                            f32_chk(c12 * inv.powi(13)),
-                            f32_chk(c6 * inv.powi(7)),
-                        )
-                    } else {
-                        (0.0, 0.0, 0.0, 0.0)
-                    };
-                    let (rq2, inv_rq, k_el) = if rsc_q > 0.0 {
-                        let inv = 1.0 / rsc_q;
-                        (
-                            f32_chk(rsc_q * rsc_q),
-                            f32_chk(inv),
-                            f32_chk(qq * inv * inv),
-                        )
-                    } else {
-                        (0.0, 0.0, 0.0)
-                    };
-                    let overlap_active = u32::from(lam > 1.0e-12);
-                    qqs.push(AuxQq {
-                        i: i as u32,
-                        j: j as u32,
-                        slot_i: 0,
-                        slot_j: 0,
-                        c12: f32_chk(c12),
-                        c6: f32_chk(c6),
-                        rlj2,
-                        inv_rlj,
-                        k_rep,
-                        k_att,
-                        qq: f32_chk(qq),
-                        rq2,
-                        inv_rq,
-                        k_el,
-                        lam: f32_chk(lam),
-                        overlap_active,
-                    });
                 }
+                QKind::Beutler => {
+                    if !allow_c1 {
+                        self.full.aux.key = None;
+                        return Ok(false);
+                    }
+                    let nl = qp.nonlinear.as_deref().unwrap();
+                    if nl.general || nl.nstates != lambdas.len() {
+                        self.full.aux.key = None;
+                        return Ok(false);
+                    }
+                    c1_kind = QKind::Beutler;
+                    for s in 0..nl.nstates {
+                        let lam = lambdas[s];
+                        for p in &qp.qq[s] {
+                            if p.ljcod == 2 || p.ljcod < 1 || p.ljcod > 3 {
+                                self.full.aux.key = None;
+                                return Ok(false);
+                            }
+                            let i = qp.iqseq[p.iq];
+                            let j = p.j;
+                            if i >= n || j >= n {
+                                self.full.aux.key = None;
+                                return Ok(false);
+                            }
+                            let code = p.ljcod;
+                            let c = usize::from(code - 1);
+                            let ti = qp.qiac[p.iq][s];
+                            let qi = f64::from(qp.qcrg[p.iq][s]);
+                            let (c12, c6, sigma, qj, col) = match p.jq {
+                                Some(jq) => {
+                                    let tj = qp.qiac[jq][s];
+                                    let (a, b, sg) = lj_pair(
+                                        sp.geometric,
+                                        qp.qavdw[ti][c],
+                                        qp.qbvdw[ti][c],
+                                        qp.qavdw[tj][c],
+                                        qp.qbvdw[tj][c],
+                                    );
+                                    (a, b, sg, f64::from(qp.qcrg[jq][s]), nl.natyps + jq)
+                                }
+                                None => {
+                                    let tj = sp.iac[j];
+                                    let (a, b, sg) = lj_pair(
+                                        sp.geometric,
+                                        qp.qavdw[ti][c],
+                                        qp.qbvdw[ti][c],
+                                        sp.avdw[tj][c],
+                                        sp.bvdw[tj][c],
+                                    );
+                                    (a, b, sg, f64::from(sp.atoms[j].crg), tj)
+                                }
+                            };
+                            let mut qq = qi * qj * p.el_scale;
+                            if code == 3 {
+                                qq *= sp.el14_scale;
+                            }
+                            if lam == 0.0 || (c12 == 0.0 && c6 == 0.0 && qq == 0.0) {
+                                continue;
+                            }
+                            let pair_on =
+                                nl.enabled[p.iq][s] || p.jq.is_some_and(|jq| nl.enabled[jq][s]);
+                            let (rsc_lj, rsc_q) = if pair_on {
+                                let (qi_e, qj_e) = (qi / nl.sqrt_cc, qj / nl.sqrt_cc);
+                                if nl.general || code != 1 {
+                                    let dec = (1.0 - lam).max(0.0);
+                                    (
+                                        nl.method.lj_radius(sigma, dec),
+                                        nl.method.coulomb_radius(qi_e, qj_e, dec),
+                                    )
+                                } else {
+                                    (nl.rsc_table(p.iq, col, s), nl.q_factor(p.iq, s))
+                                }
+                            } else {
+                                (0.0, 0.0)
+                            };
+                            qqs_beutler.push(AuxQqBeutler {
+                                i: i as u32,
+                                j: j as u32,
+                                slot_i: 0,
+                                slot_j: 0,
+                                c12: f32_chk(c12),
+                                c6: f32_chk(c6),
+                                rlj6: f32_chk(rsc_lj.powi(6)),
+                                qq: f32_chk(qq),
+                                rq2: f32_chk(rsc_q * rsc_q),
+                                lam: f32_chk(lam),
+                                overlap_active: u32::from(lam > 1.0e-12),
+                                pad: 0,
+                            });
+                        }
+                        // Also pack any code-1/3 `cpu_qp` fallback pairs (partial runs or 1-4).
+                        for &p in &self.q.host_cpu_qp {
+                            if p.ljcod == 2 || p.ljcod < 1 || p.ljcod > 3 {
+                                self.full.aux.key = None;
+                                return Ok(false);
+                            }
+                            let i = qp.iqseq[p.iq];
+                            let j = p.j;
+                            if i >= n || j >= n {
+                                self.full.aux.key = None;
+                                return Ok(false);
+                            }
+                            let jt = sp.iac[j];
+                            let (c12, c6, sigma) = nl.qp_pair(p.iq, jt, s, p.ljcod);
+                            let qcrg = qp.qcrg[p.iq][s];
+                            let mut qq = f64::from(qcrg * sp.atoms[j].crg);
+                            if p.ljcod == 3 {
+                                qq *= sp.el14_scale;
+                            }
+                            if lam == 0.0 || (c12 == 0.0 && c6 == 0.0 && qq == 0.0) {
+                                continue;
+                            }
+                            let (rsc_lj, rsc_q) = if nl.enabled[p.iq][s] {
+                                if p.ljcod != 1 {
+                                    let dec = (1.0 - lam).max(0.0);
+                                    (
+                                        nl.method.lj_radius(sigma, dec),
+                                        nl.method.coulomb_radius(0.0, 0.0, dec),
+                                    )
+                                } else {
+                                    (nl.rsc_table(p.iq, jt, s), nl.q_factor(p.iq, s))
+                                }
+                            } else {
+                                (0.0, 0.0)
+                            };
+                            qqs_beutler.push(AuxQqBeutler {
+                                i: i as u32,
+                                j: j as u32,
+                                slot_i: 0,
+                                slot_j: 0,
+                                c12: f32_chk(c12),
+                                c6: f32_chk(c6),
+                                rlj6: f32_chk(rsc_lj.powi(6)),
+                                qq: f32_chk(qq),
+                                rq2: f32_chk(rsc_q * rsc_q),
+                                lam: f32_chk(lam),
+                                overlap_active: u32::from(lam > 1.0e-12),
+                                pad: 0,
+                            });
+                        }
+                    }
+                }
+                QKind::Linear => {
+                    if !allow_c1 || qp.nstates != lambdas.len() {
+                        self.full.aux.key = None;
+                        return Ok(false);
+                    }
+                    c1_kind = QKind::Linear;
+                    for s in 0..qp.nstates {
+                        let lam = lambdas[s];
+                        for p in &qp.qq[s] {
+                            if p.ljcod == 2 || p.ljcod < 1 || p.ljcod > 3 {
+                                self.full.aux.key = None;
+                                return Ok(false);
+                            }
+                            let i = qp.iqseq[p.iq];
+                            let j = p.j;
+                            if i >= n || j >= n {
+                                self.full.aux.key = None;
+                                return Ok(false);
+                            }
+                            let qi = qp.state(p.iq, s);
+                            let pj = sp.atoms[j];
+                            let qj = p.jq.map(|jq| qp.state(jq, s));
+                            let (ci, cj) = if qp.lib_charges {
+                                let ci = if sp.geometric && p.jq.is_none() {
+                                    qi.crg
+                                } else {
+                                    sp.atoms[i].crg
+                                };
+                                (ci, pj.crg)
+                            } else {
+                                (qi.crg, qj.unwrap_or(pj).crg)
+                            };
+                            let [a, b] = if !qp.qvdw_flag {
+                                sp.mixed(qi.typ, pj.typ, p.ljcod)
+                            } else if let Some(qu) = qj {
+                                qp.qq_lj[(qi.typ as usize * qp.qavdw.len() + qu.typ as usize) * 3
+                                    + usize::from(p.ljcod - 1)]
+                            } else {
+                                qp.q_lj(qi.typ, pj.typ, p.ljcod)
+                            };
+                            let column = match p.jq {
+                                Some(q) => qp.natyps + q,
+                                None if qp.qsolute_atom_type && !sp.geometric => pj.typ as usize,
+                                None => qp.natyps - 1,
+                            };
+                            let sc = qp.sc(p.iq, column, s);
+                            let mut qq = f64::from(ci) * f64::from(cj) * p.el_scale;
+                            if p.ljcod == 3 {
+                                qq *= sp.el14_scale;
+                            }
+                            if lam == 0.0 || (a == 0.0 && b == 0.0 && qq == 0.0) {
+                                continue;
+                            }
+                            qqs_linear.push(AuxQqLinear {
+                                i: i as u32,
+                                j: j as u32,
+                                slot_i: 0,
+                                slot_j: 0,
+                                c12: f32_chk(a),
+                                c6: f32_chk(b),
+                                sc: f32_chk(sc),
+                                qq: f32_chk(qq),
+                                lam: f32_chk(lam),
+                                pad0: 0,
+                                pad1: 0,
+                                pad2: 0,
+                            });
+                        }
+                        // Also pack any code-1/3 `cpu_qp` fallback pairs (partial runs or 1-4).
+                        for &p in &self.q.host_cpu_qp {
+                            if p.ljcod == 2 || p.ljcod < 1 || p.ljcod > 3 {
+                                self.full.aux.key = None;
+                                return Ok(false);
+                            }
+                            let i = qp.iqseq[p.iq];
+                            let j = p.j;
+                            if i >= n || j >= n {
+                                self.full.aux.key = None;
+                                return Ok(false);
+                            }
+                            let st = qp.state(p.iq, s);
+                            let pj = sp.atoms[j];
+                            let ([a, b], sc) = if qp.qvdw_flag {
+                                (
+                                    qp.q_lj(st.typ, pj.typ, p.ljcod),
+                                    qp.sc(p.iq, pj.typ as usize, s),
+                                )
+                            } else {
+                                (sp.mixed(st.typ, pj.typ, p.ljcod), 0.0)
+                            };
+                            let mut qq = f64::from(st.crg) * f64::from(pj.crg);
+                            if p.ljcod == 3 {
+                                qq *= sp.el14_scale;
+                            }
+                            if lam == 0.0 || (a == 0.0 && b == 0.0 && qq == 0.0) {
+                                continue;
+                            }
+                            qqs_linear.push(AuxQqLinear {
+                                i: i as u32,
+                                j: j as u32,
+                                slot_i: 0,
+                                slot_j: 0,
+                                c12: f32_chk(a),
+                                c6: f32_chk(b),
+                                sc: f32_chk(sc),
+                                qq: f32_chk(qq),
+                                lam: f32_chk(lam),
+                                pad0: 0,
+                                pad1: 0,
+                                pad2: 0,
+                            });
+                        }
+                    }
+                }
+                QKind::None => {}
             }
         }
 
@@ -5650,6 +7428,20 @@ impl MetalPairs {
             counts[t.i as usize] += 1;
             counts[t.j as usize] += 1;
         }
+        for t in &mut qqs_beutler {
+            t.slot_i = slot_next as u32;
+            t.slot_j = (slot_next + 1) as u32;
+            slot_next += 2;
+            counts[t.i as usize] += 1;
+            counts[t.j as usize] += 1;
+        }
+        for t in &mut qqs_linear {
+            t.slot_i = slot_next as u32;
+            t.slot_j = (slot_next + 1) as u32;
+            slot_next += 2;
+            counts[t.i as usize] += 1;
+            counts[t.j as usize] += 1;
+        }
         for t in &mut poses {
             t.slot = slot_next as u32;
             slot_next += 1;
@@ -5714,6 +7506,14 @@ impl MetalPairs {
             push_slot(t.i, t.slot_i);
             push_slot(t.j, t.slot_j);
         }
+        for t in &qqs_beutler {
+            push_slot(t.i, t.slot_i);
+            push_slot(t.j, t.slot_j);
+        }
+        for t in &qqs_linear {
+            push_slot(t.i, t.slot_i);
+            push_slot(t.j, t.slot_j);
+        }
         for t in &poses {
             push_slot(t.atom, t.slot);
         }
@@ -5735,6 +7535,27 @@ impl MetalPairs {
             self.full.aux.qqs = Shared::new(&self.device, qqs.len().max(1))?;
         }
         self.full.aux.qqs.as_mut_slice()[..qqs.len()].copy_from_slice(&qqs);
+        if self.full.aux.qqs_beutler.len < qqs_beutler.len() {
+            self.full.aux.qqs_beutler = Shared::new(&self.device, qqs_beutler.len().max(1))?;
+        }
+        self.full.aux.qqs_beutler.as_mut_slice()[..qqs_beutler.len()].copy_from_slice(&qqs_beutler);
+        if self.full.aux.qqs_linear.len < qqs_linear.len() {
+            self.full.aux.qqs_linear = Shared::new(&self.device, qqs_linear.len().max(1))?;
+        }
+        self.full.aux.qqs_linear.as_mut_slice()[..qqs_linear.len()].copy_from_slice(&qqs_linear);
+        let c1_n_qq = match c1_kind {
+            QKind::Beutler => qqs_beutler.len(),
+            QKind::Linear => qqs_linear.len(),
+            _ => 0,
+        };
+        self.full.aux.c1_kind = c1_kind;
+        self.full.aux.c1_n_qq = c1_n_qq;
+        self.full.aux.c1_uniforms.as_mut_slice()[0] = AuxQqC1Uniforms {
+            n_qq: c1_n_qq as u32,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
         if self.full.aux.poses.len < poses.len() {
             self.full.aux.poses = Shared::new(&self.device, poses.len().max(1))?;
         }
@@ -5863,6 +7684,53 @@ impl MetalPairs {
             size(self.full.aux.uni.total_tids as usize),
             size(self.full.aux_width),
         );
+    }
+
+    #[allow(unsafe_code)]
+    fn encode_aux_qq_c1_phase1(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        if self.full.aux.c1_n_qq == 0 {
+            return;
+        }
+        let (pipe, width, qq_buf) = match self.full.aux.c1_kind {
+            QKind::Beutler => (
+                &self.full.aux_qq_beutler_pipe,
+                self.full.aux_qq_beutler_width,
+                &self.full.aux.qqs_beutler.buf,
+            ),
+            QKind::Linear => (
+                &self.full.aux_qq_linear_pipe,
+                self.full.aux_qq_linear_width,
+                &self.full.aux.qqs_linear.buf,
+            ),
+            _ => return,
+        };
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        encoder.setComputePipelineState(pipe);
+        for (index, buffer) in [
+            &self.atoms.buf,
+            qq_buf,
+            &self.full.aux.slots.buf,
+            &self.full.nonfinite_flag.buf,
+            &self.full.aux.c1_uniforms.buf,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // SAFETY: bindings 0..5 of `aux_qq_beutler`/`aux_qq_linear`, offset 0,
+            // buffers owned by `self`. Atom indices `< natom` and slot indices
+            // `< total_slots` were validated in `sync_aux_inner`.
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        encoder.dispatchThreads_threadsPerThreadgroup(size(self.full.aux.c1_n_qq), size(width));
+    }
+
+    fn encode_aux_phase1_batch(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        self.encode_aux_phase1(encoder);
+        self.encode_aux_qq_c1_phase1(encoder);
     }
 
     fn make_wpol_uniforms(
@@ -6407,7 +8275,6 @@ impl MetalPairs {
         if p.mass.len() != n
             || p.shake.winv.len() != n
             || p.excl.len() != n
-            || p.shake.constraints() != 0
             || !p.dt.is_finite()
             || p.dt <= 0.0
             || !p.tau_t.is_finite()
@@ -6826,7 +8693,252 @@ impl MetalPairs {
         self.resident.settle_uniforms.as_mut_slice()[0] = settle_uni;
         self.resident.n_settle_waters = settle_ox_u32.len();
 
-        let has_constraints = !lincs_comps.is_empty() || !settle_ox_u32.is_empty();
+        // Validate and decompose SHAKE molecules into atom-disjoint GPU tasks.
+        // Molecules that share an atom (e.g. disulfide-bridged protein chains
+        // under `shake_solute on`) are clustered and run sequentially in exact
+        // molecule order inside one `shake_general_components` thread; isolated
+        // molecules are split into connected constraint components so waters
+        // and H-bond stars hit the register-only `shake_small_components` path.
+        let mut shake_comps_small: Vec<(Vec<usize>, Vec<crate::shake::Constraint>)> = Vec::new();
+        let mut shake_general_clusters: Vec<Vec<Vec<crate::shake::Constraint>>> = Vec::new();
+        let non_empty_mols: Vec<&[crate::shake::Constraint]> = p
+            .shake
+            .molecules
+            .iter()
+            .filter(|m| !m.is_empty())
+            .map(Vec::as_slice)
+            .collect();
+        let nm = non_empty_mols.len();
+        if nm > 0 {
+            let mut mol_parent: Vec<usize> = (0..nm).collect();
+            let find = |parent: &mut [usize], mut x: usize| -> usize {
+                while parent[x] != x {
+                    parent[x] = parent[parent[x]];
+                    x = parent[x];
+                }
+                x
+            };
+            let mut atom_owner = vec![usize::MAX; n];
+            for (mi, m) in non_empty_mols.iter().enumerate() {
+                for c in *m {
+                    if c.i >= n || c.j >= n {
+                        return fail(self);
+                    }
+                    for a in [c.i, c.j] {
+                        if atom_owner[a] == usize::MAX {
+                            atom_owner[a] = mi;
+                        } else {
+                            let ra = find(&mut mol_parent, atom_owner[a]);
+                            let rb = find(&mut mol_parent, mi);
+                            if ra != rb {
+                                mol_parent[rb] = ra;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut root_to_cluster = vec![usize::MAX; nm];
+            let mut clusters: Vec<Vec<usize>> = Vec::new();
+            for mi in 0..nm {
+                let r = find(&mut mol_parent, mi);
+                if root_to_cluster[r] == usize::MAX {
+                    root_to_cluster[r] = clusters.len();
+                    clusters.push(Vec::new());
+                }
+                clusters[root_to_cluster[r]].push(mi);
+            }
+            for cluster in clusters {
+                if cluster.len() > 1 {
+                    // Multi-molecule overlapping cluster: run molecules sequentially in order.
+                    shake_general_clusters.push(
+                        cluster
+                            .into_iter()
+                            .map(|mi| non_empty_mols[mi].to_vec())
+                            .collect(),
+                    );
+                    continue;
+                }
+                let m = non_empty_mols[cluster[0]];
+                let mut mol_atoms: Vec<usize> = Vec::with_capacity(m.len() + 1);
+                for c in m {
+                    mol_atoms.push(c.i);
+                    mol_atoms.push(c.j);
+                }
+                mol_atoms.sort_unstable();
+                mol_atoms.dedup();
+                let mut parent: Vec<usize> = (0..mol_atoms.len()).collect();
+                for c in m {
+                    let li = mol_atoms.binary_search(&c.i).unwrap();
+                    let lj = mol_atoms.binary_search(&c.j).unwrap();
+                    let ri = find(&mut parent, li);
+                    let rj = find(&mut parent, lj);
+                    if ri != rj {
+                        parent[rj] = ri;
+                    }
+                }
+                let mut root_to_comp = vec![usize::MAX; mol_atoms.len()];
+                let mut comp_atoms: Vec<Vec<usize>> = Vec::new();
+                let mut comp_constrs: Vec<Vec<crate::shake::Constraint>> = Vec::new();
+                for (idx, &a) in mol_atoms.iter().enumerate() {
+                    let r = find(&mut parent, idx);
+                    if root_to_comp[r] == usize::MAX {
+                        root_to_comp[r] = comp_atoms.len();
+                        comp_atoms.push(Vec::new());
+                        comp_constrs.push(Vec::new());
+                    }
+                    comp_atoms[root_to_comp[r]].push(a);
+                }
+                for &c in m {
+                    let li = mol_atoms.binary_search(&c.i).unwrap();
+                    let r = find(&mut parent, li);
+                    comp_constrs[root_to_comp[r]].push(c);
+                }
+                for (atoms, constrs) in comp_atoms.into_iter().zip(comp_constrs) {
+                    if constrs.is_empty() {
+                        continue;
+                    }
+                    if atoms.len() <= 4 && constrs.len() <= 3 {
+                        shake_comps_small.push((atoms, constrs));
+                    } else {
+                        shake_general_clusters.push(vec![constrs]);
+                    }
+                }
+            }
+        }
+        let n_shake_small = shake_comps_small.len();
+        let n_shake_general = shake_general_clusters.len();
+        let mut shake_comps: Vec<GpuShakeComp> =
+            Vec::with_capacity(n_shake_small + n_shake_general);
+        let mut shake_mols: Vec<GpuShakeMol> = Vec::new();
+        let mut shake_atoms: Vec<GpuShakeAtom> = Vec::new();
+        let mut shake_constrs: Vec<GpuShakeConstr> = Vec::new();
+        let strict = p.shake.strict;
+        let shake_tol_f64 = if strict {
+            crate::shake::STRICT_TOL
+        } else {
+            f64::from(0.0001_f32)
+        };
+        let make_constr =
+            |c: &crate::shake::Constraint, local_i: u32, local_j: u32| -> GpuShakeConstr {
+                let wi = p.shake.winv[c.i];
+                let wj = p.shake.winv[c.j];
+                let inv_msum = if strict {
+                    f64::from(wi) + f64::from(wj)
+                } else {
+                    f64::from(wi + wj)
+                };
+                let (dist2_hi, dist2_lo) = split_hi_lo(c.dist2);
+                let (tol_dist2_hi, tol_dist2_lo) = split_hi_lo(shake_tol_f64 * c.dist2);
+                let (two_inv_msum_hi, two_inv_msum_lo) = split_hi_lo(2.0 * inv_msum);
+                let (min_proj_hi, min_proj_lo) = split_hi_lo(1.0e-6_f64 * c.dist2);
+                GpuShakeConstr {
+                    local_i,
+                    local_j,
+                    global_i: c.i as u32,
+                    global_j: c.j as u32,
+                    winv_i: wi,
+                    winv_j: wj,
+                    dist2_hi,
+                    dist2_lo,
+                    tol_dist2_hi,
+                    tol_dist2_lo,
+                    two_inv_msum_hi,
+                    two_inv_msum_lo,
+                    min_proj_hi,
+                    min_proj_lo,
+                    pad0: 0,
+                    pad1: 0,
+                }
+            };
+        for (atoms, constrs) in shake_comps_small {
+            let atom_offset = shake_atoms.len() as u32;
+            let constr_offset = shake_constrs.len() as u32;
+            for &a in &atoms {
+                shake_atoms.push(GpuShakeAtom {
+                    global_atom: a as u32,
+                    winv: p.shake.winv[a],
+                    pad0: 0,
+                    pad1: 0,
+                });
+            }
+            for c in &constrs {
+                let li = atoms.binary_search(&c.i).unwrap() as u32;
+                let lj = atoms.binary_search(&c.j).unwrap() as u32;
+                shake_constrs.push(make_constr(c, li, lj));
+            }
+            shake_comps.push(GpuShakeComp {
+                atom_offset,
+                n_atoms: atoms.len() as u32,
+                constr_offset,
+                n_constr: constrs.len() as u32,
+            });
+        }
+        for mols in shake_general_clusters {
+            let mol_offset = shake_mols.len() as u32;
+            let n_mols = mols.len() as u32;
+            let first_c = shake_constrs.len() as u32;
+            let mut total_c = 0u32;
+            for constrs in mols {
+                let c0 = shake_constrs.len() as u32;
+                let nc = constrs.len() as u32;
+                for c in &constrs {
+                    shake_constrs.push(make_constr(c, 0, 0));
+                }
+                shake_mols.push(GpuShakeMol {
+                    constr_offset: c0,
+                    n_constr: nc,
+                    pad0: 0,
+                    pad1: 0,
+                });
+                total_c += nc;
+            }
+            shake_comps.push(GpuShakeComp {
+                atom_offset: mol_offset,
+                n_atoms: n_mols,
+                constr_offset: first_c,
+                n_constr: total_c,
+            });
+        }
+        let shake_uni = ShakeUniforms {
+            n_small: n_shake_small as u32,
+            n_general: n_shake_general as u32,
+            strict: u32::from(strict),
+            max_iter: 1000,
+            record_iters: 0,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+        if self.resident.shake_comps.len < shake_comps.len() {
+            self.resident.shake_comps = Shared::new(&self.device, shake_comps.len().max(1))?;
+        }
+        self.resident.shake_comps.as_mut_slice()[..shake_comps.len()].copy_from_slice(&shake_comps);
+        if self.resident.shake_mols.len < shake_mols.len() {
+            self.resident.shake_mols = Shared::new(&self.device, shake_mols.len().max(1))?;
+        }
+        self.resident.shake_mols.as_mut_slice()[..shake_mols.len()].copy_from_slice(&shake_mols);
+        if self.resident.shake_atoms.len < shake_atoms.len() {
+            self.resident.shake_atoms = Shared::new(&self.device, shake_atoms.len().max(1))?;
+        }
+        self.resident.shake_atoms.as_mut_slice()[..shake_atoms.len()].copy_from_slice(&shake_atoms);
+        if self.resident.shake_constrs.len < shake_constrs.len() {
+            self.resident.shake_constrs = Shared::new(&self.device, shake_constrs.len().max(1))?;
+        }
+        self.resident.shake_constrs.as_mut_slice()[..shake_constrs.len()]
+            .copy_from_slice(&shake_constrs);
+        if self.resident.shake_ready.len < shake_constrs.len() {
+            self.resident.shake_ready = Shared::new(&self.device, shake_constrs.len().max(1))?;
+        }
+        if self.resident.shake_iters.len < shake_comps.len() {
+            self.resident.shake_iters = Shared::new(&self.device, shake_comps.len().max(1))?;
+        }
+        self.resident.shake_uni = shake_uni;
+        self.resident.shake_uniforms.as_mut_slice()[0] = shake_uni;
+        self.resident.n_shake_small = n_shake_small;
+        self.resident.n_shake_general = n_shake_general;
+
+        let has_constraints =
+            !lincs_comps.is_empty() || !settle_ox_u32.is_empty() || !shake_comps.is_empty();
         let (inv_dt_hi, inv_dt_lo) = split_hi_lo(1.0 / p.dt);
         self.resident.int_uni = IntegratorUniforms {
             natom: n as u32,
@@ -7177,6 +9289,83 @@ impl MetalPairs {
     }
 
     #[allow(unsafe_code)]
+    fn encode_shake(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        if self.resident.n_shake_small > 0 {
+            encoder.setComputePipelineState(&self.resident.shake_small_pipe);
+            for (index, buffer) in [
+                &self.atoms.buf,
+                &self.resident.x_old_hi.buf,
+                &self.resident.x_old_lo.buf,
+                &self.resident.shake_comps.buf,
+                &self.resident.shake_atoms.buf,
+                &self.resident.shake_constrs.buf,
+                &self.resident.batch_error_flag.buf,
+                &self.resident.shake_iters.buf,
+                &self.resident.shake_uniforms.buf,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // SAFETY: bindings 0..9 of `shake_small_components`, offset 0, buffers owned
+                // by `self`. Components have mutually disjoint atom sets validated in
+                // `sync_integrator`.
+                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+            }
+            encoder.dispatchThreads_threadsPerThreadgroup(
+                size(self.resident.n_shake_small),
+                size(self.resident.shake_small_width),
+            );
+        }
+        if self.resident.n_shake_general > 0 {
+            encoder.setComputePipelineState(&self.resident.shake_general_pipe);
+            for (index, buffer) in [
+                &self.atoms.buf,
+                &self.resident.x_old_hi.buf,
+                &self.resident.x_old_lo.buf,
+                &self.resident.shake_comps.buf,
+                &self.resident.shake_constrs.buf,
+                &self.resident.shake_ready.buf,
+                &self.resident.batch_error_flag.buf,
+                &self.resident.shake_iters.buf,
+                &self.resident.shake_uniforms.buf,
+                &self.resident.shake_mols.buf,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // SAFETY: bindings 0..10 of `shake_general_components`, offset 0, buffers owned
+                // by `self`. General clusters have disjoint atoms and disjoint constraint
+                // slices in `shake_ready`.
+                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+            }
+            encoder.dispatchThreads_threadsPerThreadgroup(
+                size(self.resident.n_shake_general),
+                size(self.resident.shake_general_width),
+            );
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn encode_inject_batch_error(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        let one = MTLSize {
+            width: 1,
+            height: 1,
+            depth: 1,
+        };
+        encoder.setComputePipelineState(&self.resident.inject_batch_error_pipe);
+        // SAFETY: binding 0 of `inject_batch_error` is `batch_error_flag` (1 u32), owned by `self`.
+        unsafe {
+            encoder.setBuffer_offset_atIndex(Some(&self.resident.batch_error_flag.buf), 0, 0)
+        };
+        encoder.dispatchThreads_threadsPerThreadgroup(one, one);
+    }
+
+    #[allow(unsafe_code)]
     fn encode_vel_and_ekin(
         &self,
         encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
@@ -7301,7 +9490,7 @@ impl MetalPairs {
         let t = Instant::now();
         let n = self.natom;
         let nwat = (self.natom - self.nat_solute) / 3;
-        let run_q = with_q && self.q.active;
+        let run_q = with_q && self.q.batch_kind != QKind::None;
         let (n_bonded_atoms, run_bonded, bonded_num_tg) =
             match self.bonded.as_ref().and_then(|mb| mb.gpu.as_ref()) {
                 Some(gb) if gb.uni.total_tids > 0 && gb.uni.n_bonded_atoms > 0 => {
@@ -7310,6 +9499,9 @@ impl MetalPairs {
                 _ => (0, false, 0),
             };
         let run_aux = self.full.aux.uni.total_tids > 0;
+        let run_aux_c1 = self.full.aux.c1_n_qq > 0
+            && matches!(self.full.aux.c1_kind, QKind::Beutler | QKind::Linear);
+        let any_aux = run_aux || run_aux_c1;
         let nsh = restraints.shells.len();
         let run_wpol = restraints.wpol_restr && nwat > 0 && nsh > 0 && nsh <= 16;
 
@@ -7415,7 +9607,7 @@ impl MetalPairs {
             pairs_active: 1,
             bonded_active: u32::from(run_bonded),
             q_active: u32::from(run_q),
-            aux_active: u32::from(run_aux),
+            aux_active: u32::from(any_aux),
             has_lrf: u32::from(self.full.lrf.has_lrf),
             fix_active: 1,
             wpol_active: u32::from(run_wpol),
@@ -7449,7 +9641,8 @@ impl MetalPairs {
         let encoder = command
             .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
             .expect("Metal: no compute encoder");
-        let has_constraints = self.resident.n_lincs_comps > 0 || self.resident.n_settle_waters > 0;
+        let has_lincs_settle = self.resident.n_lincs_comps > 0 || self.resident.n_settle_waters > 0;
+        let has_shake = self.resident.n_shake_small > 0 || self.resident.n_shake_general > 0;
         let n_steps = requests.len();
 
         for (s, req) in requests.iter().enumerate() {
@@ -7467,13 +9660,13 @@ impl MetalPairs {
             // Phase 1 instead of paying a dedicated Phase 2 pass.
             self.encode_pair_forces(&encoder, obs, true);
             if run_q {
-                self.encode_q_phase1(&encoder);
+                self.encode_q_phase1_batch(&encoder);
             }
             if run_bonded {
                 self.encode_bonded_phase1_full(&encoder, obs);
             }
-            if run_aux {
-                self.encode_aux_phase1(&encoder);
+            if any_aux {
+                self.encode_aux_phase1_batch(&encoder);
             }
             if run_wpol {
                 self.encode_wpol_shells_at(
@@ -7488,7 +9681,7 @@ impl MetalPairs {
 
             // Phase 2: Q-atom reduction (`q_phase2`).
             if run_q {
-                self.encode_q_phase2(&encoder);
+                self.encode_q_phase2_batch(&encoder);
                 // Barrier 2: Phase 2 -> Phase 3.
                 encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
             }
@@ -7514,11 +9707,14 @@ impl MetalPairs {
             // Barrier 4: Phase 4 -> Phase 5 (or Phase 6).
             encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
 
-            // Phase 5: concurrent `lincs_components` and `settle_waters`.
-            if has_constraints {
+            // Phase 5: constraints (LINCS/SETTLE, then SHAKE — matches `System::apply_constraints`).
+            if has_lincs_settle {
                 self.encode_lincs(&encoder);
                 self.encode_settle(&encoder);
-                // Barrier 5: Phase 5 -> Phase 6.
+                encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            }
+            if has_shake {
+                self.encode_shake(&encoder);
                 encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
             }
 
@@ -7532,6 +9728,9 @@ impl MetalPairs {
             // Phase 7: deterministic kinetic-energy sum, Berendsen thermostat,
             // `r_eff` update in `thermo_state`, and `step_temps[s]` write.
             self.encode_temp_update(&encoder, step_off);
+            if req.inject_error {
+                self.encode_inject_batch_error(&encoder);
+            }
 
             // Barrier 7: Phase 7 -> next step's Phase 1.
             if s + 1 < n_steps {
@@ -7555,6 +9754,20 @@ impl MetalPairs {
         });
         self.stats.submit += t.elapsed().as_secs_f64();
         Ok(())
+    }
+
+    /// Waits for and discards a previously submitted GPU batch (used only if an
+    /// earlier overlapped batch fails during CPU snapshot evaluation or I/O).
+    pub fn discard_pending_gpu_batch(&mut self) {
+        if let Some(p) = self.resident.pending_batch.take() {
+            p.command.waitUntilCompleted();
+            self.full.nonfinite_flag.as_mut_slice()[0] = 0;
+            self.resident.batch_error_flag.as_mut_slice()[0] = 0;
+            self.q.q_out.as_mut_slice().fill([0.0; 8]);
+            self.full.wpol.last_shells.clear();
+            self.resident.state_resident = false;
+            self.resident.last_downloaded_thermo = None;
+        }
     }
 
     /// Waits for [`Self::submit_gpu_batch`], checks GPU error/nonfinite/overflow
@@ -7885,12 +10098,17 @@ impl MetalPairs {
         let encoder = command
             .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
             .expect("Metal: no compute encoder");
-        let has_constraints = self.resident.n_lincs_comps > 0 || self.resident.n_settle_waters > 0;
+        let has_lincs_settle = self.resident.n_lincs_comps > 0 || self.resident.n_settle_waters > 0;
+        let has_shake = self.resident.n_shake_small > 0 || self.resident.n_shake_general > 0;
         self.encode_leap_frog_save(&encoder, 0);
         encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-        if has_constraints {
+        if has_lincs_settle {
             self.encode_lincs(&encoder);
             self.encode_settle(&encoder);
+            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        }
+        if has_shake {
+            self.encode_shake(&encoder);
             encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
         }
         self.encode_vel_and_ekin(&encoder, 0);
@@ -8161,6 +10379,457 @@ impl MetalPairs {
         true
     }
 
+    /// C1 diagnostic hook: evaluates the GPU Q-pair kernels for the active
+    /// batch Q method (Gapsys, Beutler, or linear) without touching `self.stats`.
+    pub fn check_q_batch(&mut self, x: &[f64], d_q: &mut [f64]) -> bool {
+        assert!(
+            self.pending.is_none() && self.resident.pending_batch.is_none(),
+            "Metal: check during a GPU pass"
+        );
+        self.resident.state_resident = false;
+        assert_eq!(
+            d_q.len(),
+            3 * self.natom,
+            "Metal: Q-pair gradient of the wrong length"
+        );
+        if self.q.batch_kind == QKind::None {
+            d_q.fill(0.0);
+            return false;
+        }
+        self.upload_positions(x);
+        let command = self
+            .queue
+            .commandBuffer()
+            .expect("Metal: no command buffer");
+        let encoder = command
+            .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+            .expect("Metal: no compute encoder");
+        self.encode_q_phase1_batch(&encoder);
+        encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        self.encode_q_phase2_batch(&encoder);
+        encoder.endEncoding();
+        command.commit();
+        command.waitUntilCompleted();
+        if command.status() != MTLCommandBufferStatus::Completed {
+            let why = command
+                .error()
+                .map_or_else(String::new, |e| e.localizedDescription().to_string());
+            panic!("Metal: the C1 Q-pair kernel failed: {why}");
+        }
+        let two = |h: f32, l: f32| f64::from(h) + f64::from(l);
+        for (r, g) in self
+            .q
+            .q_out
+            .as_slice()
+            .iter()
+            .zip(d_q.as_chunks_mut::<3>().0)
+        {
+            *g = [two(r[0], r[3]), two(r[1], r[4]), two(r[2], r[5])];
+        }
+        if !d_q.iter().all(|v| v.is_finite()) {
+            self.q.q_out.as_mut_slice().fill([0.0; 8]);
+        }
+        true
+    }
+
+    /// C1 diagnostic hook: runs one isolated full-force term (`Lrf`,
+    /// `Restraints`, `Watpol`, or `Qq`) using the C1 batch aux kernels
+    /// (`aux_qq_beutler` / `aux_qq_linear` / `aux_terms`) without touching `self.stats`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_c1_isolated(
+        &mut self,
+        term: FullTerm,
+        x: &[f64],
+        istep: usize,
+        last_tfree: f64,
+        restraints: &SphereRestraints,
+        d_out: &mut [f64],
+        shells_out: &mut [Shell],
+    ) -> FullGpuEnergies {
+        assert!(
+            self.pending.is_none() && self.resident.pending_batch.is_none(),
+            "Metal: check during a GPU pass"
+        );
+        self.resident.state_resident = false;
+        assert_eq!(d_out.len(), 3 * self.natom);
+        let n = self.natom;
+        let nwat = (self.natom - self.nat_solute) / 3;
+        let nsh = shells_out.len();
+        self.full.nonfinite_flag.as_mut_slice()[0] = 0;
+        self.upload_positions(x);
+
+        let run_aux_restraints = term == FullTerm::Restraints && self.full.aux.uni.total_tids > 0;
+        let run_aux_qq_gapsys =
+            term == FullTerm::Qq && self.full.aux.c1_n_qq == 0 && self.full.aux.uni.total_tids > 0;
+        let run_aux_qq_c1 = term == FullTerm::Qq && self.full.aux.c1_n_qq > 0;
+        let any_aux = run_aux_restraints || run_aux_qq_gapsys || run_aux_qq_c1;
+        let run_wpol =
+            term == FullTerm::Watpol && restraints.wpol_restr && nwat > 0 && nsh > 0 && nsh <= 16;
+        if any_aux {
+            // Zero aux slots first so un-dispatched terms contribute exact zero.
+            self.full.aux.slots.as_mut_slice().fill([0.0; 3]);
+        }
+        if run_aux_restraints || run_aux_qq_gapsys {
+            let mask = if term == FullTerm::Qq { 1 } else { 2 };
+            self.full.aux.uni.term_mask = mask;
+            self.full.aux.uniforms.as_mut_slice()[0] = self.full.aux.uni;
+        }
+        if run_wpol {
+            self.full.wpol.last_shells.clear();
+            self.upload_wpol_shells_if_needed(shells_out);
+            self.full.wpol.uniforms.as_mut_slice()[0] =
+                self.make_wpol_uniforms(nwat, shells_out, istep, restraints);
+        }
+        let shift = if restraints.fk_wsphere != 0.0 {
+            (f64::from(BOLTZ) * last_tfree / restraints.fk_wsphere).sqrt()
+        } else {
+            0.0
+        };
+        let (r_eff_hi, r_eff_lo) = split_hi_lo(restraints.rwat - shift);
+        self.full.combine_uniforms.as_mut_slice()[0] = CombineUniforms {
+            natom: n as u32,
+            nat_solute: self.nat_solute as u32,
+            n_bonded_atoms: 0,
+            pairs_active: 0,
+            bonded_active: 0,
+            q_active: 0,
+            aux_active: u32::from(any_aux),
+            has_lrf: u32::from(term == FullTerm::Lrf && self.full.lrf.has_lrf),
+            fix_active: u32::from(term == FullTerm::Restraints),
+            wpol_active: u32::from(run_wpol),
+            r_eff_hi,
+            r_eff_lo,
+            fk_wsphere: self.full.fix.fk_wsphere,
+            dwmz: self.full.fix.dwmz,
+            awmz: self.full.fix.awmz,
+            use_thermo_reff: 0,
+            xwcent_hi: self.full.fix.xwcent_hi,
+            pad1: 0.0,
+            xwcent_lo: self.full.fix.xwcent_lo,
+            pad2: 0.0,
+        };
+
+        let command = self
+            .queue
+            .commandBuffer()
+            .expect("Metal: no command buffer");
+        let encoder = command
+            .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+            .expect("Metal: no compute encoder");
+        if run_aux_restraints || run_aux_qq_gapsys {
+            self.encode_aux_phase1(&encoder);
+        }
+        if run_aux_qq_c1 {
+            self.encode_aux_qq_c1_phase1(&encoder);
+        }
+        if run_wpol {
+            self.encode_wpol_shells(&encoder, nsh);
+        }
+        if any_aux || run_wpol {
+            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        }
+        self.encode_combine(&encoder, true);
+        encoder.endEncoding();
+        command.commit();
+        command.waitUntilCompleted();
+        if command.status() != MTLCommandBufferStatus::Completed {
+            let why = command
+                .error()
+                .map_or_else(String::new, |e| e.localizedDescription().to_string());
+            panic!("Metal: C1 isolated check failed: {why}");
+        }
+        if run_aux_restraints || run_aux_qq_gapsys {
+            self.full.aux.uni.term_mask = 3;
+            self.full.aux.uniforms.as_mut_slice()[0] = self.full.aux.uni;
+        }
+        let two = |h: f32, l: f32| f64::from(h) + f64::from(l);
+        for (r, g) in self
+            .full
+            .f_tot
+            .as_slice()
+            .iter()
+            .zip(d_out.as_chunks_mut::<3>().0)
+        {
+            *g = [two(r[0], r[3]), two(r[1], r[4]), two(r[2], r[5])];
+        }
+        let mut acc = [0.0f64; 10];
+        for r in &self.full.tg_energies.as_slice()[..self.full.combine_num_tg] {
+            for c in 0..10 {
+                acc[c] += two(r[c], r[10 + c]);
+            }
+        }
+        let mut e_wpol = 0.0f64;
+        if run_wpol {
+            let src = &self.full.wpol.shells.as_slice()[..nsh];
+            for (dst, gs) in shells_out[..nsh].iter_mut().zip(src) {
+                dst.avtheta = gs.avtheta;
+                dst.avn_insh = gs.avn_insh;
+                dst.theta_corr = gs.theta_corr;
+                dst.n_insh = gs.n_insh as usize;
+                e_wpol += f64::from(gs.energy);
+            }
+            self.full.wpol.last_shells.clear();
+        }
+        FullGpuEnergies {
+            pairs: [0.0; 6],
+            bonded: [0.0; 4],
+            lrf: acc[6],
+            fix: acc[7],
+            shell: acc[8],
+            radial: acc[9],
+            water_pol: e_wpol,
+        }
+    }
+
+    /// C1 diagnostic hook: runs one full-GPU force + energy pass (ordinary pairs,
+    /// Beutler/linear/Gapsys Q-pairs + Q-Q, solute bonded, LRF, restraints,
+    /// watpol) into `(d_out, FullGpuEnergies)` without touching `self.stats`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_c1_full_force(
+        &mut self,
+        x: &[f64],
+        istep: usize,
+        last_tfree: f64,
+        restraints: &SphereRestraints,
+        with_bonded: bool,
+        with_q: bool,
+        d_out: &mut [f64],
+        shells_out: &mut [Shell],
+    ) -> Option<FullGpuEnergies> {
+        assert!(
+            self.pending.is_none() && self.resident.pending_batch.is_none(),
+            "Metal: check during a GPU pass"
+        );
+        self.resident.state_resident = false;
+        assert_eq!(d_out.len(), 3 * self.natom);
+        let n = self.natom;
+        let nwat = (self.natom - self.nat_solute) / 3;
+        let run_q = with_q && self.q.batch_kind != QKind::None;
+        let (n_bonded_atoms, run_bonded) = if with_bonded {
+            match self.bonded.as_ref().and_then(|mb| mb.gpu.as_ref()) {
+                Some(gb) if gb.uni.total_tids > 0 && gb.uni.n_bonded_atoms > 0 => {
+                    (gb.uni.n_bonded_atoms, true)
+                }
+                _ => (0, false),
+            }
+        } else {
+            (0, false)
+        };
+        let run_aux = self.full.aux.uni.total_tids > 0;
+        let run_aux_c1 = self.full.aux.c1_n_qq > 0
+            && matches!(self.full.aux.c1_kind, QKind::Beutler | QKind::Linear);
+        let any_aux = run_aux || run_aux_c1;
+        let nsh = shells_out.len();
+        let run_wpol = restraints.wpol_restr && nwat > 0 && nsh > 0 && nsh <= 16;
+
+        self.full.nonfinite_flag.as_mut_slice()[0] = 0;
+        self.upload_positions(x);
+        if run_aux && self.full.aux.uni.term_mask != 3 {
+            self.full.aux.uni.term_mask = 3;
+            self.full.aux.uniforms.as_mut_slice()[0] = self.full.aux.uni;
+        }
+        if run_wpol {
+            self.full.wpol.last_shells.clear();
+            self.upload_wpol_shells_if_needed(shells_out);
+            self.full.wpol.uniforms.as_mut_slice()[0] =
+                self.make_wpol_uniforms(nwat, shells_out, istep, restraints);
+        }
+        let shift = if restraints.fk_wsphere != 0.0 {
+            (f64::from(BOLTZ) * last_tfree / restraints.fk_wsphere).sqrt()
+        } else {
+            0.0
+        };
+        let (r_eff_hi, r_eff_lo) = split_hi_lo(restraints.rwat - shift);
+        self.full.combine_uniforms.as_mut_slice()[0] = CombineUniforms {
+            natom: n as u32,
+            nat_solute: self.nat_solute as u32,
+            n_bonded_atoms,
+            pairs_active: 1,
+            bonded_active: u32::from(run_bonded),
+            q_active: u32::from(run_q),
+            aux_active: u32::from(any_aux),
+            has_lrf: u32::from(self.full.lrf.has_lrf),
+            fix_active: 1,
+            wpol_active: u32::from(run_wpol),
+            r_eff_hi,
+            r_eff_lo,
+            fk_wsphere: self.full.fix.fk_wsphere,
+            dwmz: self.full.fix.dwmz,
+            awmz: self.full.fix.awmz,
+            use_thermo_reff: 0,
+            xwcent_hi: self.full.fix.xwcent_hi,
+            pad1: 0.0,
+            xwcent_lo: self.full.fix.xwcent_lo,
+            pad2: 0.0,
+        };
+
+        let command = self
+            .queue
+            .commandBuffer()
+            .expect("Metal: no command buffer");
+        let encoder = command
+            .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+            .expect("Metal: no compute encoder");
+        self.encode_pair_forces(&encoder, true, true);
+        if run_q {
+            self.encode_q_phase1_batch(&encoder);
+        }
+        if run_bonded {
+            self.encode_bonded_phase1_full(&encoder, true);
+        }
+        if any_aux {
+            self.encode_aux_phase1_batch(&encoder);
+        }
+        if run_wpol {
+            self.encode_wpol_shells(&encoder, nsh);
+        }
+        encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        if run_q {
+            self.encode_q_phase2_batch(&encoder);
+            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        }
+        self.encode_combine(&encoder, true);
+        encoder.endEncoding();
+        command.commit();
+        command.waitUntilCompleted();
+        if command.status() != MTLCommandBufferStatus::Completed {
+            let why = command
+                .error()
+                .map_or_else(String::new, |e| e.localizedDescription().to_string());
+            panic!("Metal: C1 full-force check failed: {why}");
+        }
+        if self.full.nonfinite_flag.as_slice()[0] != 0 {
+            self.full.nonfinite_flag.as_mut_slice()[0] = 0;
+            self.q.q_out.as_mut_slice().fill([0.0; 8]);
+            self.full.wpol.last_shells.clear();
+            return None;
+        }
+        let two = |h: f32, l: f32| f64::from(h) + f64::from(l);
+        for (r, g) in self
+            .full
+            .f_tot
+            .as_slice()
+            .iter()
+            .zip(d_out.as_chunks_mut::<3>().0)
+        {
+            *g = [two(r[0], r[3]), two(r[1], r[4]), two(r[2], r[5])];
+        }
+        let mut acc = [0.0f64; 10];
+        for r in &self.full.tg_energies.as_slice()[..self.full.combine_num_tg] {
+            for c in 0..10 {
+                acc[c] += two(r[c], r[10 + c]);
+            }
+        }
+        let mut bonded = [0.0f64; 4];
+        if run_bonded {
+            let gb = self
+                .bonded
+                .as_ref()
+                .and_then(|mb| mb.gpu.as_ref())
+                .expect("GPU bonded");
+            for r in &gb.tg_energies.as_slice()[..gb.num_tg] {
+                for c in 0..4 {
+                    bonded[c] += two(r[c], r[4 + c]);
+                }
+            }
+        }
+        let mut e_wpol = 0.0f64;
+        if run_wpol {
+            let src = &self.full.wpol.shells.as_slice()[..nsh];
+            for (dst, gs) in shells_out[..nsh].iter_mut().zip(src) {
+                dst.avtheta = gs.avtheta;
+                dst.avn_insh = gs.avn_insh;
+                dst.theta_corr = gs.theta_corr;
+                dst.n_insh = gs.n_insh as usize;
+                e_wpol += f64::from(gs.energy);
+            }
+            self.full.wpol.last_shells.clear();
+        }
+        Some(FullGpuEnergies {
+            pairs: [
+                0.5 * acc[0],
+                0.5 * acc[1],
+                0.5 * acc[2],
+                0.5 * acc[3],
+                0.5 * acc[4],
+                0.5 * acc[5],
+            ],
+            bonded,
+            lrf: acc[6],
+            fix: acc[7],
+            shell: acc[8],
+            radial: acc[9],
+            water_pol: e_wpol,
+        })
+    }
+
+    /// C1 diagnostic hook: runs ONLY the GPU SHAKE kernels on `(x_old, x_unconstrained)`
+    /// with per-component iteration recording enabled, returning `(x_constrained, iters)`.
+    pub fn check_shake_step(
+        &mut self,
+        x_old: &[f64],
+        x_unconstrained: &[f64],
+    ) -> Result<(Vec<f64>, Vec<u32>), String> {
+        assert!(
+            self.pending.is_none() && self.resident.pending_batch.is_none(),
+            "Metal: check during a GPU pass"
+        );
+        assert_eq!(x_old.len(), 3 * self.natom);
+        assert_eq!(x_unconstrained.len(), 3 * self.natom);
+        assert!(
+            self.resident.active,
+            "Metal: sync_integrator must succeed first"
+        );
+        self.resident.state_resident = false;
+        self.resident.last_downloaded_thermo = None;
+
+        self.upload_positions(x_unconstrained);
+        let origin = self.origin;
+        {
+            let xoh = self.resident.x_old_hi.as_mut_slice();
+            let xol = self.resident.x_old_lo.as_mut_slice();
+            for (i, xi) in x_old.as_chunks::<3>().0.iter().enumerate() {
+                let (h, l) = split_vec3(*xi, origin);
+                xoh[i] = [h[0], h[1], h[2], 0.0];
+                xol[i] = [l[0], l[1], l[2], 0.0];
+            }
+        }
+        let n_comps = self.resident.n_shake_small + self.resident.n_shake_general;
+        self.resident.shake_iters.as_mut_slice()[..n_comps].fill(0);
+        self.resident.batch_error_flag.as_mut_slice()[0] = 0;
+        let saved_uni = self.resident.shake_uni;
+        let mut diag_uni = saved_uni;
+        diag_uni.record_iters = 1;
+        self.resident.shake_uniforms.as_mut_slice()[0] = diag_uni;
+
+        let command = self
+            .queue
+            .commandBuffer()
+            .expect("Metal: no command buffer");
+        let encoder = command
+            .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+            .expect("Metal: no compute encoder");
+        self.encode_shake(&encoder);
+        encoder.endEncoding();
+        command.commit();
+        command.waitUntilCompleted();
+        self.resident.shake_uniforms.as_mut_slice()[0] = saved_uni;
+        if command.status() != MTLCommandBufferStatus::Completed {
+            let why = command
+                .error()
+                .map_or_else(String::new, |e| e.localizedDescription().to_string());
+            panic!("Metal: SHAKE check command buffer failed: {why}");
+        }
+        let err_flag = self.resident.batch_error_flag.as_slice()[0];
+        if err_flag != 0 {
+            return Err(format!("GPU SHAKE flagged error bitmask {err_flag:#x}"));
+        }
+        let mut x_out = vec![0.0; 3 * self.natom];
+        self.download_positions_from_atoms(&mut x_out);
+        let iters = self.resident.shake_iters.as_slice()[..n_comps].to_vec();
+        Ok((x_out, iters))
+    }
+
     /// The table's terms in f64 at `x`, with the absolute sums of the
     /// error bounds (validation only).
     pub fn reference(&self, x: &[f64]) -> Reference {
@@ -8350,13 +11019,13 @@ impl MetalPairs {
         let t_q1 = run_timed(
             &self.queue,
             Box::new(|enc| {
-                self.encode_q_phase1(enc);
+                self.encode_q_phase1_batch(enc);
             }),
         );
         let t_q2 = run_timed(
             &self.queue,
             Box::new(|enc| {
-                self.encode_q_phase2(enc);
+                self.encode_q_phase2_batch(enc);
             }),
         );
         let t_bonded = run_timed(
@@ -8368,7 +11037,7 @@ impl MetalPairs {
         let t_aux = run_timed(
             &self.queue,
             Box::new(|enc| {
-                self.encode_aux_phase1(enc);
+                self.encode_aux_phase1_batch(enc);
             }),
         );
         let t_wpol = run_timed(
@@ -8418,9 +11087,9 @@ impl MetalPairs {
             &self.queue,
             Box::new(|enc| {
                 self.encode_pair_forces(enc, false, true);
-                self.encode_q_phase1(enc);
+                self.encode_q_phase1_batch(enc);
                 self.encode_bonded_phase1_full(enc, false);
-                self.encode_aux_phase1(enc);
+                self.encode_aux_phase1_batch(enc);
                 self.encode_wpol_shells_at(enc, nsh, &self.resident.step_wpol_unis.buf, 0);
             }),
         );
@@ -8548,6 +11217,26 @@ impl MetalPairs {
             }),
         );
         restore(self);
+        let t_shake = if self.resident.n_shake_small + self.resident.n_shake_general > 0 {
+            let cmd = self.queue.commandBuffer().unwrap();
+            let enc = cmd
+                .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+                .unwrap();
+            self.encode_combine_and_leap_grad(&enc);
+            enc.endEncoding();
+            cmd.commit();
+            cmd.waitUntilCompleted();
+            let ts = run_timed(
+                &self.queue,
+                Box::new(|enc| {
+                    self.encode_shake(enc);
+                }),
+            );
+            restore(self);
+            ts
+        } else {
+            0.0
+        };
         let t_vel = run_timed(
             &self.queue,
             Box::new(|enc| {
@@ -8588,6 +11277,7 @@ impl MetalPairs {
              combine_leap(fusd):{t_combine_leap:.4} (unfused={:.4}: comb={t_combine:.4} + leap={t_leap:.4})\n  \
              lincs:             {t_lincs:.4} (s1={}, s2={}, s3={}, oth={}, err={lincs_err_flag}, conc+settle={t_lincs_settle:.4})\n  \
              settle:            {t_settle:.4}\n  \
+             shake:             {t_shake:.4} (small={}, gen={})\n  \
              vel_and_ekin:      {t_vel:.4}\n  \
              temp_update:       {t_temp:.4}\n  \
              gpu_list_lrf_reb:  {t_rebuild:.4} ({:.4} ms/step @ 25)\n    \
@@ -8607,11 +11297,14 @@ impl MetalPairs {
                 - self.resident.n_lincs_single
                 - self.resident.n_lincs_star2
                 - self.resident.n_lincs_star3,
+            self.resident.n_shake_small,
+            self.resident.n_shake_general,
             t_rebuild / 25.0,
             t_p1_with_wpol
                 + t_q2
                 + t_combine_leap
                 + t_lincs_settle
+                + t_shake
                 + t_vel
                 + t_temp
                 + t_rebuild / 25.0

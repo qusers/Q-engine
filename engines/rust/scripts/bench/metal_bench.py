@@ -148,6 +148,7 @@ def main():
     a.add_argument("--long", type=int, default=1200)
     a.add_argument("--alt", action="append", default=[], help="LABEL=BINARY for configurations engine@LABEL")
     a.add_argument("--profile", help="comma-separated configurations: one RUSTFEP_PROFILE=1 run each, printed")
+    a.add_argument("--pause", type=float, default=0.0, help="seconds to sleep between runs (thermal cool-down)")
     args = a.parse_args()
     args.alt = dict(v.split("=", 1) for v in args.alt)
     stamp = time.strftime("%Y%m%d_%H%M%S")
@@ -156,7 +157,10 @@ def main():
     lock = open("/tmp/rustfep_heavy.lock", "w")
     fcntl.flock(lock, fcntl.LOCK_EX)
     if args.profile:
-        for c in args.profile.split(","):
+        prof_configs = args.profile.split(",")
+        for idx, c in enumerate(prof_configs):
+            if idx > 0 and args.pause > 0:
+                time.sleep(args.pause)
             _, d = timed(c, args.long, "profile", args, {"RUSTFEP_PROFILE": "1"})
             print(f"== {c} ({args.long} steps), {power_state()}")
             print((d / "stderr.log").read_text())
@@ -166,9 +170,13 @@ def main():
     began, state, busy = time.time(), [system_state()], [load()]
     per_step = {c: [] for c in configs}
     wall = {c: [] for c in configs}
+    first_run = True
     for r in range(args.rounds):
         order = configs[r % len(configs):] + configs[:r % len(configs)]
         for c in order:
+            if not first_run and args.pause > 0:
+                time.sleep(args.pause)
+            first_run = False
             t_short, _ = timed(c, args.short, f"r{r}", args)
             t_long, _ = timed(c, args.long, f"r{r}", args)
             v = 1000 * (t_long - t_short) / (args.long - args.short)
@@ -182,7 +190,7 @@ def main():
                    "long_wall_s_median": statistics.median(wall[c]), "long_wall_s": wall[c]}
                for c, v in per_step.items()}
     record = {"label": args.label, "workload": "relaxed thrombin sphere (scripts/bench/metal_systems.py)",
-              "short_steps": args.short, "long_steps": args.long, "rounds": args.rounds,
+              "short_steps": args.short, "long_steps": args.long, "rounds": args.rounds, "pause_s": args.pause,
               "platform": platform.platform(), "machine": platform.machine(), "power": power_state(),
               "sleep_events": slept, "sleep_assertion_held": awake is not None and awake.poll() is None,
               "system_state_start_end": state, "busiest_processes_start_end": busy,

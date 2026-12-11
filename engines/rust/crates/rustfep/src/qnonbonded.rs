@@ -129,7 +129,7 @@ pub struct QPairs {
     qstate: Vec<AtomParams>,
     // Q–ordinary and Q–Q LJ coefficients by ordered types and code.
     qlj: Vec<[f64; 2]>,
-    qq_lj: Vec<[f64; 2]>,
+    pub(crate) qq_lj: Vec<[f64; 2]>,
     // Three solvent sites per Q atom and state. Each stores both LJ
     // factors and Q's corresponding soft-core lookup value.
     water: Vec<[[f64; 3]; 3]>,
@@ -506,7 +506,7 @@ impl QPairs {
     }
 
     #[inline]
-    fn q_lj(&self, qt: u32, tj: u32, code: u8) -> [f64; 2] {
+    pub(crate) fn q_lj(&self, qt: u32, tj: u32, code: u8) -> [f64; 2] {
         self.qlj[(qt as usize * self.natyps + tj as usize) * 3 + usize::from(code - 1)]
     }
 

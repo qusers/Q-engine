@@ -5894,3 +5894,1971 @@ fn metal_gpu_phase_breakdown() {
     let (_, rep) = sys500.metal_report().unwrap();
     println!("End-to-end 500-step production Gapsys batch: {wall_ms:.4} ms/step wall\n{rep}");
 }
+
+// ============================================================================
+// Increment 10 / C1: Beutler, linear soft-core Q kernels, and GPU SHAKE
+// ============================================================================
+
+type C1Edit = fn(&str) -> String;
+
+/// Helper: relative RMS difference `||a - b||_2 / ||b||_2`.
+fn rel_rms_error(a: &[f64], b: &[f64]) -> f64 {
+    let mut sq_diff = 0.0f64;
+    let mut sq_ref = 0.0f64;
+    for (&x, &y) in a.iter().zip(b) {
+        let d = x - y;
+        sq_diff += d * d;
+        sq_ref += y * y;
+    }
+    if sq_ref > 0.0 {
+        (sq_diff / sq_ref).sqrt()
+    } else {
+        sq_diff.sqrt()
+    }
+}
+
+/// Helper: build the benchmark Gapsys (G), Beutler (B), or Linear (L) thrombin system.
+fn c1_thrombin_system(
+    kind: &str,
+    steps: usize,
+    edit_inp: impl Fn(&str) -> String,
+) -> (System, input::QdynInput, Vec<f64>, Vec<f64>) {
+    let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+    let fep_src = match kind {
+        "gapsys" => nonlinear_fep_text("GAPSYS"),
+        "beutler" => nonlinear_fep_text("BEUTLER"),
+        _ => std::fs::read_to_string(fixture("solvated/thrombin_mid.fep")).unwrap(),
+    };
+    let fep = fep::load(&fep_src, &top).unwrap();
+    let inp_src = if matches!(kind, "gapsys" | "beutler") {
+        nonlinear_input_text(steps)
+    } else {
+        let meta: Value = serde_json::from_str(
+            &std::fs::read_to_string(fixture("solvated/thrombin_relaxed.json")).unwrap(),
+        )
+        .unwrap();
+        let base = meta["input"].as_str().unwrap();
+        base.replace("steps                     5001", &format!("steps                     {steps}"))
+            .replace("output                    1\n", "output                    25\n")
+            .replace("energy                    0", "energy                    10")
+            .replace("trajectory                0", "trajectory                100")
+            .replace(
+                "final                     final.re",
+                "final                     final.re\nenergy                    run.en\ntrajectory                run.dcd",
+            )
+    };
+    let inp = input::parse(&edit_inp(&inp_src)).unwrap();
+    let mut sys = System::new(&top, Some(&fep), &inp);
+    let data = std::fs::read(fixture("solvated/thrombin_relaxed.re")).unwrap();
+    let mut r = restart::Restart::read(&data, top.nat_pro, false).unwrap();
+    let nsh = sys.restraints.shells.len();
+    if let Some(t) = r.theta_corr(nsh).unwrap() {
+        for (s, tv) in sys.restraints.shells.iter_mut().zip(&t) {
+            s.theta_corr = *tv;
+        }
+    }
+    sys.project_initial(&mut r.x).unwrap();
+    (sys, inp, r.x, r.v)
+}
+
+/// Checks a C1 GPU Q-pair gradient against its f64 CPU oracle using the a priori
+/// f32 bound (`200 * u * S_k + 1e-9` per component, `200 * u * sqrt(Σ 2 t²) + 1e-9 * sqrt(3N)`
+/// L2, rel RMS `<= 1e-5`, net `< 1e-6`).
+fn within_c1_q_policy(label: &str, check: &rustfep::md::MetalC1QCheck) -> (f64, f64, f64, f64) {
+    assert!(check.active, "{label}: C1 GPU Q kernel did not activate");
+    let r = &check.reference;
+    let n = check.gpu_grad.len();
+    let (mut worst, mut worst_abs, mut sq_diff, mut sq_ref) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for k in 0..n {
+        let diff = (check.gpu_grad[k] - check.cpu_grad[k]).abs();
+        let bound = 200.0 * U * r.abs[k] + 1e-9;
+        assert!(
+            diff <= bound,
+            "{label}: Q gradient {k}: |{} - {}| = {diff:e} > {bound:e} (S_k={:e})",
+            check.gpu_grad[k],
+            check.cpu_grad[k],
+            r.abs[k]
+        );
+        worst = worst.max(diff / bound);
+        worst_abs = worst_abs.max(diff);
+        sq_diff += diff * diff;
+        sq_ref += check.cpu_grad[k] * check.cpu_grad[k];
+    }
+    let norm = sq_diff.sqrt();
+    let norm_bound = 200.0 * U * r.squares.sqrt() + 1e-9 * (n as f64).sqrt();
+    assert!(
+        norm <= norm_bound,
+        "{label}: Q L2 norm {norm:e} > {norm_bound:e}"
+    );
+    let rel_rms = if sq_ref > 0.0 {
+        (sq_diff / sq_ref).sqrt()
+    } else {
+        norm
+    };
+    assert!(rel_rms <= 1e-5, "{label}: Q rel RMS {rel_rms:e} > 1e-5");
+    let mut net = [0.0f64; 3];
+    for g in check.gpu_grad.as_chunks::<3>().0 {
+        for c in 0..3 {
+            net[c] += g[c];
+        }
+    }
+    let net_norm = (net[0] * net[0] + net[1] * net[1] + net[2] * net[2]).sqrt();
+    assert!(net_norm < 1e-6, "{label}: Q net force {net_norm:e} >= 1e-6");
+    (worst, worst_abs, rel_rms, net_norm)
+}
+
+/// Verifies SHAKE constraints in f64:
+/// - For Q dev strict SHAKE (`strict == true`), every constraint in every
+///   molecule MUST satisfy `|d0^2 - r^2| < STRICT_TOL * d0^2` simultaneously.
+/// - For Q main SHAKE (`strict == false`), Q main's own algorithm marks
+///   `ready[ic]` once and can perturb an earlier ready constraint when a
+///   coupled bond iterates later; when `cpu_ref_x` is provided, we verify
+///   that GPU reproduces CPU's constraint residuals to `<= 1e-8` AND satisfies
+///   `f64::from(0.0001f32) * d0^2` on every constraint that CPU satisfies.
+fn check_shake_tolerance_f64(
+    label: &str,
+    sys: &System,
+    x: &[f64],
+    cpu_ref_x: Option<&[f64]>,
+) -> (f64, f64) {
+    let tol = if sys.shake.strict {
+        rustfep::shake::STRICT_TOL
+    } else {
+        f64::from(0.0001_f32)
+    };
+    let x3 = x.as_chunks::<3>().0;
+    let c3 = cpu_ref_x.map(|cx| cx.as_chunks::<3>().0);
+    let mut max_rel = 0.0f64;
+    let mut max_ratio = 0.0f64;
+    for (im, m) in sys.shake.molecules.iter().enumerate() {
+        for (ic, c) in m.iter().enumerate() {
+            let dx = [
+                x3[c.i][0] - x3[c.j][0],
+                x3[c.i][1] - x3[c.j][1],
+                x3[c.i][2] - x3[c.j][2],
+            ];
+            let r2 = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
+            let diff = (c.dist2 - r2).abs();
+            let bound = tol * c.dist2;
+            assert!(
+                r2.is_finite(),
+                "{label}: SHAKE mol {im} constr {ic} nonfinite r2"
+            );
+            if sys.shake.strict && c3.is_none() {
+                assert!(
+                    diff < bound,
+                    "{label}: strict SHAKE mol {im} constr {ic} ({}-{}): |d0^2 - r^2| = {diff:.3e} >= {bound:.3e}",
+                    c.i,
+                    c.j
+                );
+            } else if let Some(cx3) = c3 {
+                let cdx = [
+                    cx3[c.i][0] - cx3[c.j][0],
+                    cx3[c.i][1] - cx3[c.j][1],
+                    cx3[c.i][2] - cx3[c.j][2],
+                ];
+                let cr2 = cdx[0] * cdx[0] + cdx[1] * cdx[1] + cdx[2] * cdx[2];
+                let cdiff = (c.dist2 - cr2).abs();
+                assert!(
+                    (r2 - cr2).abs() <= 1e-8,
+                    "{label}: SHAKE mol {im} constr {ic}: |r2_gpu - r2_cpu| = {:.3e} > 1e-8",
+                    (r2 - cr2).abs()
+                );
+                if cdiff < bound {
+                    assert!(
+                        diff < bound,
+                        "{label}: SHAKE mol {im} constr {ic}: CPU passed ({cdiff:.3e}) but GPU failed ({diff:.3e} >= {bound:.3e})"
+                    );
+                }
+            } else {
+                // Multi-step trajectory check under Q main rule: all coupled water
+                // bonds remain tightly bounded (Q main's `ready[]` drift is <= 1e-2).
+                assert!(
+                    diff / c.dist2 < 2e-2,
+                    "{label}: Q-main SHAKE mol {im} constr {ic}: excessive rel d2 err {:.3e}",
+                    diff / c.dist2
+                );
+            }
+            max_rel = max_rel.max(diff / c.dist2);
+            max_ratio = max_ratio.max(diff / bound);
+        }
+    }
+    (max_rel, max_ratio)
+}
+
+/// C1(a): Static per-term parity vs f64 CPU kernels for Beutler (B) and Linear (L),
+/// including soft-core interior / close range, lambda endpoints `(1,0)` and `(0,1)`,
+/// plain linear (`sc == 0`) vs softcore-table linear (`sc > 0`), and geometric rule.
+#[test]
+fn metal_c1_static_parity_beutler_and_linear() {
+    // 1. Beutler (B) at relaxed midpoint, close range, and endpoints (1,0) & (0,1).
+    for (tag, lam) in [
+        ("B_mid", [0.5, 0.5]),
+        ("B_end10", [1.0, 0.0]),
+        ("B_end01", [0.0, 1.0]),
+    ] {
+        let (mut sys, _, x, _) = c1_thrombin_system("beutler", 10, |s| {
+            let mut out = s.replace("0.500 0.500", &format!("{:.3} {:.3}", lam[0], lam[1]));
+            if lam[1] != 0.5 {
+                out = out.replace("0.408\n0.500\n0.592", &format!("{:.3}", lam[1]));
+            }
+            out
+        });
+        sys.set_metal(true).unwrap();
+        sys.make_pair_lists(&x);
+        let qchk = sys.metal_c1_q_check(&x).unwrap();
+        let (qw, qa, qrms, qnet) = within_c1_q_policy(tag, &qchk);
+
+        let fchk = sys.metal_c1_force_check(0, &x).unwrap();
+        assert!(fchk.full_gpu_active, "{tag}: full GPU C1 did not activate");
+        let rel_tot = rel_rms_error(&fchk.gpu_grad, &fchk.cpu_grad);
+        let rel_qq = rel_rms_error(&fchk.qq_gpu, &fchk.qq_cpu);
+        let rel_lrf = rel_rms_error(&fchk.lrf_gpu, &fchk.lrf_cpu);
+        let rel_rest = rel_rms_error(&fchk.restraints_gpu, &fchk.restraints_cpu);
+        let rel_wpol = rel_rms_error(&fchk.watpol_gpu, &fchk.watpol_cpu);
+        assert!(rel_tot <= 1e-5, "{tag}: total rel RMS {rel_tot:.3e} > 1e-5");
+        assert!(rel_qq <= 1e-5, "{tag}: QQ rel RMS {rel_qq:.3e} > 1e-5");
+        assert!(rel_lrf <= 1e-5, "{tag}: LRF rel RMS {rel_lrf:.3e} > 1e-5");
+        assert!(
+            rel_rest <= 1e-5,
+            "{tag}: restraints rel RMS {rel_rest:.3e} > 1e-5"
+        );
+        assert!(
+            rel_wpol <= 1e-5,
+            "{tag}: watpol rel RMS {rel_wpol:.3e} > 1e-5"
+        );
+        assert_eq!(
+            q_and_foreign_energy_bits(&fchk.gpu_energies, &sys.lambdas),
+            q_and_foreign_energy_bits(&fchk.cpu_energies, &sys.lambdas),
+            "{tag}: EQ differs in bits from CPU fast mode"
+        );
+        assert_non_q_energies_close(tag, &fchk.gpu_energies, &fchk.cpu_energies, &sys.lambdas);
+        println!(
+            "C1(a) {tag}: Q ratio={qw:.4}, max|dg|={qa:.3e}, Q_rms={qrms:.3e}, Q_net={qnet:.3e}, \
+             soft_terms={}, tot_rms={rel_tot:.3e}, qq_rms={rel_qq:.3e}, lrf_rms={rel_lrf:.3e}, \
+             rest_rms={rel_rest:.3e}, wpol_rms={rel_wpol:.3e}",
+            qchk.reference.soft_count
+        );
+    }
+
+    // 1b. Beutler close range (r = 0.25 A inside soft core for both solute partner and water).
+    {
+        let (mut sys, _, x0, _) = c1_thrombin_system("beutler", 10, str::to_string);
+        sys.set_metal(true).unwrap();
+        sys.make_pair_lists(&x0);
+        let (qp, _) = sys.q.as_ref().unwrap();
+        let nl = qp.nonlinear.as_deref().unwrap();
+        let qi_atom = qp.iqseq[(0..qp.iqseq.len())
+            .find(|&iq| nl.enabled[iq][0] && qp.qcrg[iq][0] != 0.0)
+            .unwrap()];
+        let qi_pos = [x0[3 * qi_atom], x0[3 * qi_atom + 1], x0[3 * qi_atom + 2]];
+        let j_sol = (0..sys.nat_solute)
+            .find(|&j| !sys.sp.is_q[j] && !sys.sp.excl[j] && sys.sp.crg[j] != 0.0)
+            .unwrap();
+        let o_wat = (0..sys.sv.nwat)
+            .map(|w| sys.sv.nat_solute + 3 * w)
+            .find(|&o| !sys.sp.excl[o])
+            .unwrap();
+        let mut x = x0.clone();
+        x[3 * j_sol] = qi_pos[0] + 0.25;
+        x[3 * j_sol + 1] = qi_pos[1];
+        x[3 * j_sol + 2] = qi_pos[2];
+        let dx_w = [
+            qi_pos[0] - 0.25 - x[3 * o_wat],
+            qi_pos[1] - x[3 * o_wat + 1],
+            qi_pos[2] - x[3 * o_wat + 2],
+        ];
+        for a in 0..3 {
+            for c in 0..3 {
+                x[3 * (o_wat + a) + c] += dx_w[c];
+            }
+        }
+        let qchk = sys.metal_c1_q_check(&x).unwrap();
+        let (qw, qa, qrms, qnet) = within_c1_q_policy("B_close_0.25A", &qchk);
+        println!(
+            "C1(a) B_close_0.25A: Q ratio={qw:.4}, max|dg|={qa:.3e}, Q_rms={qrms:.3e}, \
+             Q_net={qnet:.3e}, soft_terms={}",
+            qchk.reference.soft_count
+        );
+    }
+
+    // 2. Linear (L) with softcore table (`sc > 0`) at midpoint, close range, and endpoints.
+    for (tag, lam) in [
+        ("L_sc_mid", [0.5, 0.5]),
+        ("L_sc_end10", [1.0, 0.0]),
+        ("L_sc_end01", [0.0, 1.0]),
+    ] {
+        let (mut sys, _, x, _) = c1_thrombin_system("linear", 10, |s| {
+            s.replace("0.500 0.500", &format!("{:.3} {:.3}", lam[0], lam[1]))
+        });
+        sys.set_metal(true).unwrap();
+        sys.make_pair_lists(&x);
+        let qchk = sys.metal_c1_q_check(&x).unwrap();
+        let (qw, qa, qrms, qnet) = within_c1_q_policy(tag, &qchk);
+
+        let fchk = sys.metal_c1_force_check(0, &x).unwrap();
+        assert!(fchk.full_gpu_active, "{tag}: full GPU C1 did not activate");
+        let rel_tot = rel_rms_error(&fchk.gpu_grad, &fchk.cpu_grad);
+        let rel_qq = rel_rms_error(&fchk.qq_gpu, &fchk.qq_cpu);
+        let rel_lrf = rel_rms_error(&fchk.lrf_gpu, &fchk.lrf_cpu);
+        let rel_rest = rel_rms_error(&fchk.restraints_gpu, &fchk.restraints_cpu);
+        let rel_wpol = rel_rms_error(&fchk.watpol_gpu, &fchk.watpol_cpu);
+        assert!(rel_tot <= 1e-5, "{tag}: total rel RMS {rel_tot:.3e} > 1e-5");
+        assert!(rel_qq <= 1e-5, "{tag}: QQ rel RMS {rel_qq:.3e} > 1e-5");
+        assert!(rel_lrf <= 1e-5, "{tag}: LRF rel RMS {rel_lrf:.3e} > 1e-5");
+        assert!(
+            rel_rest <= 1e-5,
+            "{tag}: restraints rel RMS {rel_rest:.3e} > 1e-5"
+        );
+        assert!(
+            rel_wpol <= 1e-5,
+            "{tag}: watpol rel RMS {rel_wpol:.3e} > 1e-5"
+        );
+        assert_eq!(
+            q_and_foreign_energy_bits(&fchk.gpu_energies, &sys.lambdas),
+            q_and_foreign_energy_bits(&fchk.cpu_energies, &sys.lambdas),
+            "{tag}: EQ differs in bits from CPU fast mode"
+        );
+        assert_non_q_energies_close(tag, &fchk.gpu_energies, &fchk.cpu_energies, &sys.lambdas);
+        println!(
+            "C1(a) {tag}: Q ratio={qw:.4}, max|dg|={qa:.3e}, Q_rms={qrms:.3e}, Q_net={qnet:.3e}, \
+             soft_terms={}, tot_rms={rel_tot:.3e}, qq_rms={rel_qq:.3e}, lrf_rms={rel_lrf:.3e}, \
+             rest_rms={rel_rest:.3e}, wpol_rms={rel_wpol:.3e}",
+            qchk.reference.soft_count
+        );
+    }
+
+    // 2b. Linear plain (`sc == 0`, no `[softcore]` table) AND close range (`sc > 0` at 0.5 A).
+    {
+        let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+        let fep_raw = std::fs::read_to_string(fixture("solvated/thrombin_mid.fep")).unwrap();
+        let (head, rest) = fep_raw.split_once("[softcore]\n").unwrap();
+        let (_, tail) = rest.split_once("[change_atoms]").unwrap();
+        let fep_plain_src = format!(
+            "{}[change_atoms]{tail}",
+            head.replace(
+                "softcore_use_max_potential on",
+                "softcore_use_max_potential off"
+            )
+        );
+        let fep_plain = fep::load(&fep_plain_src, &top).unwrap();
+        let meta: Value = serde_json::from_str(
+            &std::fs::read_to_string(fixture("solvated/thrombin_relaxed.json")).unwrap(),
+        )
+        .unwrap();
+        let inp = input::parse(meta["input"].as_str().unwrap()).unwrap();
+        let data = std::fs::read(fixture("solvated/thrombin_relaxed.re")).unwrap();
+        let r = restart::Restart::read(&data, top.nat_pro, false).unwrap();
+        let mut sys = System::new(&top, Some(&fep_plain), &inp);
+        sys.set_metal(true).unwrap();
+        sys.make_pair_lists(&r.x);
+        let qchk = sys.metal_c1_q_check(&r.x).unwrap();
+        assert_eq!(
+            qchk.reference.soft_count, 0,
+            "plain linear must have 0 softcore terms"
+        );
+        let (qw, qa, qrms, qnet) = within_c1_q_policy("L_plain_sc0", &qchk);
+        let fchk = sys.metal_c1_force_check(0, &r.x).unwrap();
+        let rel_tot = rel_rms_error(&fchk.gpu_grad, &fchk.cpu_grad);
+        assert!(rel_tot <= 1e-5, "L_plain_sc0: tot_rms={rel_tot:.3e} > 1e-5");
+        println!(
+            "C1(a) L_plain_sc0: Q ratio={qw:.4}, max|dg|={qa:.3e}, Q_rms={qrms:.3e}, \
+             Q_net={qnet:.3e}, tot_rms={rel_tot:.3e}"
+        );
+
+        // Linear with genuinely active nonzero softcore table (`sc > 0` on real
+        // LJ states) at close range (0.5 A) exercising the `sc > 0` branch.
+        let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+        let fep_sc_active_src = std::fs::read_to_string(fixture("solvated/thrombin_mid.fep"))
+            .unwrap()
+            .replace("0        20", "20       20")
+            .replace("20         0", "20       20");
+        let fep_sc_active = fep::load(&fep_sc_active_src, &top).unwrap();
+        let mut sys_sc = System::new(&top, Some(&fep_sc_active), &inp);
+        let x0 = r.x.clone();
+        sys_sc.set_metal(true).unwrap();
+        sys_sc.make_pair_lists(&x0);
+        let (qp, _) = sys_sc.q.as_ref().unwrap();
+        let qi_atom = qp.iqseq[0];
+        let qi_pos = [x0[3 * qi_atom], x0[3 * qi_atom + 1], x0[3 * qi_atom + 2]];
+        let j_sol = (0..sys_sc.nat_solute)
+            .find(|&j| {
+                !sys_sc.sp.is_q[j]
+                    && !sys_sc.sp.excl[j]
+                    && sys_sc.sp.avdw[sys_sc.sp.iac[j]][0] > 0.0
+            })
+            .unwrap();
+        let mut x = x0.clone();
+        x[3 * j_sol] = qi_pos[0] + 0.5;
+        x[3 * j_sol + 1] = qi_pos[1];
+        x[3 * j_sol + 2] = qi_pos[2];
+        let qchk_sc = sys_sc.metal_c1_q_check(&x).unwrap();
+        assert!(
+            qchk_sc.reference.soft_count > 0,
+            "expected nonzero linear softcore terms"
+        );
+        let (qw, qa, qrms, qnet) = within_c1_q_policy("L_sc_active_close_0.5A", &qchk_sc);
+        let fchk_sc = sys_sc.metal_c1_force_check(0, &x).unwrap();
+        let rel_qq_sc = rel_rms_error(&fchk_sc.qq_gpu, &fchk_sc.qq_cpu);
+        assert!(
+            rel_qq_sc <= 1e-5,
+            "L_sc_active_close_0.5A: qq_rms={rel_qq_sc:.3e} > 1e-5"
+        );
+        println!(
+            "C1(a) L_sc_active_close_0.5A: Q ratio={qw:.4}, max|dg|={qa:.3e}, Q_rms={qrms:.3e}, \
+             Q_net={qnet:.3e}, qq_rms={rel_qq_sc:.3e}, soft_terms={}",
+            qchk_sc.reference.soft_count
+        );
+    }
+
+    // 3. Geometric combination rule: Beutler & Linear on na_benzene_water_geometric.
+    {
+        let top = topology::read(&fixture("softcore/na_benzene_water_geometric.top")).unwrap();
+        let fep_b = fep::load(
+            &std::fs::read_to_string(fixture("softcore/drv_beutler_geometric_correction.fep"))
+                .unwrap(),
+            &top,
+        )
+        .unwrap();
+        let inp_src = "[MD]\nsteps 10\nstepsize 1.0\ntemperature 298.0\n\
+            initial_temperature 298.0\nrandom_seed 1\nbath_coupling 10.0\n\
+            constrain_solvent on\nlrf on\n\n[cut-offs]\nsolute_solvent 10.0\nsolute_solute 10.0\n\
+            solvent_solvent 10.0\nq_atom 99.0\nlrf 99.0\n\n[lambdas]\n0.500 0.500\n\n\
+            [files]\ntopology na_benzene_water_geometric.top\nfinal final.re\n\
+            fep drv_beutler_geometric_correction.fep\n";
+        let inp = input::parse(inp_src).unwrap();
+        let mut sys_b = System::new(&top, Some(&fep_b), &inp);
+        sys_b.set_metal(true).unwrap();
+        sys_b.make_pair_lists(&top.xtop);
+        let qchk_b = sys_b.metal_c1_q_check(&top.xtop).unwrap();
+        let (qw, qa, qrms, qnet) = within_c1_q_policy("B_geometric", &qchk_b);
+        let fchk_b = sys_b.metal_c1_force_check(0, &top.xtop).unwrap();
+        assert!(fchk_b.full_gpu_active);
+        let rel_b = rel_rms_error(&fchk_b.gpu_grad, &fchk_b.cpu_grad);
+        assert!(rel_b <= 1e-5, "B_geometric: tot_rms={rel_b:.3e} > 1e-5");
+        println!(
+            "C1(a) B_geometric: Q ratio={qw:.4}, max|dg|={qa:.3e}, Q_rms={qrms:.3e}, \
+             Q_net={qnet:.3e}, tot_rms={rel_b:.3e}"
+        );
+
+        let meta_lg: Value = serde_json::from_str(
+            &std::fs::read_to_string(fixture("solvent/na_water_geometric_cut.json")).unwrap(),
+        )
+        .unwrap();
+        let raw_lg = std::fs::read(fixture("solvent/na_water_geometric_cut.f64")).unwrap();
+        let all_lg: Vec<f64> = raw_lg
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_le_bytes(*c))
+            .collect();
+        let top_lg = topology::read(&fixture("solvent/na_water_geometric_cut.top")).unwrap();
+        let fep_lg = fep::load(
+            &std::fs::read_to_string(fixture("solvent/na_water.fep")).unwrap(),
+            &top_lg,
+        )
+        .unwrap();
+        let inp_lg = input::parse(&meta_lg["input"].as_str().unwrap().replace(
+            "shake_solvent             off",
+            "shake_solvent             on",
+        ))
+        .unwrap();
+        let xg = all_lg[..3 * top_lg.nat_pro].to_vec();
+        let mut sys_lg = System::new(&top_lg, Some(&fep_lg), &inp_lg);
+        sys_lg.set_metal(true).unwrap();
+        sys_lg.make_pair_lists(&xg);
+        let qchk_lg = sys_lg.metal_c1_q_check(&xg).unwrap();
+        let (qw, qa, qrms, qnet) = within_c1_q_policy("L_geometric", &qchk_lg);
+        let fchk_lg = sys_lg.metal_c1_force_check(0, &xg).unwrap();
+        assert!(fchk_lg.full_gpu_active);
+        let rel_lg = rel_rms_error(&fchk_lg.gpu_grad, &fchk_lg.cpu_grad);
+        assert!(rel_lg <= 1e-5, "L_geometric: tot_rms={rel_lg:.3e} > 1e-5");
+        println!(
+            "C1(a) L_geometric: Q ratio={qw:.4}, max|dg|={qa:.3e}, Q_rms={qrms:.3e}, \
+             Q_net={qnet:.3e}, tot_rms={rel_lg:.3e}"
+        );
+    }
+}
+
+/// C1(a)+(b) SHAKE: single-step GPU SHAKE parity in `Ds` vs f64 CPU SHAKE for
+/// Q main (`!strict`) and Q dev strict (`strict`) rules across solvent SHAKE,
+/// solute `shake_hydrogens`, and full `shake_solute` (large backbone component).
+#[test]
+fn metal_c1_shake_parity_main_and_strict() {
+    let cases: [(&str, C1Edit); 5] = [
+        ("L_main_solvent", |s| s.to_string()),
+        ("L_main_hydrogens", |s| {
+            s.replace(
+                "shake_hydrogens           off",
+                "shake_hydrogens           on",
+            )
+        }),
+        ("L_main_solute", |s| {
+            s.replace(
+                "shake_solute              off",
+                "shake_solute              on",
+            )
+        }),
+        ("L_strict_hydrogens", |s| {
+            s.replace(
+                "shake_solvent             on",
+                "constrain_solvent         on",
+            )
+            .replace(
+                "shake_hydrogens           off",
+                "constrain_hydrogens       on",
+            )
+            .replace(
+                "shake_solute              off",
+                "constraint_algorithm      SHAKE SHAKE\nconstrain_solute          off",
+            )
+        }),
+        ("L_strict_solute", |s| {
+            s.replace(
+                "shake_solvent             on",
+                "constrain_solvent         on",
+            )
+            .replace(
+                "shake_hydrogens           off",
+                "constrain_hydrogens       off",
+            )
+            .replace(
+                "shake_solute              off",
+                "constraint_algorithm      SHAKE SHAKE\nconstrain_solute          on",
+            )
+        }),
+    ];
+
+    for &(label, edit) in &cases {
+        let (mut sys, _, x0, mut v0) = c1_thrombin_system("linear", 10, edit);
+        assert!(
+            sys.shake.constraints() > 0,
+            "{label}: expected SHAKE constraints"
+        );
+        sys.set_metal(true).unwrap();
+        sys.make_pair_lists(&x0);
+        sys.begin_md_run(&mut v0);
+        let temps = sys.temperature(&mut v0);
+
+        let (_, d0) = sys.pot_energy(0, &x0);
+        // Form unconstrained leap-frog trial positions `x_unc`.
+        let mut x_unc = x0.clone();
+        let (tsu, tsw) = (temps.tscale_solute, temps.tscale_solvent);
+        for i in 0..sys.natom {
+            let w = f64::from(sys.shake.winv[i]);
+            let ts = if i < sys.nat_solute { tsu } else { tsw };
+            for c in 0..3 {
+                let k = 3 * i + c;
+                let vc = (v0[k] - d0[k] * w * sys.dt) * ts;
+                x_unc[k] += vc * sys.dt;
+            }
+        }
+
+        // 1. Isolated SHAKE parity + iteration counts + f64 constraint tolerance test.
+        let schk = sys
+            .metal_c1_shake_check(&x0, &x_unc)
+            .expect("Metal active")
+            .expect("SHAKE check succeeded");
+        let max_dx_shake = schk
+            .gpu_x
+            .iter()
+            .zip(&schk.cpu_x)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_dx_shake <= 1e-9,
+            "{label}: GPU SHAKE max |dx| = {max_dx_shake:.3e} A > 1e-9 A"
+        );
+        let (max_rel, max_ratio) =
+            check_shake_tolerance_f64(label, &sys, &schk.gpu_x, Some(&schk.cpu_x));
+        let min_it = schk.gpu_comp_iters.iter().copied().min().unwrap_or(0);
+        let max_it = schk.gpu_comp_iters.iter().copied().max().unwrap_or(0);
+        let sum_it: u64 = schk.gpu_comp_iters.iter().map(|&v| u64::from(v)).sum();
+
+        // 2. Full `metal_integrate_check` (leap-frog + SHAKE + vel + thermostat).
+        let ichk = sys.metal_integrate_check(&x0, &v0, &d0).unwrap();
+        assert!(ichk.gpu_active, "{label}: GPU integrator not active");
+        let max_dx_int = ichk
+            .gpu_x
+            .iter()
+            .zip(&ichk.cpu_x)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        let max_dv_int = ichk
+            .gpu_v
+            .iter()
+            .zip(&ichk.cpu_v)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_dx_int <= 1e-9,
+            "{label}: full integrate max |dx| = {max_dx_int:.3e} A > 1e-9 A"
+        );
+        assert!(
+            max_dv_int <= 1e-8,
+            "{label}: full integrate max |dv| = {max_dv_int:.3e} A/fs > 1e-8 A/fs"
+        );
+        let (int_rel, _) = check_shake_tolerance_f64(label, &sys, &ichk.gpu_x, Some(&ichk.cpu_x));
+        let temp_rel = (ichk.gpu_temps.tfree - ichk.cpu_temps.tfree).abs()
+            / (1.0 + ichk.cpu_temps.tfree.abs());
+        assert!(
+            temp_rel <= 1e-7,
+            "{label}: tfree rel err {temp_rel:.3e} > 1e-7"
+        );
+
+        println!(
+            "C1 SHAKE {label} (strict={}, constr={}, comps={}): \
+             max|dx_shake|={max_dx_shake:.3e} A, max|dx_int|={max_dx_int:.3e} A, \
+             max_rel_d2={max_rel:.3e} (int={int_rel:.3e}, ratio_to_tol={max_ratio:.4}), \
+             gpu_iters=[min={min_it}, max={max_it}, sum={sum_it}], cpu_mol_iters={}, \
+             tfree_rel={temp_rel:.3e}",
+            sys.shake.strict,
+            sys.shake.constraints(),
+            schk.gpu_comp_iters.len(),
+            schk.cpu_total_iters,
+        );
+    }
+}
+
+/// C1(b): 500-step GPU-resident multi-epoch oracle (checkpoints
+/// `[0, 1, 24, 25, 26, 100, 250, 499]`) for Beutler (B), Linear (L), and
+/// solute-SHAKE (`shake_hydrogens on` + `shake_solvent on` derived from L).
+#[test]
+fn metal_c1_500step_oracle_beutler_linear_and_solute_shake() {
+    const STEPS: usize = 500;
+    const CHECKPOINTS: [usize; 8] = [0, 1, 24, 25, 26, 100, 250, 499];
+
+    let configs: [(&str, &str, C1Edit); 3] = [
+        ("B", "beutler", str::to_string),
+        ("L", "linear", str::to_string),
+        ("L_solute_shake_H", "linear", |s| {
+            s.replace(
+                "shake_hydrogens           off",
+                "shake_hydrogens           on",
+            )
+        }),
+    ];
+
+    for &(tag, kind, edit) in &configs {
+        let (mut sys, _, mut x, mut v) = c1_thrombin_system(kind, STEPS, edit);
+        let (mut oracle, _, _, _) = c1_thrombin_system(kind, STEPS, edit);
+        let (mut cpu_fast, _, _, _) = c1_thrombin_system(kind, STEPS, edit);
+
+        sys.set_metal(true).unwrap();
+        oracle.set_metal(true).unwrap();
+        cpu_fast.set_metal(false).unwrap();
+        cpu_fast.set_fast(true);
+
+        sys.begin_md_run(&mut v);
+        sys.temperature(&mut v);
+
+        let nb = sys.nb_cycle;
+        let has_foreign = sys.foreign.is_some();
+        let has_shake = sys.shake.constraints() > 0;
+        let batches: [(usize, usize); 3] = [(0, 200), (200, 400), (400, 500)];
+
+        let mut worst_rms = 0.0f64;
+        let mut worst_net = 0.0f64;
+        let mut worst_lincs = 0.0f64;
+        let mut worst_settle = 0.0f64;
+        let mut worst_shake_dx = 0.0f64;
+        let mut worst_shake_rel = 0.0f64;
+        let mut max_shake_gpu_it = 0u32;
+        let mut checked = Vec::new();
+        let mut epoch_x: Option<Vec<f64>> = None;
+        let run_dense = tag == "B" || tag == "L";
+        let mut dense_x_before: std::collections::BTreeMap<usize, Vec<f64>> =
+            std::collections::BTreeMap::new();
+        let mut dense_tfree_before: std::collections::BTreeMap<usize, f64> =
+            std::collections::BTreeMap::new();
+        let mut dense_shells_0: Option<Vec<rustfep::restraints::Shell>> = None;
+
+        for &(b_start, b_end) in &batches {
+            let mut specs = Vec::with_capacity(b_end - b_start);
+            for s in b_start..b_end {
+                let is_cp = CHECKPOINTS.contains(&s);
+                let is_ep = s.is_multiple_of(nb);
+                let is_dense_snap = run_dense && (24..=58).contains(&s);
+                specs.push(rustfep::md::GpuBatchStepSpec {
+                    observed: is_cp || is_ep,
+                    foreign: is_cp && has_foreign,
+                    want_trj: is_cp || is_dense_snap,
+                    want_grms: false,
+                    rebuild_lists: is_ep,
+                });
+            }
+            let pre_shells = sys.restraints.shells.clone();
+            if b_start == 0 {
+                dense_shells_0 = Some(pre_shells.clone());
+            }
+            let pre_tfree = sys.last_tfree;
+            let outs = sys
+                .step_gpu_batch(b_start, &specs, &mut x, &mut v)
+                .unwrap()
+                .unwrap_or_else(|| panic!("C1(b) {tag}: GPU batch did not activate"));
+
+            if run_dense && b_start == 0 {
+                for (s, out) in outs.iter().enumerate().take(58).skip(24) {
+                    dense_x_before.insert(s + 1, out.trj_x.clone().expect("dense trj_x"));
+                    dense_tfree_before.insert(s + 1, out.temperatures.tfree);
+                }
+            }
+
+            let mut active_shells = pre_shells;
+            for (offset, out) in outs.iter().enumerate() {
+                let s = b_start + offset;
+                if s.is_multiple_of(nb) {
+                    epoch_x = Some(out.energies.as_ref().map(|_| x.clone()).unwrap_or_default());
+                }
+                let is_cp = CHECKPOINTS.contains(&s);
+                if !is_cp {
+                    // Advance shells only when we need pre-step shells for a checkpoint.
+                    if s == 0 {
+                        // Step 0 is always a checkpoint.
+                    }
+                    continue;
+                }
+                // Reconstruct exact pre-step shells & pre-step coordinates:
+                // Note: `step_gpu_batch` returns `out.trj_x` = post-step `x_after`,
+                // and for `s == 0` we have `x0`, while for any checkpoint we can
+                // get exact `x_after` from `out.trj_x` and check constraints on `x_after`,
+                // AND compare forces/energies at `x_after` (or pre-step via a 1-step check)!
+                let x_after = out.trj_x.as_ref().expect("checkpoint trj_x");
+                let label = format!("C1(b) {tag} step {s}");
+
+                // (1) Forces and net internal at checkpoint `x_after`.
+                oracle.make_pair_lists(x_after);
+                oracle.last_tfree = out.temperatures.tfree;
+                oracle.restraints.shells = active_shells.clone();
+                let fchk = oracle.metal_c1_force_check(s, x_after).unwrap();
+                assert!(fchk.full_gpu_active, "{label}: oracle C1 not active");
+                let rms = rel_rms_error(&fchk.gpu_grad, &fchk.cpu_grad);
+                assert!(rms <= 1e-5, "{label}: force rel RMS {rms:.3e} > 1e-5");
+                worst_rms = worst_rms.max(rms);
+                // Net internal force over internal terms (ordinary pairs + Q pairs + QQ + bonded).
+                let mut net = [0.0f64; 3];
+                for (((g, l), r), w) in fchk
+                    .gpu_grad
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .zip(fchk.lrf_gpu.as_chunks::<3>().0)
+                    .zip(fchk.restraints_gpu.as_chunks::<3>().0)
+                    .zip(fchk.watpol_gpu.as_chunks::<3>().0)
+                {
+                    for c in 0..3 {
+                        net[c] += g[c] - l[c] - r[c] - w[c];
+                    }
+                }
+                let net_norm = (net[0] * net[0] + net[1] * net[1] + net[2] * net[2]).sqrt();
+                assert!(
+                    net_norm < 1e-5,
+                    "{label}: net internal force {net_norm:.3e} >= 1e-5"
+                );
+                worst_net = worst_net.max(net_norm);
+
+                // (2) Constraints at checkpoint `x_after`: LINCS/SETTLE or SHAKE.
+                if sys.constraints.lincs.is_some() {
+                    let le = max_lincs_error(&sys, x_after);
+                    assert!(le <= 1e-6, "{label}: LINCS err {le:.3e} > 1e-6");
+                    worst_lincs = worst_lincs.max(le);
+                }
+                if let Some(st) = &sys.constraints.settle {
+                    let se = st.max_error(x_after);
+                    assert!(se <= 1e-6, "{label}: SETTLE err {se:.3e} > 1e-6");
+                    worst_settle = worst_settle.max(se);
+                }
+                if has_shake {
+                    let (srel, _) = check_shake_tolerance_f64(&label, &sys, x_after, None);
+                    worst_shake_rel = worst_shake_rel.max(srel);
+                    // One-step GPU SHAKE vs CPU SHAKE parity from `x_after` using `fchk.cpu_grad`.
+                    let mut v_cp = v.clone();
+                    oracle.temperature(&mut v_cp);
+                    oracle.last_tfree = pre_tfree;
+                    let ichk = oracle
+                        .metal_integrate_check(x_after, &v_cp, &fchk.cpu_grad)
+                        .unwrap();
+                    let sdx = ichk
+                        .gpu_x
+                        .iter()
+                        .zip(&ichk.cpu_x)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f64, f64::max);
+                    assert!(
+                        sdx <= 1e-9,
+                        "{label}: one-step SHAKE max |dx| = {sdx:.3e} A > 1e-9 A"
+                    );
+                    worst_shake_dx = worst_shake_dx.max(sdx);
+                    let mut x_unc = x_after.clone();
+                    for i in 0..oracle.natom {
+                        let w = f64::from(oracle.shake.winv[i]);
+                        for c in 0..3 {
+                            let k = 3 * i + c;
+                            let vc = v[k] - fchk.cpu_grad[k] * w * oracle.dt;
+                            x_unc[k] += vc * oracle.dt;
+                        }
+                    }
+                    let schk = oracle
+                        .metal_c1_shake_check(x_after, &x_unc)
+                        .unwrap()
+                        .unwrap();
+                    if let Some(&mi) = schk.gpu_comp_iters.iter().max() {
+                        max_shake_gpu_it = max_shake_gpu_it.max(mi);
+                    }
+                }
+
+                // (3) Snapshot f64 EQ & foreign works bit-identical to CPU fast mode,
+                // and non-Q energies & Upot within 1e-5 relative.
+                let em = out.energies.as_ref().expect("checkpoint energies");
+                assert!(
+                    em.totals(&sys.lambdas).potential.is_finite(),
+                    "{label}: nonfinite Upot"
+                );
+                // Verify at `x_after` via `cpu_fast` vs `fchk.gpu_energies` (same snapshot coords).
+                cpu_fast.make_pair_lists(x_after);
+                cpu_fast.last_tfree = out.temperatures.tfree;
+                cpu_fast.restraints.shells = active_shells.clone();
+                let mut xf = x_after.clone();
+                let mut vf = vec![0.0; v.len()];
+                let (ef, _) = cpu_fast.step(s, &mut xf, &mut vf).unwrap();
+                assert_eq!(
+                    q_and_foreign_energy_bits(&fchk.gpu_energies, &oracle.lambdas),
+                    q_and_foreign_energy_bits(&ef, &cpu_fast.lambdas),
+                    "{label}: EQ/foreign differs in bits from CPU fast mode"
+                );
+                assert_non_q_energies_close(&label, &fchk.gpu_energies, &ef, &oracle.lambdas);
+                // Also confirm batch snapshot foreign works (when requested) are finite & match
+                // CPU fast mode at the exact batch snapshot (for s == 0, snapshot == x0!).
+                if s == 0 && has_foreign {
+                    assert!(
+                        em.foreign
+                            .as_ref()
+                            .is_some_and(|fw| fw.work.iter().all(|w| w.is_finite())),
+                        "{label}: missing/nonfinite batch foreign work"
+                    );
+                }
+                let _ = &epoch_x;
+                checked.push(s);
+            }
+            active_shells = sys.restraints.shells.clone();
+            let _ = active_shells;
+        }
+        assert_eq!(checked, CHECKPOINTS);
+        let (_, rep) = sys.metal_report().unwrap();
+        assert!(
+            rep.contains("0 list rebuilds")
+                && rep.contains(&format!("GPU resident batches: 3 batches ({STEPS} steps,"))
+                && rep.contains("0 rollbacks")
+                && rep.contains("GPU list+LRF rebuilds: 20 rebuilds"),
+            "C1(b) {tag}: report does not confirm 3 batches, 20 GPU rebuilds, 0 CPU rebuilds:\n{rep}"
+        );
+        println!(
+            "C1(b) 500-step {tag} (3 batches, 20 GPU rebuilds, 0 CPU rebuilds): \
+             worst ||dF||/||F||={worst_rms:.3e}, net={worst_net:.3e}, \
+             LINCS={worst_lincs:.3e}, SETTLE={worst_settle:.3e}, \
+             SHAKE_dx={worst_shake_dx:.3e} A, SHAKE_rel_d2={worst_shake_rel:.3e}, \
+             SHAKE_max_gpu_it={max_shake_gpu_it}"
+        );
+
+        // Dense every-step oracle stretch (steps 26..=58) for B and L: report per-step
+        // worst single-atom force error and flag F1 water-polarisation rank swaps
+        // (two waters of one shell, equal-and-opposite pattern) without loosening any
+        // bound on our own C1 terms.
+        if run_dense {
+            let shells0 = dense_shells_0.as_ref().expect("initial shells");
+            oracle.make_pair_lists(dense_x_before.get(&25).expect("x_before[25]"));
+            let mut dense_worst_non_f1_rms = 0.0f64;
+            let mut dense_worst_non_f1_atom = 0.0f64;
+            let mut dense_worst_no_wpol_rms = 0.0f64;
+            let mut dense_worst_no_wpol_atom = 0.0f64;
+            let mut f1_swap_steps: Vec<usize> = Vec::new();
+            let mut per_step_atoms: Vec<String> = Vec::with_capacity(33);
+            for s in 26..=58 {
+                let x_enter = dense_x_before.get(&s).expect("dense x_before");
+                if s == 50 {
+                    oracle.make_pair_lists(x_enter);
+                }
+                oracle.last_tfree = *dense_tfree_before.get(&s).expect("dense tfree");
+                oracle.restraints.shells = shells0.clone();
+                let fchk = oracle.metal_c1_force_check(s, x_enter).unwrap();
+                assert!(
+                    fchk.full_gpu_active,
+                    "C1(b) dense {tag} step {s}: not active"
+                );
+
+                let tot_rms = rel_rms_error(&fchk.gpu_grad, &fchk.cpu_grad);
+                let mut worst_atom = 0.0f64;
+                let mut worst_atom_idx = 0usize;
+                let mut sq_diff_nw = 0.0f64;
+                let mut sq_ref_nw = 0.0f64;
+                let mut worst_atom_nw = 0.0f64;
+                let mut worst_atom_nw_idx = 0usize;
+                for i in 0..oracle.natom {
+                    let k = 3 * i;
+                    let mut d2_tot = 0.0f64;
+                    let mut d2_nw = 0.0f64;
+                    for c in 0..3 {
+                        let dt = fchk.gpu_grad[k + c] - fchk.cpu_grad[k + c];
+                        d2_tot += dt * dt;
+                        let g_nw = fchk.gpu_grad[k + c] - fchk.watpol_gpu[k + c];
+                        let r_nw = fchk.cpu_grad[k + c] - fchk.watpol_cpu[k + c];
+                        let dn = g_nw - r_nw;
+                        d2_nw += dn * dn;
+                        sq_diff_nw += dn * dn;
+                        sq_ref_nw += r_nw * r_nw;
+                    }
+                    let e_tot = d2_tot.sqrt();
+                    if e_tot > worst_atom {
+                        worst_atom = e_tot;
+                        worst_atom_idx = i;
+                    }
+                    let e_nw = d2_nw.sqrt();
+                    if e_nw > worst_atom_nw {
+                        worst_atom_nw = e_nw;
+                        worst_atom_nw_idx = i;
+                    }
+                }
+                let nw_rms = (sq_diff_nw / sq_ref_nw).sqrt();
+                assert!(
+                    nw_rms <= 1e-5,
+                    "C1(b) dense {tag} step {s}: non-watpol rel RMS {nw_rms:.3e} > 1e-5"
+                );
+                assert!(
+                    worst_atom_nw <= 5e-3,
+                    "C1(b) dense {tag} step {s}: non-watpol atom {worst_atom_nw_idx} error \
+                     {worst_atom_nw:.3e} > 5e-3 kcal/mol/A"
+                );
+                dense_worst_no_wpol_rms = dense_worst_no_wpol_rms.max(nw_rms);
+                dense_worst_no_wpol_atom = dense_worst_no_wpol_atom.max(worst_atom_nw);
+
+                if tot_rms > 1e-5 || worst_atom > 5e-3 {
+                    let swaps = classify_f1_watpol_rank_swaps(
+                        &oracle.restraints,
+                        x_enter,
+                        &fchk.watpol_gpu,
+                        &fchk.watpol_cpu,
+                        5e-3,
+                    );
+                    assert!(
+                        !swaps.is_empty(),
+                        "C1(b) dense {tag} step {s}: non-F1 violation: tot_rms={tot_rms:.3e}, \
+                         worst_atom={worst_atom:.3e} (atom {worst_atom_idx}), nw_rms={nw_rms:.3e}"
+                    );
+                    f1_swap_steps.push(s);
+                    let swap_desc: Vec<String> = swaps
+                        .iter()
+                        .map(|sw| {
+                            format!(
+                                "sh{} w{}/w{} (|dtheta|={:.2e} rad, ddev={:+.3e}/{:+.3e})",
+                                sw.shell, sw.w1, sw.w2, sw.dtheta, sw.ddev1, sw.ddev2
+                            )
+                        })
+                        .collect();
+                    println!(
+                        "C1(b) dense {tag} step {s} [F1 WATPOL RANK SWAP]: tot_rms={tot_rms:.3e}, \
+                         worst_atom={worst_atom:.3e} (atom {worst_atom_idx}), \
+                         non_wpol_rms={nw_rms:.3e}, non_wpol_atom={worst_atom_nw:.3e}; {}",
+                        swap_desc.join("; ")
+                    );
+                    per_step_atoms.push(format!("{s}:{worst_atom:.2e}[F1]"));
+                } else {
+                    dense_worst_non_f1_rms = dense_worst_non_f1_rms.max(tot_rms);
+                    dense_worst_non_f1_atom = dense_worst_non_f1_atom.max(worst_atom);
+                    per_step_atoms.push(format!("{s}:{worst_atom:.2e}"));
+                }
+            }
+            println!(
+                "C1(b) dense {tag} (steps 26..=58, 33 steps): F1_swap_steps={f1_swap_steps:?}, \
+                 non_F1 worst_rms={dense_worst_non_f1_rms:.3e} worst_atom={dense_worst_non_f1_atom:.3e}, \
+                 all_steps non_wpol worst_rms={dense_worst_no_wpol_rms:.3e} \
+                 worst_atom={dense_worst_no_wpol_atom:.3e}"
+            );
+            println!(
+                "C1(b) dense {tag} per-step worst |dF_atom| (kcal/mol/A): {}",
+                per_step_atoms.join(" ")
+            );
+        }
+    }
+}
+
+/// Verified F1 water-polarisation f32 angle-ranking swap pair in a single shell.
+struct F1WatpolSwap {
+    shell: usize,
+    w1: usize,
+    w2: usize,
+    dtheta: f64,
+    ddev1: f64,
+    ddev2: f64,
+}
+
+/// Classifies all waters whose `watpol_gpu - watpol_cpu` single-atom force error
+/// exceeds `thresh` kcal/mol/Å as F1 angle-ranking swaps (two waters in one shell,
+/// near-equal f64 angles, equal-and-opposite `Δdev`). Returns empty if any
+/// offending water cannot be paired as a verified F1 swap.
+fn classify_f1_watpol_rank_swaps(
+    restraints: &rustfep::restraints::SphereRestraints,
+    x: &[f64],
+    watpol_gpu: &[f64],
+    watpol_cpu: &[f64],
+    thresh: f64,
+) -> Vec<F1WatpolSwap> {
+    let ns = restraints.nat_solute;
+    let nwat = restraints.nwat;
+    let mut offenders: Vec<(usize, usize, f64, f64)> = Vec::new();
+    for iw in 0..nwat {
+        let base = 3 * (ns + 3 * iw);
+        let mut wmax = 0.0f64;
+        for a in 0..3 {
+            let k = base + 3 * a;
+            let mut d2 = 0.0f64;
+            for c in 0..3 {
+                let d = watpol_gpu[k + c] - watpol_cpu[k + c];
+                d2 += d * d;
+            }
+            wmax = wmax.max(d2.sqrt());
+        }
+        if wmax <= thresh {
+            continue;
+        }
+        // Compute exact f64 shell, theta, and signed Δdev from H1 force difference.
+        let xo = [x[base], x[base + 1], x[base + 2]];
+        let xh1 = [x[base + 3], x[base + 4], x[base + 5]];
+        let xh2 = [x[base + 6], x[base + 7], x[base + 8]];
+        let rc_vec = [
+            xo[0] - restraints.xwcent[0],
+            xo[1] - restraints.xwcent[1],
+            xo[2] - restraints.xwcent[2],
+        ];
+        let rc = (rc_vec[0] * rc_vec[0] + rc_vec[1] * rc_vec[1] + rc_vec[2] * rc_vec[2]).sqrt();
+        let shell = restraints
+            .shells
+            .iter()
+            .position(|sh| rc >= f64::from(sh.rout - sh.dr) && rc < f64::from(sh.rout))
+            .unwrap_or(usize::MAX);
+        if shell == usize::MAX {
+            return Vec::new();
+        }
+        let rcu = rc_vec.map(|v| v / rc);
+        let mu_vec = [
+            xh1[0] + xh2[0] - 2.0 * xo[0],
+            xh1[1] + xh2[1] - 2.0 * xo[1],
+            xh1[2] + xh2[2] - 2.0 * xo[2],
+        ];
+        let rm = (mu_vec[0] * mu_vec[0] + mu_vec[1] * mu_vec[1] + mu_vec[2] * mu_vec[2]).sqrt();
+        let rmu = mu_vec.map(|v| v / rm);
+        let scp = (rmu[0] * rcu[0] + rmu[1] * rcu[1] + rmu[2] * rcu[2]).clamp(-1.0, 1.0);
+        let theta = scp.acos();
+        let p1 = [
+            rcu[0] - rmu[0] * scp,
+            rcu[1] - rmu[1] * scp,
+            rcu[2] - rmu[2] * scp,
+        ];
+        let p1n = (p1[0] * p1[0] + p1[1] * p1[1] + p1[2] * p1[2]).sqrt();
+        let u1 = p1.map(|v| v / p1n);
+        let dw_h1 = [
+            watpol_gpu[base + 3] - watpol_cpu[base + 3],
+            watpol_gpu[base + 4] - watpol_cpu[base + 4],
+            watpol_gpu[base + 5] - watpol_cpu[base + 5],
+        ];
+        let proj = dw_h1[0] * u1[0] + dw_h1[1] * u1[1] + dw_h1[2] * u1[2];
+        let ddev = -(proj * rm) / restraints.fkwpol;
+        offenders.push((iw, shell, theta, ddev));
+    }
+    if offenders.is_empty() || !offenders.len().is_multiple_of(2) {
+        return Vec::new();
+    }
+    // Pair offenders within the same shell by closest theta and verify equal-and-opposite Δdev.
+    let mut used = vec![false; offenders.len()];
+    let mut swaps = Vec::new();
+    for i in 0..offenders.len() {
+        if used[i] {
+            continue;
+        }
+        let (w1, sh1, th1, dd1) = offenders[i];
+        let mut best_j = None;
+        let mut best_dth = f64::INFINITY;
+        for (j, &(w2, sh2, th2, dd2)) in offenders.iter().enumerate().skip(i + 1) {
+            if used[j] || sh2 != sh1 {
+                continue;
+            }
+            let dth = (th1 - th2).abs();
+            let opp_err = (dd1 + dd2).abs() / dd1.abs().max(dd2.abs()).max(1e-15);
+            if dth < 1e-5 && opp_err < 0.05 && dth < best_dth {
+                best_dth = dth;
+                best_j = Some((j, w2, dd2));
+            }
+        }
+        let Some((j, w2, dd2)) = best_j else {
+            return Vec::new();
+        };
+        used[i] = true;
+        used[j] = true;
+        swaps.push(F1WatpolSwap {
+            shell: sh1,
+            w1,
+            w2,
+            dtheta: best_dth,
+            ddev1: dd1,
+            ddev2: dd2,
+        });
+    }
+    swaps
+}
+
+/// C1(c): Batch-size invariance (`1` / `25` / `max`) through full `qdyn::run_loaded_configured`
+/// on Beutler (B), Linear (L), and solute-SHAKE (`shake_hydrogens on` + `shake_solvent on`):
+/// asserts byte-identical `final.re`, `energy_table.csv`/`run.en`, `run.dcd`, and log (minus timing).
+#[test]
+fn metal_c1_batch_size_invariance() {
+    const STEPS: usize = 100;
+    let cases: [(&str, &str, C1Edit); 3] = [
+        ("B", "beutler", str::to_string),
+        ("L", "linear", str::to_string),
+        ("L_solute_shake_H", "linear", |s| {
+            s.replace(
+                "shake_hydrogens           off",
+                "shake_hydrogens           on",
+            )
+        }),
+    ];
+
+    for (tag, kind, edit) in &cases {
+        let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+        let fep_src = if *kind == "beutler" {
+            nonlinear_fep_text("BEUTLER")
+        } else {
+            std::fs::read_to_string(fixture("solvated/thrombin_mid.fep")).unwrap()
+        };
+        let fep = fep::load(&fep_src, &top).unwrap();
+        let inp_src = if *kind == "beutler" {
+            nonlinear_input_text(STEPS).replace(
+                "trajectory                100",
+                "trajectory                20",
+            )
+        } else {
+            let meta: Value = serde_json::from_str(
+                &std::fs::read_to_string(fixture("solvated/thrombin_relaxed.json")).unwrap(),
+            )
+            .unwrap();
+            let base = meta["input"].as_str().unwrap();
+            edit(base)
+                .replace(
+                    "steps                     5001",
+                    &format!("steps                     {STEPS}"),
+                )
+                .replace("output                    1\n", "output                    25\n")
+                .replace("energy                    0", "energy                    10")
+                .replace("trajectory                0", "trajectory                20")
+                .replace(
+                    "final                     final.re",
+                    "final                     final.re\nenergy                    run.en\ntrajectory                run.dcd",
+                )
+        };
+        let mut inp = input::parse(&inp_src).unwrap();
+        inp.force_rms = true;
+        let loaded = rustfep::qdyn::Loaded {
+            top,
+            fep: Some(fep),
+        };
+        let start_path = fixture("solvated/thrombin_relaxed.re");
+        let is_nonlinear = *kind == "beutler";
+
+        let run_once =
+            |sub: &str, max_batch: usize| -> (Vec<u8>, Vec<u8>, Vec<u8>, String, String) {
+                let dir = std::env::temp_dir()
+                    .join(format!("rustfep_c1_inv_{tag}_{sub}_{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let ene_name = if is_nonlinear {
+                    "energy_table.csv"
+                } else {
+                    "run.en"
+                };
+                let out = rustfep::qdyn::Outputs {
+                    energy: (!is_nonlinear).then(|| dir.join("run.en")),
+                    trajectory: Some(dir.join("run.dcd")),
+                    restart: Some(dir.join("final.re")),
+                };
+                let mut tbl_writer = is_nonlinear.then(|| {
+                    rustfep::energy_table::Writer::open(
+                        &dir.join("energy_table.csv"),
+                        "run",
+                        inp.lambdas.len(),
+                        inp.foreign_lambdas.len(),
+                        false,
+                        rustfep::energy_table::IfExists::Replace,
+                    )
+                    .unwrap()
+                });
+                let mut log_buf = Vec::new();
+                let finished = rustfep::qdyn::run_loaded_configured(
+                    &inp,
+                    &loaded,
+                    rustfep::qdyn::Start::RestartFile {
+                        path: start_path.clone(),
+                        name: "restart.re".into(),
+                    },
+                    &out,
+                    |f| {
+                        if let Some(w) = &mut tbl_writer {
+                            let row = rustfep::qdyn::table_frame(&inp, &f);
+                            w.write(std::slice::from_ref(&row)).unwrap();
+                        }
+                    },
+                    &mut log_buf,
+                    |sys| {
+                        sys.set_metal(true)?;
+                        sys.set_metal_max_batch(max_batch);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                drop(tbl_writer);
+                let (_, rep) = finished.system.metal_report().unwrap();
+                let re_bytes = std::fs::read(dir.join("final.re")).unwrap();
+                let ene_bytes = std::fs::read(dir.join(ene_name)).unwrap();
+                let dcd_bytes = std::fs::read(dir.join("run.dcd")).unwrap();
+                let _ = std::fs::remove_dir_all(&dir);
+                let log_str = String::from_utf8(log_buf).unwrap();
+                let stripped: String = log_str
+                    .lines()
+                    .filter(|l| !l.starts_with("MD loop:"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (re_bytes, ene_bytes, dcd_bytes, stripped, rep)
+            };
+
+        let (re1, en1, dcd1, log1, rep1) = run_once("b1", 1);
+        let (re25, en25, dcd25, log25, rep25) = run_once("b25", 25);
+        let (re0, en0, dcd0, log0, rep0) = run_once("bmax", 0);
+
+        assert!(
+            rep0.contains(&format!("GPU resident batches: 2 batches ({STEPS} steps,"))
+                && rep0.contains("GPU list+LRF rebuilds: 4 rebuilds")
+                && rep0.contains("0 rollbacks"),
+            "C1(c) {tag} max_batch=0 did not run 2 multi-epoch GPU batches (step 0 + steps 1..{STEPS}):\n{rep0}"
+        );
+        assert!(
+            rep25.contains(&format!("GPU resident batches: 5 batches ({STEPS} steps,"))
+                && rep25.contains("GPU list+LRF rebuilds: 4 rebuilds"),
+            "C1(c) {tag} max_batch=25 did not run 5 batches (0, 1..25, 25..50, 50..75, 75..100):\n{rep25}"
+        );
+        assert!(
+            rep1.contains(&format!(
+                "GPU resident batches: {STEPS} batches ({STEPS} steps,"
+            )),
+            "C1(c) {tag} max_batch=1 did not run {STEPS} batches:\n{rep1}"
+        );
+        assert_eq!(
+            re1, re0,
+            "C1(c) {tag}: final.re differs between max_batch=1 and max"
+        );
+        assert_eq!(
+            re25, re0,
+            "C1(c) {tag}: final.re differs between max_batch=25 and max"
+        );
+        assert_eq!(
+            en1, en0,
+            "C1(c) {tag}: energy output differs between max_batch=1 and max"
+        );
+        assert_eq!(
+            en25, en0,
+            "C1(c) {tag}: energy output differs between max_batch=25 and max"
+        );
+        assert_eq!(
+            dcd1, dcd0,
+            "C1(c) {tag}: run.dcd differs between max_batch=1 and max"
+        );
+        assert_eq!(
+            dcd25, dcd0,
+            "C1(c) {tag}: run.dcd differs between max_batch=25 and max"
+        );
+        assert_eq!(
+            log1, log0,
+            "C1(c) {tag}: log differs between max_batch=1 and max"
+        );
+        assert_eq!(
+            log25, log0,
+            "C1(c) {tag}: log differs between max_batch=25 and max"
+        );
+        println!(
+            "C1(c) batch-size invariance {tag} (1 / 25 / max over {STEPS} steps): \
+             byte-identical final.re ({} B), energy ({} B), run.dcd ({} B), log ({} chars)",
+            re0.len(),
+            en0.len(),
+            dcd0.len(),
+            log0.len()
+        );
+    }
+}
+
+/// C1(d): Mid-batch rollback (hot atom, close contact, and forced SHAKE failure)
+/// matches single-step replay bit-for-bit on Beutler (B), Linear (L), and strict SHAKE.
+#[test]
+fn metal_c1_mid_batch_rollback() {
+    // 1. Hot-atom rollback on Beutler (B) and Linear (L).
+    for (tag, kind) in [("B", "beutler"), ("L", "linear")] {
+        let (mut sb, _, x0, v0) = c1_thrombin_system(kind, 50, str::to_string);
+        let (mut ss, _, _, _) = c1_thrombin_system(kind, 50, str::to_string);
+        sb.set_metal(true).unwrap();
+        ss.set_metal(true).unwrap();
+        let (mut xb, mut vb) = (x0.clone(), v0.clone());
+        let (mut xs, mut vs) = (x0.clone(), v0.clone());
+        sb.begin_md_run(&mut vb);
+        sb.temperature(&mut vb);
+        ss.begin_md_run(&mut vs);
+        ss.temperature(&mut vs);
+
+        // Pick a free unconstrained solute atom (non-H) and inject high velocity so
+        // `vel_and_ekin` flags bit 8 (hot atom) mid-batch.
+        let hot_atom = (0..sb.nat_solute)
+            .find(|&i| !sb.sp.excl[i] && sb.mass[i] > 10.0 && !sb.sp.is_q[i])
+            .unwrap();
+        let v_spike = (4.0 * sb.ekinmax() / sb.mass[hot_atom]).sqrt();
+        vb[3 * hot_atom] += v_spike;
+        vs[3 * hot_atom] += v_spike;
+
+        let specs: Vec<_> = (0usize..10)
+            .map(|s| rustfep::md::GpuBatchStepSpec {
+                observed: s == 0,
+                foreign: false,
+                want_trj: false,
+                want_grms: false,
+                rebuild_lists: s == 0,
+            })
+            .collect();
+        let outs_b = sb
+            .step_gpu_batch(0, &specs, &mut xb, &mut vb)
+            .unwrap()
+            .expect("batch path active");
+        for s in 0..10 {
+            if s == 0 {
+                let _ = ss.step(s, &mut xs, &mut vs).unwrap();
+            } else {
+                let _ = ss.step_unobserved(s, &mut xs, &mut vs).unwrap();
+            }
+        }
+        let (_, rep) = sb.metal_report().unwrap();
+        assert!(
+            rep.contains("1 rollbacks"),
+            "C1(d) {tag} hot-atom: expected 1 rollback:\n{rep}"
+        );
+        assert_eq!(
+            xb, xs,
+            "C1(d) {tag} hot-atom: x differs from single-step replay"
+        );
+        assert_eq!(
+            vb, vs,
+            "C1(d) {tag} hot-atom: v differs from single-step replay"
+        );
+        assert!(
+            outs_b.iter().any(|o| !o.hot_atoms.is_empty()),
+            "C1(d) {tag}: rollback did not report hot_atoms"
+        );
+        println!(
+            "C1(d) {tag} hot-atom rollback (atom {hot_atom}): bit-identical to single-step replay"
+        );
+    }
+
+    // 2. Forced SHAKE failure rollback on Linear (Q main) AND strict SHAKE (Q dev).
+    for (tag, strict_edit) in [("L_main_shake_fail", false), ("L_strict_shake_fail", true)] {
+        let edit = |s: &str| {
+            if strict_edit {
+                s.replace(
+                    "shake_solvent             on",
+                    "constrain_solvent         on",
+                )
+                .replace(
+                    "shake_hydrogens           off",
+                    "constrain_hydrogens       on",
+                )
+                .replace(
+                    "shake_solute              off",
+                    "constraint_algorithm      SHAKE SHAKE\nconstrain_solute          off",
+                )
+            } else {
+                s.to_string()
+            }
+        };
+        let (mut sb, _, x0, v0) = c1_thrombin_system("linear", 10, edit);
+        let (mut ss, _, _, _) = c1_thrombin_system("linear", 10, edit);
+        sb.set_metal(true).unwrap();
+        ss.set_metal(true).unwrap();
+        let (mut xb, mut vb) = (x0.clone(), v0.clone());
+        let (mut xs, mut vs) = (x0.clone(), v0.clone());
+        sb.begin_md_run(&mut vb);
+        sb.temperature(&mut vb);
+        ss.begin_md_run(&mut vs);
+        ss.temperature(&mut vs);
+
+        // Give the first water's two H atoms huge opposing velocities (100 A/fs) so
+        // SHAKE fails on GPU (flag 2) and rolls back to CPU f64 SHAKE, which returns the exact error.
+        let o = sb.nat_solute;
+        vb[3 * (o + 1)] = 100.0;
+        vb[3 * (o + 2)] = -100.0;
+        vs[3 * (o + 1)] = 100.0;
+        vs[3 * (o + 2)] = -100.0;
+
+        let specs: Vec<_> = (0usize..3)
+            .map(|s| rustfep::md::GpuBatchStepSpec {
+                observed: false,
+                foreign: false,
+                want_trj: false,
+                want_grms: false,
+                rebuild_lists: s == 0,
+            })
+            .collect();
+        let res_b = sb.step_gpu_batch(0, &specs, &mut xb, &mut vb);
+        let mut res_s = Ok(());
+        for s in 0..3 {
+            if let Err(e) = ss.step_unobserved(s, &mut xs, &mut vs) {
+                res_s = Err(e);
+                break;
+            }
+        }
+        let (_, rep) = sb.metal_report().unwrap();
+        assert!(
+            rep.contains("1 rollbacks"),
+            "C1(d) {tag}: expected 1 rollback:\n{rep}"
+        );
+        match (&res_b, &res_s) {
+            (Err(eb), Err(es)) => {
+                assert_eq!(eb, es, "C1(d) {tag}: error message differs after rollback");
+            }
+            (Ok(Some(_)), Ok(())) => {
+                assert_eq!(xb, xs, "C1(d) {tag}: x mismatch after rollback");
+                assert_eq!(vb, vs, "C1(d) {tag}: v mismatch after rollback");
+            }
+            _ => panic!("C1(d) {tag}: batch ({res_b:?}) != single-step ({res_s:?})"),
+        }
+        println!("C1(d) {tag}: forced SHAKE failure rolled back and matched single-step replay");
+    }
+
+    // 3. Close-contact nonfinite rollback on Beutler (B) with exact hard-core overlap.
+    {
+        let (mut sb, _, x0, v0) = c1_thrombin_system("beutler", 10, str::to_string);
+        let (mut ss, _, _, _) = c1_thrombin_system("beutler", 10, str::to_string);
+        sb.set_metal(true).unwrap();
+        ss.set_metal(true).unwrap();
+        let (mut xb, mut vb) = (x0.clone(), v0.clone());
+        let (mut xs, mut vs) = (x0.clone(), v0.clone());
+        sb.begin_md_run(&mut vb);
+        sb.temperature(&mut vb);
+        ss.begin_md_run(&mut vs);
+        ss.temperature(&mut vs);
+
+        let a_cc = (0..sb.nat_solute)
+            .find(|&i| !sb.sp.is_q[i] && !sb.sp.excl[i] && sb.sp.avdw[sb.sp.iac[i]][0] > 0.0)
+            .unwrap();
+        let b_cc = ((a_cc + 50)..sb.nat_solute)
+            .find(|&j| !sb.sp.is_q[j] && !sb.sp.excl[j] && sb.sp.avdw[sb.sp.iac[j]][0] > 0.0)
+            .unwrap();
+        for c in 0..3 {
+            let pos = xb[3 * a_cc + c] + if c == 0 { 1.0e-4 } else { 0.0 };
+            xb[3 * b_cc + c] = pos;
+            xs[3 * b_cc + c] = pos;
+        }
+        let specs: Vec<_> = (0usize..3)
+            .map(|s| rustfep::md::GpuBatchStepSpec {
+                observed: false,
+                foreign: false,
+                want_trj: false,
+                want_grms: false,
+                rebuild_lists: s == 0,
+            })
+            .collect();
+        let res_b = sb.step_gpu_batch(0, &specs, &mut xb, &mut vb);
+        let mut res_s = Ok(());
+        for s in 0..3 {
+            if let Err(e) = ss.step_unobserved(s, &mut xs, &mut vs) {
+                res_s = Err(e);
+                break;
+            }
+        }
+        let (_, rep) = sb.metal_report().unwrap();
+        assert!(
+            rep.contains("1 rollbacks"),
+            "C1(d) B close-contact: expected 1 rollback:\n{rep}"
+        );
+        match (&res_b, &res_s) {
+            (Ok(Some(_)), Ok(())) => {
+                assert_eq!(xb, xs);
+                assert_eq!(vb, vs);
+            }
+            (Err(_), Err(_)) => {}
+            _ => panic!("C1(d) B close-contact: batch ({res_b:?}) != single-step ({res_s:?})"),
+        }
+        println!(
+            "C1(d) B close-contact rollback (atoms {a_cc}-{b_cc}): matched single-step replay"
+        );
+    }
+}
+
+/// C1(e): 500-step NVE (`bath_coupling = 1e9`) `|dUtot(100..500)|` within 20%
+/// of CPU fast mode for Beutler (B) and Linear (L).
+#[test]
+fn metal_c1_nve_500step_beutler_and_linear() {
+    const STEPS: usize = 500;
+    for (tag, kind) in [("B", "beutler"), ("L", "linear")] {
+        let edit = |s: &str| {
+            s.replace(
+                "bath_coupling             10.0",
+                "bath_coupling             1000000000.0",
+            )
+        };
+        let (mut sys_m, _, mut xm, mut vm) = c1_thrombin_system(kind, STEPS, edit);
+        let (mut sys_f, _, mut xf, mut vf) = c1_thrombin_system(kind, STEPS, edit);
+        sys_m.set_metal(true).unwrap();
+        sys_f.set_metal(false).unwrap();
+        sys_f.set_fast(true);
+
+        sys_m.begin_md_run(&mut vm);
+        sys_m.temperature(&mut vm);
+        sys_f.begin_md_run(&mut vf);
+        sys_f.temperature(&mut vf);
+
+        let nb = sys_m.nb_cycle;
+        let mut utot_m = vec![f64::NAN; STEPS];
+        for &(b_start, b_end) in &[(0usize, 200usize), (200, 400), (400, 500)] {
+            let specs: Vec<_> = (b_start..b_end)
+                .map(|s| rustfep::md::GpuBatchStepSpec {
+                    observed: s.is_multiple_of(nb) || (s % nb == 1) || (s % nb == nb - 1),
+                    foreign: false,
+                    want_trj: false,
+                    want_grms: false,
+                    rebuild_lists: s.is_multiple_of(nb),
+                })
+                .collect();
+            let outs = sys_m
+                .step_gpu_batch(b_start, &specs, &mut xm, &mut vm)
+                .unwrap()
+                .unwrap_or_else(|| panic!("C1(e) {tag}: GPU batch did not activate"));
+            for (offset, out) in outs.iter().enumerate() {
+                let s = b_start + offset;
+                if let Some(em) = &out.energies {
+                    let um = em.totals(&sys_m.lambdas).potential + out.temperatures.kinetic;
+                    assert!(um.is_finite(), "C1(e) {tag} nonfinite Utot at step {s}");
+                    utot_m[s] = um;
+                }
+            }
+        }
+
+        let mut utot_f = Vec::with_capacity(STEPS);
+        for s in 0..STEPS {
+            let (ef, tf) = sys_f.step(s, &mut xf, &mut vf).unwrap();
+            let uf = ef.totals(&sys_f.lambdas).potential + tf.kinetic;
+            assert!(uf.is_finite(), "C1(e) {tag} CPU nonfinite Utot at step {s}");
+            utot_f.push(uf);
+        }
+
+        let jump_f = utot_f
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0f64, f64::max);
+        let mut jump_m = 0.0f64;
+        for s in 1..STEPS {
+            if utot_m[s - 1].is_finite() && utot_m[s].is_finite() {
+                jump_m = jump_m.max((utot_m[s] - utot_m[s - 1]).abs());
+            }
+        }
+        assert!(
+            jump_m <= 2.0 * jump_f.max(10.0),
+            "C1(e) {tag}: boundary jump Metal {jump_m:.3} > 2*CPU {jump_f:.3}"
+        );
+        let de_m = (utot_m[STEPS - 1] - utot_m[100]).abs();
+        let de_f = (utot_f[STEPS - 1] - utot_f[100]).abs();
+        assert!(
+            de_m <= 1.20 * de_f + 1.0,
+            "C1(e) {tag}: |dUtot(100..500)| Metal {de_m:.3} > 1.20 * CPU {de_f:.3} + 1.0"
+        );
+        let (_, rep) = sys_m.metal_report().unwrap();
+        assert!(
+            rep.contains("0 list rebuilds")
+                && rep.contains(&format!("GPU resident batches: 3 batches ({STEPS} steps,"))
+                && rep.contains("0 rollbacks")
+                && rep.contains("GPU list+LRF rebuilds: 20 rebuilds"),
+            "C1(e) {tag}: report mismatch:\n{rep}"
+        );
+        println!(
+            "C1(e) NVE {tag} (500 steps, 3 batches, 20 GPU rebuilds, 0 CPU rebuilds): \
+             |dUtot(100..500)| Metal {de_m:.3} vs CPU {de_f:.3} kcal/mol \
+             (ratio {:.3}), max jump Metal {jump_m:.3} vs CPU {jump_f:.3}",
+            if de_f > 0.0 { de_m / de_f } else { 0.0 }
+        );
+    }
+}
+
+/// C1(f): Coverage and refusal checks: B, L, and solute-SHAKE run GPU-resident
+/// batches with 0 CPU rebuilds; every still-refused feature (`seq` mode 1,
+/// `q_bonded`, unconstrained water bonds, `>2` states, LJ code 2 Q-Q, NEQ,
+/// PBC, `ForeignMode::Direct`) stays on the old path.
+#[test]
+fn metal_c1_coverage_and_refusals() {
+    // 1. Covered systems: B, L, L + shake_hydrogens, L + shake_solute.
+    for (tag, kind, edit) in [
+        (
+            "B",
+            "beutler",
+            Box::new(str::to_string) as Box<dyn Fn(&str) -> String>,
+        ),
+        ("L", "linear", Box::new(str::to_string)),
+        (
+            "L_shake_H",
+            "linear",
+            Box::new(|s: &str| {
+                s.replace(
+                    "shake_hydrogens           off",
+                    "shake_hydrogens           on",
+                )
+            }),
+        ),
+        (
+            "L_shake_solute",
+            "linear",
+            Box::new(|s: &str| {
+                s.replace(
+                    "shake_solute              off",
+                    "shake_solute              on",
+                )
+            }),
+        ),
+    ] {
+        let (mut sys, _, mut x, mut v) = c1_thrombin_system(kind, 50, |s| edit(s));
+        sys.set_metal(true).unwrap();
+        assert!(
+            sys.can_gpu_batch(),
+            "C1(f) {tag}: can_gpu_batch() must be true"
+        );
+        assert!(
+            sys.can_gpu_rebuild(),
+            "C1(f) {tag}: can_gpu_rebuild() must be true"
+        );
+        sys.begin_md_run(&mut v);
+        sys.temperature(&mut v);
+        let specs: Vec<_> = (0usize..50)
+            .map(|s| rustfep::md::GpuBatchStepSpec {
+                observed: s == 0 || s == 25,
+                foreign: false,
+                want_trj: false,
+                want_grms: false,
+                rebuild_lists: s.is_multiple_of(25),
+            })
+            .collect();
+        let res = sys.step_gpu_batch(0, &specs, &mut x, &mut v).unwrap();
+        assert!(res.is_some(), "C1(f) {tag}: step_gpu_batch returned None");
+        let (_, rep) = sys.metal_report().unwrap();
+        assert!(
+            rep.contains("0 list rebuilds")
+                && rep.contains("GPU resident batches: 1 batches (50 steps,")
+                && rep.contains("GPU list+LRF rebuilds: 2 rebuilds")
+                && rep.contains("0 rollbacks"),
+            "C1(f) {tag}: report unexpected:\n{rep}"
+        );
+    }
+
+    // 2. Refused cases still stay off the GPU-resident batch path.
+    // (a) seq mode 1
+    {
+        let (mut sys, _, _, _) = c1_thrombin_system("linear", 10, |s| {
+            s.replace("4806   4909   10.0 0  0", "4806   4909   10.0 0  1")
+        });
+        sys.set_metal(true).unwrap();
+        assert!(!sys.can_gpu_batch(), "C1(f): seq mode 1 must be refused");
+    }
+    // (b) unconstrained water bonds (`shake_solvent off`)
+    {
+        let (mut sys, _, _, _) = c1_thrombin_system("linear", 10, |s| {
+            s.replace(
+                "shake_solvent             on",
+                "shake_solvent             off",
+            )
+        });
+        sys.set_metal(true).unwrap();
+        assert!(
+            !sys.can_gpu_batch(),
+            "C1(f): unconstrained water bonds must be refused"
+        );
+    }
+    // (c) ForeignMode::Direct on Beutler
+    {
+        let (mut sys, _, _, _) = c1_thrombin_system("beutler", 10, str::to_string);
+        sys.foreign.as_mut().unwrap().mode = input::ForeignMode::Direct;
+        sys.set_metal(true).unwrap();
+        assert!(
+            !sys.can_gpu_batch(),
+            "C1(f): ForeignMode::Direct must be refused"
+        );
+    }
+    // (d) non-empty `q_bonded` and LJ code 2 Q-Q and >2 states
+    {
+        let (mut sys_qb, _, _, _) = c1_thrombin_system("linear", 10, str::to_string);
+        sys_qb.set_metal(true).unwrap();
+        if let Some((_, qb)) = &mut sys_qb.q {
+            qb.bonds.push(rustfep::qbonded::Term {
+                atoms: vec![0, 1],
+                cod: vec![1, 1],
+            });
+        }
+        assert!(
+            !sys_qb.can_gpu_batch(),
+            "C1(f): non-empty q_bonded must be refused"
+        );
+
+        let (mut sys_c2, _, _, _) = c1_thrombin_system("linear", 10, str::to_string);
+        sys_c2.set_metal(true).unwrap();
+        if let Some((qp, _)) = &mut sys_c2.q {
+            qp.qq[0].push(rustfep::qnonbonded::QQPair {
+                iq: 0,
+                j: qp.iqseq[1],
+                jq: Some(1),
+                ljcod: 2,
+                el_scale: 1.0,
+            });
+        }
+        assert!(
+            !sys_c2.can_gpu_batch(),
+            "C1(f): LJ code 2 Q-Q must be refused"
+        );
+
+        let (mut sys_3s, _, _, _) = c1_thrombin_system("linear", 10, str::to_string);
+        sys_3s.set_metal(true).unwrap();
+        sys_3s.lambdas = vec![0.4, 0.3, 0.3];
+        assert!(!sys_3s.can_gpu_batch(), "C1(f): >2 states must be refused");
+    }
+    // (e) NEQ (`[lambda_scaling]`)
+    {
+        let (mut sys_neq, _, _, _) = c1_thrombin_system("linear", 10, |s| {
+            format!("{s}\n[lambda_scaling]\n0.500 0.000\n")
+        });
+        sys_neq.set_metal(true).unwrap();
+        assert!(!sys_neq.can_gpu_batch(), "C1(f): NEQ must be refused");
+    }
+    println!(
+        "C1(f) coverage & refusals: B, L, L_shake_H, L_shake_solute all run GPU-resident with \
+         0 CPU rebuilds; seq-mode-1, unconstrained water, ForeignMode::Direct, q_bonded, \
+         LJ-code-2 Q-Q, >2 states, and NEQ all cleanly refused"
+    );
+}
+
+fn r3b_shell_bits(shells: &[rustfep::restraints::Shell]) -> Vec<(u32, u32, u32, usize)> {
+    shells
+        .iter()
+        .map(|s| {
+            (
+                s.avtheta.to_bits(),
+                s.avn_insh.to_bits(),
+                s.theta_corr.to_bits(),
+                s.n_insh,
+            )
+        })
+        .collect()
+}
+
+/// R3b (`docs/metal-12x.md`, "R3 result"): deterministic mid-batch rollback when
+/// the batch error flag is first raised at a step `k >= 30` inside a `>= 50`-step
+/// batch spanning a GPU list rebuild, for Gapsys (G), Beutler (B), and Linear (L).
+/// Verifies bit-identical replay vs single-step execution across `x`, `v`,
+/// temperatures, observed energies, and `watpol` shell statistics (for both
+/// `specs[0].rebuild_lists == true` and `false`), followed by a subsequent batch
+/// that stays on the GPU with zero further rollbacks.
+#[test]
+fn metal_r3b_error_first_raised_mid_batch() {
+    for (tag, kind) in [("G", "gapsys"), ("B", "beutler"), ("L", "linear")] {
+        for &(sub, start_step, batch_len, inject_k, next_len) in &[
+            ("epoch_start", 0usize, 60usize, 32usize, 50usize),
+            ("mid_epoch_start", 1usize, 54usize, 34usize, 50usize),
+        ] {
+            let total_steps = start_step + batch_len + next_len;
+            let (mut sb, _, x0, v0) = c1_thrombin_system(kind, total_steps, str::to_string);
+            let (mut ss, _, _, _) = c1_thrombin_system(kind, total_steps, str::to_string);
+            sb.set_metal(true).unwrap();
+            ss.set_metal(true).unwrap();
+            let (mut xb, mut vb) = (x0.clone(), v0.clone());
+            let (mut xs, mut vs) = (x0.clone(), v0.clone());
+            sb.begin_md_run(&mut vb);
+            sb.temperature(&mut vb);
+            ss.begin_md_run(&mut vs);
+            ss.temperature(&mut vs);
+
+            let nb = sb.nb_cycle;
+            let has_foreign = sb.foreign.is_some();
+
+            // Optional prefix single step(s) so `mid_epoch_start` starts with
+            // `specs[0].rebuild_lists == false` while spanning GPU rebuilds at 25 and 50.
+            for s in 0..start_step {
+                let _ = sb.step(s, &mut xb, &mut vb).unwrap();
+                let _ = ss.step(s, &mut xs, &mut vs).unwrap();
+            }
+
+            // Batch 1: >= 50 steps spanning >= 1 GPU list rebuild, error first raised at k >= 30.
+            let specs1: Vec<_> = (0..batch_len)
+                .map(|s| {
+                    let istep = start_step + s;
+                    let obs = istep.is_multiple_of(10);
+                    rustfep::md::GpuBatchStepSpec {
+                        observed: obs,
+                        foreign: obs && has_foreign,
+                        want_trj: istep.is_multiple_of(20),
+                        want_grms: false,
+                        rebuild_lists: istep.is_multiple_of(nb),
+                    }
+                })
+                .collect();
+            let rebuilds_in_b1 = specs1.iter().filter(|sp| sp.rebuild_lists).count();
+            assert!(
+                batch_len >= 50 && inject_k >= 30 && rebuilds_in_b1 >= 1,
+                "R3b {tag}/{sub}: invalid setup"
+            );
+            sb.metal_arm_inject_batch_error_at(inject_k);
+            let outs_b1 = sb
+                .step_gpu_batch(start_step, &specs1, &mut xb, &mut vb)
+                .unwrap()
+                .expect("R3b: batch path must be active");
+
+            // Reference single-step execution over the exact same `batch_len` steps.
+            let mut ref_temps = Vec::with_capacity(batch_len);
+            let mut ref_energies = Vec::with_capacity(batch_len);
+            for (s, sp) in specs1.iter().enumerate() {
+                let istep = start_step + s;
+                let obs = sp.observed || sp.foreign;
+                if obs {
+                    let (e, t) = ss.step(istep, &mut xs, &mut vs).unwrap();
+                    ref_temps.push(t);
+                    ref_energies.push(Some(e));
+                } else {
+                    let t = ss.step_unobserved(istep, &mut xs, &mut vs).unwrap();
+                    ref_temps.push(t);
+                    ref_energies.push(None);
+                }
+            }
+
+            // Confirm rollback occurred and matched single-step execution in bits.
+            let (_, rep1) = sb.metal_report().unwrap();
+            assert!(
+                rep1.contains("1 rollbacks"),
+                "R3b {tag}/{sub}: expected 1 rollback after injected error at k={inject_k}:\n{rep1}"
+            );
+            assert_eq!(
+                xb.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                xs.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "R3b {tag}/{sub}: x differs in bits after mid-batch rollback"
+            );
+            assert_eq!(
+                vb.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                vs.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "R3b {tag}/{sub}: v differs in bits after mid-batch rollback"
+            );
+            assert_eq!(
+                sb.last_tfree.to_bits(),
+                ss.last_tfree.to_bits(),
+                "R3b {tag}/{sub}: last_tfree differs in bits after rollback"
+            );
+            assert_eq!(
+                r3b_shell_bits(&sb.restraints.shells),
+                r3b_shell_bits(&ss.restraints.shells),
+                "R3b {tag}/{sub}: watpol shell statistics differ in bits after rollback"
+            );
+            for s in 0..batch_len {
+                assert_eq!(
+                    temp_bits(&outs_b1[s].temperatures),
+                    temp_bits(&ref_temps[s]),
+                    "R3b {tag}/{sub} step {}: temperatures differ in bits",
+                    start_step + s
+                );
+                if let Some(er) = &ref_energies[s] {
+                    let eb = outs_b1[s].energies.as_ref().expect("observed energy");
+                    assert_eq!(
+                        eb.totals(&sb.lambdas).potential.to_bits(),
+                        er.totals(&ss.lambdas).potential.to_bits(),
+                        "R3b {tag}/{sub} step {}: Upot differs in bits",
+                        start_step + s
+                    );
+                    assert_eq!(
+                        eb.water_pol.to_bits(),
+                        er.water_pol.to_bits(),
+                        "R3b {tag}/{sub} step {}: water_pol differs in bits",
+                        start_step + s
+                    );
+                    assert_eq!(
+                        q_and_foreign_energy_bits(eb, &sb.lambdas),
+                        q_and_foreign_energy_bits(er, &ss.lambdas),
+                        "R3b {tag}/{sub} step {}: EQ/foreign differs in bits",
+                        start_step + s
+                    );
+                }
+            }
+
+            // Batch 2: subsequent 50-step batch must stay on the GPU with 0 further rollbacks.
+            let b2_start = start_step + batch_len;
+            let specs2: Vec<_> = (0..next_len)
+                .map(|s| {
+                    let istep = b2_start + s;
+                    let obs = istep.is_multiple_of(10);
+                    rustfep::md::GpuBatchStepSpec {
+                        observed: obs,
+                        foreign: obs && has_foreign,
+                        want_trj: false,
+                        want_grms: false,
+                        rebuild_lists: istep.is_multiple_of(nb),
+                    }
+                })
+                .collect();
+            let expected_rebuilds_b2 = specs2.iter().filter(|sp| sp.rebuild_lists).count();
+            let outs_b2 = sb
+                .step_gpu_batch(b2_start, &specs2, &mut xb, &mut vb)
+                .unwrap()
+                .expect("R3b: follow-up batch did not activate");
+            let (_, rep2) = sb.metal_report().unwrap();
+            assert!(
+                rep2.contains("1 rollbacks")
+                    && rep2.contains(&format!(
+                        "GPU resident batches: 1 batches ({next_len} steps,"
+                    ))
+                    && rep2.contains(&format!(
+                        "GPU list+LRF rebuilds: {expected_rebuilds_b2} rebuilds"
+                    )),
+                "R3b {tag}/{sub}: follow-up batch did not stay on GPU cleanly:\n{rep2}"
+            );
+            assert!(
+                xb.iter().all(|v| v.is_finite())
+                    && vb.iter().all(|v| v.is_finite())
+                    && outs_b2.iter().all(|o| o.temperatures.tfree.is_finite()),
+                "R3b {tag}/{sub}: nonfinite state after follow-up GPU batch"
+            );
+            println!(
+                "R3b {tag}/{sub} (batch {start_step}..{}, inject k={inject_k}, rebuilds={rebuilds_in_b1}): \
+                 rollback replay bit-identical (x, v, temps, energies, {} watpol shells); \
+                 follow-up batch ({next_len} steps, {expected_rebuilds_b2} GPU rebuilds) stayed on GPU with 0 further rollbacks",
+                start_step + batch_len,
+                sb.restraints.shells.len()
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "diagnostic: C1b per-function observed-step CPU and GPU phase breakdown on G, B, L"]
+fn metal_c1b_profile_breakdown() {
+    let threads = rustfep::par::threads();
+    let nb = rustfep::par::blocks();
+    println!("=== C1b Diagnostic (RUSTFEP_THREADS={threads}, par::blocks={nb}) ===");
+    for (tag, kind) in [("G", "gapsys"), ("B", "beutler"), ("L", "linear")] {
+        let (mut sys, _, mut x, mut v) = c1_thrombin_system(kind, 100, str::to_string);
+        sys.set_metal(true).unwrap();
+        sys.begin_md_run(&mut v);
+        sys.temperature(&mut v);
+        let specs: Vec<_> = (0..25)
+            .map(|s| rustfep::md::GpuBatchStepSpec {
+                observed: s == 0,
+                foreign: false,
+                want_trj: false,
+                want_grms: false,
+                rebuild_lists: s == 0,
+            })
+            .collect();
+        sys.step_gpu_batch(0, &specs, &mut x, &mut v).unwrap();
+        println!("--- {tag} ---");
+        println!("{}", sys.metal_phase_breakdown(100).unwrap());
+        println!("{}", sys.metal_c1b_obs_breakdown(&x, 60));
+    }
+}
