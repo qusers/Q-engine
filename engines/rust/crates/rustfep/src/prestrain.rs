@@ -177,6 +177,11 @@ impl InputRestraints {
     }
 
     #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn mass(&self) -> &[f64] {
+        &self.mass
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
     pub(crate) fn xtop(&self) -> &[f64] {
         &self.xtop
     }

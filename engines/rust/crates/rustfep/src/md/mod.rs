@@ -114,6 +114,7 @@ pub struct PendingGpuBatch {
     pub(super) saved_tscale_excl: f64,
     pub(super) saved_last_tfree: f64,
     pub(super) saved_shells: Vec<crate::restraints::Shell>,
+    pub(super) saved_morse: MorseState,
     pub(super) any_rebuild: bool,
     pub(super) with_q: bool,
 }
@@ -310,7 +311,9 @@ mod no_metal {
             _: &crate::solvent::Solvent,
             _: &crate::restraints::SphereRestraints,
             _: &crate::prestrain::InputRestraints,
+            _: &crate::bonded::BondedTerms,
             _: Option<&crate::qnonbonded::QPairs>,
+            _: Option<&crate::qbonded::QBonded>,
             _: &[f64],
         ) -> Result<bool, String> {
             match *self {}
@@ -361,6 +364,7 @@ mod no_metal {
             _: f64,
             _: f64,
             _: &crate::restraints::SphereRestraints,
+            _: &crate::qbonded::MorseState,
             _: bool,
             _: &[BatchStepRequest],
         ) -> Result<(), String> {
@@ -371,6 +375,7 @@ mod no_metal {
             _: &mut [f64],
             _: &mut [f64],
             _: &mut [crate::restraints::Shell],
+            _: &mut crate::qbonded::MorseState,
         ) -> BatchFinish {
             match *self {}
         }
@@ -1275,6 +1280,7 @@ impl System {
     pub fn metal_c1_force_check(&mut self, istep: usize, x: &[f64]) -> Option<MetalFullForceCheck> {
         let _ = self.gpu.as_ref()?;
         let saved_shells = self.restraints.shells.clone();
+        let saved_morse = self.morse.clone();
         let saved_stats = self.gpu.as_ref().unwrap().stats;
         let n = 3 * self.natom;
         let ns = self.lambdas.len();
@@ -1282,6 +1288,7 @@ impl System {
         let active = self.prepare_full_gpu_inner(true, false, true);
         if !active {
             self.restraints.shells = saved_shells;
+            self.morse = saved_morse;
             self.gpu.as_mut().unwrap().stats = saved_stats;
             return Some(MetalFullForceCheck {
                 full_gpu_active: false,
@@ -1318,6 +1325,7 @@ impl System {
                 istep,
                 self.last_tfree,
                 &self.restraints,
+                &saved_morse,
                 true,
                 self.q.is_some(),
                 &mut gpu_grad,
@@ -1345,6 +1353,7 @@ impl System {
             born: self.born.clone(),
             ..Energies::default()
         };
+        self.morse = saved_morse.clone();
         self.eval_f64_q_and_restraint_energies(x, &mut gpu_energies);
         gpu_energies.offd = self.offdiag(x);
         if self
@@ -1366,6 +1375,7 @@ impl System {
             ..Energies::default()
         };
         self.restraints.shells = saved_shells.clone();
+        self.morse = saved_morse.clone();
         self.cpu_full_step_fallback(istep, x, &mut cpu_grad, &mut cpu_energies, true);
         let cpu_shells = self.restraints.shells.clone();
 
@@ -1456,6 +1466,7 @@ impl System {
         }
 
         self.restraints.shells = saved_shells;
+        self.morse = saved_morse;
         self.gpu.as_mut().unwrap().stats = saved_stats;
 
         Some(MetalFullForceCheck {
@@ -1480,6 +1491,64 @@ impl System {
             qq_gpu,
             qq_cpu,
         })
+    }
+
+    /// C2 diagnostic hook: evaluates one C2 term (`QBonded`, `WaterBonded`,
+    /// `QqExp`, or `SeqCenter`) in isolation on GPU vs f64 CPU, returning
+    /// `Some((gpu_grad, cpu_grad))` (or `None` if GPU is inactive or flagged
+    /// nonfinite), without modifying `System` state.
+    pub fn metal_c2_term_check(
+        &mut self,
+        term: crate::metal::C2Term,
+        x: &[f64],
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
+        let _ = self.gpu.as_ref()?;
+        let saved_shells = self.restraints.shells.clone();
+        let saved_morse = self.morse.clone();
+        let saved_stats = self.gpu.as_ref().unwrap().stats;
+        let active = self.prepare_full_gpu_inner(false, false, true);
+        if !active {
+            self.restraints.shells = saved_shells;
+            self.morse = saved_morse;
+            self.gpu.as_mut().unwrap().stats = saved_stats;
+            return None;
+        }
+        let n = 3 * self.natom;
+        let mut gpu_grad = vec![0.0; n];
+        let ok = self
+            .gpu
+            .as_mut()
+            .unwrap()
+            .check_c2_isolated(term, x, &saved_morse, &mut gpu_grad);
+        let mut cpu_grad = vec![0.0; n];
+        match term {
+            crate::metal::C2Term::QBonded => {
+                if let Some((_, qb)) = &self.q {
+                    let mut m = saved_morse.clone();
+                    for (s, &l) in self.lambdas.iter().enumerate() {
+                        let _ = qb.state(s, l, x, &mut cpu_grad, &mut m);
+                    }
+                }
+            }
+            crate::metal::C2Term::WaterBonded => {
+                let _ = self.cpu_solvent_bonded_terms(x, &mut cpu_grad);
+            }
+            crate::metal::C2Term::QqExp => {
+                if let Some((qp, _)) = &self.q {
+                    let mut eq = vec![QEnergies::default(); self.lambdas.len()];
+                    qp.qq_energy(&self.sp, &self.lambdas, x, &mut cpu_grad, &mut eq);
+                }
+            }
+            crate::metal::C2Term::SeqCenter => {
+                let _ = self
+                    .input_restraints
+                    .energy(&self.lambdas, x, &mut cpu_grad);
+            }
+        }
+        self.restraints.shells = saved_shells;
+        self.morse = saved_morse;
+        self.gpu.as_mut().unwrap().stats = saved_stats;
+        ok.then_some((gpu_grad, cpu_grad))
     }
 
     /// C1 diagnostic hook: runs isolated GPU SHAKE vs f64 CPU `Shake::shake`

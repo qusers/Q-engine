@@ -28,7 +28,7 @@ import fast_mode_check as fm  # noqa: E402
 import metal_systems as ms  # noqa: E402
 
 
-def run_nonlinear(base_dir, system, name, steps, cmd, env):
+def run_system(base_dir, system, name, steps, cmd, env, ene_name):
     d = base_dir / name
     ms.prepare(d, system, steps)
     with open(d / "run.log", "w") as log:
@@ -47,7 +47,7 @@ def run_nonlinear(base_dir, system, name, steps, cmd, env):
     ]
     return (
         (d / "final.re").read_bytes(),
-        (d / "energy_table.csv").read_bytes(),
+        (d / ene_name).read_bytes(),
         "\n".join(lines),
     )
 
@@ -83,11 +83,11 @@ def main():
             {"RUSTFEP_THREADS": "4", "RUSTFEP_FAST": "1", "RUSTFEP_METAL": "0"},
         )
     else:
-        ene_name = "energy_table.csv"
+        ene_name = "run.en" if system.startswith("linear") else "energy_table.csv"
         stamp = time.strftime("%Y%m%d_%H%M%S")
         base_dir = ms.ROOT / "build/metal_check" / f"{system}_{stamp}"
         runs = {
-            n: run_nonlinear(
+            n: run_system(
                 base_dir,
                 system,
                 f"metal_{n}",
@@ -98,16 +98,18 @@ def main():
                     "RUSTFEP_FAST": "1",
                     "RUSTFEP_METAL": "1",
                 },
+                ene_name,
             )
             for n in ("4", "4_again", "1")
         }
-        fast = run_nonlinear(
+        fast = run_system(
             base_dir,
             system,
             "metal_ref_fast",
             steps,
             rust,
             {"RUSTFEP_THREADS": "4", "RUSTFEP_FAST": "1", "RUSTFEP_METAL": "0"},
+            ene_name,
         )
 
     ok = True

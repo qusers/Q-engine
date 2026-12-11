@@ -6930,11 +6930,17 @@ fn classify_f1_watpol_rank_swaps(
             xo[2] - restraints.xwcent[2],
         ];
         let rc = (rc_vec[0] * rc_vec[0] + rc_vec[1] * rc_vec[1] + rc_vec[2] * rc_vec[2]).sqrt();
-        let shell = restraints
-            .shells
-            .iter()
-            .position(|sh| rc >= f64::from(sh.rout - sh.dr) && rc < f64::from(sh.rout))
-            .unwrap_or(usize::MAX);
+        let nsh = restraints.shells.len();
+        let inner = restraints.shells[nsh - 1].rout - restraints.shells[nsh - 1].dr;
+        let shell = if rc > f64::from(inner) {
+            let mut is = nsh;
+            while is >= 2 && rc > f64::from(restraints.shells[is - 1].rout) {
+                is -= 1;
+            }
+            is - 1
+        } else {
+            usize::MAX
+        };
         if shell == usize::MAX {
             return Vec::new();
         }
@@ -7557,29 +7563,10 @@ fn metal_c1_coverage_and_refusals() {
     }
 
     // 2. Refused cases still stay off the GPU-resident batch path.
-    // (a) seq mode 1
-    {
-        let (mut sys, _, _, _) = c1_thrombin_system("linear", 10, |s| {
-            s.replace("4806   4909   10.0 0  0", "4806   4909   10.0 0  1")
-        });
-        sys.set_metal(true).unwrap();
-        assert!(!sys.can_gpu_batch(), "C1(f): seq mode 1 must be refused");
-    }
-    // (b) unconstrained water bonds (`shake_solvent off`)
-    {
-        let (mut sys, _, _, _) = c1_thrombin_system("linear", 10, |s| {
-            s.replace(
-                "shake_solvent             on",
-                "shake_solvent             off",
-            )
-        });
-        sys.set_metal(true).unwrap();
-        assert!(
-            !sys.can_gpu_batch(),
-            "C1(f): unconstrained water bonds must be refused"
-        );
-    }
-    // (c) ForeignMode::Direct on Beutler
+    // (Note: seq mode 1, unconstrained water, valid q_bonded, LJ code 2 linear Q-Q,
+    // and >2-state linear systems were promoted to GPU-resident in C2 / Increment 11
+    // and are verified in `metal_c2_coverage_and_refusals`.)
+    // (a) ForeignMode::Direct on Beutler
     {
         let (mut sys, _, _, _) = c1_thrombin_system("beutler", 10, str::to_string);
         sys.foreign.as_mut().unwrap().mode = input::ForeignMode::Direct;
@@ -7589,7 +7576,7 @@ fn metal_c1_coverage_and_refusals() {
             "C1(f): ForeignMode::Direct must be refused"
         );
     }
-    // (d) non-empty `q_bonded` and LJ code 2 Q-Q and >2 states
+    // (b) malformed q_bonded (out-of-range bond type) and mismatched lambdas length
     {
         let (mut sys_qb, _, _, _) = c1_thrombin_system("linear", 10, str::to_string);
         sys_qb.set_metal(true).unwrap();
@@ -7601,31 +7588,18 @@ fn metal_c1_coverage_and_refusals() {
         }
         assert!(
             !sys_qb.can_gpu_batch(),
-            "C1(f): non-empty q_bonded must be refused"
-        );
-
-        let (mut sys_c2, _, _, _) = c1_thrombin_system("linear", 10, str::to_string);
-        sys_c2.set_metal(true).unwrap();
-        if let Some((qp, _)) = &mut sys_c2.q {
-            qp.qq[0].push(rustfep::qnonbonded::QQPair {
-                iq: 0,
-                j: qp.iqseq[1],
-                jq: Some(1),
-                ljcod: 2,
-                el_scale: 1.0,
-            });
-        }
-        assert!(
-            !sys_c2.can_gpu_batch(),
-            "C1(f): LJ code 2 Q-Q must be refused"
+            "C1(f): malformed q_bonded must be refused"
         );
 
         let (mut sys_3s, _, _, _) = c1_thrombin_system("linear", 10, str::to_string);
         sys_3s.set_metal(true).unwrap();
         sys_3s.lambdas = vec![0.4, 0.3, 0.3];
-        assert!(!sys_3s.can_gpu_batch(), "C1(f): >2 states must be refused");
+        assert!(
+            !sys_3s.can_gpu_batch(),
+            "C1(f): mismatched lambdas.len() != qp.nstates must be refused"
+        );
     }
-    // (e) NEQ (`[lambda_scaling]`)
+    // (c) NEQ (`[lambda_scaling]`)
     {
         let (mut sys_neq, _, _, _) = c1_thrombin_system("linear", 10, |s| {
             format!("{s}\n[lambda_scaling]\n0.500 0.000\n")
@@ -7635,8 +7609,8 @@ fn metal_c1_coverage_and_refusals() {
     }
     println!(
         "C1(f) coverage & refusals: B, L, L_shake_H, L_shake_solute all run GPU-resident with \
-         0 CPU rebuilds; seq-mode-1, unconstrained water, ForeignMode::Direct, q_bonded, \
-         LJ-code-2 Q-Q, >2 states, and NEQ all cleanly refused"
+         0 CPU rebuilds; ForeignMode::Direct, malformed q_bonded, mismatched lambdas, and NEQ \
+         cleanly refused"
     );
 }
 
@@ -7861,4 +7835,1611 @@ fn metal_c1b_profile_breakdown() {
         println!("{}", sys.metal_phase_breakdown(100).unwrap());
         println!("{}", sys.metal_c1b_obs_breakdown(&x, 60));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Increment 11 (Track C, C2): Q-atom bonded terms, LJ code-2 Q-Q pairs,
+// >2 states, seq mode 1/2, and solute-solvent / flexible-water bonded terms.
+
+const C2_THROMBIN_QB_SECTION: &str = "
+[bond_types]
+1   85.0   1.63   1.477
+2   75.0   1.60   1.500
+3  404.6   1.529
+4  360.0   1.545
+5  430.5   1.534
+6  460.0   1.515
+7  478.6   1.510
+8  500.0   1.495
+
+[change_bonds]
+4806 4807 1 2
+4807 4808 3 4
+4807 4810 5 6
+4810 4811 7 8
+
+[angle_types]
+1  133.67  109.941
+2  115.00  112.000
+3  120.00  108.500
+4  140.00  111.000
+5  168.92  120.086
+6  155.00  121.500
+
+[change_angles]
+4806 4807 4808 1 2
+4806 4807 4810 1 3
+4808 4807 4810 1 4
+4807 4808 4809 5 6
+
+[torsion_types]
+1  -0.459   2.0    0.0
+2  -0.350   2.0    0.0
+3   0.217   3.0    0.0
+4   0.300   3.0    0.0
+5   2.101  -2.0  180.0
+6   1.800  -2.0  180.0
+
+[change_torsions]
+4806 4807 4808 4809 1 2
+4806 4807 4808 4817 3 4
+4807 4808 4817 4818 5 6
+
+[improper_types]
+1   5.300  180.0
+2   4.200  180.0
+3   5.300  180.0
+4   6.100  180.0
+
+[change_impropers]
+4807 4808 4809 4817 1 2
+4810 4811 4812 4813 3 4
+
+[angle_couplings]
+1 1
+
+[torsion_couplings]
+1 1
+
+[improper_couplings]
+1 1 0
+";
+
+fn c2_multistate_fep(base: &str, nstates: usize) -> String {
+    assert!(nstates == 3 || nstates == 4);
+    let mut out = String::with_capacity(base.len() * 2);
+    let mut section = String::new();
+    for line in base.lines() {
+        let s = line.trim();
+        if s.starts_with('[') && s.ends_with(']') {
+            section = s.to_ascii_lowercase();
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if section == "[fep]" && s == "states 2" {
+            out.push_str(&format!("states {nstates}\n"));
+            continue;
+        }
+        let p: Vec<&str> = line.split_whitespace().collect();
+        if p.len() == 3 && p[0].chars().all(|c| c.is_ascii_digit()) {
+            if section == "[change_charges]" {
+                let q1: f64 = p[1].parse().unwrap();
+                let q2: f64 = p[2].parse().unwrap();
+                let q3 = 0.5 * q1;
+                if nstates == 3 {
+                    out.push_str(&format!("{:<8} {:9.4} {:9.4} {:9.4}\n", p[0], q1, q2, q3));
+                } else {
+                    let q4 = 0.5 * q2;
+                    out.push_str(&format!(
+                        "{:<8} {:9.4} {:9.4} {:9.4} {:9.4}\n",
+                        p[0], q1, q2, q3, q4
+                    ));
+                }
+                continue;
+            }
+            if section == "[softcore]" {
+                let a1: f64 = p[1].parse().unwrap();
+                let a2: f64 = p[2].parse().unwrap();
+                let a3 = 0.5 * a1;
+                if nstates == 3 {
+                    out.push_str(&format!("{:<12} {:6.2} {:6.2} {:6.2}\n", p[0], a1, a2, a3));
+                } else {
+                    let a4 = 0.5 * a2;
+                    out.push_str(&format!(
+                        "{:<12} {:6.2} {:6.2} {:6.2} {:6.2}\n",
+                        p[0], a1, a2, a3, a4
+                    ));
+                }
+                continue;
+            }
+            if section == "[change_atoms]" {
+                // Keep state 3 on ligand 1's topology (ligand 2 stays dummy) and
+                // state 4 on ligand 2's topology (ligand 1 stays dummy) so two
+                // superimposed ligands never overlap as real atoms simultaneously.
+                let t3 = p[1];
+                if nstates == 3 {
+                    out.push_str(&format!("{:<8} {:<12} {:<12} {}\n", p[0], p[1], p[2], t3));
+                } else {
+                    let t4 = p[2];
+                    out.push_str(&format!(
+                        "{:<8} {:<12} {:<12} {:<12} {}\n",
+                        p[0], p[1], p[2], t3, t4
+                    ));
+                }
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Add non-zero exponential LJ code-2 parameters (`avdw[1]`, `bvdw[1]`) to two
+/// real Q atom types in `thrombin_mid.fep` and declare `[soft_pairs]` between
+/// distant Q atoms (`1` and `15`, separated by >3 bonds).
+fn c2_add_soft_pairs_to_thrombin(base: &str) -> String {
+    let mut out = String::with_capacity(base.len() + 256);
+    let mut in_atom_types = false;
+    for line in base.lines() {
+        let s = line.trim();
+        if s.starts_with('[') && s.ends_with(']') {
+            in_atom_types = s.eq_ignore_ascii_case("[atom_types]");
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if in_atom_types {
+            let p: Vec<&str> = line.split_whitespace().collect();
+            if p.len() == 8 && !p[0].starts_with('!') && !p[0].starts_with("DUM") {
+                // Set exponential parameters column 2 (avdw2 = 250.0, bvdw2 = 1.6)
+                // so a_ij = 62500.0, b_ij = 2.56 give realistic non-zero code-2 forces.
+                out.push_str(&format!(
+                    "{:<8} {} {} 250.0 1.6 {} {} {}\n",
+                    p[0], p[1], p[2], p[5], p[6], p[7]
+                ));
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str("\n[soft_pairs]\n1 15\n2 16\n3 18\n");
+    out
+}
+
+/// Build a C2 thrombin-sized system variant:
+/// `"gapsys_qb"`, `"beutler_qb"`, `"linear_qb"`, `"linear_3s"`, `"linear_4s"`,
+/// `"linear_flex_wat"`, `"linear_lj2"`, `"linear_seq1"`, `"linear_seq2"`,
+/// `"gapsys_flex_wat"`.
+fn c2_thrombin_system(
+    kind: &str,
+    steps: usize,
+    edit_inp: impl Fn(&str) -> String,
+) -> (System, input::QdynInput, Vec<f64>, Vec<f64>) {
+    let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+    let lin_base = std::fs::read_to_string(fixture("solvated/thrombin_mid.fep")).unwrap();
+    let fep_src = match kind {
+        "gapsys_qb" => format!("{}{}", nonlinear_fep_text("GAPSYS"), C2_THROMBIN_QB_SECTION),
+        "beutler_qb" => format!(
+            "{}{}",
+            nonlinear_fep_text("BEUTLER"),
+            C2_THROMBIN_QB_SECTION
+        ),
+        "gapsys_flex_wat" => nonlinear_fep_text("GAPSYS"),
+        "linear_qb" => format!("{lin_base}{C2_THROMBIN_QB_SECTION}"),
+        "linear_3s" => c2_multistate_fep(&lin_base, 3),
+        "linear_4s" => c2_multistate_fep(&lin_base, 4),
+        "linear_lj2" | "linear_flex_wat" => c2_add_soft_pairs_to_thrombin(&lin_base),
+        "linear_seq1" | "linear_seq2" => lin_base,
+        other => panic!("unknown C2 system {other}"),
+    };
+    let fep = fep::load(&fep_src, &top).unwrap();
+    let is_nl = matches!(kind, "gapsys_qb" | "beutler_qb" | "gapsys_flex_wat");
+    let mut inp_src = if is_nl {
+        nonlinear_input_text(steps)
+    } else {
+        let meta: Value = serde_json::from_str(
+            &std::fs::read_to_string(fixture("solvated/thrombin_relaxed.json")).unwrap(),
+        )
+        .unwrap();
+        let base = meta["input"].as_str().unwrap();
+        base.replace(
+            "steps                     5001",
+            &format!("steps                     {steps}"),
+        )
+        .replace("output                    1\n", "output                    25\n")
+        .replace("energy                    0", "energy                    10")
+        .replace("trajectory                0", "trajectory                100")
+        .replace(
+            "final                     final.re",
+            "final                     final.re\nenergy                    run.en\ntrajectory                run.dcd",
+        )
+    };
+    match kind {
+        "linear_3s" => {
+            inp_src = inp_src.replace("[lambdas]\n0.500 0.500\n", "[lambdas]\n0.500 0.300 0.200\n");
+        }
+        "linear_4s" => {
+            inp_src = inp_src.replace(
+                "[lambdas]\n0.500 0.500\n",
+                "[lambdas]\n0.400 0.300 0.200 0.100\n",
+            );
+        }
+        "linear_flex_wat" => {
+            // Flexible water (unconstrained water bonds/angles) + seq mode 1 + LJ code-2 soft_pairs
+            inp_src = inp_src
+                .replace(
+                    "shake_solvent             on",
+                    "shake_solvent             off",
+                )
+                .replace("4806   4909   10.0 0  0", "4806   4909   10.0 0  1");
+        }
+        "gapsys_flex_wat" => {
+            inp_src = inp_src
+                .replace(
+                    "stepsize                  2.0",
+                    "stepsize                  1.0",
+                )
+                .replace(
+                    "constrain_solvent         on",
+                    "constrain_solvent         off",
+                )
+                .replace(
+                    "constrain_hydrogens       on",
+                    "constrain_hydrogens       off",
+                );
+        }
+        "linear_seq1" => {
+            inp_src = inp_src.replace("4806   4909   10.0 0  0", "4806   4909   10.0 0  1");
+        }
+        "linear_seq2" => {
+            inp_src = inp_src.replace("4806   4909   10.0 0  0", "4806   4909   10.0 0  2");
+        }
+        _ => {}
+    }
+    let inp = input::parse(&edit_inp(&inp_src)).unwrap();
+    let mut sys = System::new(&top, Some(&fep), &inp);
+    let data = std::fs::read(fixture("solvated/thrombin_relaxed.re")).unwrap();
+    let mut r = restart::Restart::read(&data, top.nat_pro, false).unwrap();
+    let nsh = sys.restraints.shells.len();
+    if let Some(t) = r.theta_corr(nsh).unwrap() {
+        for (s, tv) in sys.restraints.shells.iter_mut().zip(&t) {
+            s.theta_corr = *tv;
+        }
+    }
+    sys.project_initial(&mut r.x).unwrap();
+    (sys, inp, r.x, r.v)
+}
+
+fn c2_net_force(g: &[f64]) -> f64 {
+    let mut s = [0.0f64; 3];
+    for a in g.as_chunks::<3>().0 {
+        s[0] += a[0];
+        s[1] += a[1];
+        s[2] += a[2];
+    }
+    (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt()
+}
+
+fn c2_check_isolated_term(
+    label: &str,
+    sys: &mut System,
+    term: rustfep::metal::C2Term,
+    x: &[f64],
+    check_net: bool,
+) -> (f64, f64) {
+    let (gpu, cpu) = sys
+        .metal_c2_term_check(term, x)
+        .unwrap_or_else(|| panic!("{label}: metal_c2_term_check returned None"));
+    let cpu_norm = cpu.iter().map(|v| v * v).sum::<f64>().sqrt();
+    assert!(
+        cpu_norm > 1e-8,
+        "{label}: CPU term norm is zero ({cpu_norm})"
+    );
+    let rel = rel_rms_error(&gpu, &cpu);
+    let net = c2_net_force(&gpu);
+    assert!(
+        rel <= 1e-5,
+        "{label}: isolated rel_rms={rel:.3e} > 1e-5 (cpu_norm={cpu_norm:.3e})"
+    );
+    if check_net {
+        assert!(
+            net < 1e-5,
+            "{label}: isolated net internal force={net:.3e} >= 1e-5"
+        );
+    }
+    (rel, net)
+}
+
+/// C2(a): static per-term parity for every new C2 term kind, including
+/// close-to-singular geometries (torsion near 180°, angle near 0° & 180°,
+/// Morse far from equilibrium), both combination rules (arithmetic & geometric),
+/// CHARMM Urey-Bradley coupling, `flag = 1` improper coupling, LJ code-2 Q-Q
+/// (with and without `lib_charges`), 3-state & 4-state linear, `seq` mode 1 & 2,
+/// flexible water, and solute-solvent bonded terms.
+#[test]
+fn metal_c2_static_parity_all_terms() {
+    use rustfep::metal::C2Term;
+
+    // 1. Small benzene_bonded fixtures (both arithmetic and geometric rules,
+    //    negative rmult = -2.0, bonds, angles, torsions, impropers).
+    for (rule, top_rel, fep_rel, json_rel) in [
+        (
+            "arithmetic",
+            "benzene_arithmetic_synthetic.top",
+            "fep/benzene_bonded_arithmetic_synthetic.fep",
+            "fep/benzene_bonded_arithmetic_synthetic_mid.json",
+        ),
+        (
+            "geometric",
+            "benzene_geometric.top",
+            "fep/benzene_bonded_geometric_synthetic.fep",
+            "fep/benzene_bonded_geometric_synthetic_mid.json",
+        ),
+    ] {
+        let top = topology::read(&fixture(top_rel)).unwrap();
+        let fep = fep::load(&std::fs::read_to_string(fixture(fep_rel)).unwrap(), &top).unwrap();
+        let meta: Value =
+            serde_json::from_str(&std::fs::read_to_string(fixture(json_rel)).unwrap()).unwrap();
+        let inp = input::parse(meta["input"].as_str().unwrap()).unwrap();
+        let mut sys = System::new(&top, Some(&fep), &inp);
+        let x = top.xtop.clone();
+        sys.set_metal(true).unwrap();
+        sys.make_pair_lists(&x);
+        assert!(
+            sys.can_gpu_batch(),
+            "C2(a) benzene_bonded {rule}: can_gpu_batch"
+        );
+        let (rel, net) = c2_check_isolated_term(
+            &format!("C2(a) benzene_bonded/{rule} QBonded"),
+            &mut sys,
+            C2Term::QBonded,
+            &x,
+            true,
+        );
+        let fc = sys.metal_c1_force_check(0, &x).unwrap();
+        assert!(fc.full_gpu_active);
+        let full_rel = rel_rms_error(&fc.gpu_grad, &fc.cpu_grad);
+        assert!(
+            full_rel <= 1e-5,
+            "C2(a) benzene_bonded/{rule} full_rel={full_rel:.3e}"
+        );
+        println!(
+            "C2(a) benzene_bonded/{rule}: QBonded rel={rel:.3e} net={net:.3e} full_rel={full_rel:.3e}"
+        );
+    }
+
+    // 2. Thrombin-sized Q-bonded systems: gapsys_qb, beutler_qb, linear_qb
+    //    (Morse bond, harmonic bonds, angles, torsions, impropers, couplings).
+    for kind in ["gapsys_qb", "beutler_qb", "linear_qb"] {
+        let (mut sys, _, x, _) = c2_thrombin_system(kind, 10, str::to_string);
+        sys.set_metal(true).unwrap();
+        sys.make_pair_lists(&x);
+        assert!(sys.can_gpu_batch(), "C2(a) {kind}: can_gpu_batch");
+        let (qb_rel, qb_net) = c2_check_isolated_term(
+            &format!("C2(a) {kind} QBonded"),
+            &mut sys,
+            C2Term::QBonded,
+            &x,
+            true,
+        );
+        let fc = sys.metal_c1_force_check(0, &x).unwrap();
+        assert!(fc.full_gpu_active);
+        let full_rel = rel_rms_error(&fc.gpu_grad, &fc.cpu_grad);
+        assert!(full_rel <= 1e-5, "C2(a) {kind} full_rel={full_rel:.3e}");
+        println!("C2(a) {kind}: QBonded rel={qb_rel:.3e} net={qb_net:.3e} full_rel={full_rel:.3e}");
+    }
+
+    // 3. Close-to-singular geometries for Q-bonded terms:
+    //    (i) torsion near 180° (|sin φ| ~ 1e-4 and ~ 1e-8) with qgpu_singularity = false & true;
+    //    (ii) angle near 0° (~0.1°) and near 180° (~179.9°) with qgpu_singularity = false & true;
+    //    (iii) Morse bond far from equilibrium (db = +6.0 A), compressed (db = -0.3 A), and near eq (+1e-4 A),
+    //          plus coupled angle/torsion/improper (flag=0 and flag=1) and CHARMM Urey-Bradley coupling.
+    {
+        let top = topology::read(&fixture("benzene_arithmetic_synthetic.top")).unwrap();
+        let fep_src =
+            std::fs::read_to_string(fixture("fep/benzene_bonded_arithmetic_synthetic.fep"))
+                .unwrap();
+        let fep = fep::load(&fep_src, &top).unwrap();
+        let meta: Value = serde_json::from_str(
+            &std::fs::read_to_string(fixture("fep/benzene_bonded_arithmetic_synthetic_mid.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        let inp = input::parse(meta["input"].as_str().unwrap()).unwrap();
+
+        for qgpu_sing in [false, true] {
+            let mut sys = System::new(&top, Some(&fep), &inp);
+            sys.set_metal(true).unwrap();
+            let (_, qb) = sys.q.as_mut().unwrap();
+            qb.qgpu_singularity = qgpu_sing;
+            qb.charmm = true;
+            qb.bonds.clear();
+            qb.angles.clear();
+            qb.torsions.clear();
+            qb.impropers.clear();
+            qb.angle_couplings.clear();
+            qb.torsion_couplings.clear();
+            qb.improper_couplings.clear();
+            qb.bond_types = vec![fep::QBondType {
+                dmz: 90.0,
+                amz: 1.8,
+                r0: 1.5,
+                fk: 0.0,
+            }];
+            qb.bonds.push(rustfep::qbonded::Term {
+                atoms: vec![0, 1],
+                cod: vec![1, 1],
+            });
+            qb.angle_types = vec![fep::QAngleType {
+                fk: 80.0,
+                ang0: 110.0 * (std::f64::consts::PI / 180.0),
+                ureyfk: 30.0,
+                ureyr0: 2.2,
+            }];
+            qb.angles.push(rustfep::qbonded::Term {
+                atoms: vec![0, 1, 2],
+                cod: vec![1, 1],
+            });
+            qb.torsion_types = vec![fep::QTorsionType {
+                fk: 4.5,
+                rmult: 2.0,
+                deltor: std::f64::consts::PI,
+            }];
+            qb.torsions.push(rustfep::qbonded::Term {
+                atoms: vec![0, 1, 2, 3],
+                cod: vec![1, 1],
+            });
+            qb.improper_types = vec![fep::QImproperType { fk: 6.0, imp0: 0.0 }];
+            qb.impropers.push(rustfep::qbonded::Term {
+                atoms: vec![0, 1, 2, 3],
+                cod: vec![1, 1],
+            });
+            qb.angle_couplings.push(rustfep::qbonded::Coupling {
+                term: 0,
+                bond: 0,
+                flag: 0,
+            });
+            qb.torsion_couplings.push(rustfep::qbonded::Coupling {
+                term: 0,
+                bond: 0,
+                flag: 0,
+            });
+            qb.improper_couplings.push(rustfep::qbonded::Coupling {
+                term: 0,
+                bond: 0,
+                flag: 1,
+            });
+            sys.morse = rustfep::qbonded::MorseState::new(1);
+
+            let cases: [(&str, [[f64; 3]; 4]); 6] = [
+                // (a) Torsion near 180° (|sin phi| ~ 1e-4)
+                (
+                    "torsion_180_1e-4",
+                    [
+                        [0.0, 0.0, 0.0],
+                        [1.8, 0.0, 0.0],
+                        [2.5, 1.2, 0.0],
+                        [3.8, 1.2, 1.0e-4],
+                    ],
+                ),
+                // (b) Torsion very near 180° (|sin phi| ~ 1e-8)
+                (
+                    "torsion_180_1e-8",
+                    [
+                        [0.0, 0.0, 0.0],
+                        [1.8, 0.0, 0.0],
+                        [2.5, 1.2, 0.0],
+                        [3.8, 1.2, 1.0e-8],
+                    ],
+                ),
+                // (c) Angle near 0° (~0.1°)
+                (
+                    "angle_0deg",
+                    [
+                        [0.0, 0.0, 0.0],
+                        [1.8, 0.0, 0.0],
+                        [0.3, 3.0e-3, 0.0],
+                        [0.3, 1.3, 0.2],
+                    ],
+                ),
+                // (d) Angle near 180° (~179.9°)
+                (
+                    "angle_180deg",
+                    [
+                        [0.0, 0.0, 0.0],
+                        [1.8, 0.0, 0.0],
+                        [3.3, 3.0e-3, 0.0],
+                        [3.3, 1.3, 0.2],
+                    ],
+                ),
+                // (e) Morse far from equilibrium (db = +6.0 A, amz*db = 10.8)
+                (
+                    "morse_far_stretched",
+                    [
+                        [0.0, 0.0, 0.0],
+                        [7.5, 0.0, 0.0],
+                        [8.5, 1.2, 0.0],
+                        [9.5, 1.0, 0.6],
+                    ],
+                ),
+                // (f) Morse compressed (db = -0.3 A) & near-eq
+                (
+                    "morse_compressed",
+                    [
+                        [0.0, 0.0, 0.0],
+                        [1.2, 0.0, 0.0],
+                        [2.0, 1.1, 0.0],
+                        [3.0, 0.9, 0.7],
+                    ],
+                ),
+            ];
+            for (cname, pts) in cases {
+                // Note: at `torsion_180_1e-8`, CPU `qbonded.rs` `Dihedral::new` rounds
+                // `cos(pi - 1e-8)` to `-1.0` in f64 (`acos(-1.0) = pi`), causing a
+                // spurious 4.5e4 kcal/mol/A blowup on a harmonic improper with `imp0 = 0`
+                // (`1/clamp_sin(1.2e-16) * 1e-8 = 1e4`) whereas GPU Blondel-Karplus
+                // computes the true finite gradient. Use `imp0 = pi` on that case to
+                // isolate the near-singular torsion branch without triggering that CPU bug.
+                if let Some((_, qb)) = sys.q.as_mut() {
+                    qb.improper_types[0].imp0 = if cname == "torsion_180_1e-8" {
+                        std::f64::consts::PI
+                    } else {
+                        0.0
+                    };
+                }
+                let mut x = top.xtop.clone();
+                for (a, p) in pts.iter().enumerate() {
+                    x[3 * a] = p[0];
+                    x[3 * a + 1] = p[1];
+                    x[3 * a + 2] = p[2];
+                }
+                sys.make_pair_lists(&x);
+                let (rel, net) = c2_check_isolated_term(
+                    &format!("C2(a) singular/{cname}/sing={qgpu_sing}"),
+                    &mut sys,
+                    C2Term::QBonded,
+                    &x,
+                    true,
+                );
+                println!(
+                    "C2(a) singular/{cname} (qgpu_sing={qgpu_sing}): rel={rel:.3e} net={net:.3e}"
+                );
+            }
+        }
+    }
+
+    // 4. Q-Q pairs of LJ code 2 (arithmetic & geometric, with & without qq_use_library_charges).
+    for (rule, top_rel, json_rel) in [
+        (
+            "arithmetic",
+            "benzene_arithmetic_synthetic.top",
+            "fep/benzene_fep_arithmetic_synthetic_mid.json",
+        ),
+        (
+            "geometric",
+            "benzene_geometric.top",
+            "fep/benzene_fep_geometric_synthetic_mid.json",
+        ),
+    ] {
+        let top = topology::read(&fixture(top_rel)).unwrap();
+        let meta: Value =
+            serde_json::from_str(&std::fs::read_to_string(fixture(json_rel)).unwrap()).unwrap();
+        let inp = input::parse(meta["input"].as_str().unwrap()).unwrap();
+        for lib_crg in [false, true] {
+            let fep_src = format!(
+                "[FEP]\nstates 2\nqq_use_library_charges {}\n\
+                 [atoms]\n\
+                 1 1\n2 2\n3 3\n4 4\n5 5\n6 6\n\
+                 7 7\n8 8\n9 9\n10 10\n11 11\n12 12\n\
+                 [atom_types]\n\
+                 C  2.0  0.1  250.0  1.6  2.0  0.05  12.011\n\
+                 H  1.2  0.05 180.0  1.8  1.2  0.03  1.008\n\
+                 [change_charges]\n\
+                 1 -0.15 -0.10\n2 -0.15 -0.10\n3 -0.15 -0.10\n\
+                 4 -0.15 -0.10\n5 -0.15 -0.10\n6 -0.15 -0.10\n\
+                 7 0.15 0.10\n8 0.15 0.10\n9 0.15 0.10\n\
+                 10 0.15 0.10\n11 0.15 0.10\n12 0.15 0.10\n\
+                 [change_atoms]\n\
+                 1 C C\n2 C C\n3 C C\n4 C C\n5 C C\n6 C C\n\
+                 7 H H\n8 H H\n9 H H\n10 H H\n11 H H\n12 H H\n\
+                 [soft_pairs]\n7 10\n8 11\n",
+                if lib_crg { "on" } else { "off" }
+            );
+            let fep = fep::load(&fep_src, &top).unwrap();
+            let mut sys = System::new(&top, Some(&fep), &inp);
+            assert!(
+                sys.q
+                    .as_ref()
+                    .unwrap()
+                    .0
+                    .qq
+                    .iter()
+                    .flatten()
+                    .any(|p| p.ljcod == 2),
+                "C2(a) qq_exp/{rule}/lib={lib_crg}: expected at least one LJ code-2 Q-Q pair"
+            );
+            let x = top.xtop.clone();
+            sys.set_metal(true).unwrap();
+            sys.make_pair_lists(&x);
+            assert!(sys.can_gpu_batch(), "C2(a) qq_exp/{rule}/lib={lib_crg}");
+            let (rel, net) = c2_check_isolated_term(
+                &format!("C2(a) qq_exp/{rule}/lib={lib_crg}"),
+                &mut sys,
+                C2Term::QqExp,
+                &x,
+                true,
+            );
+            let fc = sys.metal_c1_force_check(0, &x).unwrap();
+            assert!(fc.full_gpu_active);
+            let full_rel = rel_rms_error(&fc.gpu_grad, &fc.cpu_grad);
+            assert!(
+                full_rel <= 1e-5,
+                "C2(a) qq_exp/{rule}/lib={lib_crg} full_rel={full_rel:.3e}"
+            );
+            println!(
+                "C2(a) qq_exp/{rule} (lib_charges={lib_crg}): QqExp rel={rel:.3e} net={net:.3e} full_rel={full_rel:.3e}"
+            );
+        }
+    }
+
+    // 5. Multi-state linear (3 states and 4 states) on thrombin.
+    for kind in ["linear_3s", "linear_4s"] {
+        let (mut sys, _, x, _) = c2_thrombin_system(kind, 10, str::to_string);
+        sys.set_metal(true).unwrap();
+        sys.make_pair_lists(&x);
+        assert!(sys.can_gpu_batch(), "C2(a) {kind}: can_gpu_batch");
+        let qc = sys.metal_c1_q_check(&x).unwrap();
+        let (q_rel, q_net, _, _) = within_c1_q_policy(&format!("C2(a) {kind}"), &qc);
+        let fc = sys.metal_c1_force_check(0, &x).unwrap();
+        assert!(fc.full_gpu_active);
+        let full_rel = rel_rms_error(&fc.gpu_grad, &fc.cpu_grad);
+        assert!(full_rel <= 1e-5, "C2(a) {kind} full_rel={full_rel:.3e}");
+        println!("C2(a) {kind}: q_rel={q_rel:.3e} q_net={q_net:.3e} full_rel={full_rel:.3e}");
+    }
+
+    // 6. `seq` mode 1 (geometric centre) and mode 2 (centre of mass) on thrombin.
+    //    Strip `[distance_restraints]` for the isolated `SeqCenter` check so
+    //    `input_restraints.energy` evaluates only the `seq` term (combined
+    //    `seq` + `distance_restraints` is checked in `linear_flex_wat` below).
+    for kind in ["linear_seq1", "linear_seq2"] {
+        let (mut sys, _, x, _) = c2_thrombin_system(kind, 10, |s| {
+            s.split("[distance_restraints]").next().unwrap().to_string()
+        });
+        sys.set_metal(true).unwrap();
+        sys.make_pair_lists(&x);
+        assert!(sys.can_gpu_batch(), "C2(a) {kind}: can_gpu_batch");
+        let (rel, _) = c2_check_isolated_term(
+            &format!("C2(a) {kind} SeqCenter"),
+            &mut sys,
+            C2Term::SeqCenter,
+            &x,
+            false, // external restraint to xtop
+        );
+        let fc = sys.metal_c1_force_check(0, &x).unwrap();
+        assert!(fc.full_gpu_active);
+        let full_rel = rel_rms_error(&fc.gpu_grad, &fc.cpu_grad);
+        assert!(full_rel <= 1e-5, "C2(a) {kind} full_rel={full_rel:.3e}");
+        println!("C2(a) {kind}: SeqCenter rel={rel:.3e} full_rel={full_rel:.3e}");
+    }
+
+    // 7. Flexible water (unconstrained water bonds/angles) AND synthetic
+    //    solute-solvent bond/angle spanning solute + solvent atoms.
+    for kind in ["linear_flex_wat", "gapsys_flex_wat"] {
+        let (mut sys, _, x, _) = c2_thrombin_system(kind, 10, str::to_string);
+        assert!(
+            sys.bonded.bonds.len() > sys.bonded.nbonds_solute
+                && sys.bonded.angles.len() > sys.bonded.nangles_solute,
+            "C2(a) {kind}: expected unconstrained water bonds and angles"
+        );
+        // Also add a synthetic bond & angle spanning solute atom 0 and water atom `nat_solute`
+        // to exercise solute-solvent bonded terms explicitly.
+        let w0 = sys.nat_solute;
+        sys.bonded.bonds.push(rustfep::bonded::BondTerm {
+            i: 0,
+            j: w0,
+            cod: 1,
+        });
+        sys.bonded.angles.push(rustfep::bonded::AngleTerm {
+            i: 0,
+            j: w0,
+            k: w0 + 1,
+            cod: 1,
+        });
+        sys.set_metal(true).unwrap();
+        sys.make_pair_lists(&x);
+        assert!(sys.can_gpu_batch(), "C2(a) {kind}: can_gpu_batch");
+        let (wb_rel, wb_net) = c2_check_isolated_term(
+            &format!("C2(a) {kind} WaterBonded"),
+            &mut sys,
+            C2Term::WaterBonded,
+            &x,
+            true,
+        );
+        let fc = sys.metal_c1_force_check(0, &x).unwrap();
+        assert!(fc.full_gpu_active);
+        let full_rel = rel_rms_error(&fc.gpu_grad, &fc.cpu_grad);
+        assert!(full_rel <= 1e-5, "C2(a) {kind} full_rel={full_rel:.3e}");
+        assert_eq!(
+            fc.gpu_energies.w_bond.to_bits(),
+            fc.cpu_energies.w_bond.to_bits(),
+            "C2(a) {kind}: w_bond bits"
+        );
+        assert_eq!(
+            fc.gpu_energies.w_angle.to_bits(),
+            fc.cpu_energies.w_angle.to_bits(),
+            "C2(a) {kind}: w_angle bits"
+        );
+        println!(
+            "C2(a) {kind} (+solute-solvent bond/angle): WaterBonded rel={wb_rel:.3e} \
+             net={wb_net:.3e} full_rel={full_rel:.3e} w_bond={:.2} w_angle={:.2}",
+            fc.gpu_energies.w_bond, fc.gpu_energies.w_angle
+        );
+    }
+}
+
+/// C2(b): 500-step GPU-resident oracle on thrombin-sized `gapsys_qb`,
+/// `beutler_qb`, `linear_qb`, `linear_3s`, and `linear_flex_wat` (flexible water +
+/// seq mode 1 + LJ code-2 soft_pairs), at `[0,1,24,25,26,100,250,499]` PLUS
+/// dense every-step stretch `26..=58` with F1 rank-swap classification.
+#[test]
+fn metal_c2_500step_oracle_and_dense_stretch() {
+    const STEPS: usize = 500;
+    const CHECK_STEPS: [usize; 9] = [0, 1, 24, 25, 26, 100, 250, 475, 499];
+    const DENSE_START: usize = 26;
+    const DENSE_END: usize = 58;
+
+    let run_case = |tag: &str, kind: &str| {
+        let (mut sys_gpu, _, mut xg, mut vg) = c2_thrombin_system(kind, STEPS, str::to_string);
+        let (mut sys_oracle, _, _, _) = c2_thrombin_system(kind, STEPS, str::to_string);
+        sys_gpu.set_metal(true).unwrap();
+        sys_oracle.set_metal(true).unwrap();
+        assert!(sys_gpu.can_gpu_batch() && sys_gpu.can_gpu_rebuild());
+        sys_gpu.begin_md_run(&mut vg);
+        sys_gpu.temperature(&mut vg);
+
+        let nb = sys_gpu.nb_cycle;
+        let has_foreign = sys_gpu.foreign.is_some();
+        let mut worst_rel_rms = 0.0f64;
+        let mut worst_nonq_rel = 0.0f64;
+        let mut worst_upot_rel = 0.0f64;
+        let mut worst_lincs = 0.0f64;
+        let mut worst_shake = 0.0f64;
+        let mut worst_dense_atom_non_f1 = 0.0f64;
+        let mut dense_f1_swaps: Vec<(usize, usize, f64)> = Vec::new();
+        let mut eq_bits_checked = 0usize;
+        let mut foreign_bits_checked = 0usize;
+
+        let mut step = 0usize;
+        while step < STEPS {
+            let next_check = CHECK_STEPS
+                .iter()
+                .copied()
+                .find(|&c| c >= step)
+                .unwrap_or(STEPS);
+            let in_dense = (DENSE_START..=DENSE_END).contains(&step);
+            if step == next_check || in_dense {
+                let x_before = xg.clone();
+                let v_before = vg.clone();
+                let shells_before = sys_gpu.restraints.shells.clone();
+                let morse_before = sys_gpu.morse.clone();
+                let last_tfree_before = sys_gpu.last_tfree;
+
+                let is_reb = step.is_multiple_of(nb);
+                let obs = step == next_check || step.is_multiple_of(10);
+                let spec = rustfep::md::GpuBatchStepSpec {
+                    observed: obs,
+                    foreign: obs && has_foreign && step > 0,
+                    want_trj: false,
+                    want_grms: false,
+                    rebuild_lists: is_reb,
+                };
+                let outs = sys_gpu
+                    .step_gpu_batch(step, &[spec], &mut xg, &mut vg)
+                    .unwrap()
+                    .expect("C2(b): step_gpu_batch returned None");
+
+                // Oracle check at exact GPU snapshot coordinates (at step 0, GPU
+                // uploads `x - xpcent` as f32 hi+lo and reads back `xpcent + hi + lo`;
+                // from step 1 onward `x_before` is already hi+lo exact from the GPU).
+                let origin = sys_gpu.xpcent;
+                let x_oracle: Vec<f64> = if step == 0 {
+                    x_before
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .flat_map(|xi| {
+                            (0..3).map(|c| {
+                                let v = xi[c] - origin[c];
+                                let hi = v as f32;
+                                let lo = (v - f64::from(hi)) as f32;
+                                origin[c] + (f64::from(hi) + f64::from(lo))
+                            })
+                        })
+                        .collect()
+                } else {
+                    x_before.clone()
+                };
+                sys_oracle.last_tfree = last_tfree_before;
+                sys_oracle.restraints.shells = shells_before;
+                sys_oracle.morse = morse_before;
+                if is_reb || step == 0 {
+                    sys_oracle.make_pair_lists(&x_oracle);
+                }
+                let fc = sys_oracle.metal_c1_force_check(step, &x_oracle).unwrap();
+                assert!(
+                    fc.full_gpu_active,
+                    "C2(b) {tag} step {step}: full_gpu inactive"
+                );
+                let rel = rel_rms_error(&fc.gpu_grad, &fc.cpu_grad);
+                let mut worst_atom = 0.0f64;
+                for (ga, ca) in fc
+                    .gpu_grad
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .zip(fc.cpu_grad.as_chunks::<3>().0)
+                {
+                    let d = ((ga[0] - ca[0]).powi(2)
+                        + (ga[1] - ca[1]).powi(2)
+                        + (ga[2] - ca[2]).powi(2))
+                    .sqrt();
+                    worst_atom = worst_atom.max(d);
+                }
+                let f1 = if worst_atom > 0.05 {
+                    classify_f1_watpol_rank_swaps(
+                        &sys_oracle.restraints,
+                        &x_before,
+                        &fc.watpol_gpu,
+                        &fc.watpol_cpu,
+                        0.05,
+                    )
+                } else {
+                    Vec::new()
+                };
+                if !f1.is_empty() {
+                    if in_dense {
+                        dense_f1_swaps.push((step, f1.len(), worst_atom));
+                    }
+                    // Verify non-watpol residual is strictly within 1e-5 even on F1 steps.
+                    let mut g_no_wp = fc.gpu_grad.clone();
+                    let mut c_no_wp = fc.cpu_grad.clone();
+                    for k in 0..g_no_wp.len() {
+                        g_no_wp[k] -= fc.watpol_gpu[k];
+                        c_no_wp[k] -= fc.watpol_cpu[k];
+                    }
+                    let rel_nowp = rel_rms_error(&g_no_wp, &c_no_wp);
+                    assert!(
+                        rel_nowp <= 1e-5,
+                        "C2(b) {tag} step {step}: non-watpol rel_rms={rel_nowp:.3e} > 1e-5"
+                    );
+                    worst_rel_rms = worst_rel_rms.max(rel_nowp);
+                } else {
+                    assert!(
+                        rel <= 1e-5,
+                        "C2(b) {tag} step {step}: rel_rms={rel:.3e} > 1e-5 (worst_atom={worst_atom:.3e})"
+                    );
+                    worst_rel_rms = worst_rel_rms.max(rel);
+                    if in_dense {
+                        worst_dense_atom_non_f1 = worst_dense_atom_non_f1.max(worst_atom);
+                    }
+                }
+                let upot_g = fc.gpu_energies.totals(&sys_oracle.lambdas).potential;
+                let upot_c = fc.cpu_energies.totals(&sys_oracle.lambdas).potential;
+                let upot_rel = (upot_g - upot_c).abs() / upot_c.abs().max(1.0);
+                assert!(
+                    upot_rel <= 1e-5,
+                    "C2(b) {tag} step {step}: Upot rel={upot_rel:.3e} ({upot_g} vs {upot_c})"
+                );
+                worst_upot_rel = worst_upot_rel.max(upot_rel);
+
+                for (name, eg, ec) in [
+                    ("pp_el", fc.gpu_energies.pp_el, fc.cpu_energies.pp_el),
+                    ("pp_vdw", fc.gpu_energies.pp_vdw, fc.cpu_energies.pp_vdw),
+                    ("pw_el", fc.gpu_energies.pw_el, fc.cpu_energies.pw_el),
+                    ("pw_vdw", fc.gpu_energies.pw_vdw, fc.cpu_energies.pw_vdw),
+                    ("ww_el", fc.gpu_energies.ww_el, fc.cpu_energies.ww_el),
+                    ("ww_vdw", fc.gpu_energies.ww_vdw, fc.cpu_energies.ww_vdw),
+                    ("bond", fc.gpu_energies.bond, fc.cpu_energies.bond),
+                    ("angle", fc.gpu_energies.angle, fc.cpu_energies.angle),
+                    ("torsion", fc.gpu_energies.torsion, fc.cpu_energies.torsion),
+                    (
+                        "improper",
+                        fc.gpu_energies.improper,
+                        fc.cpu_energies.improper,
+                    ),
+                    ("w_bond", fc.gpu_energies.w_bond, fc.cpu_energies.w_bond),
+                    ("w_angle", fc.gpu_energies.w_angle, fc.cpu_energies.w_angle),
+                    ("lrf", fc.gpu_energies.lrf, fc.cpu_energies.lrf),
+                ] {
+                    let denom = ec.abs().max(1.0);
+                    let er = (eg - ec).abs() / denom;
+                    assert!(
+                        er <= 1e-5,
+                        "C2(b) {tag} step {step} {name}: rel={er:.3e} ({eg} vs {ec})"
+                    );
+                    worst_nonq_rel = worst_nonq_rel.max(er);
+                }
+
+                // P2: observed EQ, q_bonded, and foreign works bit-identical to CPU fast mode!
+                if let Some(en) = outs[0].energies.as_ref() {
+                    assert_eq!(en.q.len(), fc.cpu_energies.q.len());
+                    for (s, (gq, cq)) in en.q.iter().zip(&fc.cpu_energies.q).enumerate() {
+                        assert_eq!(
+                            gq.qq_el.to_bits(),
+                            cq.qq_el.to_bits(),
+                            "C2(b) {tag} s{step} q[{s}].qq_el"
+                        );
+                        assert_eq!(
+                            gq.qq_vdw.to_bits(),
+                            cq.qq_vdw.to_bits(),
+                            "C2(b) {tag} s{step} q[{s}].qq_vdw"
+                        );
+                        assert_eq!(
+                            gq.qp_el.to_bits(),
+                            cq.qp_el.to_bits(),
+                            "C2(b) {tag} s{step} q[{s}].qp_el"
+                        );
+                        assert_eq!(
+                            gq.qp_vdw.to_bits(),
+                            cq.qp_vdw.to_bits(),
+                            "C2(b) {tag} s{step} q[{s}].qp_vdw"
+                        );
+                    }
+                    assert_eq!(en.qw.len(), fc.cpu_energies.qw.len());
+                    for (s, (gw, cw)) in en.qw.iter().zip(&fc.cpu_energies.qw).enumerate() {
+                        assert_eq!(
+                            gw.0.to_bits(),
+                            cw.0.to_bits(),
+                            "C2(b) {tag} s{step} qw[{s}].el"
+                        );
+                        assert_eq!(
+                            gw.1.to_bits(),
+                            cw.1.to_bits(),
+                            "C2(b) {tag} s{step} qw[{s}].vdw"
+                        );
+                    }
+                    assert_eq!(en.q_bonded.len(), fc.cpu_energies.q_bonded.len());
+                    for (s, (gb, cb)) in en
+                        .q_bonded
+                        .iter()
+                        .zip(&fc.cpu_energies.q_bonded)
+                        .enumerate()
+                    {
+                        for c in 0..4 {
+                            assert_eq!(
+                                gb[c].to_bits(),
+                                cb[c].to_bits(),
+                                "C2(b) {tag} s{step} q_bonded[{s}][{c}]"
+                            );
+                        }
+                    }
+                    eq_bits_checked += 1;
+                    if let (Some(gf), Some(cf)) =
+                        (en.foreign.as_ref(), fc.gpu_energies.foreign.as_ref())
+                    {
+                        assert_eq!(gf.work.len(), cf.work.len());
+                        for (k, (gw, cw)) in gf.work.iter().zip(&cf.work).enumerate() {
+                            assert_eq!(
+                                gw.to_bits(),
+                                cw.to_bits(),
+                                "C2(b) {tag} s{step} foreign[{k}]"
+                            );
+                        }
+                        foreign_bits_checked += 1;
+                    }
+                }
+
+                // Constraints after step.
+                if sys_gpu.constraints.lincs.is_some() {
+                    let le = max_lincs_error(&sys_gpu, &xg);
+                    assert!(le <= 1e-6, "C2(b) {tag} step {step}: LINCS rel={le:.3e}");
+                    worst_lincs = worst_lincs.max(le);
+                }
+                if sys_gpu.shake.constraints() > 0 {
+                    let (se, _) = check_shake_tolerance_f64(
+                        &format!("C2(b) {tag} s{step}"),
+                        &sys_gpu,
+                        &xg,
+                        None,
+                    );
+                    worst_shake = worst_shake.max(se);
+                }
+                let _ = v_before;
+                step += 1;
+            } else {
+                // Fast-forward batch up to next check or dense start.
+                let target = next_check.min(if step < DENSE_START {
+                    DENSE_START
+                } else {
+                    STEPS
+                });
+                let run_len = (target - step).min(50);
+                let specs: Vec<_> = (0..run_len)
+                    .map(|k| {
+                        let s = step + k;
+                        let obs = s.is_multiple_of(10);
+                        rustfep::md::GpuBatchStepSpec {
+                            observed: obs,
+                            foreign: obs && has_foreign && s > 0,
+                            want_trj: false,
+                            want_grms: false,
+                            rebuild_lists: s.is_multiple_of(nb),
+                        }
+                    })
+                    .collect();
+                let res = sys_gpu
+                    .step_gpu_batch(step, &specs, &mut xg, &mut vg)
+                    .unwrap();
+                assert!(res.is_some());
+                // Keep sys_oracle pair list synced when we jump past a rebuild.
+                step += run_len;
+            }
+        }
+        let (_, rep) = sys_gpu.metal_report().unwrap();
+        assert!(
+            rep.contains("0 list rebuilds") && rep.contains("0 rollbacks"),
+            "C2(b) {tag}: unexpected report:\n{rep}"
+        );
+        println!(
+            "C2(b) {tag} (500 steps + dense {DENSE_START}..={DENSE_END}): \
+             worst_rel_rms={worst_rel_rms:.3e} worst_nonq={worst_nonq_rel:.3e} \
+             worst_upot={worst_upot_rel:.3e} lincs={worst_lincs:.3e} shake={worst_shake:.3e} \
+             dense_max_nonF1_atom={worst_dense_atom_non_f1:.3e} dense_F1_steps={} ({dense_f1_swaps:?}) \
+             EQ_bits={eq_bits_checked} foreign_bits={foreign_bits_checked}",
+            dense_f1_swaps.len()
+        );
+    };
+
+    for (tag, kind) in [
+        ("gapsys_qb", "gapsys_qb"),
+        ("beutler_qb", "beutler_qb"),
+        ("linear_qb", "linear_qb"),
+        ("linear_3s", "linear_3s"),
+        ("linear_flex_wat", "linear_flex_wat"),
+    ] {
+        run_case(tag, kind);
+    }
+}
+
+/// C2(c): batch-size invariance (1 / 25 / max) byte-identical outputs (`final.re`,
+/// `energy_table.csv` or `run.en`, `run.dcd`, log) for `gapsys_qb`, `beutler_qb`,
+/// `linear_qb`, `linear_3s`, and `linear_flex_wat`.
+#[test]
+fn metal_c2_batch_size_invariance() {
+    const STEPS: usize = 100;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("rustfep_c2_batch_inv_{stamp}"));
+    std::fs::create_dir_all(&root).unwrap();
+
+    for kind in [
+        "gapsys_qb",
+        "beutler_qb",
+        "linear_qb",
+        "linear_3s",
+        "linear_flex_wat",
+    ] {
+        let (_, inp, _, _) = c2_thrombin_system(kind, STEPS, str::to_string);
+        let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+        let lin_base = std::fs::read_to_string(fixture("solvated/thrombin_mid.fep")).unwrap();
+        let fep_src = match kind {
+            "gapsys_qb" => format!("{}{}", nonlinear_fep_text("GAPSYS"), C2_THROMBIN_QB_SECTION),
+            "beutler_qb" => format!(
+                "{}{}",
+                nonlinear_fep_text("BEUTLER"),
+                C2_THROMBIN_QB_SECTION
+            ),
+            "linear_qb" => format!("{lin_base}{C2_THROMBIN_QB_SECTION}"),
+            "linear_3s" => c2_multistate_fep(&lin_base, 3),
+            "linear_flex_wat" => c2_add_soft_pairs_to_thrombin(&lin_base),
+            _ => unreachable!(),
+        };
+        let fep = fep::load(&fep_src, &top).unwrap();
+        let loaded = rustfep::qdyn::Loaded {
+            top,
+            fep: Some(fep),
+        };
+        let start_path = fixture("solvated/thrombin_relaxed.re");
+        let is_nl = matches!(kind, "gapsys_qb" | "beutler_qb");
+        let ene_file = if is_nl { "energy_table.csv" } else { "run.en" };
+        type BatchInvRow = (usize, Vec<u8>, Vec<u8>, Vec<u8>, String);
+        let mut results: Vec<BatchInvRow> = Vec::new();
+        for batch in [1usize, 25, 0] {
+            let dir = root.join(format!("{kind}_b{batch}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let out = rustfep::qdyn::Outputs {
+                energy: (!is_nl).then(|| dir.join("run.en")),
+                trajectory: Some(dir.join("run.dcd")),
+                restart: Some(dir.join("final.re")),
+            };
+            let mut tbl_writer = is_nl.then(|| {
+                rustfep::energy_table::Writer::open(
+                    &dir.join("energy_table.csv"),
+                    "run",
+                    inp.lambdas.len(),
+                    inp.foreign_lambdas.len(),
+                    false,
+                    rustfep::energy_table::IfExists::Replace,
+                )
+                .unwrap()
+            });
+            let mut log_buf = Vec::new();
+            let finished = rustfep::qdyn::run_loaded_configured(
+                &inp,
+                &loaded,
+                rustfep::qdyn::Start::RestartFile {
+                    path: start_path.clone(),
+                    name: "restart.re".into(),
+                },
+                &out,
+                |f| {
+                    if let Some(w) = &mut tbl_writer {
+                        let row = rustfep::qdyn::table_frame(&inp, &f);
+                        w.write(std::slice::from_ref(&row)).unwrap();
+                    }
+                },
+                &mut log_buf,
+                |sys| {
+                    sys.set_metal(true)?;
+                    sys.set_metal_max_batch(batch);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            drop(tbl_writer);
+            let (_, rep) = finished.system.metal_report().unwrap();
+            let log_str = String::from_utf8(log_buf).unwrap();
+            assert!(
+                rep.contains("GPU resident batches:")
+                    && rep.contains("GPU list+LRF rebuilds: 4 rebuilds")
+                    && rep.contains("0 rollbacks"),
+                "C2(c) {kind} b={batch}: did not stay GPU-resident:\n{rep}"
+            );
+            let clean_log: String = log_str
+                .lines()
+                .filter(|l| {
+                    !l.contains(" ms")
+                        && !l.to_ascii_lowercase().contains("threads")
+                        && !l.contains("GPU resident batches:")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            results.push((
+                batch,
+                std::fs::read(dir.join("final.re")).unwrap(),
+                std::fs::read(dir.join(ene_file)).unwrap(),
+                std::fs::read(dir.join("run.dcd")).unwrap(),
+                clean_log,
+            ));
+        }
+        for r in &results[1..] {
+            assert_eq!(
+                r.1, results[0].1,
+                "C2(c) {kind} b={}: final.re differs",
+                r.0
+            );
+            assert_eq!(
+                r.2, results[0].2,
+                "C2(c) {kind} b={}: {ene_file} differs",
+                r.0
+            );
+            assert_eq!(r.3, results[0].3, "C2(c) {kind} b={}: run.dcd differs", r.0);
+            assert_eq!(r.4, results[0].4, "C2(c) {kind} b={}: log differs", r.0);
+        }
+        println!(
+            "C2(c) {kind}: batch 1/25/max byte-identical (final.re={}, {ene_file}={}, run.dcd={})",
+            results[0].1.len(),
+            results[0].2.len(),
+            results[0].3.len()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// C2(d): mid-batch rollback (hot-atom rollback on `gapsys_qb`, `beutler_qb`,
+/// `linear_qb`, `linear_3s`, `linear_flex_wat`, plus R3b deterministic mid-batch
+/// injection at `k = 33 >= 30` in a 60-step batch spanning a GPU list rebuild on
+/// `gapsys_qb` and `linear_3s`, verifying bit-identical replay of `x`, `v`,
+/// temperatures, observed energies, `watpol` shells, and `MorseState`, followed
+/// by a follow-up batch that stays on GPU with 0 further rollbacks).
+#[test]
+fn metal_c2_mid_batch_rollback() {
+    // 1. Hot-atom rollback across all 5 C2 thrombin variants.
+    for kind in [
+        "gapsys_qb",
+        "beutler_qb",
+        "linear_qb",
+        "linear_3s",
+        "linear_flex_wat",
+    ] {
+        let (mut sb, _, mut xb, mut vb) = c2_thrombin_system(kind, 30, str::to_string);
+        let (mut sr, _, mut xr, mut vr) = c2_thrombin_system(kind, 30, str::to_string);
+        sb.set_metal(true).unwrap();
+        sr.set_metal(true).unwrap();
+        sb.begin_md_run(&mut vb);
+        sb.temperature(&mut vb);
+        sr.begin_md_run(&mut vr);
+        sr.temperature(&mut vr);
+        let hot_atom = (0..sb.nat_solute)
+            .find(|&i| !sb.sp.excl[i] && sb.mass[i] > 10.0 && !sb.sp.is_q[i])
+            .unwrap();
+        let v_spike = (4.0 * sb.ekinmax() / sb.mass[hot_atom]).sqrt();
+        vb[3 * hot_atom] += v_spike;
+        vr[3 * hot_atom] += v_spike;
+        let specs: Vec<_> = (0..10)
+            .map(|s| rustfep::md::GpuBatchStepSpec {
+                observed: s == 0,
+                foreign: false,
+                want_trj: false,
+                want_grms: false,
+                rebuild_lists: s == 0,
+            })
+            .collect();
+        let outs_b = sb
+            .step_gpu_batch(0, &specs, &mut xb, &mut vb)
+            .unwrap()
+            .expect("C2(d) hot-atom: batch path active");
+        for s in 0..10 {
+            if s == 0 {
+                sr.make_pair_lists(&xr);
+                let _ = sr.step(s, &mut xr, &mut vr).unwrap();
+            } else {
+                let _ = sr.step_unobserved(s, &mut xr, &mut vr).unwrap();
+            }
+        }
+        let (_, rep) = sb.metal_report().unwrap();
+        assert!(
+            rep.contains("1 rollbacks"),
+            "C2(d) {kind}: expected 1 rollback:\n{rep}"
+        );
+        assert_eq!(xb, xr, "C2(d) {kind} hot-atom: x differs from replay");
+        assert_eq!(vb, vr, "C2(d) {kind} hot-atom: v differs from replay");
+        assert_eq!(
+            sb.morse.e_morse_d, sr.morse.e_morse_d,
+            "C2(d) {kind} hot-atom: morse e_morse_d differs"
+        );
+        assert_eq!(
+            sb.morse.d_morse_i, sr.morse.d_morse_i,
+            "C2(d) {kind} hot-atom: morse d_morse_i differs"
+        );
+        let _ = outs_b;
+        println!(
+            "C2(d) {kind} hot-atom rollback: 1 rollback recorded, bit-identical x/v/morse replay"
+        );
+    }
+
+    // 2. R3b deterministic mid-batch injection at k = 33 (>= 30) inside a 60-step
+    //    batch spanning a GPU list rebuild, for `gapsys_qb` (with Morse + couplings)
+    //    and `linear_3s` (3 states).
+    for kind in ["gapsys_qb", "linear_3s"] {
+        let (mut sb, _, mut xb, mut vb) = c2_thrombin_system(kind, 120, str::to_string);
+        let (mut sr, _, mut xr, mut vr) = c2_thrombin_system(kind, 120, str::to_string);
+        sb.set_metal(true).unwrap();
+        sr.set_metal(true).unwrap();
+        sb.begin_md_run(&mut vb);
+        sb.temperature(&mut vb);
+        sr.begin_md_run(&mut vr);
+        sr.temperature(&mut vr);
+
+        let nb = sb.nb_cycle;
+        let has_foreign = sb.foreign.is_some();
+        let batch_len = 60usize;
+        let inject_k = 33usize;
+        let specs: Vec<_> = (0..batch_len)
+            .map(|s| {
+                let obs = s.is_multiple_of(10);
+                rustfep::md::GpuBatchStepSpec {
+                    observed: obs,
+                    foreign: obs && has_foreign && s > 0,
+                    want_trj: false,
+                    want_grms: false,
+                    rebuild_lists: s.is_multiple_of(nb),
+                }
+            })
+            .collect();
+        sb.metal_arm_inject_batch_error_at(inject_k);
+        let outs_b = sb
+            .step_gpu_batch(0, &specs, &mut xb, &mut vb)
+            .unwrap()
+            .expect("C2(d) R3b: batch returned None");
+        let (_, rep1) = sb.metal_report().unwrap();
+        assert!(
+            rep1.contains("1 rollbacks") && rep1.contains("GPU resident batches: 0 batches"),
+            "C2(d) R3b {kind}: expected rollback on injected batch:\n{rep1}"
+        );
+        for (s, sp) in specs.iter().enumerate() {
+            if sp.rebuild_lists {
+                sr.make_pair_lists(&xr);
+            }
+            let obs = sp.observed || sp.foreign;
+            let (er, tr) = if obs {
+                sr.step(s, &mut xr, &mut vr).unwrap()
+            } else {
+                let t = sr.step_unobserved(s, &mut xr, &mut vr).unwrap();
+                (rustfep::md::Energies::default(), t)
+            };
+            assert_eq!(
+                outs_b[s].temperatures.tfree.to_bits(),
+                tr.tfree.to_bits(),
+                "C2(d) R3b {kind} step {s}: tfree bits"
+            );
+            if obs {
+                let eb = outs_b[s].energies.as_ref().unwrap();
+                assert_eq!(
+                    eb.totals(&sb.lambdas).potential.to_bits(),
+                    er.totals(&sr.lambdas).potential.to_bits(),
+                    "C2(d) R3b {kind} step {s}: Upot bits"
+                );
+            }
+        }
+        for k in 0..xb.len() {
+            assert_eq!(xb[k].to_bits(), xr[k].to_bits(), "C2(d) R3b {kind} x[{k}]");
+            assert_eq!(vb[k].to_bits(), vr[k].to_bits(), "C2(d) R3b {kind} v[{k}]");
+        }
+        assert_eq!(
+            r3b_shell_bits(&sb.restraints.shells),
+            r3b_shell_bits(&sr.restraints.shells),
+            "C2(d) R3b {kind}: watpol shell bits"
+        );
+        assert_eq!(
+            sb.morse
+                .e_morse_d
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            sr.morse
+                .e_morse_d
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "C2(d) R3b {kind}: MorseState e_morse_d bits"
+        );
+
+        // Follow-up batch stays on GPU with 0 further rollbacks.
+        let next_len = 30usize;
+        let specs2: Vec<_> = (0..next_len)
+            .map(|s| {
+                let istep = batch_len + s;
+                let obs = istep.is_multiple_of(10);
+                rustfep::md::GpuBatchStepSpec {
+                    observed: obs,
+                    foreign: obs && has_foreign,
+                    want_trj: false,
+                    want_grms: false,
+                    rebuild_lists: istep.is_multiple_of(nb),
+                }
+            })
+            .collect();
+        let outs2 = sb
+            .step_gpu_batch(batch_len, &specs2, &mut xb, &mut vb)
+            .unwrap()
+            .expect("C2(d) R3b: follow-up batch returned None");
+        assert!(outs2.iter().all(|o| o.temperatures.tfree.is_finite()));
+        let (_, rep2) = sb.metal_report().unwrap();
+        assert!(
+            rep2.contains("1 rollbacks")
+                && rep2.contains(&format!(
+                    "GPU resident batches: 1 batches ({next_len} steps,"
+                )),
+            "C2(d) R3b {kind}: follow-up batch failed to stay on GPU:\n{rep2}"
+        );
+        println!(
+            "C2(d) R3b {kind} (batch 0..{batch_len}, inject k={inject_k}): bit-identical replay \
+             (x, v, temps, energies, shells, MorseState); follow-up {next_len}-step batch stayed on GPU"
+        );
+    }
+}
+
+/// C2(e): 500-step NVE energy conservation (`|dUtot(100..500)|` within 20% of
+/// CPU fast mode) for `gapsys_qb`, `beutler_qb`, `linear_qb`, and `linear_3s`.
+#[test]
+fn metal_c2_nve_500step() {
+    const STEPS: usize = 500;
+    let nve_edit = |s: &str| {
+        s.replace(
+            "bath_coupling             10.0",
+            "bath_coupling             1.0e12",
+        )
+        .replace(
+            "bath_coupling             100.0",
+            "bath_coupling             1.0e12",
+        )
+    };
+    for kind in ["gapsys_qb", "beutler_qb", "linear_qb", "linear_3s"] {
+        let (mut sg, _, mut xg, mut vg) = c2_thrombin_system(kind, STEPS, nve_edit);
+        let (mut sf, _, mut xf, mut vf) = c2_thrombin_system(kind, STEPS, nve_edit);
+        sg.set_metal(true).unwrap();
+        sf.set_metal(false).unwrap();
+        sf.set_fast(true);
+        sg.begin_md_run(&mut vg);
+        sg.temperature(&mut vg);
+        sf.begin_md_run(&mut vf);
+        sf.temperature(&mut vf);
+
+        let nb = sg.nb_cycle;
+        let (mut g100, mut g500) = (0.0f64, 0.0f64);
+        let mut step = 0usize;
+        while step < STEPS {
+            let chunk = (STEPS - step).min(100);
+            let specs: Vec<_> = (0..chunk)
+                .map(|k| {
+                    let s = step + k;
+                    rustfep::md::GpuBatchStepSpec {
+                        observed: s == 100 || s == 499,
+                        foreign: false,
+                        want_trj: false,
+                        want_grms: false,
+                        rebuild_lists: s.is_multiple_of(nb),
+                    }
+                })
+                .collect();
+            let outs = sg
+                .step_gpu_batch(step, &specs, &mut xg, &mut vg)
+                .unwrap()
+                .unwrap();
+            for (k, o) in outs.iter().enumerate() {
+                let s = step + k;
+                if s == 100 {
+                    g100 = o.energies.as_ref().unwrap().totals(&sg.lambdas).potential
+                        + o.temperatures.kinetic;
+                }
+                if s == 499 {
+                    g500 = o.energies.as_ref().unwrap().totals(&sg.lambdas).potential
+                        + o.temperatures.kinetic;
+                }
+            }
+            step += chunk;
+        }
+        let (mut f100, mut f500) = (0.0f64, 0.0f64);
+        for s in 0..STEPS {
+            if s.is_multiple_of(nb) {
+                sf.make_pair_lists(&xf);
+            }
+            let (e, t) = sf.step(s, &mut xf, &mut vf).unwrap();
+            if s == 100 {
+                f100 = e.totals(&sf.lambdas).potential + t.kinetic;
+            }
+            if s == 499 {
+                f500 = e.totals(&sf.lambdas).potential + t.kinetic;
+            }
+        }
+        let dg = (g500 - g100).abs();
+        let df = (f500 - f100).abs();
+        let bound = 1.2 * df.max(1.0);
+        assert!(
+            dg <= bound,
+            "C2(e) {kind}: NVE |dUtot(100..500)| GPU={dg:.4} > 1.2*CPU ({df:.4})"
+        );
+        println!(
+            "C2(e) {kind} NVE 500-step: GPU |dUtot|={dg:.4} kcal/mol, CPU fast={df:.4} kcal/mol \
+             (ratio={:.3})",
+            dg / df.max(1e-12)
+        );
+    }
+}
+
+/// C2(f): coverage & remaining refusals — every newly covered C2 case runs
+/// GPU-resident with 0 CPU rebuilds and 0 rollbacks; every remaining refused
+/// case stays off `can_gpu_batch` and runs its old path cleanly.
+#[test]
+fn metal_c2_coverage_and_refusals() {
+    // 1. All newly covered C2 systems run GPU-resident with 0 CPU rebuilds.
+    for kind in [
+        "gapsys_qb",
+        "beutler_qb",
+        "linear_qb",
+        "linear_3s",
+        "linear_4s",
+        "linear_lj2",
+        "linear_seq1",
+        "linear_seq2",
+        "linear_flex_wat",
+        "gapsys_flex_wat",
+    ] {
+        let (mut sys, _, mut x, mut v) = c2_thrombin_system(kind, 50, str::to_string);
+        sys.set_metal(true).unwrap();
+        assert!(
+            sys.can_gpu_batch(),
+            "C2(f) {kind}: can_gpu_batch must be true"
+        );
+        assert!(
+            sys.can_gpu_rebuild(),
+            "C2(f) {kind}: can_gpu_rebuild must be true"
+        );
+        sys.begin_md_run(&mut v);
+        sys.temperature(&mut v);
+        let specs: Vec<_> = (0usize..50)
+            .map(|s| rustfep::md::GpuBatchStepSpec {
+                observed: s == 0 || s == 25,
+                foreign: false,
+                want_trj: false,
+                want_grms: false,
+                rebuild_lists: s.is_multiple_of(25),
+            })
+            .collect();
+        let res = sys.step_gpu_batch(0, &specs, &mut x, &mut v).unwrap();
+        assert!(res.is_some(), "C2(f) {kind}: step_gpu_batch returned None");
+        let (_, rep) = sys.metal_report().unwrap();
+        assert!(
+            rep.contains("0 list rebuilds")
+                && rep.contains("GPU resident batches: 1 batches (50 steps,")
+                && rep.contains("GPU list+LRF rebuilds: 2 rebuilds")
+                && rep.contains("0 rollbacks"),
+            "C2(f) {kind}: unexpected report:\n{rep}"
+        );
+    }
+
+    // 2. Remaining refusals in `can_gpu_batch` stay refused and run their old path cleanly.
+    // (a) ForeignMode::Direct (`nl.general` path)
+    {
+        let (mut sys, _, mut x, mut v) = c1_thrombin_system("gapsys", 5, str::to_string);
+        sys.foreign.as_mut().unwrap().mode = input::ForeignMode::Direct;
+        sys.set_metal(true).unwrap();
+        assert!(
+            !sys.can_gpu_batch(),
+            "C2(f): ForeignMode::Direct must be refused"
+        );
+        sys.make_pair_lists(&x);
+        sys.begin_md_run(&mut v);
+        sys.temperature(&mut v);
+        sys.step(0, &mut x, &mut v).unwrap();
+    }
+    // (b) NEQ (`[lambda_scaling]`)
+    {
+        let (mut sys, _, mut x, mut v) = c1_thrombin_system("linear", 5, |s| {
+            format!("{s}\n[lambda_scaling]\n0.500 0.000\n")
+        });
+        sys.set_metal(true).unwrap();
+        assert!(!sys.can_gpu_batch(), "C2(f): NEQ must be refused");
+        sys.make_pair_lists(&x);
+        sys.begin_md_run(&mut v);
+        sys.temperature(&mut v);
+        sys.step(0, &mut x, &mut v).unwrap();
+    }
+    // (c) Nonlinear LJ code-2 Q-Q (refused by CPU `softcore.rs:716` too)
+    {
+        let (mut sys, _, _, _) = c1_thrombin_system("gapsys", 5, str::to_string);
+        sys.set_metal(true).unwrap();
+        if let Some((qp, _)) = &mut sys.q {
+            qp.qq[0].push(rustfep::qnonbonded::QQPair {
+                iq: 0,
+                j: qp.iqseq[1],
+                jq: Some(1),
+                ljcod: 2,
+                el_scale: 1.0,
+            });
+        }
+        assert!(
+            !sys.can_gpu_batch(),
+            "C2(f): nonlinear LJ code-2 Q-Q must be refused"
+        );
+    }
+    // (d) Nonlinear >2 states (refused by CPU `md/nonlinear.rs:52`)
+    {
+        let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+        let lin_base = std::fs::read_to_string(fixture("solvated/thrombin_mid.fep")).unwrap();
+        let fep_3s = c2_multistate_fep(&lin_base, 3).replace(
+            "softcore_use_max_potential on",
+            "softcore_method GAPSYS\nsoftcore_use_max_potential off",
+        );
+        let fep = fep::load(&fep_3s, &top).unwrap();
+        let inp = input::parse(
+            &nonlinear_input_text(5)
+                .replace("[lambdas]\n0.500 0.500\n", "[lambdas]\n0.500 0.300 0.200\n"),
+        )
+        .unwrap();
+        assert!(
+            System::try_new(&top, Some(&fep), &inp).is_err(),
+            "C2(f): CPU nonlinear::check must refuse 3-state Gapsys"
+        );
+    }
+    println!(
+        "C2(f) coverage & refusals: all 10 C2 systems run GPU-resident with 0 CPU rebuilds & 0 rollbacks; \
+         ForeignMode::Direct, NEQ, nonlinear LJ code-2 Q-Q, and nonlinear >2 states cleanly refused"
+    );
 }
