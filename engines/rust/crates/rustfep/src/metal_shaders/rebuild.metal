@@ -273,12 +273,14 @@ kernel void rebuild_group_bounds(const device Atom *atoms [[buffer(0)]],
     }
 }
 
-// 2. Water-water near and LRF-field bitmasks (symmetric).
+// 2. Water-water near and LRF-field bitmasks (symmetric, high-occupancy 1 thread
+//    per `(w, word)` with exact-preserving `atoms_f4` fast-filter).
 kernel void rebuild_ww_shells(const device Atom *atoms [[buffer(0)]],
                               const device uint *water_excl [[buffer(1)]],
                               device uint *ww_near [[buffer(2)]],
                               device uint *ww_field [[buffer(3)]],
                               constant ListUniforms &u [[buffer(4)]],
+                              const device float4 *atoms_f4 [[buffer(5)]],
                               uint tid [[thread_position_in_grid]]) {
     uint total = u.nwat * u.pw_words;
     if (tid >= total) {
@@ -291,24 +293,45 @@ kernel void rebuild_ww_shells(const device Atom *atoms [[buffer(0)]],
         ww_field[tid] = 0u;
         return;
     }
-    Atom ao = atoms[u.nat_solute + 3u * w];
-    float3 hi = float3(ao.hi);
-    float3 lo = float3(ao.lo);
-    uint near_m = 0u;
-    uint field_m = 0u;
+    uint oa = u.nat_solute + 3u * w;
+    float3 hi_f4 = atoms_f4[oa].xyz;
     uint jw0 = word * 32u;
     uint lim = min(32u, u.nwat - jw0);
+    uint near_m = 0u;
+    uint field_m = 0u;
+    bool loaded_exact_i = false;
+    float3 hi_ex = float3(0.0f), lo_ex = float3(0.0f);
     for (uint b = 0u; b < lim; b++) {
         uint jw = jw0 + b;
         if (jw == w || water_excl[jw] != 0u) {
             continue;
         }
-        Atom aj = atoms[u.nat_solute + 3u * jw];
-        float r2 = d2_hi_lo(hi, lo, float3(aj.hi), float3(aj.lo));
-        if (r2 <= u.rcww2) {
-            near_m |= (1u << b);
-        } else if (u.has_lrf != 0u && !(r2 > u.rclrf2 || isnan(r2))) {
-            field_m |= (1u << b);
+        uint ob = u.nat_solute + 3u * jw;
+        float3 d = hi_f4 - atoms_f4[ob].xyz;
+        float r2 = d.x * d.x + d.y * d.y + d.z * d.z;
+        float eps = 1.0e-3f * r2 + 1.0e-2f;
+        if (isfinite(r2)
+            && fabs(r2 - u.rcww2) > eps
+            && (u.has_lrf == 0u || fabs(r2 - u.rclrf2) > eps)) {
+            if (r2 <= u.rcww2) {
+                near_m |= (1u << b);
+            } else if (u.has_lrf != 0u && !(r2 > u.rclrf2)) {
+                field_m |= (1u << b);
+            }
+        } else {
+            if (!loaded_exact_i) {
+                Atom ao = atoms[oa];
+                hi_ex = float3(ao.hi);
+                lo_ex = float3(ao.lo);
+                loaded_exact_i = true;
+            }
+            Atom aj = atoms[ob];
+            float r2_ex = d2_hi_lo(hi_ex, lo_ex, float3(aj.hi), float3(aj.lo));
+            if (r2_ex <= u.rcww2) {
+                near_m |= (1u << b);
+            } else if (u.has_lrf != 0u && !(r2_ex > u.rclrf2 || isnan(r2_ex))) {
+                field_m |= (1u << b);
+            }
         }
     }
     ww_near[tid] = near_m;
@@ -384,33 +407,24 @@ kernel void rebuild_pp_shells(const device Atom *atoms [[buffer(0)]],
                                             float3(bj.lo) - float3(bi.hi)),
                                         float3(0.0f));
                         if (!(gg.x * gg.x + gg.y * gg.y + gg.z * gg.z > u.rcpp2)) {
-                            if (cached) {
-                                for (uint nk = gj.atom_start; nk < gj.atom_end && !is_near; nk++) {
-                                    Atom b = atoms[sol_group_atoms[nk]];
-                                    float3 bh = float3(b.hi), bl = float3(b.lo);
-                                    if (aabb_beyond(bh, bl, bi, u.rcpp2)) {
-                                        continue;
-                                    }
-                                    for (uint mk = 0u; mk < n_mi; mk++) {
-                                        if (d2_hi_lo(float3(sh_hi[mk]), float3(sh_lo[mk]), bh, bl) <= u.rcpp2) {
-                                            is_near = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                            } else {
-                                for (uint mk = 0u; mk < n_mi && !is_near; mk++) {
+                            for (uint mk = 0u; mk < n_mi && !is_near; mk++) {
+                                float3 ah, al;
+                                if (cached) {
+                                    ah = float3(sh_hi[mk]);
+                                    al = float3(sh_lo[mk]);
+                                } else {
                                     Atom a = atoms[sol_group_atoms[gi.atom_start + mk]];
-                                    float3 ah = float3(a.hi), al = float3(a.lo);
-                                    if (aabb_beyond(ah, al, bj, u.rcpp2)) {
-                                        continue;
-                                    }
-                                    for (uint nk = gj.atom_start; nk < gj.atom_end; nk++) {
-                                        Atom b = atoms[sol_group_atoms[nk]];
-                                        if (d2_hi_lo(ah, al, float3(b.hi), float3(b.lo)) <= u.rcpp2) {
-                                            is_near = true;
-                                            break;
-                                        }
+                                    ah = float3(a.hi);
+                                    al = float3(a.lo);
+                                }
+                                if (aabb_beyond(ah, al, bj, u.rcpp2)) {
+                                    continue;
+                                }
+                                for (uint nk = gj.atom_start; nk < gj.atom_end; nk++) {
+                                    Atom b = atoms[sol_group_atoms[nk]];
+                                    if (d2_hi_lo(ah, al, float3(b.hi), float3(b.lo)) <= u.rcpp2) {
+                                        is_near = true;
+                                        break;
                                     }
                                 }
                             }

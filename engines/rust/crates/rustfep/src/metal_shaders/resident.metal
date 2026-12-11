@@ -60,7 +60,7 @@ struct IntegratorUniforms {
     uint combine_num_tg;
     uint wpol_active;
     uint nsh;
-    uint pad0;
+    uint pack_solute;
     float dt_hi;
     float dt_lo;
     float ratio_hi;
@@ -208,11 +208,7 @@ static inline Ds two_sum(float a, float b) {
 
 static inline Ds ds_add(Ds a, Ds b) {
     Ds s = two_sum(a.hi, b.hi);
-    Ds t = two_sum(a.lo, b.lo);
-    s.lo += t.hi;
-    s = two_sum(s.hi, s.lo);
-    s.lo += t.lo;
-    return two_sum(s.hi, s.lo);
+    return two_sum(s.hi, s.lo + (a.lo + b.lo));
 }
 
 static inline Ds ds_neg(Ds a) {
@@ -928,6 +924,14 @@ kernel void lincs_star2_components(device Atom *atoms [[buffer(0)]],
         atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
         return;
     }
+    Ds one_v = Ds{1.0f, 0.0f};
+    Ds det2 = ds_sub(one_v, ds_mul(a01, a10));
+    bool use_direct2 = isfinite(det2.hi) && fabs(det2.hi) >= 0.1f;
+    Ds inv_det2 = use_direct2 ? ds_div(one_v, det2) : one_v;
+    Ds m00_2 = inv_det2;
+    Ds m01_2 = ds_mul(a01, inv_det2);
+    Ds m10_2 = ds_mul(a10, inv_det2);
+
     // 1. Linear step.
     Ds ra0 = ds_mul(sc0, ds_sub(ds3_dot(d0, ds3_sub(x0, x1)), t0));
     Ds ra1 = ds_mul(sc1, ds_sub(ds3_dot(d1, ds3_sub(x0, x2)), t1));
@@ -935,31 +939,37 @@ kernel void lincs_star2_components(device Atom *atoms [[buffer(0)]],
         atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
         return;
     }
-    Ds s0 = ra0, s1 = ra1;
-    Ds rb0 = Ds{0.0f, 0.0f}, rb1 = Ds{0.0f, 0.0f};
-    for (uint order = 1u; order <= lu.expansion_order; order++) {
-        if ((order & 1u) == 1u) {
-            rb0 = ds_mul(a01, ra1);
-            rb1 = ds_mul(a10, ra0);
-            s0 = ds_add(s0, rb0);
-            s1 = ds_add(s1, rb1);
-        } else {
-            ra0 = ds_mul(a01, rb1);
-            ra1 = ds_mul(a10, rb0);
-            s0 = ds_add(s0, ra0);
-            s1 = ds_add(s1, ra1);
+    Ds s0, s1;
+    if (use_direct2) {
+        s0 = ds_add(ds_mul(m00_2, ra0), ds_mul(m01_2, ra1));
+        s1 = ds_add(ds_mul(m10_2, ra0), ds_mul(m00_2, ra1));
+    } else {
+        s0 = ra0; s1 = ra1;
+        Ds rb0 = Ds{0.0f, 0.0f}, rb1 = Ds{0.0f, 0.0f};
+        for (uint order = 1u; order <= lu.expansion_order; order++) {
+            if ((order & 1u) == 1u) {
+                rb0 = ds_mul(a01, ra1);
+                rb1 = ds_mul(a10, ra0);
+                s0 = ds_add(s0, rb0);
+                s1 = ds_add(s1, rb1);
+            } else {
+                ra0 = ds_mul(a01, rb1);
+                ra1 = ds_mul(a10, rb0);
+                s0 = ds_add(s0, ra0);
+                s1 = ds_add(s1, ra1);
+            }
         }
     }
     if (!ds_isfinite(s0) || !ds_isfinite(s1)) {
         atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
         return;
     }
-    Ds3 corr0 = ds3_scale(d0, ds_mul(sc0, s0));
-    x0 = ds3_sub(x0, ds3_scale(corr0, im0));
-    x1 = ds3_add(x1, ds3_scale(corr0, im1));
-    Ds3 corr1 = ds3_scale(d1, ds_mul(sc1, s1));
-    x0 = ds3_sub(x0, ds3_scale(corr1, im0));
-    x2 = ds3_add(x2, ds3_scale(corr1, im2));
+    Ds sf0 = ds_mul(sc0, s0);
+    x0 = ds3_sub(x0, ds3_scale(d0, ds_mul(sf0, im0)));
+    x1 = ds3_add(x1, ds3_scale(d0, ds_mul(sf0, im1)));
+    Ds sf1 = ds_mul(sc1, s1);
+    x0 = ds3_sub(x0, ds3_scale(d1, ds_mul(sf1, im0)));
+    x2 = ds3_add(x2, ds3_scale(d1, ds_mul(sf1, im2)));
 
     // 2. Rotational corrections.
     Ds tol = Ds{lu.tol_hi, lu.tol_lo};
@@ -987,30 +997,36 @@ kernel void lincs_star2_components(device Atom *atoms [[buffer(0)]],
         }
         ra0 = ds_mul(sc0, ds_sub(t0, ds_sqrt(ds_max_zero(rad0))));
         ra1 = ds_mul(sc1, ds_sub(t1, ds_sqrt(ds_max_zero(rad1))));
-        s0 = ra0; s1 = ra1;
-        for (uint order = 1u; order <= lu.expansion_order; order++) {
-            if ((order & 1u) == 1u) {
-                rb0 = ds_mul(a01, ra1);
-                rb1 = ds_mul(a10, ra0);
-                s0 = ds_add(s0, rb0);
-                s1 = ds_add(s1, rb1);
-            } else {
-                ra0 = ds_mul(a01, rb1);
-                ra1 = ds_mul(a10, rb0);
-                s0 = ds_add(s0, ra0);
-                s1 = ds_add(s1, ra1);
+        if (use_direct2) {
+            s0 = ds_add(ds_mul(m00_2, ra0), ds_mul(m01_2, ra1));
+            s1 = ds_add(ds_mul(m10_2, ra0), ds_mul(m00_2, ra1));
+        } else {
+            s0 = ra0; s1 = ra1;
+            Ds rb0 = Ds{0.0f, 0.0f}, rb1 = Ds{0.0f, 0.0f};
+            for (uint order = 1u; order <= lu.expansion_order; order++) {
+                if ((order & 1u) == 1u) {
+                    rb0 = ds_mul(a01, ra1);
+                    rb1 = ds_mul(a10, ra0);
+                    s0 = ds_add(s0, rb0);
+                    s1 = ds_add(s1, rb1);
+                } else {
+                    ra0 = ds_mul(a01, rb1);
+                    ra1 = ds_mul(a10, rb0);
+                    s0 = ds_add(s0, ra0);
+                    s1 = ds_add(s1, ra1);
+                }
             }
         }
         if (!ds_isfinite(s0) || !ds_isfinite(s1)) {
             atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
             return;
         }
-        corr0 = ds3_scale(d0, ds_mul(sc0, s0));
-        x0 = ds3_sub(x0, ds3_scale(corr0, im0));
-        x1 = ds3_add(x1, ds3_scale(corr0, im1));
-        corr1 = ds3_scale(d1, ds_mul(sc1, s1));
-        x0 = ds3_sub(x0, ds3_scale(corr1, im0));
-        x2 = ds3_add(x2, ds3_scale(corr1, im2));
+        sf0 = ds_mul(sc0, s0);
+        x0 = ds3_sub(x0, ds3_scale(d0, ds_mul(sf0, im0)));
+        x1 = ds3_add(x1, ds3_scale(d0, ds_mul(sf0, im1)));
+        sf1 = ds_mul(sc1, s1);
+        x0 = ds3_sub(x0, ds3_scale(d1, ds_mul(sf1, im0)));
+        x2 = ds3_add(x2, ds3_scale(d1, ds_mul(sf1, im2)));
         if (iter >= lu.rotations) {
             Ds3 bc0 = ds3_sub(x0, x1);
             Ds3 bc1 = ds3_sub(x0, x2);
@@ -1118,6 +1134,25 @@ kernel void lincs_star3_components(device Atom *atoms [[buffer(0)]],
         return;
     }
 
+    // Precompute exact 3x3 symmetric inverse of (I - A) for star3; falls back
+    // to Neumann expansion if near-singular.
+    Ds one_v = Ds{1.0f, 0.0f};
+    Ds two = Ds{2.0f, 0.0f};
+    Ds a01_2 = ds_sqr(a01);
+    Ds a02_2 = ds_sqr(a02);
+    Ds a12_2 = ds_sqr(a12);
+    Ds det3 = ds_sub(
+        ds_sub(ds_sub(ds_sub(one_v, a01_2), a02_2), a12_2),
+        ds_mul(two, ds_mul(ds_mul(a01, a02), a12)));
+    bool use_direct3 = isfinite(det3.hi) && fabs(det3.hi) >= 0.1f;
+    Ds inv_det3 = use_direct3 ? ds_div(one_v, det3) : one_v;
+    Ds m00 = ds_mul(ds_sub(one_v, a12_2), inv_det3);
+    Ds m11 = ds_mul(ds_sub(one_v, a02_2), inv_det3);
+    Ds m22 = ds_mul(ds_sub(one_v, a01_2), inv_det3);
+    Ds m01 = ds_mul(ds_add(a01, ds_mul(a02, a12)), inv_det3);
+    Ds m02 = ds_mul(ds_add(a02, ds_mul(a01, a12)), inv_det3);
+    Ds m12 = ds_mul(ds_add(a12, ds_mul(a01, a02)), inv_det3);
+
     // 1. Linear step.
     GpuLincsConstr c0 = constrs[c_off + 0u];
     GpuLincsConstr c1 = constrs[c_off + 1u];
@@ -1129,23 +1164,30 @@ kernel void lincs_star3_components(device Atom *atoms [[buffer(0)]],
         atomic_fetch_or_explicit(batch_error_flag, 2u, memory_order_relaxed);
         return;
     }
-    Ds s0 = ra0, s1 = ra1, s2 = ra2;
-    Ds rb0 = Ds{0.0f, 0.0f}, rb1 = Ds{0.0f, 0.0f}, rb2 = Ds{0.0f, 0.0f};
-    for (uint order = 1u; order <= lu.expansion_order; order++) {
-        if ((order & 1u) == 1u) {
-            rb0 = ds_add(ds_mul(a01, ra1), ds_mul(a02, ra2));
-            rb1 = ds_add(ds_mul(a01, ra0), ds_mul(a12, ra2));
-            rb2 = ds_add(ds_mul(a02, ra0), ds_mul(a12, ra1));
-            s0 = ds_add(s0, rb0);
-            s1 = ds_add(s1, rb1);
-            s2 = ds_add(s2, rb2);
-        } else {
-            ra0 = ds_add(ds_mul(a01, rb1), ds_mul(a02, rb2));
-            ra1 = ds_add(ds_mul(a01, rb0), ds_mul(a12, rb2));
-            ra2 = ds_add(ds_mul(a02, rb0), ds_mul(a12, rb1));
-            s0 = ds_add(s0, ra0);
-            s1 = ds_add(s1, ra1);
-            s2 = ds_add(s2, ra2);
+    Ds s0, s1, s2;
+    if (use_direct3) {
+        s0 = ds_add(ds_add(ds_mul(m00, ra0), ds_mul(m01, ra1)), ds_mul(m02, ra2));
+        s1 = ds_add(ds_add(ds_mul(m01, ra0), ds_mul(m11, ra1)), ds_mul(m12, ra2));
+        s2 = ds_add(ds_add(ds_mul(m02, ra0), ds_mul(m12, ra1)), ds_mul(m22, ra2));
+    } else {
+        s0 = ra0; s1 = ra1; s2 = ra2;
+        Ds rb0 = Ds{0.0f, 0.0f}, rb1 = Ds{0.0f, 0.0f}, rb2 = Ds{0.0f, 0.0f};
+        for (uint order = 1u; order <= lu.expansion_order; order++) {
+            if ((order & 1u) == 1u) {
+                rb0 = ds_add(ds_mul(a01, ra1), ds_mul(a02, ra2));
+                rb1 = ds_add(ds_mul(a01, ra0), ds_mul(a12, ra2));
+                rb2 = ds_add(ds_mul(a02, ra0), ds_mul(a12, ra1));
+                s0 = ds_add(s0, rb0);
+                s1 = ds_add(s1, rb1);
+                s2 = ds_add(s2, rb2);
+            } else {
+                ra0 = ds_add(ds_mul(a01, rb1), ds_mul(a02, rb2));
+                ra1 = ds_add(ds_mul(a01, rb0), ds_mul(a12, rb2));
+                ra2 = ds_add(ds_mul(a02, rb0), ds_mul(a12, rb1));
+                s0 = ds_add(s0, ra0);
+                s1 = ds_add(s1, ra1);
+                s2 = ds_add(s2, ra2);
+            }
         }
     }
     if (!ds_isfinite(s0) || !ds_isfinite(s1) || !ds_isfinite(s2)) {
@@ -1153,22 +1195,21 @@ kernel void lincs_star3_components(device Atom *atoms [[buffer(0)]],
         return;
     }
     Ds im0 = Ds{comp_atoms[a_off + 0u].inv_m_hi, comp_atoms[a_off + 0u].inv_m_lo};
-    Ds3 corr = ds3_scale(d0, ds_mul(Ds{c0.scale_hi, c0.scale_lo}, s0));
-    x0 = ds3_sub(x0, ds3_scale(corr, im0));
-    x1 = ds3_add(x1, ds3_scale(corr, Ds{comp_atoms[a_off + 1u].inv_m_hi, comp_atoms[a_off + 1u].inv_m_lo}));
-    corr = ds3_scale(d1, ds_mul(Ds{c1.scale_hi, c1.scale_lo}, s1));
-    x0 = ds3_sub(x0, ds3_scale(corr, im0));
-    x2 = ds3_add(x2, ds3_scale(corr, Ds{comp_atoms[a_off + 2u].inv_m_hi, comp_atoms[a_off + 2u].inv_m_lo}));
-    corr = ds3_scale(d2, ds_mul(Ds{c2.scale_hi, c2.scale_lo}, s2));
-    x0 = ds3_sub(x0, ds3_scale(corr, im0));
-    x3 = ds3_add(x3, ds3_scale(corr, Ds{comp_atoms[a_off + 3u].inv_m_hi, comp_atoms[a_off + 3u].inv_m_lo}));
+    Ds sf0 = ds_mul(Ds{c0.scale_hi, c0.scale_lo}, s0);
+    x0 = ds3_sub(x0, ds3_scale(d0, ds_mul(sf0, im0)));
+    x1 = ds3_add(x1, ds3_scale(d0, ds_mul(sf0, Ds{comp_atoms[a_off + 1u].inv_m_hi, comp_atoms[a_off + 1u].inv_m_lo})));
+    Ds sf1 = ds_mul(Ds{c1.scale_hi, c1.scale_lo}, s1);
+    x0 = ds3_sub(x0, ds3_scale(d1, ds_mul(sf1, im0)));
+    x2 = ds3_add(x2, ds3_scale(d1, ds_mul(sf1, Ds{comp_atoms[a_off + 2u].inv_m_hi, comp_atoms[a_off + 2u].inv_m_lo})));
+    Ds sf2 = ds_mul(Ds{c2.scale_hi, c2.scale_lo}, s2);
+    x0 = ds3_sub(x0, ds3_scale(d2, ds_mul(sf2, im0)));
+    x3 = ds3_add(x3, ds3_scale(d2, ds_mul(sf2, Ds{comp_atoms[a_off + 3u].inv_m_hi, comp_atoms[a_off + 3u].inv_m_lo})));
 
     // 2. Rotational corrections.
     Ds tol = Ds{lu.tol_hi, lu.tol_lo};
     Ds fatal = Ds{lu.fatal_hi, lu.fatal_lo};
     Ds final_lim = ds_lt(fatal, tol) ? fatal : tol;
     Ds dom_tol = Ds{1.0e-12f, 0.0f};
-    Ds two = Ds{2.0f, 0.0f};
     Ds zero = Ds{0.0f, 0.0f};
     bool within = false;
     bool finite = true;
@@ -1206,22 +1247,29 @@ kernel void lincs_star3_components(device Atom *atoms [[buffer(0)]],
         }
         ra2 = ds_mul(Ds{constrs[c_off + 2u].scale_hi, constrs[c_off + 2u].scale_lo}, ds_sub(tk, ds_sqrt(ds_max_zero(rad))));
 
-        s0 = ra0; s1 = ra1; s2 = ra2;
-        for (uint order = 1u; order <= lu.expansion_order; order++) {
-            if ((order & 1u) == 1u) {
-                rb0 = ds_add(ds_mul(a01, ra1), ds_mul(a02, ra2));
-                rb1 = ds_add(ds_mul(a01, ra0), ds_mul(a12, ra2));
-                rb2 = ds_add(ds_mul(a02, ra0), ds_mul(a12, ra1));
-                s0 = ds_add(s0, rb0);
-                s1 = ds_add(s1, rb1);
-                s2 = ds_add(s2, rb2);
-            } else {
-                ra0 = ds_add(ds_mul(a01, rb1), ds_mul(a02, rb2));
-                ra1 = ds_add(ds_mul(a01, rb0), ds_mul(a12, rb2));
-                ra2 = ds_add(ds_mul(a02, rb0), ds_mul(a12, rb1));
-                s0 = ds_add(s0, ra0);
-                s1 = ds_add(s1, ra1);
-                s2 = ds_add(s2, ra2);
+        if (use_direct3) {
+            s0 = ds_add(ds_add(ds_mul(m00, ra0), ds_mul(m01, ra1)), ds_mul(m02, ra2));
+            s1 = ds_add(ds_add(ds_mul(m01, ra0), ds_mul(m11, ra1)), ds_mul(m12, ra2));
+            s2 = ds_add(ds_add(ds_mul(m02, ra0), ds_mul(m12, ra1)), ds_mul(m22, ra2));
+        } else {
+            s0 = ra0; s1 = ra1; s2 = ra2;
+            Ds rb0 = Ds{0.0f, 0.0f}, rb1 = Ds{0.0f, 0.0f}, rb2 = Ds{0.0f, 0.0f};
+            for (uint order = 1u; order <= lu.expansion_order; order++) {
+                if ((order & 1u) == 1u) {
+                    rb0 = ds_add(ds_mul(a01, ra1), ds_mul(a02, ra2));
+                    rb1 = ds_add(ds_mul(a01, ra0), ds_mul(a12, ra2));
+                    rb2 = ds_add(ds_mul(a02, ra0), ds_mul(a12, ra1));
+                    s0 = ds_add(s0, rb0);
+                    s1 = ds_add(s1, rb1);
+                    s2 = ds_add(s2, rb2);
+                } else {
+                    ra0 = ds_add(ds_mul(a01, rb1), ds_mul(a02, rb2));
+                    ra1 = ds_add(ds_mul(a01, rb0), ds_mul(a12, rb2));
+                    ra2 = ds_add(ds_mul(a02, rb0), ds_mul(a12, rb1));
+                    s0 = ds_add(s0, ra0);
+                    s1 = ds_add(s1, ra1);
+                    s2 = ds_add(s2, ra2);
+                }
             }
         }
         if (!ds_isfinite(s0) || !ds_isfinite(s1) || !ds_isfinite(s2)) {
@@ -1229,15 +1277,15 @@ kernel void lincs_star3_components(device Atom *atoms [[buffer(0)]],
             return;
         }
         Ds im0_r = Ds{comp_atoms[a_off + 0u].inv_m_hi, comp_atoms[a_off + 0u].inv_m_lo};
-        corr = ds3_scale(d0, ds_mul(Ds{constrs[c_off + 0u].scale_hi, constrs[c_off + 0u].scale_lo}, s0));
-        x0 = ds3_sub(x0, ds3_scale(corr, im0_r));
-        x1 = ds3_add(x1, ds3_scale(corr, Ds{comp_atoms[a_off + 1u].inv_m_hi, comp_atoms[a_off + 1u].inv_m_lo}));
-        corr = ds3_scale(d1, ds_mul(Ds{constrs[c_off + 1u].scale_hi, constrs[c_off + 1u].scale_lo}, s1));
-        x0 = ds3_sub(x0, ds3_scale(corr, im0_r));
-        x2 = ds3_add(x2, ds3_scale(corr, Ds{comp_atoms[a_off + 2u].inv_m_hi, comp_atoms[a_off + 2u].inv_m_lo}));
-        corr = ds3_scale(d2, ds_mul(Ds{constrs[c_off + 2u].scale_hi, constrs[c_off + 2u].scale_lo}, s2));
-        x0 = ds3_sub(x0, ds3_scale(corr, im0_r));
-        x3 = ds3_add(x3, ds3_scale(corr, Ds{comp_atoms[a_off + 3u].inv_m_hi, comp_atoms[a_off + 3u].inv_m_lo}));
+        sf0 = ds_mul(Ds{constrs[c_off + 0u].scale_hi, constrs[c_off + 0u].scale_lo}, s0);
+        x0 = ds3_sub(x0, ds3_scale(d0, ds_mul(sf0, im0_r)));
+        x1 = ds3_add(x1, ds3_scale(d0, ds_mul(sf0, Ds{comp_atoms[a_off + 1u].inv_m_hi, comp_atoms[a_off + 1u].inv_m_lo})));
+        sf1 = ds_mul(Ds{constrs[c_off + 1u].scale_hi, constrs[c_off + 1u].scale_lo}, s1);
+        x0 = ds3_sub(x0, ds3_scale(d1, ds_mul(sf1, im0_r)));
+        x2 = ds3_add(x2, ds3_scale(d1, ds_mul(sf1, Ds{comp_atoms[a_off + 2u].inv_m_hi, comp_atoms[a_off + 2u].inv_m_lo})));
+        sf2 = ds_mul(Ds{constrs[c_off + 2u].scale_hi, constrs[c_off + 2u].scale_lo}, s2);
+        x0 = ds3_sub(x0, ds3_scale(d2, ds_mul(sf2, im0_r)));
+        x3 = ds3_add(x3, ds3_scale(d2, ds_mul(sf2, Ds{comp_atoms[a_off + 3u].inv_m_hi, comp_atoms[a_off + 3u].inv_m_lo})));
         if (iter >= lu.rotations) {
             Ds t0c = Ds{constrs[c_off + 0u].target_hi, constrs[c_off + 0u].target_lo};
             Ds t1c = Ds{constrs[c_off + 1u].target_hi, constrs[c_off + 1u].target_lo};
@@ -1483,35 +1531,36 @@ kernel void settle_waters(device Atom *atoms [[buffer(0)]],
     Ds cos_theta = ds_sqrt(ds_max_zero(ds_sub(one, ds_sqr(sin_theta))));
 
     Ds3 base_pos = ds3_add(old_o, center);
-    Ds3 local_pos[3];
-    local_pos[0] = Ds3{ds_neg(ds_mul(ya2, sin_theta)), ds_mul(ya2, cos_theta), za1};
-    local_pos[1] = Ds3{
-        ds_sub(ds_mul(xb2, cos_theta), ds_mul(yb2, sin_theta)),
-        ds_add(ds_mul(xb2, sin_theta), ds_mul(yb2, cos_theta)),
-        zb1
-    };
-    local_pos[2] = Ds3{
-        ds_sub(ds_neg(ds_mul(xb2, cos_theta)), ds_mul(yc2, sin_theta)),
-        ds_add(ds_neg(ds_mul(xb2, sin_theta)), ds_mul(yc2, cos_theta)),
-        zc1
-    };
-
-    Ds3 world_pos[3];
-    for (uint a = 0u; a < 3u; a++) {
-        Ds3 r = ds3_add(
-            ds3_add(ds3_scale(axis_x, local_pos[a].x), ds3_scale(axis_y, local_pos[a].y)),
-            ds3_scale(axis_z, local_pos[a].z));
-        world_pos[a] = ds3_add(base_pos, r);
-        if (!ds3_isfinite(world_pos[a])) {
-            atomic_fetch_or_explicit(batch_error_flag, 4u, memory_order_relaxed);
-            return;
-        }
+    Ds xb2_ct = ds_mul(xb2, cos_theta);
+    Ds xb2_st = ds_mul(xb2, sin_theta);
+    Ds3 w0 = ds3_add(
+        base_pos,
+        ds3_add(
+            ds3_add(ds3_scale(axis_x, ds_neg(ds_mul(ya2, sin_theta))),
+                    ds3_scale(axis_y, ds_mul(ya2, cos_theta))),
+            ds3_scale(axis_z, za1)));
+    Ds3 w1 = ds3_add(
+        base_pos,
+        ds3_add(
+            ds3_add(ds3_scale(axis_x, ds_sub(xb2_ct, ds_mul(yb2, sin_theta))),
+                    ds3_scale(axis_y, ds_add(xb2_st, ds_mul(yb2, cos_theta)))),
+            ds3_scale(axis_z, zb1)));
+    Ds3 w2 = ds3_add(
+        base_pos,
+        ds3_add(
+            ds3_add(ds3_scale(axis_x, ds_sub(ds_neg(xb2_ct), ds_mul(yc2, sin_theta))),
+                    ds3_scale(axis_y, ds_add(ds_neg(xb2_st), ds_mul(yc2, cos_theta)))),
+            ds3_scale(axis_z, zc1)));
+    if (!ds3_isfinite(w0) || !ds3_isfinite(w1) || !ds3_isfinite(w2)) {
+        atomic_fetch_or_explicit(batch_error_flag, 4u, memory_order_relaxed);
+        return;
     }
-    for (uint a = 0u; a < 3u; a++) {
-        uint ga = o + a;
-        atoms[ga].hi = packed_float3(world_pos[a].x.hi, world_pos[a].y.hi, world_pos[a].z.hi);
-        atoms[ga].lo = packed_float3(world_pos[a].x.lo, world_pos[a].y.lo, world_pos[a].z.lo);
-    }
+    atoms[o + 0u].hi = packed_float3(w0.x.hi, w0.y.hi, w0.z.hi);
+    atoms[o + 0u].lo = packed_float3(w0.x.lo, w0.y.lo, w0.z.lo);
+    atoms[o + 1u].hi = packed_float3(w1.x.hi, w1.y.hi, w1.z.hi);
+    atoms[o + 1u].lo = packed_float3(w1.x.lo, w1.y.lo, w1.z.lo);
+    atoms[o + 2u].hi = packed_float3(w2.x.hi, w2.y.hi, w2.z.hi);
+    atoms[o + 2u].lo = packed_float3(w2.x.lo, w2.y.lo, w2.z.lo);
 }
 
 // Phase 6: mirrors water coordinates to `atoms[natom + i]`, writes optional
@@ -1531,6 +1580,8 @@ kernel void vel_and_ekin(device Atom *atoms [[buffer(0)]],
                          constant IntegratorUniforms &iu [[buffer(10)]],
                          constant StepIntUniform &su [[buffer(11)]],
                          device float4 *atoms_f4 [[buffer(12)]],
+                         const device uint *atom_to_packed [[buffer(13)]],
+                         device float4 *p_a4 [[buffer(14)]],
                          uint tg_id [[threadgroup_position_in_grid]],
                          uint ltid [[thread_index_in_threadgroup]]) {
     threadgroup float sh_kh[256u * 4u];
@@ -1549,6 +1600,11 @@ kernel void vel_and_ekin(device Atom *atoms [[buffer(0)]],
             atoms[iu.natom + i].hi = a.hi;
             atoms[iu.natom + i].lo = a.lo;
             atoms_f4[iu.natom + i] = float4(xh, atoms[iu.natom + i].q);
+        } else if (iu.pack_solute != 0u) {
+            uint p = atom_to_packed[i];
+            if (p != 0xffffffffu) {
+                p_a4[p] = float4(xh, a.q);
+            }
         }
         float3 xl = float3(a.lo);
         if (su.trj_slot >= 0) {

@@ -347,34 +347,66 @@ static inline float gapsys_el_dv_pre(float r2, float ir2, float ir,
     return -(qq * ir) * ir2;
 }
 
-// Phase 1 auxiliary terms: Gapsys Q-Q/Q-solute-in-qq and input restraints.
+constant float F_ACC_SCALE = 268435456.0f;
+constant float F_ACC_INV = 1.0f / 268435456.0f;
+constant float F_ACC_MAX = 1.0e9f;
+constant float F_ACC32_INV = 1.0f / 131072.0f;
+
+static inline bool f_quant3(float3 v, thread long3 &q) {
+    if (!(isfinite(v.x) && isfinite(v.y) && isfinite(v.z)
+          && fabs(v.x) <= F_ACC_MAX && fabs(v.y) <= F_ACC_MAX && fabs(v.z) <= F_ACC_MAX)) {
+        return false;
+    }
+    q = long3(long(rint(v.x * F_ACC_SCALE)),
+              long(rint(v.y * F_ACC_SCALE)),
+              long(rint(v.z * F_ACC_SCALE)));
+    return true;
+}
+
+static inline void f_acc_add1(device atomic_uint *f_acc, uint idx, long q) {
+    if (q == 0L) {
+        return;
+    }
+    ulong uq = ulong(q);
+    uint lo = uint(uq & 0xffffffffull);
+    uint hi = uint(uq >> 32u);
+    uint old_lo = atomic_fetch_add_explicit(f_acc + 2u * idx, lo, memory_order_relaxed);
+    uint carry = ((old_lo + lo) < old_lo) ? 1u : 0u;
+    uint hi_add = hi + carry;
+    if (hi_add != 0u) {
+        atomic_fetch_add_explicit(f_acc + 2u * idx + 1u, hi_add, memory_order_relaxed);
+    }
+}
+
+static inline void f_acc_add3(device atomic_uint *f_acc, uint atom, long3 q) {
+    uint base = 3u * atom;
+    f_acc_add1(f_acc, base + 0u, q.x);
+    f_acc_add1(f_acc, base + 1u, q.y);
+    f_acc_add1(f_acc, base + 2u, q.z);
+}
+
+// Phase 1 auxiliary terms: Gapsys Q-Q/Q-solute-in-qq and input restraints,
+// accumulated directly into the shared 64-bit split fixed-point `f_acc` buffer.
 kernel void aux_terms(const device Atom *atoms [[buffer(0)]],
                       const device AuxQq *qqs [[buffer(1)]],
                       const device AuxPos *poses [[buffer(2)]],
                       const device AuxDist *dists [[buffer(3)]],
                       const device AuxAngle *angles [[buffer(4)]],
                       const device AuxWall *walls [[buffer(5)]],
-                      device packed_float3 *slots [[buffer(6)]],
+                      device atomic_uint *f_acc [[buffer(6)]],
                       device atomic_uint *nonfinite_flag [[buffer(7)]],
                       constant AuxUniforms &au [[buffer(8)]],
                       uint tid [[thread_position_in_grid]]) {
     if (tid < au.n_qq) {
         AuxQq t = qqs[tid];
         if ((au.term_mask & 1u) == 0u) {
-            slots[t.slot_i] = packed_float3(0.0f, 0.0f, 0.0f);
-            slots[t.slot_j] = packed_float3(0.0f, 0.0f, 0.0f);
             return;
         }
         float3 dx = disp(atoms[t.i], atoms[t.j]);
         float r2 = dot3(dx, dx);
         if (!(r2 > 0.0f)) {
             if (t.overlap_active != 0u) {
-                atomic_store_explicit(nonfinite_flag, 1u, memory_order_relaxed);
-                slots[t.slot_i] = packed_float3(NAN, NAN, NAN);
-                slots[t.slot_j] = packed_float3(NAN, NAN, NAN);
-            } else {
-                slots[t.slot_i] = packed_float3(0.0f, 0.0f, 0.0f);
-                slots[t.slot_j] = packed_float3(0.0f, 0.0f, 0.0f);
+                atomic_fetch_or_explicit(nonfinite_flag, 1u, memory_order_relaxed);
             }
             return;
         }
@@ -384,41 +416,49 @@ kernel void aux_terms(const device Atom *atoms [[buffer(0)]],
                                    t.k_rep, t.k_att);
         float dv_el = gapsys_el_dv_pre(r2, ir2, ir, t.qq, t.rq2, t.inv_rq, t.k_el);
         float3 f = ((dv_lj + dv_el) * t.lam) * dx;
-        slots[t.slot_i] = packed_float3(-f);
-        slots[t.slot_j] = packed_float3(f);
+        long3 qf;
+        if (!f_quant3(f, qf)) {
+            atomic_fetch_or_explicit(nonfinite_flag, 1u, memory_order_relaxed);
+        } else {
+            f_acc_add3(f_acc, t.i, -qf);
+            f_acc_add3(f_acc, t.j, qf);
+        }
     } else if (tid >= au.pos_tid0 && tid < au.pos_tid0 + au.n_pos) {
         uint idx = tid - au.pos_tid0;
         AuxPos p = poses[idx];
         if ((au.term_mask & 2u) == 0u) {
-            slots[p.slot] = packed_float3(0.0f, 0.0f, 0.0f);
             return;
         }
         Atom a = atoms[p.atom];
         float3 dr = (float3(a.hi) - float3(p.x0_hi)) + (float3(a.lo) - float3(p.x0_lo));
         float3 g = float3(p.fk_x, p.fk_y, p.fk_z) * dr;
-        slots[p.slot] = packed_float3(g);
+        long3 qg;
+        if (!f_quant3(g, qg)) {
+            atomic_fetch_or_explicit(nonfinite_flag, 1u, memory_order_relaxed);
+        } else {
+            f_acc_add3(f_acc, p.atom, qg);
+        }
     } else if (tid >= au.dist_tid0 && tid < au.dist_tid0 + au.n_dist) {
         uint idx = tid - au.dist_tid0;
         AuxDist d = dists[idx];
         if ((au.term_mask & 2u) == 0u) {
-            slots[d.slot_i] = packed_float3(0.0f, 0.0f, 0.0f);
-            slots[d.slot_j] = packed_float3(0.0f, 0.0f, 0.0f);
             return;
         }
         float3 dr = disp(atoms[d.i], atoms[d.j]);
         float b = sqrt(dot3(dr, dr));
         float db = (b < d.d1) ? (b - d.d1) : ((b > d.d2) ? (b - d.d2) : 0.0f);
         float3 f = (db != 0.0f) ? ((d.fk_w * db / b) * dr) : float3(0.0f);
-        slots[d.slot_i] = packed_float3(-f);
-        slots[d.slot_j] = packed_float3(f);
+        long3 qf;
+        if (!f_quant3(f, qf)) {
+            atomic_fetch_or_explicit(nonfinite_flag, 1u, memory_order_relaxed);
+        } else {
+            f_acc_add3(f_acc, d.i, -qf);
+            f_acc_add3(f_acc, d.j, qf);
+        }
     } else if (tid >= au.angle_tid0 && tid < au.angle_tid0 + au.n_angle) {
         uint idx = tid - au.angle_tid0;
         AuxAngle a = angles[idx];
         if ((au.term_mask & 2u) == 0u) {
-            slots[a.slot_i] = packed_float3(0.0f, 0.0f, 0.0f);
-            slots[a.slot_j0] = packed_float3(0.0f, 0.0f, 0.0f);
-            slots[a.slot_j1] = packed_float3(0.0f, 0.0f, 0.0f);
-            slots[a.slot_k] = packed_float3(0.0f, 0.0f, 0.0f);
             return;
         }
         Atom ai = atoms[a.i];
@@ -440,15 +480,18 @@ kernel void aux_terms(const device Atom *atoms [[buffer(0)]],
         float3 dk = f1 * (dr / (rij * rjk) - scp * dr2 / r2jk);
         float3 gi = dv * di;
         float3 gk = dv * dk;
-        slots[a.slot_i] = packed_float3(gi);
-        slots[a.slot_j0] = packed_float3(-gi);
-        slots[a.slot_j1] = packed_float3(-gk);
-        slots[a.slot_k] = packed_float3(gk);
+        long3 q_gi, q_gk;
+        if (!(f_quant3(gi, q_gi) && f_quant3(gk, q_gk))) {
+            atomic_fetch_or_explicit(nonfinite_flag, 1u, memory_order_relaxed);
+        } else {
+            f_acc_add3(f_acc, a.i, q_gi);
+            f_acc_add3(f_acc, a.j, -(q_gi + q_gk));
+            f_acc_add3(f_acc, a.k, q_gk);
+        }
     } else if (tid >= au.wall_tid0 && tid < au.wall_tid0 + au.n_wall) {
         uint idx = tid - au.wall_tid0;
         AuxWall w = walls[idx];
         if ((au.term_mask & 2u) == 0u) {
-            slots[w.slot] = packed_float3(0.0f, 0.0f, 0.0f);
             return;
         }
         Atom a = atoms[w.atom];
@@ -471,7 +514,13 @@ kernel void aux_terms(const device Atom *atoms [[buffer(0)]],
             float fexp = exp(w.am * db);
             dv = -2.0f * w.dm * w.am * (fexp - fexp * fexp) / r.hi;
         }
-        slots[w.slot] = packed_float3(dv * dr);
+        float3 gw = dv * dr;
+        long3 qg;
+        if (!f_quant3(gw, qg)) {
+            atomic_fetch_or_explicit(nonfinite_flag, 1u, memory_order_relaxed);
+        } else {
+            f_acc_add3(f_acc, w.atom, qg);
+        }
     }
 }
 
@@ -511,8 +560,8 @@ kernel void watpol_shells(const device Atom *atoms [[buffer(0)]],
     uint c1 = min(c0 + chunk, nwat);
     float inner_safe = max(0.0f, wu.inner - 1.0e-3f);
     float inner_safe2 = inner_safe * inner_safe;
-    uint my_iw[16];
-    float my_th[16];
+    uint my_iw[4];
+    float my_th[4];
     uint cnt = 0u;
     for (uint iw = c0; iw < c1; iw++) {
         uint o = wu.nat_solute + 3u * iw;
@@ -580,7 +629,7 @@ kernel void watpol_shells(const device Atom *atoms [[buffer(0)]],
                 wpol_out[3u * iw + 2u] = float4(0.0f);
                 continue;
             }
-            if (cnt < 16u) {
+            if (cnt < 4u) {
                 my_iw[cnt] = iw;
                 my_th[cnt] = th;
             }
@@ -612,7 +661,7 @@ kernel void watpol_shells(const device Atom *atoms [[buffer(0)]],
         return;
     }
     uint pos = sh_sg_cnt[simd_id] + sg_off;
-    if (cnt <= 16u) {
+    if (cnt <= 4u) {
         for (uint k = 0u; k < cnt; k++) {
             sh_iw[pos + k] = my_iw[k];
             sh_theta[pos + k] = my_th[k];
@@ -791,26 +840,100 @@ kernel void watpol_shells(const device Atom *atoms [[buffer(0)]],
     }
 }
 
-// Phase 3: fused total force reduction + inline LRF/fix/shell/radial +
-// nonfinite detection + optional observed-step non-Q energy reduction.
+static inline void consume_f_acc32(device int *f_acc32, uint i, thread float3 &gh, thread float3 &gl) {
+    device int *ap = f_acc32 + 3u * i;
+    int ix = ap[0], iy = ap[1], iz = ap[2];
+    if ((ix | iy | iz) != 0) {
+        ap[0] = 0; ap[1] = 0; ap[2] = 0;
+        float fxf = float(ix), fyf = float(iy), fzf = float(iz);
+        float3 ah = float3(fxf, fyf, fzf) * F_ACC32_INV;
+        float3 al = float3(float(ix - int(fxf)),
+                           float(iy - int(fyf)),
+                           float(iz - int(fzf))) * F_ACC32_INV;
+        sum3(gh, gl, ah);
+        gl += al;
+    }
+}
+
+static inline void consume_f_acc(device uint *f_acc, uint i, thread float3 &gh, thread float3 &gl) {
+    device uint *ap = f_acc + 6u * i;
+    uint lx = ap[0], hx = ap[1], ly = ap[2], hy = ap[3], lz = ap[4], hz = ap[5];
+    if ((lx | hx | ly | hy | lz | hz) != 0u) {
+        ap[0] = 0u; ap[1] = 0u; ap[2] = 0u; ap[3] = 0u; ap[4] = 0u; ap[5] = 0u;
+        long vx = long((ulong(hx) << 32u) | ulong(lx));
+        long vy = long((ulong(hy) << 32u) | ulong(ly));
+        long vz = long((ulong(hz) << 32u) | ulong(lz));
+        float fxf = float(vx), fyf = float(vy), fzf = float(vz);
+        float3 ah = float3(fxf, fyf, fzf) * F_ACC_INV;
+        float3 al = float3(float(vx - long(fxf)),
+                           float(vy - long(fyf)),
+                           float(vz - long(fzf))) * F_ACC_INV;
+        sum3(gh, gl, ah);
+        gl += al;
+    }
+}
+
+static inline void accum_q_inline(uint i,
+                                  const device float *q_out,
+                                  const device ushort *q_atom_reduce_idx,
+                                  const device uint4 *q_reduce_slots,
+                                  const device float *qp_part,
+                                  const device float *qw_part,
+                                  thread float3 &gh,
+                                  thread float3 &gl) {
+    uint qi = uint(q_atom_reduce_idx[i]);
+    if (qi == 0xffffu) {
+        const device float4 *q4 = reinterpret_cast<const device float4 *>(q_out + 8u * i);
+        sum3(gh, gl, q4[0].xyz);
+        sum3(gh, gl, float3(q4[0].w, q4[1].x, q4[1].y));
+    } else {
+        uint4 qs = q_reduce_slots[qi];
+        float3 qgh = float3(0.0f), qgl = float3(0.0f);
+        if (qs.x != 0xffffffffu) {
+            const device float *p = qp_part + 8u * qs.x;
+            sum3(qgh, qgl, float3(p[0], p[1], p[2]));
+            qgl += float3(p[3], p[4], p[5]);
+        }
+        if (qs.y != 0xffffffffu) {
+            const device float *p = qp_part + 8u * qs.y;
+            sum3(qgh, qgl, float3(p[0], p[1], p[2]));
+            qgl += float3(p[3], p[4], p[5]);
+        }
+        if (qs.z != 0xffffffffu) {
+            const device float *p = qw_part + 8u * qs.z;
+            sum3(qgh, qgl, float3(p[0], p[1], p[2]));
+            qgl += float3(p[3], p[4], p[5]);
+        }
+        if (qs.w != 0xffffffffu) {
+            const device float *p = qw_part + 8u * qs.w;
+            sum3(qgh, qgl, float3(p[0], p[1], p[2]));
+            qgl += float3(p[3], p[4], p[5]);
+        }
+        sum3(gh, gl, qgh);
+        sum3(gh, gl, qgl);
+    }
+}
+
+// Phase 3: fused total force reduction (direct `f_acc` consume + inline Q reduction) +
+// inline LRF/fix/shell/radial + nonfinite detection + optional observed-step non-Q energies.
 kernel void combine_forces(const device Atom *atoms [[buffer(0)]],
                            const device float *part [[buffer(1)]],
-                           const device uint *bonded_offsets [[buffer(2)]],
-                           const device uint *bonded_atom_slots [[buffer(3)]],
-                           const device packed_float3 *bonded_slots [[buffer(4)]],
-                           const device float *q_out [[buffer(5)]],
-                           const device uint *aux_offsets [[buffer(6)]],
-                           const device uint *aux_atom_slots [[buffer(7)]],
-                           const device packed_float3 *aux_slots [[buffer(8)]],
-                           const device uint *lrf_atom_group [[buffer(9)]],
-                           const device LrfCentre *lrf_centre [[buffer(10)]],
-                           const device float *lrf_phi [[buffer(11)]],
-                           const device FixAtom *fix_atoms [[buffer(12)]],
-                           const device float4 *wpol_out [[buffer(13)]],
-                           device float *f_tot [[buffer(14)]],
-                           device atomic_uint *nonfinite_flag [[buffer(15)]],
-                           constant CombineUniforms &cu [[buffer(16)]],
-                           const device GpuThermoState *thermo [[buffer(17)]],
+                           device uint *f_acc [[buffer(2)]],
+                           const device float *q_out [[buffer(3)]],
+                           const device ushort *q_atom_reduce_idx [[buffer(4)]],
+                           const device uint4 *q_reduce_slots [[buffer(5)]],
+                           const device float *qp_part [[buffer(6)]],
+                           const device float *qw_part [[buffer(7)]],
+                           const device uint *lrf_atom_group [[buffer(8)]],
+                           const device LrfCentre *lrf_centre [[buffer(9)]],
+                           const device float *lrf_phi [[buffer(10)]],
+                           const device FixAtom *fix_atoms [[buffer(11)]],
+                           const device float4 *wpol_out [[buffer(12)]],
+                           device float *f_tot [[buffer(13)]],
+                           device atomic_uint *nonfinite_flag [[buffer(14)]],
+                           constant CombineUniforms &cu [[buffer(15)]],
+                           const device GpuThermoState *thermo [[buffer(16)]],
+                           device int *f_acc32 [[buffer(17)]],
 #if WANT_ENERGIES
                            device float *tg_energies [[buffer(18)]],
                            uint tg_id [[threadgroup_position_in_grid]],
@@ -861,29 +984,17 @@ kernel void combine_forces(const device Atom *atoms [[buffer(0)]],
 #endif
         }
 
-        // 2. Solute bonded CSR slots.
+        // 2 & 4. Direct fixed-point accumulators (32-bit bonded + 64-bit aux/spillover).
         if (cu.bonded_active != 0u && i < cu.n_bonded_atoms) {
-            uint p0 = bonded_offsets[i];
-            uint p1 = bonded_offsets[i + 1u];
-            for (uint k = p0; k < p1; k++) {
-                sum3(gh, gl, float3(bonded_slots[bonded_atom_slots[k]]));
-            }
+            consume_f_acc32(f_acc32, i, gh, gl);
+        }
+        if ((cu.bonded_active | cu.aux_active) != 0u) {
+            consume_f_acc(f_acc, i, gh, gl);
         }
 
-        // 3. Gapsys Q-pair gradient (`q_out`).
+        // 3. Gapsys Q-pair gradient (`q_out` for partners/waters, inline reduce for Q atoms).
         if (cu.q_active != 0u) {
-            const device float *qp = q_out + 8u * i;
-            sum3(gh, gl, float3(qp[0], qp[1], qp[2]));
-            sum3(gh, gl, float3(qp[3], qp[4], qp[5]));
-        }
-
-        // 4. Aux CSR slots (Gapsys Q-Q + input restraints).
-        if (cu.aux_active != 0u) {
-            uint a0 = aux_offsets[i];
-            uint a1 = aux_offsets[i + 1u];
-            for (uint k = a0; k < a1; k++) {
-                sum3(gh, gl, float3(aux_slots[aux_atom_slots[k]]));
-            }
+            accum_q_inline(i, q_out, q_atom_reduce_idx, q_reduce_slots, qp_part, qw_part, gh, gl);
         }
 
         // 5. LRF Taylor expansion (20-component symmetric layout).
@@ -1007,6 +1118,7 @@ kernel void combine_forces(const device Atom *atoms [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (ltid < 10u) {
+        device float *dst = tg_energies + 20u * tg_id;
         float h = 0.0f;
         float l = 0.0f;
         for (uint k = 0u; k < 256u; k++) {
@@ -1019,7 +1131,6 @@ kernel void combine_forces(const device Atom *atoms [[buffer(0)]],
                 l += sh_el[k * 7u + ltid];
             }
         }
-        device float *dst = tg_energies + 20u * tg_id;
         dst[ltid] = h;
         dst[10u + ltid] = l;
     }
@@ -1033,27 +1144,27 @@ kernel void combine_forces(const device Atom *atoms [[buffer(0)]],
 // write/read, redundant `atoms` load, and Barrier 3.
 kernel void combine_and_leap_grad(device Atom *atoms [[buffer(0)]],
                                   const device float *part [[buffer(1)]],
-                                  const device uint *bonded_offsets [[buffer(2)]],
-                                  const device uint *bonded_atom_slots [[buffer(3)]],
-                                  const device packed_float3 *bonded_slots [[buffer(4)]],
-                                  const device float *q_out [[buffer(5)]],
-                                  const device uint *aux_offsets [[buffer(6)]],
-                                  const device uint *aux_atom_slots [[buffer(7)]],
-                                  const device packed_float3 *aux_slots [[buffer(8)]],
-                                  const device uint *lrf_atom_group [[buffer(9)]],
-                                  const device LrfCentre *lrf_centre [[buffer(10)]],
-                                  const device float *lrf_phi [[buffer(11)]],
-                                  const device FixAtom *fix_atoms [[buffer(12)]],
-                                  const device float4 *wpol_out [[buffer(13)]],
-                                  device atomic_uint *batch_error_flag [[buffer(14)]],
-                                  constant CombineUniforms &cu [[buffer(15)]],
-                                  const device GpuThermoState *thermo [[buffer(16)]],
-                                  device float4 *x_old_hi [[buffer(17)]],
-                                  device float4 *x_old_lo [[buffer(18)]],
-                                  device float4 *v_hi [[buffer(19)]],
-                                  device float4 *v_lo [[buffer(20)]],
-                                  const device AtomMeta *atom_meta [[buffer(21)]],
-                                  constant IntegratorUniforms &iu [[buffer(22)]],
+                                  device uint *f_acc [[buffer(2)]],
+                                  const device float *q_out [[buffer(3)]],
+                                  const device ushort *q_atom_reduce_idx [[buffer(4)]],
+                                  const device uint4 *q_reduce_slots [[buffer(5)]],
+                                  const device float *qp_part [[buffer(6)]],
+                                  const device float *qw_part [[buffer(7)]],
+                                  const device uint *lrf_atom_group [[buffer(8)]],
+                                  const device LrfCentre *lrf_centre [[buffer(9)]],
+                                  const device float *lrf_phi [[buffer(10)]],
+                                  const device FixAtom *fix_atoms [[buffer(11)]],
+                                  const device float4 *wpol_out [[buffer(12)]],
+                                  device atomic_uint *batch_error_flag [[buffer(13)]],
+                                  constant CombineUniforms &cu [[buffer(14)]],
+                                  const device GpuThermoState *thermo [[buffer(15)]],
+                                  device float4 *x_old_hi [[buffer(16)]],
+                                  device float4 *x_old_lo [[buffer(17)]],
+                                  device float4 *v_hi [[buffer(18)]],
+                                  device float4 *v_lo [[buffer(19)]],
+                                  const device AtomMeta *atom_meta [[buffer(20)]],
+                                  constant IntegratorUniforms &iu [[buffer(21)]],
+                                  device int *f_acc32 [[buffer(22)]],
                                   uint i [[thread_position_in_grid]]) {
     if (i >= cu.natom) {
         return;
@@ -1073,23 +1184,13 @@ kernel void combine_and_leap_grad(device Atom *atoms [[buffer(0)]],
         gl = float3(p4[0].w, p4[1].x, p4[1].y);
     }
     if (cu.bonded_active != 0u && i < cu.n_bonded_atoms) {
-        uint p0 = bonded_offsets[i];
-        uint p1 = bonded_offsets[i + 1u];
-        for (uint k = p0; k < p1; k++) {
-            sum3(gh, gl, float3(bonded_slots[bonded_atom_slots[k]]));
-        }
+        consume_f_acc32(f_acc32, i, gh, gl);
+    }
+    if ((cu.bonded_active | cu.aux_active) != 0u) {
+        consume_f_acc(f_acc, i, gh, gl);
     }
     if (cu.q_active != 0u) {
-        const device float4 *q4 = reinterpret_cast<const device float4 *>(q_out + 8u * i);
-        sum3(gh, gl, q4[0].xyz);
-        sum3(gh, gl, float3(q4[0].w, q4[1].x, q4[1].y));
-    }
-    if (cu.aux_active != 0u) {
-        uint a0 = aux_offsets[i];
-        uint a1 = aux_offsets[i + 1u];
-        for (uint k = a0; k < a1; k++) {
-            sum3(gh, gl, float3(aux_slots[aux_atom_slots[k]]));
-        }
+        accum_q_inline(i, q_out, q_atom_reduce_idx, q_reduce_slots, qp_part, qw_part, gh, gl);
     }
     if (cu.has_lrf != 0u) {
         uint g = lrf_atom_group[i];

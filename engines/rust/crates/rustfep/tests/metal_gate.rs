@@ -5851,6 +5851,163 @@ fn metal_inc9_fast_kernels_and_fused_step_parity() {
     );
 }
 
+/// Stage 2 packed pair parity: validates `pair_solute_packed` + `pair_water_packed`
+/// and compact GPU rebuild against the CPU `f64` oracle on:
+/// 1. Arithmetic-rule thrombin (both CPU-built lists and GPU-rebuilt compact lists);
+/// 2. Geometric-rule solvated fixture (`na_water_geometric_cut`, `sp.geometric == true`);
+/// 3. Synthetic `ljcod == 2` solute pair on thrombin (dirty-group `lj2` path).
+#[test]
+fn metal_s1_packed_pair_parity() {
+    // 1. Arithmetic-rule thrombin: CPU list build vs GPU compact list rebuild.
+    let (mut sys_cpu, _, x, mut v) = benchmark_thrombin(true, 100);
+    sys_cpu.set_metal(true).unwrap();
+    sys_cpu.make_pair_lists(&x);
+    sys_cpu.begin_md_run(&mut v);
+    sys_cpu.temperature(&mut v);
+    let c_cpu = sys_cpu.metal_full_force_check(0, &x).unwrap();
+    assert!(c_cpu.full_gpu_active, "S1-2 arith: full GPU inactive");
+    let rms_cpu = rel_rms(&c_cpu.gpu_grad, &c_cpu.cpu_grad);
+    assert!(
+        rms_cpu <= 1e-5,
+        "S1-2 arith CPU-lists rel RMS {rms_cpu:e} > 1e-5"
+    );
+    assert_eq!(
+        c_cpu
+            .gpu_grad
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        c_cpu
+            .gpu_grad_only
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        "S1-2 arith: grad-only != obs bits"
+    );
+    let mut net_arith = 0.0f64;
+    for comp in 0..3 {
+        let mut s = 0.0f64;
+        for i in 0..sys_cpu.natom {
+            let k = 3 * i + comp;
+            s += c_cpu.gpu_grad_only[k]
+                - c_cpu.lrf_gpu[k]
+                - c_cpu.restraints_gpu[k]
+                - c_cpu.watpol_gpu[k];
+        }
+        net_arith = net_arith.max(s.abs());
+    }
+    assert!(
+        net_arith < 1e-5,
+        "S1-2 arith net internal force {net_arith:e} >= 1e-5"
+    );
+
+    // 2. Geometric-rule Gapsys solvated system (exercises `pair_solute_packed` with `is_geometric == 1`).
+    let mut top_geo = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+    top_geo.ivdw_rule = 1;
+    for at in &mut top_geo.atom_types {
+        for c in 0..3 {
+            let r = at.avdw[c];
+            let s = at.bvdw[c];
+            let r6 = (2.0 * r).powi(6);
+            at.avdw[c] = s * r6;
+            at.bvdw[c] = s * (2.0 * r6).sqrt();
+        }
+    }
+    let fep_g = fep::load(&nonlinear_fep_text("GAPSYS"), &top_geo).unwrap();
+    let inp_g = input::parse(&nonlinear_input_text(100)).unwrap();
+    let mut sys_geo = System::new(&top_geo, Some(&fep_g), &inp_g);
+    assert!(sys_geo.sp.geometric, "S1-2 geo: expected geometric == true");
+    let (x_geo, mut v_geo) = (x.clone(), v.clone());
+    sys_geo.set_metal(true).unwrap();
+    sys_geo.make_pair_lists(&x_geo);
+    sys_geo.begin_md_run(&mut v_geo);
+    sys_geo.temperature(&mut v_geo);
+    let c_geo = sys_geo.metal_full_force_check(0, &x_geo).unwrap();
+    assert!(c_geo.full_gpu_active, "S1-2 geo: full GPU inactive");
+    let rms_geo = rel_rms(&c_geo.gpu_grad, &c_geo.cpu_grad);
+    assert!(
+        rms_geo <= 1e-5,
+        "S1-2 geo packed pair rel RMS {rms_geo:e} > 1e-5"
+    );
+    for (k, (g, r)) in gpu_energies(&c_geo.gpu_energies)
+        .iter()
+        .zip(&gpu_energies(&c_geo.cpu_energies))
+        .enumerate()
+    {
+        let diff = (g - r).abs();
+        let tol = 1e-5 * (1.0 + r.abs());
+        assert!(
+            diff <= tol,
+            "S1-2 geo pair energy {k}: GPU {g:.6e} vs CPU {r:.6e} (diff {diff:.3e} > {tol:.3e})"
+        );
+    }
+    let mut net_geo = 0.0f64;
+    for comp in 0..3 {
+        let mut s = 0.0f64;
+        for i in 0..sys_geo.natom {
+            let k = 3 * i + comp;
+            s += c_geo.gpu_grad_only[k]
+                - c_geo.lrf_gpu[k]
+                - c_geo.restraints_gpu[k]
+                - c_geo.watpol_gpu[k];
+        }
+        net_geo = net_geo.max(s.abs());
+    }
+    assert!(
+        net_geo < 1e-5,
+        "S1-2 geo net internal force {net_geo:e} >= 1e-5"
+    );
+
+    // 3. Synthetic `ljcod == 2` solute type pair on thrombin (exercises dirty-group `lj2` path).
+    let mut top_lj2 = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+    let mut ti2 = usize::MAX;
+    let mut tj2 = usize::MAX;
+    for a in 0..sys_cpu.nat_solute {
+        if sys_cpu.sp.is_q[a] || sys_cpu.sp.excl[a] {
+            continue;
+        }
+        let t = sys_cpu.sp.iac[a];
+        if ti2 == usize::MAX {
+            ti2 = t;
+        } else if t != ti2 {
+            tj2 = t;
+            break;
+        }
+    }
+    assert!(ti2 != usize::MAX && tj2 != usize::MAX);
+    top_lj2.lj2.push(((ti2 + 1) as i32, (tj2 + 1) as i32));
+    let fep_lj2 = fep::load(&nonlinear_fep_text("GAPSYS"), &top_lj2).unwrap();
+    let mut sys_lj2 = System::new(&top_lj2, Some(&fep_lj2), &inp_g);
+    assert_eq!(sys_lj2.sp.ljcod[ti2][tj2], 2);
+    let (x_lj2, mut v_lj2) = (x.clone(), v.clone());
+    sys_lj2.set_metal(true).unwrap();
+    sys_lj2.make_pair_lists(&x_lj2);
+    sys_lj2.begin_md_run(&mut v_lj2);
+    sys_lj2.temperature(&mut v_lj2);
+    let c_lj2 = sys_lj2.metal_full_force_check(0, &x_lj2).unwrap();
+    assert!(c_lj2.full_gpu_active, "S1-2 lj2: full GPU inactive");
+    let rms_lj2 = rel_rms(&c_lj2.gpu_grad, &c_lj2.cpu_grad);
+    assert!(rms_lj2 <= 1e-5, "S1-2 lj2 rel RMS {rms_lj2:e} > 1e-5");
+    for (k, (g, r)) in gpu_energies(&c_lj2.gpu_energies)
+        .iter()
+        .zip(&gpu_energies(&c_lj2.cpu_energies))
+        .enumerate()
+    {
+        let diff = (g - r).abs();
+        let tol = 1e-5 * (1.0 + r.abs());
+        assert!(
+            diff <= tol,
+            "S1-2 lj2 pair energy {k}: GPU {g:.6e} vs CPU {r:.6e}"
+        );
+    }
+
+    println!(
+        "S1-2 packed pair parity: arith rel_rms={rms_cpu:.3e} net={net_arith:.3e}; \
+         geo rel_rms={rms_geo:.3e} net={net_geo:.3e}; \
+         ljcod=2 rel_rms={rms_lj2:.3e}"
+    );
+}
+
 #[test]
 #[ignore = "diagnostic: prints per-kernel GPU breakdown on Gapsys"]
 fn metal_gpu_phase_breakdown() {

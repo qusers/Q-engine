@@ -73,6 +73,8 @@ const LANES: usize = 8;
 
 const SOL_FAST_LANES: usize = 8;
 const WAT_FAST_LANES: usize = 4;
+const PACKED_SOL_LANES: usize = 8;
+const PACKED_WAT_LANES: usize = 16;
 
 /// Maximum MD steps encoded into one GPU-resident command buffer (up to 20 × 25-step epochs).
 pub const MAX_BATCH_STEPS: usize = 500;
@@ -94,6 +96,12 @@ const SHADER: &str = include_str!("metal_shaders/pair.metal");
 /// per-lane sums (compensated across `LANES` via `simd_shuffle`), SIMD-aligned
 /// solute / water-O / water-H dispatch groups, and the SPC zero-H-LJ fast path.
 const PAIR_FAST_SHADER: &str = include_str!("metal_shaders/pair_fast.metal");
+
+/// Zero-atomic packed group-contiguous ordinary pair compute + compact GPU
+/// list builder kernels (Metal Shading Language, Stage 2). Evaluates `pp+pw`
+/// (`8` lanes/atom) and `wp+ww` (`16` lanes/water) directly into `out`/`out_grad`
+/// from compact group-ordered `p_a4`/`p_lj`/`p_pwo` buffers and `u16` partner lists.
+const PAIR_TILE_SHADER: &str = include_str!("metal_shaders/pair_tile.metal");
 
 /// Gapsys Q-atom pair compute kernels (Metal Shading Language, Increments 1 & 5).
 /// Runs in the same two-phase concurrent compute encoder as the ordinary pair
@@ -155,6 +163,8 @@ impl Plain for i32 {}
 impl Plain for f32 {}
 impl Plain for [u32; 2] {}
 impl Plain for [u32; 4] {}
+impl Plain for [u32; 6] {}
+impl Plain for [i32; 3] {}
 impl Plain for [f32; 2] {}
 impl Plain for [f32; 3] {}
 impl Plain for [f32; 4] {}
@@ -201,6 +211,7 @@ impl Plain for SettleUniforms {}
 impl Plain for GpuSolGroup {}
 impl Plain for GpuGroupBound {}
 impl Plain for ListUniforms {}
+impl Plain for TileUniforms {}
 
 /// The shader's `Atom`: position words, charge and type (32 bytes).
 #[repr(C)]
@@ -233,11 +244,9 @@ struct QpQState {
     atom: u32,
     lj_row: u32,
     q: f32,
-    lam: f32,
     qf: f32,
     sigma_qi: f32,
     pad0: u32,
-    pad1: u32,
 }
 
 /// Hot per-(active Q-atom state, compacted solute type) LJ data (16 bytes).
@@ -269,15 +278,13 @@ struct QpPartner {
 }
 
 /// One active `(Q atom, state)` water parameter record for `qw_forces_gapsys`
-/// (80 bytes; H LJ coefficients live in `qw_h_lj`/`qw_h_soft` and are read
-/// only when `h_has_lj != 0`).
+/// (64 bytes, `lam` pre-multiplied; H LJ coefficients live in `qw_h_lj`/`qw_h_soft`
+/// and are read only when `h_has_lj != 0`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 struct QwQState {
     atom: u32,
     h_has_lj: u32,
-    lam: f32,
-    pad0: u32,
     o_c12: f32,
     o_c6: f32,
     o_rlj2: f32,
@@ -292,8 +299,6 @@ struct QwQState {
     h_rq2: f32,
     h_inv_rq: f32,
     h_k_el: f32,
-    pad1: u32,
-    pad2: u32,
 }
 
 /// Uniforms for the Gapsys Q-pair kernels (48 bytes).
@@ -311,7 +316,7 @@ struct QUniforms {
     n_q_reduce: u32,
     n_qw_h_base: u32,
     any_h_has_lj: u32,
-    pad2: u32,
+    pad0: u32,
 }
 
 #[repr(C)]
@@ -604,7 +609,7 @@ struct IntegratorUniforms {
     combine_num_tg: u32,
     wpol_active: u32,
     nsh: u32,
-    pad0: u32,
+    pack_solute: u32,
     dt_hi: f32,
     dt_lo: f32,
     ratio_hi: f32,
@@ -808,7 +813,42 @@ struct ListUniforms {
     uniform_water: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct TileUniforms {
+    natom: u32,
+    nat_solute: u32,
+    nwat: u32,
+    ncgp_solute: u32,
+    n_act: u32,
+    nt: u32,
+    pp_words: u32,
+    pw_words: u32,
+    is_geometric: u32,
+    has_lj2: u32,
+    el14: f32,
+    q_ow: f32,
+    q_h1w: f32,
+    q_h2w: f32,
+    cc_oo_x: f32,
+    cc_oo_y: f32,
+    qq_oo: f32,
+    qq_oh1: f32,
+    qq_oh2: f32,
+    qq_h1h1: f32,
+    qq_h1h2: f32,
+    qq_h2h2: f32,
+    max_pw_waters: u32,
+    max_ww_partners: u32,
+    neigh_capacity: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
 // Metal constant-buffer offset alignment (256 bytes on macOS) and struct size checks.
+const _: () = assert!(size_of::<TileUniforms>() == 112);
+const _: () = assert!(size_of::<CombineUniforms>() == 96);
 const _: () = assert!(size_of::<WpolUniforms>() == 128);
 const _: () = assert!(size_of::<WpolUniformSlot>() == 256);
 const _: () = assert!(size_of::<StepIntUniform>() == 256);
@@ -1001,9 +1041,12 @@ struct QState {
     qw_atoms: Shared<u32>,
     qw_part: Shared<[f32; 8]>,
     /// Compacted Q-atom indices (`n_q_reduce`) and their `[qp0, qp1, qw0, qw1]`
-    /// partial slots (`u32::MAX` if absent), read by `q_reduce_gapsys`.
+    /// partial slots (`u32::MAX` if absent), read by `q_reduce_gapsys` and inline
+    /// by `combine_forces` / `combine_and_leap_grad`.
     q_reduce_atoms: Shared<u32>,
     q_reduce_slots: Shared<[u32; 4]>,
+    /// Per-atom index into `q_reduce_slots` (`u16::MAX` for non-Q atoms).
+    q_atom_reduce_idx: Shared<u16>,
     uniforms: Shared<QUniforms>,
     uni: QUniforms,
     /// Host mirror of GPU-covered solute partners and waters.
@@ -1576,12 +1619,16 @@ struct FullState {
     combine_pipe_grad: Pipeline,
     combine_leap_pipe: Pipeline,
     combine_pipe_en: Pipeline,
+    /// Unified 64-bit split fixed-point force accumulator (`[x_lo, x_hi, y_lo, y_hi, z_lo, z_hi]`
+    /// per atom, scale 2^28), read and cleared per atom by `combine_forces`/`combine_and_leap_grad`.
+    f_acc: Shared<[u32; 6]>,
+    /// Fast 32-bit signed fixed-point accumulator (`[x, y, z]` per atom, scale 2^17) for
+    /// normal-magnitude bonded forces (`|f| <= 256`); larger forces spill into `f_acc`.
+    f_acc32: Shared<[i32; 3]>,
     f_tot: Shared<[f32; 8]>,
     nonfinite_flag: Shared<u32>,
     tg_energies: Shared<[f32; 20]>,
     combine_uniforms: Shared<CombineUniforms>,
-    dummy_u32: Shared<u32>,
-    dummy_f32_3: Shared<[f32; 3]>,
     lrf: LrfState,
     fix: FixState,
     aux: AuxState,
@@ -1925,6 +1972,7 @@ struct GpuListState {
     sol_groups: Shared<GpuSolGroup>,
     sol_group_atoms: Shared<u32>,
     sol_group_nonq: Shared<u32>,
+    sol_nonq_group: Shared<u16>,
     atom_sol_group: Shared<u32>,
     water_excl: Shared<u32>,
     atom_iac: Shared<u32>,
@@ -1951,6 +1999,75 @@ struct GpuListState {
     key: Option<ListTopoKey>,
     active: bool,
     neigh_cap_pinned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct TileTopoKey {
+    tables_id: u64,
+    natom: usize,
+    nat_solute: usize,
+    nwat: usize,
+    ncgp_solute: usize,
+    ng_total: usize,
+    ntypes: usize,
+    switch_atoms: bool,
+    geometric: bool,
+    spc_water_zero_h_lj: u32,
+    el14: u64,
+    excl: Vec<bool>,
+    is_q: Vec<bool>,
+    ljcod: Vec<Vec<u8>>,
+}
+
+/// Static group-contiguous packed solute topology and compact dynamic
+/// partner buffers for Stage 2 zero-atomic pair evaluation (`pair_tile.metal`).
+struct TilePairState {
+    build_pw_pipe: Pipeline,
+    count_ww_pipe: Pipeline,
+    fill_ww_pipe: Pipeline,
+    finalize_pipe: Pipeline,
+    sol_grad_pipe: Pipeline,
+    wat_grad_pipe: Pipeline,
+    sol_en_pipe: Pipeline,
+    wat_en_pipe: Pipeline,
+    fill_ww_width: usize,
+    sol_grad_width: usize,
+    wat_grad_width: usize,
+    sol_en_width: usize,
+    wat_en_width: usize,
+    // Packed active non-Q solute buffers (group-contiguous)
+    p_a4: Shared<[f32; 4]>,
+    p_lj: Shared<[f32; 2]>,
+    p_pwo: Shared<[f32; 2]>,
+    p_typ: Shared<u16>,
+    packed_to_atom: Shared<u32>,
+    atom_to_packed: Shared<u32>,
+    packed_to_group: Shared<u16>,
+    group_prange: Shared<[u32; 2]>,
+    pp_special_bits: Shared<u32>,
+    p_excl_near: Shared<[u32; 2]>,
+    p_excl_long_off: Shared<u32>,
+    p_excl_long_par: Shared<u32>,
+    p_p14_near: Shared<[u32; 2]>,
+    p_p14_long_off: Shared<u32>,
+    p_p14_long_par: Shared<u32>,
+    p_lj2_near: Shared<[u32; 2]>,
+    p_lj2_long_off: Shared<u32>,
+    p_lj2_long_par: Shared<u32>,
+    // Compact dynamic partner buffers
+    group_wrange: Shared<[u32; 2]>,
+    pw_waters: Shared<u16>,
+    ww_offsets: Shared<u32>,
+    ww_partners: Shared<u16>,
+    tile_counts: Shared<u32>,
+    uniforms: Shared<TileUniforms>,
+    uni: TileUniforms,
+    // Host mirrors for `upload_positions`, `write_params`, and CPU `build_lists` parity
+    host_packed_to_atom: Vec<u32>,
+    host_atom_group: Vec<u16>,
+    key: Option<TileTopoKey>,
+    active: bool,
+    lists_valid: bool,
 }
 
 /// GPU-resident integrator, constraint, thermostat, and batch snapshot state (Increment 7).
@@ -2025,7 +2142,8 @@ pub struct MetalPairs {
     pipeline_fast_wat_grad: Pipeline,
     fast_kernels: bool,
     bonded_pipeline: Pipeline,
-    bonded_pipeline_en: Pipeline,
+    bonded_pipeline_acc: Pipeline,
+    bonded_pipeline_acc_en: Pipeline,
     bonded_reduce: Pipeline,
     atoms: Shared<AtomRecord>,
     atoms_f4: Shared<[f32; 4]>,
@@ -2041,6 +2159,7 @@ pub struct MetalPairs {
     full: FullState,
     resident: GpuResident,
     lists: GpuListState,
+    tile: TilePairState,
     pending: Option<Pending>,
     natom: usize,
     nat_solute: usize,
@@ -2062,6 +2181,7 @@ pub struct MetalPairs {
     width_fast_sol_grad: usize,
     width_fast_wat_grad: usize,
     bonded_width: usize,
+    bonded_acc_width: usize,
     bonded_reduce_width: usize,
     pub stats: Stats,
 }
@@ -2432,8 +2552,15 @@ impl MetalPairs {
                     )
                 })
         };
+        let fast_fp_options = MTLCompileOptions::new();
+        fast_fp_options.setMathMode(MTLMathMode::Safe);
+        fast_fp_options.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Fast);
+
         let q_lib = device
-            .newLibraryWithSource_options_error(&NSString::from_str(Q_SHADER), Some(&options))
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(Q_SHADER),
+                Some(&fast_fp_options),
+            )
             .map_err(|e| {
                 format!(
                     "Metal: Q-pair shader compilation failed: {}",
@@ -2461,16 +2588,32 @@ impl MetalPairs {
         let bonded_pipeline = compile_pipe(&bonded_lib, "bonded", "bonded_terms")?;
         let bonded_reduce = compile_pipe(&bonded_lib, "bonded", "bonded_reduce")?;
 
+        let bonded_fast_lib = device
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(&bonded_src_grad),
+                Some(&fast_fp_options),
+            )
+            .map_err(|e| {
+                format!(
+                    "Metal: fast bonded shader compilation failed: {}",
+                    e.localizedDescription()
+                )
+            })?;
+        let bonded_pipeline_acc = compile_pipe(&bonded_fast_lib, "bonded", "bonded_terms_acc")?;
+
         let bonded_src_en = format!("#define WANT_ENERGIES 1\n{BONDED_SHADER}");
         let bonded_lib_en = device
-            .newLibraryWithSource_options_error(&NSString::from_str(&bonded_src_en), Some(&options))
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(&bonded_src_en),
+                Some(&fast_fp_options),
+            )
             .map_err(|e| {
                 format!(
                     "Metal: bonded energy shader compilation failed: {}",
                     e.localizedDescription()
                 )
             })?;
-        let bonded_pipeline_en = compile_pipe(&bonded_lib_en, "bonded", "bonded_terms")?;
+        let bonded_pipeline_acc_en = compile_pipe(&bonded_lib_en, "bonded", "bonded_terms_acc")?;
 
         let full_src_grad =
             format!("#define LANES {LANES}u\n#define WANT_ENERGIES 0\n{FULL_SHADER}");
@@ -2538,7 +2681,7 @@ impl MetalPairs {
         let lrf_fast_lib = device
             .newLibraryWithSource_options_error(
                 &NSString::from_str(LRF_FAST_SHADER),
-                Some(&options),
+                Some(&fast_fp_options),
             )
             .map_err(|e| {
                 format!(
@@ -2549,21 +2692,64 @@ impl MetalPairs {
         let lrf_pipe = compile_pipe(&lrf_fast_lib, "rebuild", "build_lrf_fields_fast")?;
         let fill_pipe = compile_pipe(&rebuild_lib, "rebuild", "fill_neigh")?;
 
+        let tile_src_grad = format!("#define WANT_ENERGIES 0\n{PAIR_TILE_SHADER}");
+        let tile_lib_grad = device
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(&tile_src_grad),
+                Some(&fast_fp_options),
+            )
+            .map_err(|e| {
+                format!(
+                    "Metal: packed pair shader compilation failed: {}",
+                    e.localizedDescription()
+                )
+            })?;
+        let tile_build_pw_pipe = compile_pipe(&tile_lib_grad, "packed", "build_pw_compact")?;
+        let tile_count_ww_pipe = compile_pipe(&tile_lib_grad, "packed", "count_ww_full_compact")?;
+        let tile_fill_ww_pipe = compile_pipe(&tile_lib_grad, "packed", "fill_ww_full_compact")?;
+        let tile_finalize_pipe = compile_pipe(&tile_lib_grad, "packed", "finalize_packed_lists")?;
+        let tile_sol_grad_pipe = compile_pipe(&tile_lib_grad, "packed", "pair_solute_packed")?;
+        let tile_wat_grad_pipe = compile_pipe(&tile_lib_grad, "packed", "pair_water_packed")?;
+
+        let tile_src_en = format!("#define WANT_ENERGIES 1\n{PAIR_TILE_SHADER}");
+        let tile_lib_en = device
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(&tile_src_en),
+                Some(&fast_fp_options),
+            )
+            .map_err(|e| {
+                format!(
+                    "Metal: packed pair energy shader compilation failed: {}",
+                    e.localizedDescription()
+                )
+            })?;
+        let tile_sol_en_pipe = compile_pipe(&tile_lib_en, "packed", "pair_solute_packed")?;
+        let tile_wat_en_pipe = compile_pipe(&tile_lib_en, "packed", "pair_water_packed")?;
+
         assert!(
-            bonded_pipeline_en.maxTotalThreadsPerThreadgroup() >= 256
+            bonded_pipeline_acc_en.maxTotalThreadsPerThreadgroup() >= 256
                 && wpol_shells_pipe.maxTotalThreadsPerThreadgroup() >= 256
                 && combine_pipe_en.maxTotalThreadsPerThreadgroup() >= 256
                 && leap_frog_pipe.maxTotalThreadsPerThreadgroup() >= 256
                 && vel_ekin_pipe.maxTotalThreadsPerThreadgroup() >= 256
                 && pp_pipe.maxTotalThreadsPerThreadgroup() >= 256
                 && pw_pipe.maxTotalThreadsPerThreadgroup() >= 256
+                && ww_pipe.maxTotalThreadsPerThreadgroup() >= 64
                 && prefix_pipe.maxTotalThreadsPerThreadgroup() >= 256
                 && lrf_pipe.maxTotalThreadsPerThreadgroup() >= 128
                 && qp_pipe.maxTotalThreadsPerThreadgroup() >= 128
                 && qp_q_pipe.maxTotalThreadsPerThreadgroup() >= 128
                 && qw_pipe.maxTotalThreadsPerThreadgroup() >= 128
-                && qw_q_pipe.maxTotalThreadsPerThreadgroup() >= 256
+                && qw_q_pipe.maxTotalThreadsPerThreadgroup() >= 128
+                && tile_build_pw_pipe.maxTotalThreadsPerThreadgroup() >= 256
+                && tile_count_ww_pipe.maxTotalThreadsPerThreadgroup() >= 256
+                && tile_sol_grad_pipe.threadExecutionWidth() == 32
+                && tile_wat_grad_pipe.threadExecutionWidth() == 32
+                && tile_sol_en_pipe.threadExecutionWidth() == 32
+                && tile_wat_en_pipe.threadExecutionWidth() == 32
+                && qp_pipe.threadExecutionWidth() == 32
                 && qp_q_pipe.threadExecutionWidth() == 32
+                && qw_pipe.threadExecutionWidth() == 32
                 && qw_q_pipe.threadExecutionWidth() == 32
                 && pp_pipe.threadExecutionWidth() == 32
                 && pw_pipe.threadExecutionWidth() == 32
@@ -2583,6 +2769,7 @@ impl MetalPairs {
         let width_fast_sol_grad = pipeline_fast_sol_grad.threadExecutionWidth().max(1);
         let width_fast_wat_grad = pipeline_fast_wat_grad.threadExecutionWidth().max(1);
         let bonded_width = bonded_pipeline.threadExecutionWidth().max(1);
+        let bonded_acc_width = bonded_pipeline_acc.threadExecutionWidth().max(1);
         let bonded_reduce_width = bonded_reduce.threadExecutionWidth().max(1);
         let aux_width = aux_pipe.threadExecutionWidth().max(1);
         let combine_grad_width = combine_pipe_grad.threadExecutionWidth().max(1);
@@ -2618,6 +2805,8 @@ impl MetalPairs {
         };
         let mut q_uniforms = Shared::<QUniforms>::new(&device, 1)?;
         q_uniforms.as_mut_slice()[0] = q_uni;
+        let mut q_atom_reduce_idx = Shared::new(&device, natom)?;
+        q_atom_reduce_idx.as_mut_slice().fill(u16::MAX);
         let q = QState {
             qp_pipe,
             qp_q_pipe,
@@ -2637,6 +2826,7 @@ impl MetalPairs {
             qw_part: Shared::new(&device, 1)?,
             q_reduce_atoms: Shared::new(&device, 1)?,
             q_reduce_slots: Shared::new(&device, 1)?,
+            q_atom_reduce_idx,
             uniforms: q_uniforms,
             uni: q_uni,
             host_qp_partners: Vec::new(),
@@ -2654,12 +2844,12 @@ impl MetalPairs {
             combine_pipe_grad,
             combine_leap_pipe,
             combine_pipe_en,
+            f_acc: Shared::new(&device, natom)?,
+            f_acc32: Shared::new(&device, natom)?,
             f_tot: Shared::new(&device, natom)?,
             nonfinite_flag: Shared::new(&device, 1)?,
             tg_energies: Shared::new(&device, combine_num_tg.max(1))?,
             combine_uniforms: Shared::new(&device, 1)?,
-            dummy_u32: Shared::new(&device, 1)?,
-            dummy_f32_3: Shared::new(&device, 1)?,
             lrf: LrfState {
                 atom_group: Shared::new(&device, natom)?,
                 centre: Shared::new(&device, 1)?,
@@ -2775,6 +2965,7 @@ impl MetalPairs {
             sol_groups: Shared::new(&device, 1)?,
             sol_group_atoms: Shared::new(&device, 1)?,
             sol_group_nonq: Shared::new(&device, 1)?,
+            sol_nonq_group: Shared::new(&device, 1)?,
             atom_sol_group: Shared::new(&device, 1)?,
             water_excl: Shared::new(&device, 1)?,
             atom_iac: Shared::new(&device, 1)?,
@@ -2802,6 +2993,56 @@ impl MetalPairs {
             active: false,
             neigh_cap_pinned: false,
         };
+        let tile_fill_ww_width = tile_fill_ww_pipe.threadExecutionWidth().max(1);
+        let tile_sol_grad_width = tile_sol_grad_pipe.threadExecutionWidth().max(1);
+        let tile_wat_grad_width = tile_wat_grad_pipe.threadExecutionWidth().max(1);
+        let tile_sol_en_width = tile_sol_en_pipe.threadExecutionWidth().max(1);
+        let tile_wat_en_width = tile_wat_en_pipe.threadExecutionWidth().max(1);
+        let tile = TilePairState {
+            build_pw_pipe: tile_build_pw_pipe,
+            count_ww_pipe: tile_count_ww_pipe,
+            fill_ww_pipe: tile_fill_ww_pipe,
+            finalize_pipe: tile_finalize_pipe,
+            sol_grad_pipe: tile_sol_grad_pipe,
+            wat_grad_pipe: tile_wat_grad_pipe,
+            sol_en_pipe: tile_sol_en_pipe,
+            wat_en_pipe: tile_wat_en_pipe,
+            fill_ww_width: tile_fill_ww_width,
+            sol_grad_width: tile_sol_grad_width,
+            wat_grad_width: tile_wat_grad_width,
+            sol_en_width: tile_sol_en_width,
+            wat_en_width: tile_wat_en_width,
+            p_a4: Shared::new(&device, ns.max(1))?,
+            p_lj: Shared::new(&device, ns.max(1))?,
+            p_pwo: Shared::new(&device, ns.max(1))?,
+            p_typ: Shared::new(&device, ns.max(1))?,
+            packed_to_atom: Shared::new(&device, ns.max(1))?,
+            atom_to_packed: Shared::new(&device, ns.max(1))?,
+            packed_to_group: Shared::new(&device, ns.max(1))?,
+            group_prange: Shared::new(&device, 1)?,
+            pp_special_bits: Shared::new(&device, 1)?,
+            p_excl_near: Shared::new(&device, 1)?,
+            p_excl_long_off: Shared::new(&device, 2)?,
+            p_excl_long_par: Shared::new(&device, 1)?,
+            p_p14_near: Shared::new(&device, 1)?,
+            p_p14_long_off: Shared::new(&device, 2)?,
+            p_p14_long_par: Shared::new(&device, 1)?,
+            p_lj2_near: Shared::new(&device, 1)?,
+            p_lj2_long_off: Shared::new(&device, 2)?,
+            p_lj2_long_par: Shared::new(&device, 1)?,
+            group_wrange: Shared::new(&device, 1)?,
+            pw_waters: Shared::new(&device, 1)?,
+            ww_offsets: Shared::new(&device, nwat + 1)?,
+            ww_partners: Shared::new(&device, 1)?,
+            tile_counts: Shared::new(&device, 8)?,
+            uniforms: Shared::new(&device, 1)?,
+            uni: TileUniforms::default(),
+            host_packed_to_atom: Vec::new(),
+            host_atom_group: Vec::new(),
+            key: None,
+            active: false,
+            lists_valid: false,
+        };
         let mut pairs = MetalPairs {
             atoms: Shared::new(&device, 2 * natom)?,
             atoms_f4: Shared::new(&device, 2 * natom)?,
@@ -2817,7 +3058,8 @@ impl MetalPairs {
             pipeline_fast_wat_grad,
             fast_kernels: true,
             bonded_pipeline,
-            bonded_pipeline_en,
+            bonded_pipeline_acc,
+            bonded_pipeline_acc_en,
             bonded_reduce,
             lj,
             uniforms,
@@ -2826,6 +3068,7 @@ impl MetalPairs {
             full,
             resident,
             lists,
+            tile,
             device,
             queue,
             pipeline,
@@ -2846,10 +3089,12 @@ impl MetalPairs {
             width_fast_sol_grad,
             width_fast_wat_grad,
             bonded_width,
+            bonded_acc_width,
             bonded_reduce_width,
             stats: Stats::default(),
         };
         pairs.write_params();
+        pairs.sync_tile_topology(sp, sv)?;
         Ok(pairs)
     }
 
@@ -2871,6 +3116,12 @@ impl MetalPairs {
                 typ_water[i] = typw as u16;
             }
         }
+        if self.tile.active {
+            let p_a4 = self.tile.p_a4.as_mut_slice();
+            for (p, &a) in self.tile.host_packed_to_atom.iter().enumerate() {
+                p_a4[p][3] = f4_main[a as usize][3];
+            }
+        }
     }
 
     /// Refreshes the charges, types, LJ tables and 1-4 scale from `sp` and
@@ -2886,6 +3137,7 @@ impl MetalPairs {
         );
         let started = Instant::now();
         if self.key.matches(sp, sv, self.three_atom) {
+            self.sync_tile_topology(sp, sv)?;
             self.stats.sync += started.elapsed().as_secs_f64();
             return Ok(());
         }
@@ -2906,6 +3158,8 @@ impl MetalPairs {
         (self.params, self.el14) = (t.params, t.el14);
         self.key = Key::new(sp, sv, self.three_atom);
         self.write_params();
+        self.tile.key = None;
+        self.sync_tile_topology(sp, sv)?;
         self.stats.sync += started.elapsed().as_secs_f64();
         Ok(())
     }
@@ -2917,7 +3171,10 @@ impl MetalPairs {
 
     /// Enables or disables fast Gapsys force kernels (default `true`).
     pub fn set_fast_kernels(&mut self, on: bool) {
-        self.fast_kernels = on;
+        if self.fast_kernels != on {
+            self.fast_kernels = on;
+            self.resident.state_resident = false;
+        }
     }
 
     #[allow(unsafe_code)]
@@ -3196,6 +3453,7 @@ impl MetalPairs {
         }
         let n_qp_types = used_types.len();
 
+        let mut underflow = false;
         let mut all_finite = true;
         let mut f32_chk = |v: f64| -> f32 {
             let f = v as f32;
@@ -3216,6 +3474,8 @@ impl MetalPairs {
                 pad: 0,
             });
         }
+        // Sort by `(ctyp, atom)` so lanes in a SIMD share uniform `lj_row[ctyp]` broadcasts.
+        qp_partners.sort_unstable_by_key(|p| (p.ctyp, p.atom));
 
         // Build flattened active `(Q atom, state)` records and LJ/soft-interior tables for qp.
         let mut qp_qstates = Vec::new();
@@ -3244,6 +3504,11 @@ impl MetalPairs {
                 } else {
                     0.0
                 };
+                let lam = lambdas[s];
+                let q_lam = f32_chk(f64::from(qcrg) * lam);
+                if qcrg != 0.0 && q_lam == 0.0 {
+                    underflow = true;
+                }
                 for &jt in &used_types {
                     let (c12, c6, _) = nl.qp_pair(iq, jt, s, 1);
                     let rlj = if on { nl.rsc_table(iq, jt, s) } else { 0.0 };
@@ -3252,15 +3517,20 @@ impl MetalPairs {
                         (
                             f32_chk(rlj * rlj),
                             f32_chk(inv),
-                            f32_chk(c12 * inv.powi(13)),
-                            f32_chk(c6 * inv.powi(7)),
+                            f32_chk(c12 * inv.powi(13) * lam),
+                            f32_chk(c6 * inv.powi(7) * lam),
                         )
                     } else {
                         (0.0, 0.0, 0.0, 0.0)
                     };
+                    let c12_lam = f32_chk(c12 * lam);
+                    let c6_lam = f32_chk(c6 * lam);
+                    if (c12 != 0.0 && c12_lam == 0.0) || (c6 != 0.0 && c6_lam == 0.0) {
+                        underflow = true;
+                    }
                     qp_lj.push(QpLj {
-                        c12: f32_chk(c12),
-                        c6: f32_chk(c6),
+                        c12: c12_lam,
+                        c6: c6_lam,
                         rlj2,
                         inv_rlj,
                     });
@@ -3270,12 +3540,10 @@ impl MetalPairs {
                 qp_qstates.push(QpQState {
                     atom: atom as u32,
                     lj_row,
-                    q: qcrg,
-                    lam: f32_chk(lambdas[s]),
+                    q: q_lam,
                     qf,
                     sigma_qi,
                     pad0: 0,
-                    pad1: 0,
                 });
             }
         }
@@ -3286,36 +3554,42 @@ impl MetalPairs {
         let mut qw_h_soft = Vec::new();
         if sv.nwat > 0 && !self.q.host_qw_waters.is_empty() {
             let wp = nl.water_params(qp, sp, sv, lambdas);
-            let pack_lj = |w: &crate::softcore::WaterSite, ok: &mut bool| -> (QpLj, QpSoft) {
-                let mut chk = |v: f64| -> f32 {
-                    let f = v as f32;
-                    if !f.is_finite() {
+            let pack_lj =
+                |w: &crate::softcore::WaterSite, lam: f64, ok: &mut bool| -> (QpLj, QpSoft) {
+                    let mut chk = |v: f64| -> f32 {
+                        let f = v as f32;
+                        if !f.is_finite() {
+                            *ok = false;
+                        }
+                        f
+                    };
+                    let (rlj2, inv_rlj, k_rep, k_att) = if w.rlj > 0.0 {
+                        let inv = 1.0 / w.rlj;
+                        (
+                            chk(w.rlj * w.rlj),
+                            chk(inv),
+                            chk(w.c12 * inv.powi(13) * lam),
+                            chk(w.c6 * inv.powi(7) * lam),
+                        )
+                    } else {
+                        (0.0, 0.0, 0.0, 0.0)
+                    };
+                    let c12_lam = chk(w.c12 * lam);
+                    let c6_lam = chk(w.c6 * lam);
+                    if (w.c12 != 0.0 && c12_lam == 0.0) || (w.c6 != 0.0 && c6_lam == 0.0) {
                         *ok = false;
                     }
-                    f
-                };
-                let (rlj2, inv_rlj, k_rep, k_att) = if w.rlj > 0.0 {
-                    let inv = 1.0 / w.rlj;
                     (
-                        chk(w.rlj * w.rlj),
-                        chk(inv),
-                        chk(w.c12 * inv.powi(13)),
-                        chk(w.c6 * inv.powi(7)),
+                        QpLj {
+                            c12: c12_lam,
+                            c6: c6_lam,
+                            rlj2,
+                            inv_rlj,
+                        },
+                        QpSoft { k_rep, k_att },
                     )
-                } else {
-                    (0.0, 0.0, 0.0, 0.0)
                 };
-                (
-                    QpLj {
-                        c12: chk(w.c12),
-                        c6: chk(w.c6),
-                        rlj2,
-                        inv_rlj,
-                    },
-                    QpSoft { k_rep, k_att },
-                )
-            };
-            let pack_el = |w: &crate::softcore::WaterSite, ok: &mut bool| -> [f32; 4] {
+            let pack_el = |w: &crate::softcore::WaterSite, lam: f64, ok: &mut bool| -> [f32; 4] {
                 let mut chk = |v: f64| -> f32 {
                     let f = v as f32;
                     if !f.is_finite() {
@@ -3325,11 +3599,15 @@ impl MetalPairs {
                 };
                 let (rq2, inv_rq, k_el) = if w.rq > 0.0 {
                     let inv = 1.0 / w.rq;
-                    (chk(w.rq * w.rq), chk(inv), chk(w.qq * inv * inv))
+                    (chk(w.rq * w.rq), chk(inv), chk(w.qq * inv * inv * lam))
                 } else {
                     (0.0, 0.0, 0.0)
                 };
-                [chk(w.qq), rq2, inv_rq, k_el]
+                let qq_lam = chk(w.qq * lam);
+                if w.qq != 0.0 && qq_lam == 0.0 {
+                    *ok = false;
+                }
+                [qq_lam, rq2, inv_rq, k_el]
             };
             for iq in 0..nqat {
                 let atom = qp.iqseq[iq];
@@ -3344,14 +3622,11 @@ impl MetalPairs {
                     if zero(&w[0]) && zero(&w[1]) {
                         continue;
                     }
-                    let lf = lambdas[s] as f32;
-                    if !lf.is_finite() {
-                        all_finite = false;
-                    }
-                    let (o_lj, o_sf) = pack_lj(&w[0], &mut all_finite);
-                    let o_el = pack_el(&w[0], &mut all_finite);
-                    let (h_lj, h_sf) = pack_lj(&w[1], &mut all_finite);
-                    let h_el = pack_el(&w[1], &mut all_finite);
+                    let lam = lambdas[s];
+                    let (o_lj, o_sf) = pack_lj(&w[0], lam, &mut all_finite);
+                    let o_el = pack_el(&w[0], lam, &mut all_finite);
+                    let (h_lj, h_sf) = pack_lj(&w[1], lam, &mut all_finite);
+                    let h_el = pack_el(&w[1], lam, &mut all_finite);
                     let h_has_lj = u32::from(w[1].c12 != 0.0 || w[1].c6 != 0.0);
                     let slot = qw_qstates.len() as u32;
                     q_slots[iq][2 + s] = slot;
@@ -3360,8 +3635,6 @@ impl MetalPairs {
                     qw_qstates.push(QwQState {
                         atom: atom as u32,
                         h_has_lj,
-                        lam: lf,
-                        pad0: 0,
                         o_c12: o_lj.c12,
                         o_c6: o_lj.c6,
                         o_rlj2: o_lj.rlj2,
@@ -3376,14 +3649,12 @@ impl MetalPairs {
                         h_rq2: h_el[1],
                         h_inv_rq: h_el[2],
                         h_k_el: h_el[3],
-                        pad1: 0,
-                        pad2: 0,
                     });
                 }
             }
         }
 
-        if !all_finite {
+        if !all_finite || underflow {
             // An f32 soft-core coefficient overflowed: leave Q pairs on the CPU (P7).
             disable(&mut self.q);
             return Ok(());
@@ -3391,14 +3662,24 @@ impl MetalPairs {
 
         let mut q_reduce_atoms = Vec::with_capacity(nqat);
         let mut q_reduce_slots = Vec::with_capacity(nqat);
+        let mut q_atom_reduce_idx = vec![u16::MAX; self.natom];
         for iq in 0..nqat {
-            if q_slots[iq] != [u32::MAX; 4] {
-                q_reduce_atoms.push(qp.iqseq[iq] as u32);
-                q_reduce_slots.push(q_slots[iq]);
+            let mut slots = q_slots[iq];
+            if qp_partners.is_empty() {
+                slots[0] = u32::MAX;
+                slots[1] = u32::MAX;
+            }
+            if slots != [u32::MAX; 4] {
+                let idx = q_reduce_atoms.len();
+                assert!(idx < u16::MAX as usize, "Metal: too many Q atoms");
+                let atom = qp.iqseq[iq];
+                q_atom_reduce_idx[atom] = idx as u16;
+                q_reduce_atoms.push(atom as u32);
+                q_reduce_slots.push(slots);
             }
         }
 
-        const QW_TG: usize = 128;
+        const QW_TG: usize = 64;
         let (n_qw_o_sg, n_qw_sg, qw_atoms) =
             if !qw_qstates.is_empty() && !self.q.host_qw_waters.is_empty() {
                 let nw = self.q.host_qw_waters.len();
@@ -3464,6 +3745,10 @@ impl MetalPairs {
             .copy_from_slice(&q_reduce_atoms);
         self.q.q_reduce_slots.as_mut_slice()[..q_reduce_slots.len()]
             .copy_from_slice(&q_reduce_slots);
+        self.q
+            .q_atom_reduce_idx
+            .as_mut_slice()
+            .copy_from_slice(&q_atom_reduce_idx);
 
         let any_h_has_lj = u32::from(qw_qstates.iter().any(|s| s.h_has_lj != 0));
         let qu = QUniforms {
@@ -3478,7 +3763,7 @@ impl MetalPairs {
             n_q_reduce: q_reduce_atoms.len() as u32,
             n_qw_h_base: (n_qw_o_sg * QW_TG) as u32,
             any_h_has_lj,
-            pad2: 0,
+            pad0: 0,
         };
         self.q.uni = qu;
         self.q.uniforms.as_mut_slice()[0] = qu;
@@ -3550,6 +3835,12 @@ impl MetalPairs {
                 f4_water[i][2] = hi[2];
             }
         }
+        if self.tile.active {
+            let p_a4 = self.tile.p_a4.as_mut_slice();
+            for (p, &a) in self.tile.host_packed_to_atom.iter().enumerate() {
+                p_a4[p] = f4_main[a as usize];
+            }
+        }
     }
 
     /// Phase 1 Gapsys Q-pair term dispatches (`qp_forces_gapsys`,
@@ -3566,6 +3857,7 @@ impl MetalPairs {
         };
         let qu = self.q.uni;
         if qu.n_qp_q > 0 && qu.n_qp_partners > 0 {
+            let n_qp_tg = (qu.n_qp_partners as usize).div_ceil(64);
             encoder.setComputePipelineState(&self.q.qp_pipe);
             for (index, buffer) in [
                 &self.atoms_f4.buf,
@@ -3579,16 +3871,10 @@ impl MetalPairs {
             .into_iter()
             .enumerate()
             {
-                // SAFETY: the seven bindings of `qp_forces_gapsys`, offset 0,
-                // buffers owned by `self`. Indices and lengths are validated
-                // in `build_q_lists` and `sync_q` before `q.active` is set.
-                // Writes only to non-Q solute partner slots of `q_out`.
+                // SAFETY: bindings 0..7 of `qp_forces_gapsys`, offset 0, buffers owned by `self`.
                 unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
             }
-            encoder.dispatchThreadgroups_threadsPerThreadgroup(
-                size((qu.n_qp_partners as usize).div_ceil(128)),
-                size(128),
-            );
+            encoder.dispatchThreadgroups_threadsPerThreadgroup(size(n_qp_tg), size(64));
 
             encoder.setComputePipelineState(&self.q.qp_q_pipe);
             for (index, buffer) in [
@@ -3603,8 +3889,7 @@ impl MetalPairs {
             .into_iter()
             .enumerate()
             {
-                // SAFETY: the seven bindings of `qp_q_forces_gapsys`, offset 0,
-                // buffers owned by `self`. Writes only to `qp_part[..n_qp_q]`.
+                // SAFETY: bindings 0..7 of `qp_q_forces_gapsys`, offset 0, buffers owned by `self`.
                 unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
             }
             encoder.dispatchThreadgroups_threadsPerThreadgroup(size(qu.n_qp_q as usize), size(128));
@@ -3624,14 +3909,10 @@ impl MetalPairs {
             .into_iter()
             .enumerate()
             {
-                // SAFETY: the seven bindings of `qw_forces_gapsys`, offset 0,
-                // buffers owned by `self`. Every water atom in `qw_atoms` is
-                // validated `< natom` and non-Q (or `u32::MAX` sentinel) in
-                // `build_q_lists`/`sync_q`. Writes only to non-Q water slots of `q_out`.
+                // SAFETY: bindings 0..7 of `qw_forces_gapsys`, offset 0, buffers owned by `self`.
                 unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
             }
-            encoder
-                .dispatchThreadgroups_threadsPerThreadgroup(size(qu.n_qw_sg as usize), size(128));
+            encoder.dispatchThreadgroups_threadsPerThreadgroup(size(qu.n_qw_sg as usize), size(64));
 
             encoder.setComputePipelineState(&self.q.qw_q_pipe);
             for (index, buffer) in [
@@ -3646,11 +3927,10 @@ impl MetalPairs {
             .into_iter()
             .enumerate()
             {
-                // SAFETY: the seven bindings of `qw_q_forces_gapsys`, offset 0,
-                // buffers owned by `self`. Writes only to `qw_part[..n_qw_q]`.
+                // SAFETY: bindings 0..7 of `qw_q_forces_gapsys`, offset 0, buffers owned by `self`.
                 unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
             }
-            encoder.dispatchThreadgroups_threadsPerThreadgroup(size(qu.n_qw_q as usize), size(256));
+            encoder.dispatchThreadgroups_threadsPerThreadgroup(size(qu.n_qw_q as usize), size(128));
         }
     }
 
@@ -3989,6 +4269,7 @@ impl MetalPairs {
         let offsets = table.offsets();
         assert_eq!(offsets.len(), self.natom);
         self.offsets.as_mut_slice().copy_from_slice(offsets);
+        self.build_tile_lists_cpu(pairs, pw, ww);
         self.stats.entries = table.sizes();
         self.stats.rebuilds += 1;
         self.stats.lists += t.elapsed().as_secs_f64();
@@ -4025,7 +4306,11 @@ impl MetalPairs {
         let encoder = command
             .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
             .expect("Metal: no compute encoder");
-        self.encode_pair_forces(&encoder, energies, true);
+        if self.use_tile_pairs() {
+            self.encode_pair_forces_tile(&encoder, energies);
+        } else {
+            self.encode_pair_forces(&encoder, energies, true);
+        }
         encoder.endEncoding();
         command.commit();
         self.stats.submit += t.elapsed().as_secs_f64();
@@ -4491,6 +4776,7 @@ impl MetalPairs {
                 self.lists.uni.neigh_capacity = self.neigh.len as u32;
                 self.lists.uniforms.as_mut_slice()[0] = self.lists.uni;
             }
+            self.sync_tile_topology(sp, sv)?;
             return Ok(self.lists.active);
         }
 
@@ -4541,6 +4827,7 @@ impl MetalPairs {
         let mut sol_groups = Vec::with_capacity(ncgp_sol);
         let mut sol_group_atoms = Vec::with_capacity(ns);
         let mut sol_group_nonq = Vec::with_capacity(ns);
+        let mut sol_nonq_group = Vec::with_capacity(ns);
         let mut atom_sol_group = vec![u32::MAX; ns];
         for (g, &(si, ref members)) in sp.groups[..ncgp_sol].iter().enumerate() {
             if members.is_empty() || si >= ns {
@@ -4567,6 +4854,7 @@ impl MetalPairs {
             }
             nonq_tmp.sort_unstable();
             sol_group_nonq.extend_from_slice(&nonq_tmp);
+            sol_nonq_group.resize(sol_group_nonq.len(), g as u16);
             sol_groups.push(GpuSolGroup {
                 switch_atom: si as u32,
                 last_atom: *members.last().unwrap() as u32,
@@ -4609,6 +4897,11 @@ impl MetalPairs {
         self.lists.sol_groups.as_mut_slice()[..sol_groups.len()].copy_from_slice(&sol_groups);
         upload_u32(&mut self.lists.sol_group_atoms, &sol_group_atoms)?;
         upload_u32(&mut self.lists.sol_group_nonq, &sol_group_nonq)?;
+        if self.lists.sol_nonq_group.len < sol_nonq_group.len() {
+            self.lists.sol_nonq_group = Shared::new(&self.device, sol_nonq_group.len().max(1))?;
+        }
+        self.lists.sol_nonq_group.as_mut_slice()[..sol_nonq_group.len()]
+            .copy_from_slice(&sol_nonq_group);
         upload_u32(&mut self.lists.atom_sol_group, &atom_sol_group)?;
         upload_u32(&mut self.lists.water_excl, &water_excl)?;
         upload_u32(&mut self.lists.atom_iac, &atom_iac)?;
@@ -4715,11 +5008,844 @@ impl MetalPairs {
             is_q: sp.is_q.clone(),
             ljcod: sp.ljcod.clone(),
         });
+        self.sync_tile_topology(sp, sv)?;
         Ok(true)
     }
 
+    /// Builds static 16-atom solute chunks, sparse special-tile masks (diagonal,
+    /// exclusions, 1-4, `lj2`), and inline LJ / water-O parameter tables for
+    /// Stage 2 half-list pair evaluation (`pair_tile.metal`).
+    fn sync_tile_topology(&mut self, sp: &SolutePairs, sv: &Solvent) -> Result<(), String> {
+        assert!(
+            self.pending.is_none() && self.resident.pending_batch.is_none(),
+            "Metal: tile topology changed during a GPU pass"
+        );
+        let n = self.natom;
+        let ns = self.nat_solute;
+        let nwat = sv.nwat;
+        let ncgp_sol = sp.ncgp_solute;
+        let ng_total = sp.groups.len();
+        let ntypes = sp.avdw.len();
+        if let Some(k) = &self.tile.key
+            && k.tables_id == sp.tables_id()
+            && k.natom == n
+            && k.nat_solute == ns
+            && k.nwat == nwat
+            && k.ncgp_solute == ncgp_sol
+            && k.ng_total == ng_total
+            && k.ntypes == ntypes
+            && k.switch_atoms == sp.switch_atoms
+            && k.geometric == sp.geometric
+            && k.spc_water_zero_h_lj == self.uni.spc_water_zero_h_lj
+            && k.el14 == sp.el14_scale.to_bits()
+            && k.excl == sp.excl
+            && k.is_q == sp.is_q
+            && k.ljcod == sp.ljcod
+        {
+            if self.tile.uni.neigh_capacity != self.neigh.len as u32 {
+                self.tile.uni.neigh_capacity = self.neigh.len as u32;
+                self.tile.uniforms.as_mut_slice()[0] = self.tile.uni;
+            }
+            return Ok(());
+        }
+        let key = TileTopoKey {
+            tables_id: sp.tables_id(),
+            natom: n,
+            nat_solute: ns,
+            nwat,
+            ncgp_solute: ncgp_sol,
+            ng_total,
+            ntypes,
+            switch_atoms: sp.switch_atoms,
+            geometric: sp.geometric,
+            spc_water_zero_h_lj: self.uni.spc_water_zero_h_lj,
+            el14: sp.el14_scale.to_bits(),
+            excl: sp.excl.clone(),
+            is_q: sp.is_q.clone(),
+            ljcod: sp.ljcod.clone(),
+        };
+        let fail = |this: &mut Self, key: TileTopoKey| -> Result<(), String> {
+            this.tile.active = false;
+            this.tile.lists_valid = false;
+            this.tile.key = Some(key);
+            Ok(())
+        };
+        if self.uni.spc_water_zero_h_lj == 0
+            || sp.switch_atoms
+            || sp.iac.len() != n
+            || sp.crg.len() != n
+            || sp.atoms.len() != n
+            || sv.nat_solute != ns
+            || n != ns + 3 * nwat
+            || nwat == 0
+            || nwat > 4096
+            || ncgp_sol == 0
+            || ncgp_sol > 1024
+            || ncgp_sol + nwat != ng_total
+            || sp.excl.len() != n
+            || sp.is_q.len() != n
+        {
+            return fail(self, key);
+        }
+        for w in 0..nwat {
+            let o = ns + 3 * w;
+            let (_, ref members) = sp.groups[ncgp_sol + w];
+            if members.len() != 3 || members[0] != o || members[1] != o + 1 || members[2] != o + 2 {
+                return fail(self, key);
+            }
+        }
+
+        // Pack active non-Q solute atoms contiguously in charge-group order (`0..n_act`).
+        let mut group_prange = Vec::with_capacity(ncgp_sol);
+        let mut packed_to_atom = Vec::with_capacity(ns);
+        let mut packed_to_group = Vec::with_capacity(ns);
+        let mut atom_to_packed = vec![u32::MAX; ns];
+        let mut host_atom_group = vec![u16::MAX; ns];
+        for (g, &(si, ref members)) in sp.groups[..ncgp_sol].iter().enumerate() {
+            if members.is_empty() || si >= ns {
+                return fail(self, key);
+            }
+            let p_start = packed_to_atom.len() as u32;
+            if !sp.excl[si] {
+                let mut nonq = Vec::with_capacity(members.len());
+                for &a in members {
+                    if a >= ns {
+                        return fail(self, key);
+                    }
+                    if !sp.is_q[a] {
+                        nonq.push(a as u32);
+                    }
+                }
+                nonq.sort_unstable();
+                for a32 in nonq {
+                    let a = a32 as usize;
+                    if atom_to_packed[a] != u32::MAX {
+                        return fail(self, key);
+                    }
+                    let p = packed_to_atom.len() as u32;
+                    atom_to_packed[a] = p;
+                    host_atom_group[a] = g as u16;
+                    packed_to_atom.push(a32);
+                    packed_to_group.push(g as u16);
+                }
+            }
+            group_prange.push([p_start, packed_to_atom.len() as u32]);
+        }
+        let n_act = packed_to_atom.len();
+        if n_act == 0 {
+            return fail(self, key);
+        }
+
+        // Per-packed-atom inline code-1 LJ, precomputed water-O LJ, and `atom_typ`.
+        let nt = self.uni.nt as usize;
+        let o_typ = self.params[ns][0].1 as usize;
+        let o_iac = sp.iac[ns];
+        let mut p_lj = Vec::with_capacity(n_act);
+        let mut p_pwo = Vec::with_capacity(n_act);
+        let mut p_typ = Vec::with_capacity(n_act);
+        for &a32 in &packed_to_atom {
+            let i = a32 as usize;
+            let ti = sp.iac[i];
+            let (a0, b0) = (sp.avdw[ti][0] as f32, sp.bvdw[ti][0] as f32);
+            if !a0.is_finite() || !b0.is_finite() {
+                return fail(self, key);
+            }
+            p_lj.push([a0, b0]);
+            let ptyp = self.params[i][0].1 as usize;
+            p_typ.push(ptyp as u16);
+            let code_o = sp.ljcod[ti][o_iac];
+            if code_o != 1 && code_o != 2 {
+                return fail(self, key);
+            }
+            let idx_o = (ptyp * nt + o_typ) * 3 + usize::from(code_o - 1);
+            let cc = self.lj64[idx_o];
+            let (c12, c6) = (cc[0] as f32, cc[1] as f32);
+            if !c12.is_finite() || !c6.is_finite() {
+                return fail(self, key);
+            }
+            p_pwo.push([c12, c6]);
+        }
+
+        let q_ow = self.params[ns][0].0;
+        let q_h1w = self.params[ns + 1][0].0;
+        let q_h2w = self.params[ns + 2][0].0;
+        let qbo = self.params[ns][1].0;
+        let qbh1 = self.params[ns + 1][1].0;
+        let qbh2 = self.params[ns + 2][1].0;
+        let o_ww_typ = self.params[ns][1].1 as usize;
+        let ww_idx = self.uni.ww_base as usize + o_ww_typ * self.uni.ww_nt as usize + o_ww_typ;
+        let cc_oo_x = self.lj64[ww_idx][0] as f32;
+        let cc_oo_y = self.lj64[ww_idx][1] as f32;
+        let qq_oo = qbo * qbo;
+        let qq_oh1 = qbo * qbh1;
+        let qq_oh2 = qbo * qbh2;
+        let qq_h1h1 = qbh1 * qbh1;
+        let qq_h1h2 = qbh1 * qbh2;
+        let qq_h2h2 = qbh2 * qbh2;
+        if ![
+            q_ow,
+            q_h1w,
+            q_h2w,
+            cc_oo_x,
+            cc_oo_y,
+            qq_oo,
+            qq_oh1,
+            qq_oh2,
+            qq_h1h1,
+            qq_h1h2,
+            qq_h2h2,
+            self.uni.el14,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+        {
+            return fail(self, key);
+        }
+
+        // Build `pp_special_bits` (5.6 KB on thrombin) and packed rel-masks for excl / 1-4 / lj2.
+        let pp_words = ncgp_sol.div_ceil(32);
+        let pw_words = nwat.div_ceil(32);
+        let mut pp_special_bits = vec![0u32; ncgp_sol * pp_words];
+        for g in 0..ncgp_sol {
+            pp_special_bits[g * pp_words + (g >> 5)] |= 1u32 << (g & 31);
+        }
+        let mut excl_near = vec![[0u32; 2]; n_act];
+        let mut excl_long: Vec<Vec<u32>> = vec![Vec::new(); n_act];
+        let mut p14_near = vec![[0u32; 2]; n_act];
+        let mut p14_long: Vec<Vec<u32>> = vec![Vec::new(); n_act];
+        let mut lj2_near = vec![[0u32; 2]; n_act];
+        let mut lj2_long: Vec<Vec<u32>> = vec![Vec::new(); n_act];
+        let add_rel = |p: usize,
+                       q: usize,
+                       near: &mut [[u32; 2]],
+                       long: &mut [Vec<u32>],
+                       sp_bits: &mut [u32]| {
+            let ig = packed_to_group[p] as usize;
+            let jg = packed_to_group[q] as usize;
+            sp_bits[ig * pp_words + (jg >> 5)] |= 1u32 << (jg & 31);
+            sp_bits[jg * pp_words + (ig >> 5)] |= 1u32 << (ig & 31);
+            let (lo, hi) = if p < q { (p, q) } else { (q, p) };
+            let d = hi - lo;
+            if d <= 32 {
+                near[lo][1] |= 1u32 << (d - 1);
+                near[hi][0] |= 1u32 << (d - 1);
+            } else {
+                long[lo].push(hi as u32);
+                long[hi].push(lo as u32);
+            }
+        };
+
+        let masks = sp.gpu_excl_and_14();
+        for i in 0..ns {
+            let p32 = atom_to_packed[i];
+            if p32 == u32::MAX {
+                continue;
+            }
+            let p = p32 as usize;
+            let mut m_hi = masks.excl_near[i][1];
+            while m_hi != 0 {
+                let d = m_hi.trailing_zeros() as usize + 1;
+                m_hi &= m_hi - 1;
+                if i + d < ns {
+                    let q32 = atom_to_packed[i + d];
+                    if q32 != u32::MAX {
+                        add_rel(
+                            p,
+                            q32 as usize,
+                            &mut excl_near,
+                            &mut excl_long,
+                            &mut pp_special_bits,
+                        );
+                    }
+                }
+            }
+            let lo = masks.excl_long_offsets[i] as usize;
+            let hi = masks.excl_long_offsets[i + 1] as usize;
+            for &j32 in &masks.excl_long_partners[lo..hi] {
+                let j = j32 as usize;
+                if j > i && j < ns {
+                    let q32 = atom_to_packed[j];
+                    if q32 != u32::MAX {
+                        add_rel(
+                            p,
+                            q32 as usize,
+                            &mut excl_near,
+                            &mut excl_long,
+                            &mut pp_special_bits,
+                        );
+                    }
+                }
+            }
+            let mut p_hi = masks.p14_near[i][1];
+            while p_hi != 0 {
+                let d = p_hi.trailing_zeros() as usize + 1;
+                p_hi &= p_hi - 1;
+                if i + d < ns {
+                    let q32 = atom_to_packed[i + d];
+                    if q32 != u32::MAX {
+                        add_rel(
+                            p,
+                            q32 as usize,
+                            &mut p14_near,
+                            &mut p14_long,
+                            &mut pp_special_bits,
+                        );
+                    }
+                }
+            }
+            let plo = masks.p14_long_offsets[i] as usize;
+            let phi = masks.p14_long_offsets[i + 1] as usize;
+            for &j32 in &masks.p14_long_partners[plo..phi] {
+                let j = j32 as usize;
+                if j > i && j < ns {
+                    let q32 = atom_to_packed[j];
+                    if q32 != u32::MAX {
+                        add_rel(
+                            p,
+                            q32 as usize,
+                            &mut p14_near,
+                            &mut p14_long,
+                            &mut pp_special_bits,
+                        );
+                    }
+                }
+            }
+        }
+        let mut any_lj2 = false;
+        let has_lj2_type: Vec<bool> = (0..ntypes)
+            .map(|ti| (0..ntypes).any(|tj| sp.ljcod[ti][tj] == 2))
+            .collect();
+        if has_lj2_type.iter().any(|&v| v) {
+            let lj2_atoms: Vec<(usize, usize)> = (0..n_act)
+                .filter_map(|p| {
+                    let ti = sp.iac[packed_to_atom[p] as usize];
+                    has_lj2_type[ti].then_some((p, ti))
+                })
+                .collect();
+            for a_idx in 0..lj2_atoms.len() {
+                let (pa, ti) = lj2_atoms[a_idx];
+                for &(pb, tj) in &lj2_atoms[a_idx + 1..] {
+                    if sp.ljcod[ti][tj] == 2 {
+                        any_lj2 = true;
+                        add_rel(pa, pb, &mut lj2_near, &mut lj2_long, &mut pp_special_bits);
+                    }
+                }
+            }
+        }
+        let flatten_long = |mut adj: Vec<Vec<u32>>| -> (Vec<u32>, Vec<u32>) {
+            let mut off = Vec::with_capacity(adj.len() + 1);
+            let mut par = Vec::new();
+            for list in &mut adj {
+                list.sort_unstable();
+                list.dedup();
+                off.push(par.len() as u32);
+                par.extend_from_slice(list);
+            }
+            off.push(par.len() as u32);
+            (off, par)
+        };
+        let (excl_long_off, excl_long_par) = flatten_long(excl_long);
+        let (p14_long_off, p14_long_par) = flatten_long(p14_long);
+        let (lj2_long_off, lj2_long_par) = flatten_long(lj2_long);
+
+        // Upload static packed buffers.
+        if self.tile.p_a4.len < n_act {
+            self.tile.p_a4 = Shared::new(&self.device, n_act)?;
+        }
+        if self.tile.p_lj.len < n_act {
+            self.tile.p_lj = Shared::new(&self.device, n_act)?;
+        }
+        self.tile.p_lj.as_mut_slice()[..n_act].copy_from_slice(&p_lj);
+        if self.tile.p_pwo.len < n_act {
+            self.tile.p_pwo = Shared::new(&self.device, n_act)?;
+        }
+        self.tile.p_pwo.as_mut_slice()[..n_act].copy_from_slice(&p_pwo);
+        if self.tile.p_typ.len < n_act {
+            self.tile.p_typ = Shared::new(&self.device, n_act)?;
+        }
+        self.tile.p_typ.as_mut_slice()[..n_act].copy_from_slice(&p_typ);
+        if self.tile.packed_to_atom.len < n_act {
+            self.tile.packed_to_atom = Shared::new(&self.device, n_act)?;
+        }
+        self.tile.packed_to_atom.as_mut_slice()[..n_act].copy_from_slice(&packed_to_atom);
+        if self.tile.atom_to_packed.len < ns {
+            self.tile.atom_to_packed = Shared::new(&self.device, ns)?;
+        }
+        self.tile.atom_to_packed.as_mut_slice()[..ns].copy_from_slice(&atom_to_packed);
+        if self.tile.packed_to_group.len < n_act {
+            self.tile.packed_to_group = Shared::new(&self.device, n_act)?;
+        }
+        self.tile.packed_to_group.as_mut_slice()[..n_act].copy_from_slice(&packed_to_group);
+        if self.tile.group_prange.len < ncgp_sol {
+            self.tile.group_prange = Shared::new(&self.device, ncgp_sol)?;
+        }
+        self.tile.group_prange.as_mut_slice()[..ncgp_sol].copy_from_slice(&group_prange);
+        if self.tile.pp_special_bits.len < pp_special_bits.len() {
+            self.tile.pp_special_bits = Shared::new(&self.device, pp_special_bits.len())?;
+        }
+        self.tile.pp_special_bits.as_mut_slice()[..pp_special_bits.len()]
+            .copy_from_slice(&pp_special_bits);
+        if self.tile.p_excl_near.len < n_act {
+            self.tile.p_excl_near = Shared::new(&self.device, n_act)?;
+        }
+        self.tile.p_excl_near.as_mut_slice()[..n_act].copy_from_slice(&excl_near);
+        if self.tile.p_excl_long_off.len < excl_long_off.len() {
+            self.tile.p_excl_long_off = Shared::new(&self.device, excl_long_off.len())?;
+        }
+        self.tile.p_excl_long_off.as_mut_slice()[..excl_long_off.len()]
+            .copy_from_slice(&excl_long_off);
+        if self.tile.p_excl_long_par.len < excl_long_par.len().max(1) {
+            self.tile.p_excl_long_par = Shared::new(&self.device, excl_long_par.len().max(1))?;
+        }
+        if !excl_long_par.is_empty() {
+            self.tile.p_excl_long_par.as_mut_slice()[..excl_long_par.len()]
+                .copy_from_slice(&excl_long_par);
+        }
+        if self.tile.p_p14_near.len < n_act {
+            self.tile.p_p14_near = Shared::new(&self.device, n_act)?;
+        }
+        self.tile.p_p14_near.as_mut_slice()[..n_act].copy_from_slice(&p14_near);
+        if self.tile.p_p14_long_off.len < p14_long_off.len() {
+            self.tile.p_p14_long_off = Shared::new(&self.device, p14_long_off.len())?;
+        }
+        self.tile.p_p14_long_off.as_mut_slice()[..p14_long_off.len()]
+            .copy_from_slice(&p14_long_off);
+        if self.tile.p_p14_long_par.len < p14_long_par.len().max(1) {
+            self.tile.p_p14_long_par = Shared::new(&self.device, p14_long_par.len().max(1))?;
+        }
+        if !p14_long_par.is_empty() {
+            self.tile.p_p14_long_par.as_mut_slice()[..p14_long_par.len()]
+                .copy_from_slice(&p14_long_par);
+        }
+        if self.tile.p_lj2_near.len < n_act {
+            self.tile.p_lj2_near = Shared::new(&self.device, n_act)?;
+        }
+        self.tile.p_lj2_near.as_mut_slice()[..n_act].copy_from_slice(&lj2_near);
+        if self.tile.p_lj2_long_off.len < lj2_long_off.len() {
+            self.tile.p_lj2_long_off = Shared::new(&self.device, lj2_long_off.len())?;
+        }
+        self.tile.p_lj2_long_off.as_mut_slice()[..lj2_long_off.len()]
+            .copy_from_slice(&lj2_long_off);
+        if self.tile.p_lj2_long_par.len < lj2_long_par.len().max(1) {
+            self.tile.p_lj2_long_par = Shared::new(&self.device, lj2_long_par.len().max(1))?;
+        }
+        if !lj2_long_par.is_empty() {
+            self.tile.p_lj2_long_par.as_mut_slice()[..lj2_long_par.len()]
+                .copy_from_slice(&lj2_long_par);
+        }
+
+        // Ensure shared bitmasks (`pp_near`, `wp_near`) and compact partner buffers are sized.
+        if self.lists.pp_near.len < ncgp_sol * pp_words {
+            self.lists.pp_near = Shared::new(&self.device, (ncgp_sol * pp_words).max(1))?;
+        }
+        if self.lists.wp_near.len < nwat * pp_words {
+            self.lists.wp_near = Shared::new(&self.device, (nwat * pp_words).max(1))?;
+        }
+        let max_pw_waters = (ncgp_sol * nwat).clamp(16_384, 524_288);
+        let max_ww_partners = (nwat * 256).min(nwat * nwat).max(32_768);
+        if self.tile.group_wrange.len < ncgp_sol {
+            self.tile.group_wrange = Shared::new(&self.device, ncgp_sol)?;
+        }
+        if self.tile.pw_waters.len < max_pw_waters {
+            self.tile.pw_waters = Shared::new(&self.device, max_pw_waters)?;
+        }
+        if self.tile.ww_offsets.len < nwat + 1 {
+            self.tile.ww_offsets = Shared::new(&self.device, nwat + 1)?;
+        }
+        if self.tile.ww_partners.len < max_ww_partners {
+            self.tile.ww_partners = Shared::new(&self.device, max_ww_partners)?;
+        }
+
+        // Sync `p_a4` from current `atoms_f4` and clear `out`/`out_grad` so inactive/Q solute
+        // slots remain exact zeros when `pair_solute_packed` writes only `0..n_act`.
+        let f4_main = &self.atoms_f4.as_slice()[..n];
+        let p_a4 = self.tile.p_a4.as_mut_slice();
+        for (p, &a32) in packed_to_atom.iter().enumerate() {
+            p_a4[p] = f4_main[a32 as usize];
+        }
+        self.out.as_mut_slice().fill([0.0; 16]);
+        self.out_grad.as_mut_slice().fill([0.0; 8]);
+
+        let uni = TileUniforms {
+            natom: n as u32,
+            nat_solute: ns as u32,
+            nwat: nwat as u32,
+            ncgp_solute: ncgp_sol as u32,
+            n_act: n_act as u32,
+            nt: nt as u32,
+            pp_words: pp_words as u32,
+            pw_words: pw_words as u32,
+            is_geometric: u32::from(sp.geometric),
+            has_lj2: u32::from(any_lj2),
+            el14: self.uni.el14,
+            q_ow,
+            q_h1w,
+            q_h2w,
+            cc_oo_x,
+            cc_oo_y,
+            qq_oo,
+            qq_oh1,
+            qq_oh2,
+            qq_h1h1,
+            qq_h1h2,
+            qq_h2h2,
+            max_pw_waters: self.tile.pw_waters.len as u32,
+            max_ww_partners: self.tile.ww_partners.len as u32,
+            neigh_capacity: self.neigh.len as u32,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+        self.tile.uni = uni;
+        self.tile.uniforms.as_mut_slice()[0] = uni;
+        self.tile.host_packed_to_atom = packed_to_atom;
+        self.tile.host_atom_group = host_atom_group;
+        self.tile.active = true;
+        self.tile.lists_valid = false;
+        self.tile.key = Some(key);
+        Ok(())
+    }
+
+    /// Populates the GPU packed-list buffers (`pp_near`, `wp_near`, `group_wrange`,
+    /// `pw_waters`, `ww_offsets`, `ww_partners`) on the CPU from `(pairs, pw, ww)`
+    /// so single-step `submit_full_step`, `submit_check`, and `metal_full_force_check`
+    /// run the exact same packed pair engine as GPU-resident multi-epoch batches.
+    fn build_tile_lists_cpu(&mut self, pairs: &[Pair], pw: &[Pair], ww: &[Option<usize>]) {
+        if !self.tile.active {
+            self.tile.lists_valid = false;
+            return;
+        }
+        let ncgp_sol = self.tile.uni.ncgp_solute as usize;
+        let nwat = self.tile.uni.nwat as usize;
+        let pp_words = self.tile.uni.pp_words as usize;
+        let ns = self.nat_solute;
+
+        // 1. Symmetric `pp_near` group bitmask (`ncgp_sol * pp_words`).
+        let pp_near = &mut self.lists.pp_near.as_mut_slice()[..ncgp_sol * pp_words];
+        pp_near.fill(0);
+        for p in pairs {
+            let ig = self.tile.host_atom_group[p.i()];
+            let jg = self.tile.host_atom_group[p.j()];
+            if ig != u16::MAX && jg != u16::MAX {
+                let (ig, jg) = (ig as usize, jg as usize);
+                pp_near[ig * pp_words + (jg >> 5)] |= 1u32 << (jg & 31);
+                pp_near[jg * pp_words + (ig >> 5)] |= 1u32 << (ig & 31);
+            }
+        }
+
+        // 2. `wp_near` bitmask (`nwat * pp_words`) + compact `group_wrange` / `pw_waters`.
+        let wp_near = &mut self.lists.wp_near.as_mut_slice()[..nwat * pp_words];
+        wp_near.fill(0);
+        let mut pw_bits = vec![0u64; (ncgp_sol * nwat).div_ceil(64)];
+        for p in pw {
+            let i = p.i();
+            let j = p.j();
+            if i < ns && j >= ns {
+                let ig = self.tile.host_atom_group[i];
+                let w = (j - ns) / 3;
+                if ig != u16::MAX && w < nwat {
+                    let ig = ig as usize;
+                    wp_near[w * pp_words + (ig >> 5)] |= 1u32 << (ig & 31);
+                    let idx = ig * nwat + w;
+                    pw_bits[idx >> 6] |= 1u64 << (idx & 63);
+                }
+            }
+        }
+        let mut group_wrange = Vec::with_capacity(ncgp_sol);
+        let mut pw_waters: Vec<u16> = Vec::new();
+        for ig in 0..ncgp_sol {
+            let w_base = pw_waters.len() as u32;
+            for w in 0..nwat {
+                let idx = ig * nwat + w;
+                if (pw_bits[idx >> 6] & (1u64 << (idx & 63))) != 0 {
+                    pw_waters.push(w as u16);
+                }
+            }
+            group_wrange.push([w_base, pw_waters.len() as u32]);
+        }
+
+        // 3. Full symmetric water-water CSR (`ww_offsets`, `ww_partners`).
+        let mut ww_adj: Vec<Vec<u16>> = vec![Vec::new(); nwat];
+        let mut w1 = 0usize;
+        for &entry in ww {
+            match entry {
+                None => w1 += 1,
+                Some(o2) => {
+                    if w1 < nwat && o2 >= ns {
+                        let w2 = (o2 - ns) / 3;
+                        if w2 < nwat && w1 != w2 {
+                            ww_adj[w1].push(w2 as u16);
+                            ww_adj[w2].push(w1 as u16);
+                        }
+                    }
+                }
+            }
+        }
+        let mut ww_offsets = Vec::with_capacity(nwat + 1);
+        let mut ww_partners: Vec<u16> = Vec::new();
+        for list in &mut ww_adj {
+            list.sort_unstable();
+            list.dedup();
+            ww_offsets.push(ww_partners.len() as u32);
+            ww_partners.extend_from_slice(list);
+        }
+        ww_offsets.push(ww_partners.len() as u32);
+
+        if self.tile.pw_waters.len < pw_waters.len() {
+            self.tile.pw_waters = Shared::new(&self.device, (pw_waters.len() * 3 / 2).max(1024))
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+        if self.tile.ww_partners.len < ww_partners.len() {
+            self.tile.ww_partners =
+                Shared::new(&self.device, (ww_partners.len() * 3 / 2).max(1024))
+                    .unwrap_or_else(|e| panic!("{e}"));
+        }
+        self.tile.group_wrange.as_mut_slice()[..ncgp_sol].copy_from_slice(&group_wrange);
+        self.tile.pw_waters.as_mut_slice()[..pw_waters.len()].copy_from_slice(&pw_waters);
+        self.tile.ww_offsets.as_mut_slice()[..ww_offsets.len()].copy_from_slice(&ww_offsets);
+        self.tile.ww_partners.as_mut_slice()[..ww_partners.len()].copy_from_slice(&ww_partners);
+
+        let tc = self.tile.tile_counts.as_mut_slice();
+        tc[0] = pw_waters.len() as u32;
+        tc[1] = ww_partners.len() as u32;
+        tc[2] = 0;
+        tc[3] = 0;
+        tc[4] = (pw_waters.len() + ww_partners.len()) as u32;
+
+        self.tile.uni.max_pw_waters = self.tile.pw_waters.len as u32;
+        self.tile.uni.max_ww_partners = self.tile.ww_partners.len as u32;
+        self.tile.uni.neigh_capacity = self.neigh.len as u32;
+        self.tile.uniforms.as_mut_slice()[0] = self.tile.uni;
+        self.tile.lists_valid = true;
+    }
+
+    fn use_tile_pairs(&self) -> bool {
+        self.fast_kernels
+            && self.uni.spc_water_zero_h_lj != 0
+            && self.tile.active
+            && self.tile.lists_valid
+    }
+
+    fn use_tile_pairs_for_rebuild(&self) -> bool {
+        self.fast_kernels && self.uni.spc_water_zero_h_lj != 0 && self.tile.active
+    }
+
+    #[allow(unsafe_code)]
+    fn encode_tile_builders(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        encoder.setComputePipelineState(&self.tile.build_pw_pipe);
+        for (index, buffer) in [
+            &self.lists.pw_near.buf,
+            &self.tile.group_wrange.buf,
+            &self.tile.pw_waters.buf,
+            &self.tile.tile_counts.buf,
+            &self.tile.uniforms.buf,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // SAFETY: bindings 0..5 of `build_pw_compact`, offset 0, buffers owned by `self`.
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        encoder.dispatchThreadgroups_threadsPerThreadgroup(size(1), size(256));
+
+        encoder.setComputePipelineState(&self.tile.count_ww_pipe);
+        for (index, buffer) in [
+            &self.lists.ww_near.buf,
+            &self.tile.ww_offsets.buf,
+            &self.tile.tile_counts.buf,
+            &self.tile.uniforms.buf,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // SAFETY: bindings 0..4 of `count_ww_full_compact`, offset 0, buffers owned by `self`.
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        encoder.dispatchThreadgroups_threadsPerThreadgroup(size(1), size(256));
+    }
+
+    #[allow(unsafe_code)]
+    fn encode_tile_finalize(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        let nwat = self.tile.uni.nwat as usize;
+        if nwat > 0 {
+            encoder.setComputePipelineState(&self.tile.fill_ww_pipe);
+            for (index, buffer) in [
+                &self.lists.ww_near.buf,
+                &self.tile.ww_offsets.buf,
+                &self.tile.ww_partners.buf,
+                &self.tile.tile_counts.buf,
+                &self.tile.uniforms.buf,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // SAFETY: bindings 0..5 of `fill_ww_full_compact`, offset 0, buffers owned by `self`.
+                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+            }
+            let tg = self.tile.fill_ww_width.max(64).min(
+                self.tile
+                    .fill_ww_pipe
+                    .maxTotalThreadsPerThreadgroup()
+                    .max(1),
+            );
+            encoder.dispatchThreads_threadsPerThreadgroup(size(nwat), size(tg));
+        }
+        encoder.setComputePipelineState(&self.tile.finalize_pipe);
+        for (index, buffer) in [
+            &self.tile.tile_counts.buf,
+            &self.lists.total_neigh.buf,
+            &self.resident.batch_error_flag.buf,
+            &self.tile.uniforms.buf,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // SAFETY: bindings 0..4 of `finalize_packed_lists`, offset 0, buffers owned by `self`.
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        encoder.dispatchThreadgroups_threadsPerThreadgroup(size(1), size(1));
+    }
+
+    /// Compact Stage 2 GPU pair-list + LRF rebuild: replaces `count_neigh` +
+    /// `prefix_sum_offsets` + `fill_neigh` with concurrent compact partner builders.
+    fn encode_gpu_rebuild_tile(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        let u = self.lists.uni;
+        // Stage 1 (concurrent): `rebuild_group_bounds` + `rebuild_ww_shells`.
+        self.encode_rebuild_bounds(encoder);
+        self.encode_rebuild_ww(encoder);
+        encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+
+        // Stage 2 (concurrent): `rebuild_pp_shells` + `rebuild_pw_shells`.
+        self.encode_rebuild_pp(encoder);
+        self.encode_rebuild_pw(encoder);
+        encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+
+        // Stage 3 (concurrent): `transpose_pw_to_wp` (`wp_near` + `wp_field`) + compact builders.
+        if u.nwat > 0 && u.pp_words > 0 {
+            self.encode_rebuild_transpose(encoder);
+        }
+        self.encode_tile_builders(encoder);
+        encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+
+        // Stage 4 (concurrent): `build_lrf_fields_fast` + `finalize_packed_lists`.
+        self.encode_rebuild_lrf(encoder);
+        self.encode_tile_finalize(encoder);
+        encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+    }
+
+    #[allow(unsafe_code)]
+    fn encode_pair_forces_tile(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        energies: bool,
+    ) {
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        let (sol_pipe, wat_pipe, out_buf, sol_w, wat_w) = if energies {
+            (
+                &self.tile.sol_en_pipe,
+                &self.tile.wat_en_pipe,
+                &self.out.buf,
+                self.tile.sol_en_width,
+                self.tile.wat_en_width,
+            )
+        } else {
+            (
+                &self.tile.sol_grad_pipe,
+                &self.tile.wat_grad_pipe,
+                &self.out_grad.buf,
+                self.tile.sol_grad_width,
+                self.tile.wat_grad_width,
+            )
+        };
+        let sol_tg = sol_w
+            .max(64)
+            .min(sol_pipe.maxTotalThreadsPerThreadgroup().max(1));
+        let wat_tg = wat_w
+            .max(64)
+            .min(wat_pipe.maxTotalThreadsPerThreadgroup().max(1));
+
+        // 1. `pair_solute_packed` (`pp` + `pw`, 8 lanes per active non-Q solute atom).
+        let n_act = self.tile.uni.n_act as usize;
+        if n_act > 0 {
+            let sol_threads = (n_act * PACKED_SOL_LANES).div_ceil(sol_w) * sol_w;
+            encoder.setComputePipelineState(sol_pipe);
+            for (index, buffer) in [
+                &self.tile.p_a4.buf,
+                &self.tile.p_lj.buf,
+                &self.tile.p_pwo.buf,
+                &self.tile.p_typ.buf,
+                &self.tile.packed_to_atom.buf,
+                &self.tile.packed_to_group.buf,
+                &self.tile.group_prange.buf,
+                &self.lists.pp_near.buf,
+                &self.tile.pp_special_bits.buf,
+                &self.tile.p_excl_near.buf,
+                &self.tile.p_excl_long_off.buf,
+                &self.tile.p_excl_long_par.buf,
+                &self.tile.p_p14_near.buf,
+                &self.tile.p_p14_long_off.buf,
+                &self.tile.p_p14_long_par.buf,
+                &self.tile.p_lj2_near.buf,
+                &self.tile.p_lj2_long_off.buf,
+                &self.tile.p_lj2_long_par.buf,
+                &self.lj.buf,
+                &self.atoms_f4.buf,
+                &self.tile.group_wrange.buf,
+                &self.tile.pw_waters.buf,
+                out_buf,
+                &self.tile.uniforms.buf,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // SAFETY: bindings 0..24 of `pair_solute_packed`, offset 0, buffers owned by `self`.
+                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+            }
+            encoder.dispatchThreads_threadsPerThreadgroup(size(sol_threads), size(sol_tg));
+        }
+
+        // 2. `pair_water_packed` (`wp` + `ww`, 8 lanes per water molecule).
+        let nwat = self.tile.uni.nwat as usize;
+        if nwat > 0 {
+            let wat_threads = (nwat * PACKED_WAT_LANES).div_ceil(wat_w) * wat_w;
+            encoder.setComputePipelineState(wat_pipe);
+            for (index, buffer) in [
+                &self.atoms_f4.buf,
+                &self.tile.p_a4.buf,
+                &self.tile.p_pwo.buf,
+                &self.tile.group_prange.buf,
+                &self.lists.wp_near.buf,
+                &self.tile.ww_offsets.buf,
+                &self.tile.ww_partners.buf,
+                out_buf,
+                &self.tile.uniforms.buf,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // SAFETY: bindings 0..9 of `pair_water_packed`, offset 0, buffers owned by `self`.
+                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+            }
+            encoder.dispatchThreads_threadsPerThreadgroup(size(wat_threads), size(wat_tg));
+        }
+    }
+
     /// Grows the shared GPU `neigh` buffer to at least `min_cap` entries and
-    /// refreshes `ListUniforms::neigh_capacity`.
+    /// refreshes `ListUniforms::neigh_capacity` (and any undersized packed buffers).
     pub fn grow_neigh(&mut self, needed: usize) -> Result<(), String> {
         assert!(
             self.pending.is_none() && self.resident.pending_batch.is_none(),
@@ -4730,6 +5856,21 @@ impl MetalPairs {
         self.lists.neigh_cap_pinned = false;
         self.lists.uni.neigh_capacity = new_cap as u32;
         self.lists.uniforms.as_mut_slice()[0] = self.lists.uni;
+        if self.tile.active {
+            let tc = self.tile.tile_counts.as_slice();
+            let (n_pw_w, n_ww_p) = (tc[0] as usize, tc[1] as usize);
+            let grow = |req: usize| ((req.saturating_mul(3) / 2).max(req + 1024)).max(1024);
+            if n_pw_w > self.tile.pw_waters.len {
+                self.tile.pw_waters = Shared::new(&self.device, grow(n_pw_w))?;
+            }
+            if n_ww_p > self.tile.ww_partners.len {
+                self.tile.ww_partners = Shared::new(&self.device, grow(n_ww_p))?;
+            }
+            self.tile.uni.max_pw_waters = self.tile.pw_waters.len as u32;
+            self.tile.uni.max_ww_partners = self.tile.ww_partners.len as u32;
+            self.tile.uni.neigh_capacity = new_cap as u32;
+            self.tile.uniforms.as_mut_slice()[0] = self.tile.uni;
+        }
         Ok(())
     }
 
@@ -4745,6 +5886,8 @@ impl MetalPairs {
         self.lists.neigh_cap_pinned = true;
         self.lists.uni.neigh_capacity = cap as u32;
         self.lists.uniforms.as_mut_slice()[0] = self.lists.uni;
+        self.tile.uni.neigh_capacity = cap as u32;
+        self.tile.uniforms.as_mut_slice()[0] = self.tile.uni;
         Ok(())
     }
 
@@ -4800,11 +5943,12 @@ impl MetalPairs {
             &self.lists.ww_near.buf,
             &self.lists.ww_field.buf,
             &self.lists.uniforms.buf,
+            &self.atoms_f4.buf,
         ]
         .into_iter()
         .enumerate()
         {
-            // SAFETY: bindings 0..5 of `rebuild_ww_shells`, offset 0, buffers owned by `self`.
+            // SAFETY: bindings 0..6 of `rebuild_ww_shells`, offset 0, buffers owned by `self`.
             unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
         }
         encoder.dispatchThreads_threadsPerThreadgroup(
@@ -4994,14 +6138,15 @@ impl MetalPairs {
             &self.full.lrf.centre.buf,
             &self.full.lrf.phi.buf,
             &self.lists.uniforms.buf,
+            &self.lists.sol_nonq_group.buf,
         ]
         .into_iter()
         .enumerate()
         {
-            // SAFETY: bindings 0..11 of `build_lrf_fields`, offset 0, buffers owned by `self`.
+            // SAFETY: bindings 0..12 of tiled `build_lrf_fields_fast`, offset 0, buffers owned by `self`.
             unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
         }
-        encoder.dispatchThreadgroups_threadsPerThreadgroup(size(ng_total), size(64));
+        encoder.dispatchThreadgroups_threadsPerThreadgroup(size(ng_total.div_ceil(8)), size(128));
     }
 
     #[allow(unsafe_code)]
@@ -5086,10 +6231,7 @@ impl MetalPairs {
         encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
     }
 
-    /// Runs one standalone GPU list + LRF rebuild at `x`, growing `neigh`
-    /// transparently if needed (used both for mid-epoch overflow recovery and
-    /// for [`Self::rebuild_lists_isolated`]).
-    pub fn rebuild_lists_at(&mut self, x: &[f64]) -> Result<usize, String> {
+    fn rebuild_lists_inner(&mut self, x: &[f64], use_tile: bool) -> Result<usize, String> {
         assert!(
             self.pending.is_none() && self.resident.pending_batch.is_none(),
             "Metal: rebuild_lists_at during a GPU pass"
@@ -5110,7 +6252,11 @@ impl MetalPairs {
             let encoder = command
                 .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
                 .expect("Metal: no compute encoder");
-            self.encode_gpu_rebuild(&encoder);
+            if use_tile {
+                self.encode_gpu_rebuild_tile(&encoder);
+            } else {
+                self.encode_gpu_rebuild(&encoder);
+            }
             encoder.endEncoding();
             command.commit();
             command.waitUntilCompleted();
@@ -5129,15 +6275,25 @@ impl MetalPairs {
             if flag != 0 {
                 return Err(format!("GPU list rebuild flagged error {flag:#x}"));
             }
+            if use_tile {
+                self.tile.lists_valid = true;
+                return Ok(self.tile.tile_counts.as_slice()[4] as usize);
+            }
             return Ok(total);
         }
         Err("GPU list rebuild exceeded capacity retry limit".into())
     }
 
+    /// Runs one standalone GPU list + LRF rebuild at `x`, growing buffers
+    /// transparently if needed (used for mid-epoch overflow recovery).
+    pub fn rebuild_lists_at(&mut self, x: &[f64]) -> Result<usize, String> {
+        self.rebuild_lists_inner(x, self.use_tile_pairs_for_rebuild())
+    }
+
     /// Diagnostic hook for `I8.a(1)`: runs GPU pair-list + LRF rebuild at `x`
-    /// and returns the resulting `offsets`, `neigh`, and LRF centre/phi buffers.
+    /// via the legacy CSR path and returns `offsets`, `neigh`, and LRF buffers.
     pub fn rebuild_lists_isolated(&mut self, x: &[f64]) -> Result<GpuRebuildCheck, String> {
-        let total_neigh = self.rebuild_lists_at(x)?;
+        let total_neigh = self.rebuild_lists_inner(x, false)?;
         let ng_total = (self.lists.uni.ncgp_solute + self.lists.uni.nwat) as usize;
         let offsets = self.offsets.as_slice()[..self.natom].to_vec();
         let neigh = self.neigh.as_slice()[..total_neigh].to_vec();
@@ -5800,33 +6956,47 @@ impl MetalPairs {
         if gb.uni.total_tids == 0 || gb.uni.n_bonded_atoms == 0 {
             return;
         }
-        if !energies {
-            self.encode_bonded_phase1(encoder);
-            return;
-        }
         let size = |width| MTLSize {
             width,
             height: 1,
             depth: 1,
         };
-        encoder.setComputePipelineState(&self.bonded_pipeline_en);
+        let pipe = if energies {
+            &self.bonded_pipeline_acc_en
+        } else {
+            &self.bonded_pipeline_acc
+        };
+        encoder.setComputePipelineState(pipe);
         let term_buffers = [
             &self.atoms.buf,
             &gb.bonds.buf,
             &gb.angles.buf,
             &gb.torsions.buf,
             &gb.impropers.buf,
-            &gb.slots.buf,
+            &self.full.f_acc.buf,
+            &self.full.nonfinite_flag.buf,
             &gb.uniforms.buf,
-            &gb.tg_energies.buf,
+            &self.full.f_acc32.buf,
         ];
         for (index, buffer) in term_buffers.into_iter().enumerate() {
-            // SAFETY: the eight bindings of `bonded_terms` (`WANT_ENERGIES = 1`),
-            // offset 0, buffers owned by `self`. `tg_energies` has `gb.num_tg`
-            // 8-float records, matching `dispatchThreadgroups(gb.num_tg, 256)`.
+            // SAFETY: bindings 0..9 of `bonded_terms_acc`, offset 0, buffers owned by
+            // `self`. Accumulates normal bonded forces into 32-bit `f_acc32` (with 64-bit
+            // `f_acc` spillover for `|f| > 256`) and ORs `nonfinite_flag` on overflow/NaN.
             unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
         }
-        encoder.dispatchThreadgroups_threadsPerThreadgroup(size(gb.num_tg), size(256));
+        if energies {
+            // SAFETY: binding 9 of `bonded_terms_acc` (`WANT_ENERGIES = 1`), `tg_energies`
+            // sized to `gb.num_tg` 8-float records matching `dispatchThreadgroups(gb.num_tg, 256)`.
+            unsafe {
+                encoder.setBuffer_offset_atIndex(Some(&gb.tg_energies.buf), 0, 9);
+            }
+            encoder.dispatchThreadgroups_threadsPerThreadgroup(size(gb.num_tg), size(256));
+        } else {
+            encoder.dispatchThreads_threadsPerThreadgroup(
+                size(gb.uni.total_tids as usize),
+                size(self.bonded_acc_width),
+            );
+        }
     }
 
     #[allow(unsafe_code)]
@@ -5847,7 +7017,7 @@ impl MetalPairs {
             &self.full.aux.dists.buf,
             &self.full.aux.angles.buf,
             &self.full.aux.walls.buf,
-            &self.full.aux.slots.buf,
+            &self.full.f_acc.buf,
             &self.full.nonfinite_flag.buf,
             &self.full.aux.uniforms.buf,
         ]
@@ -5855,8 +7025,8 @@ impl MetalPairs {
         .enumerate()
         {
             // SAFETY: the nine bindings of `aux_terms`, offset 0, buffers owned
-            // by `self`. Every atom index `< natom` and every slot index
-            // `< total_slots` was validated in `sync_aux`.
+            // by `self`. Every atom index `< natom` was validated in `sync_aux`,
+            // accumulating fixed-point forces directly into `f_acc`.
             unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
         }
         encoder.dispatchThreads_threadsPerThreadgroup(
@@ -5954,14 +7124,6 @@ impl MetalPairs {
             height: 1,
             depth: 1,
         };
-        let (b_off, b_as, b_sl) = match self.bonded.as_ref().and_then(|mb| mb.gpu.as_ref()) {
-            Some(gb) => (&gb.atom_offsets.buf, &gb.atom_slots.buf, &gb.slots.buf),
-            None => (
-                &self.full.dummy_u32.buf,
-                &self.full.dummy_u32.buf,
-                &self.full.dummy_f32_3.buf,
-            ),
-        };
         let pipe = if energies {
             &self.full.combine_pipe_en
         } else {
@@ -5976,13 +7138,12 @@ impl MetalPairs {
         let base_buffers = [
             &self.atoms.buf,
             pair_out_buf,
-            b_off,
-            b_as,
-            b_sl,
+            &self.full.f_acc.buf,
             &self.q.q_out.buf,
-            &self.full.aux.atom_offsets.buf,
-            &self.full.aux.atom_slots.buf,
-            &self.full.aux.slots.buf,
+            &self.q.q_atom_reduce_idx.buf,
+            &self.q.q_reduce_slots.buf,
+            &self.q.qp_part.buf,
+            &self.q.qw_part.buf,
             &self.full.lrf.atom_group.buf,
             &self.full.lrf.centre.buf,
             &self.full.lrf.phi.buf,
@@ -5992,18 +7153,16 @@ impl MetalPairs {
             &self.full.nonfinite_flag.buf,
             &self.full.combine_uniforms.buf,
             &self.resident.thermo_state.buf,
+            &self.full.f_acc32.buf,
         ];
         for (index, buffer) in base_buffers.into_iter().enumerate() {
             // SAFETY: bindings 0..18 of `combine_forces`, offset 0, buffers owned
-            // by `self`. Every optional read is gated by its uniform flag and
-            // validated bounds; writes go only to `f_tot[0..natom]` and relaxed
-            // atomic `nonfinite_flag`.
+            // by `self`. Reads and clears `f_acc32[i]` and `f_acc[i]`, performs inline
+            // Q-atom reduction for Q slots, and writes `f_tot[0..natom]`.
             unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
         }
         if energies {
-            // SAFETY: binding 18 of `combine_forces` (`WANT_ENERGIES = 1`),
-            // `tg_energies` sized to `combine_num_tg` 20-float records matching
-            // `dispatchThreadgroups(combine_num_tg, 256)`.
+            // SAFETY: binding 18 (`tg_energies`, `combine_num_tg` 20-float records).
             unsafe {
                 encoder.setBuffer_offset_atIndex(Some(&self.full.tg_energies.buf), 0, 18);
             }
@@ -6026,25 +7185,16 @@ impl MetalPairs {
             height: 1,
             depth: 1,
         };
-        let (b_off, b_as, b_sl) = match self.bonded.as_ref().and_then(|mb| mb.gpu.as_ref()) {
-            Some(gb) => (&gb.atom_offsets.buf, &gb.atom_slots.buf, &gb.slots.buf),
-            None => (
-                &self.full.dummy_u32.buf,
-                &self.full.dummy_u32.buf,
-                &self.full.dummy_f32_3.buf,
-            ),
-        };
         encoder.setComputePipelineState(&self.full.combine_leap_pipe);
         let buffers = [
             &self.atoms.buf,
             &self.out_grad.buf,
-            b_off,
-            b_as,
-            b_sl,
+            &self.full.f_acc.buf,
             &self.q.q_out.buf,
-            &self.full.aux.atom_offsets.buf,
-            &self.full.aux.atom_slots.buf,
-            &self.full.aux.slots.buf,
+            &self.q.q_atom_reduce_idx.buf,
+            &self.q.q_reduce_slots.buf,
+            &self.q.qp_part.buf,
+            &self.q.qw_part.buf,
             &self.full.lrf.atom_group.buf,
             &self.full.lrf.centre.buf,
             &self.full.lrf.phi.buf,
@@ -6059,11 +7209,12 @@ impl MetalPairs {
             &self.resident.v_lo.buf,
             &self.resident.atom_meta.buf,
             &self.resident.int_uniforms.buf,
+            &self.full.f_acc32.buf,
         ];
         for (index, buffer) in buffers.into_iter().enumerate() {
             // SAFETY: bindings 0..23 of `combine_and_leap_grad`, offset 0, buffers owned by `self`.
-            // Each thread `i < natom` exclusively reads/writes slot `i` of `atoms`, `x_old`, `v`
-            // and relaxed-ORs `batch_error_flag` on nonfinite gradient.
+            // Each thread `i < natom` exclusively reads/clears `f_acc32[i]`/`f_acc[i]`, updates
+            // `atoms`/`x_old`/`v`, and relaxed-ORs `batch_error_flag` on nonfinite gradient.
             unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
         }
         let tg_w = self.full.combine_leap_width.max(128).min(
@@ -6154,6 +7305,7 @@ impl MetalPairs {
             0.0
         };
         let (r_eff_hi, r_eff_lo) = split_hi_lo(restraints.rwat - shift);
+        let use_tile = self.use_tile_pairs();
         self.full.combine_uniforms.as_mut_slice()[0] = CombineUniforms {
             natom: n as u32,
             nat_solute: self.nat_solute as u32,
@@ -6188,7 +7340,11 @@ impl MetalPairs {
         // `watpol_shells` so `watpol_shells`'s 20 KB TG allocation does not throttle
         // `pair_forces` occupancy at t=0, while still overlapping `watpol_shells` in
         // Phase 1 instead of paying a dedicated Phase 2 pass.
-        self.encode_pair_forces(&encoder, energies, true);
+        if use_tile {
+            self.encode_pair_forces_tile(&encoder, energies);
+        } else {
+            self.encode_pair_forces(&encoder, energies, true);
+        }
         if run_q {
             self.encode_q_phase1(&encoder);
         }
@@ -6201,15 +7357,9 @@ impl MetalPairs {
         if run_wpol {
             self.encode_wpol_shells(&encoder, nsh);
         }
-        // Barrier 1: Phase 1 writes visible to Phase 2 (and Phase 3).
+        // Barrier 1: Phase 1 writes visible to Phase 3 `combine_forces` (Q-atom
+        // reduction is fused inline in `combine_forces`, eliminating `q_phase2` + Barrier 2).
         encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-
-        // Phase 2: Q-atom reduction (`q_phase2`).
-        if run_q {
-            self.encode_q_phase2(&encoder);
-            // Barrier 2: Phase 2 writes (`q_out` Q slots) visible to Phase 3 `combine_forces`.
-            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-        }
 
         // Phase 3: fused reduction + inline LRF/fix/shell/radial -> `f_tot`.
         self.encode_combine(&encoder, energies);
@@ -6353,6 +7503,8 @@ impl MetalPairs {
 
         if !ok {
             self.full.nonfinite_flag.as_mut_slice()[0] = 0;
+            self.full.f_acc.as_mut_slice().fill([0; 6]);
+            self.full.f_acc32.as_mut_slice().fill([0; 3]);
             self.q.q_out.as_mut_slice().fill([0.0; 8]);
             self.full.wpol.last_shells.clear();
             self.stats.nonfinite += 1;
@@ -6844,7 +7996,7 @@ impl MetalPairs {
             combine_num_tg: self.full.combine_num_tg as u32,
             wpol_active: 0,
             nsh: 0,
-            pad0: 0,
+            pack_solute: 0,
             dt_hi,
             dt_lo,
             ratio_hi,
@@ -7218,7 +8370,8 @@ impl MetalPairs {
             unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
         }
         // SAFETY: binding 11 (`StepIntUniform`), 256-byte aligned offset into `step_int_unis`;
-        // binding 12 (`atoms_f4`), compact 16-byte `(hi, q)` mirror for fast pair/LRF kernels.
+        // binding 12 (`atoms_f4`), compact 16-byte `(hi, q)` mirror for fast pair/LRF kernels;
+        // bindings 13..14 (`atom_to_packed`, `p_a4`) maintain packed solute coordinates inline.
         unsafe {
             encoder.setBuffer_offset_atIndex(
                 Some(&self.resident.step_int_unis.buf),
@@ -7226,6 +8379,8 @@ impl MetalPairs {
                 11,
             );
             encoder.setBuffer_offset_atIndex(Some(&self.atoms_f4.buf), 0, 12);
+            encoder.setBuffer_offset_atIndex(Some(&self.tile.atom_to_packed.buf), 0, 13);
+            encoder.setBuffer_offset_atIndex(Some(&self.tile.p_a4.buf), 0, 14);
         }
         encoder
             .dispatchThreadgroups_threadsPerThreadgroup(size(self.full.combine_num_tg), size(256));
@@ -7401,11 +8556,14 @@ impl MetalPairs {
                 };
             }
         }
+        let use_tile = self.use_tile_pairs_for_rebuild()
+            && (requests[0].rebuild_lists || self.tile.lists_valid);
         self.resident.int_uni.bonded_active = u32::from(run_bonded);
         self.resident.int_uni.bonded_num_tg = bonded_num_tg as u32;
         self.resident.int_uni.combine_num_tg = self.full.combine_num_tg as u32;
         self.resident.int_uni.wpol_active = u32::from(run_wpol);
         self.resident.int_uni.nsh = nsh as u32;
+        self.resident.int_uni.pack_solute = u32::from(use_tile);
         self.resident.int_uniforms.as_mut_slice()[0] = self.resident.int_uni;
 
         self.full.combine_uniforms.as_mut_slice()[0] = CombineUniforms {
@@ -7457,15 +8615,32 @@ impl MetalPairs {
             let step_off = s * size_of::<StepIntUniform>();
             let wpol_off = s * size_of::<WpolUniformSlot>();
 
+            // Overlap previous step's `temp_update` with this step's rebuild/Phase 1:
+            // `temp_update(s-1)` only reads `ke_tg`/`grms_tg` and updates `thermo[0]`,
+            // which is not read until Phase 3 (`combine_and_leap_grad`/`combine_forces`),
+            // strictly after Barrier 1 (and all rebuild barriers). Eliminates Barrier 7.
+            if s > 0 {
+                let prev_off = (s - 1) * size_of::<StepIntUniform>();
+                self.encode_temp_update(&encoder, prev_off);
+            }
+
             if req.rebuild_lists {
-                self.encode_gpu_rebuild(&encoder);
+                if use_tile {
+                    self.encode_gpu_rebuild_tile(&encoder);
+                } else {
+                    self.encode_gpu_rebuild(&encoder);
+                }
             }
 
             // Phase 1: concurrent force terms. Dispatch wide `pair_forces` before
             // `watpol_shells` so `watpol_shells`'s 20 KB TG allocation does not throttle
             // `pair_forces` occupancy at t=0, while still overlapping `watpol_shells` in
             // Phase 1 instead of paying a dedicated Phase 2 pass.
-            self.encode_pair_forces(&encoder, obs, true);
+            if use_tile {
+                self.encode_pair_forces_tile(&encoder, obs);
+            } else {
+                self.encode_pair_forces(&encoder, obs, true);
+            }
             if run_q {
                 self.encode_q_phase1(&encoder);
             }
@@ -7483,15 +8658,9 @@ impl MetalPairs {
                     wpol_off,
                 );
             }
-            // Barrier 1: Phase 1 -> Phase 2 (or Phase 3).
+            // Barrier 1: Phase 1 (and overlapped `temp_update(s-1)`) -> Phase 3.
+            // Q-atom reduction is fused inline in Phase 3, eliminating `q_phase2` + Barrier 2.
             encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-
-            // Phase 2: Q-atom reduction (`q_phase2`).
-            if run_q {
-                self.encode_q_phase2(&encoder);
-                // Barrier 2: Phase 2 -> Phase 3.
-                encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-            }
 
             if !obs && !req.want_grms {
                 // Fused Phase 3 + Phase 4: total force reduction + `Ds` leap-frog in registers
@@ -7526,21 +8695,17 @@ impl MetalPairs {
             // `v = (x - x_old)/dt`, hot-atom check, kinetic-energy TG reduction.
             self.encode_vel_and_ekin(&encoder, step_off);
 
-            // Barrier 6: Phase 6 -> Phase 7.
+            // Barrier 6: Phase 6 -> next step's overlapped `temp_update` + Phase 1 (or final `temp_update`).
             encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-
-            // Phase 7: deterministic kinetic-energy sum, Berendsen thermostat,
-            // `r_eff` update in `thermo_state`, and `step_temps[s]` write.
-            self.encode_temp_update(&encoder, step_off);
-
-            // Barrier 7: Phase 7 -> next step's Phase 1.
-            if s + 1 < n_steps {
-                encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-            }
         }
+        // Final step's `temp_update` so `thermo_state` and `step_temps[n_steps - 1]` are ready on finish.
+        self.encode_temp_update(&encoder, (n_steps - 1) * size_of::<StepIntUniform>());
 
         encoder.endEncoding();
         command.commit();
+        if use_tile && gpu_rebuilds > 0 {
+            self.tile.lists_valid = true;
+        }
         self.resident.pending_batch = Some(PendingBatch {
             command,
             committed: Instant::now(),
@@ -7604,7 +8769,10 @@ impl MetalPairs {
             let needed = self.lists.total_neigh.as_slice()[0] as usize;
             self.full.nonfinite_flag.as_mut_slice()[0] = 0;
             self.resident.batch_error_flag.as_mut_slice()[0] = 0;
+            self.full.f_acc.as_mut_slice().fill([0; 6]);
+            self.full.f_acc32.as_mut_slice().fill([0; 3]);
             self.q.q_out.as_mut_slice().fill([0.0; 8]);
+            self.tile.lists_valid = false;
             self.full.wpol.last_shells.clear();
             self.resident.state_resident = false;
             self.resident.last_downloaded_thermo = None;
@@ -7775,6 +8943,8 @@ impl MetalPairs {
         if !ok {
             self.full.nonfinite_flag.as_mut_slice()[0] = 0;
             self.resident.batch_error_flag.as_mut_slice()[0] = 0;
+            self.full.f_acc.as_mut_slice().fill([0; 6]);
+            self.full.f_acc32.as_mut_slice().fill([0; 3]);
             self.q.q_out.as_mut_slice().fill([0.0; 8]);
             self.full.wpol.last_shells.clear();
             self.resident.state_resident = false;
@@ -7955,6 +9125,8 @@ impl MetalPairs {
         let nwat = (self.natom - self.nat_solute) / 3;
         let nsh = shells_out.len();
         self.full.nonfinite_flag.as_mut_slice()[0] = 0;
+        self.full.f_acc.as_mut_slice().fill([0; 6]);
+        self.full.f_acc32.as_mut_slice().fill([0; 3]);
         self.upload_positions(x);
 
         let run_aux =
@@ -8269,12 +9441,110 @@ impl MetalPairs {
             cmd.waitUntilCompleted();
             1000.0 * (cmd.GPUEndTime() - cmd.GPUStartTime()) / n_rep as f64
         };
+        let use_tile = self.use_tile_pairs();
+        self.resident.int_uni.pack_solute = u32::from(use_tile);
+        self.resident.int_uniforms.as_mut_slice()[0] = self.resident.int_uni;
         let t_pair = run_timed(
             &self.queue,
             Box::new(|enc| {
-                self.encode_pair_forces(enc, false, true);
+                if use_tile {
+                    self.encode_pair_forces_tile(enc, false);
+                } else {
+                    self.encode_pair_forces(enc, false, true);
+                }
             }),
         );
+        let (t_tile_sol, t_tile_wat) = if use_tile {
+            let size = |w| MTLSize {
+                width: w,
+                height: 1,
+                depth: 1,
+            };
+            let sol_w = self.tile.sol_grad_width;
+            let wat_w = self.tile.wat_grad_width;
+            let sol_tg = sol_w.max(64).min(
+                self.tile
+                    .sol_grad_pipe
+                    .maxTotalThreadsPerThreadgroup()
+                    .max(1),
+            );
+            let wat_tg = wat_w.max(64).min(
+                self.tile
+                    .wat_grad_pipe
+                    .maxTotalThreadsPerThreadgroup()
+                    .max(1),
+            );
+            let t_sol = run_timed(
+                &self.queue,
+                Box::new(|enc| {
+                    let n_act = self.tile.uni.n_act as usize;
+                    let sol_threads = (n_act * PACKED_SOL_LANES).div_ceil(sol_w) * sol_w;
+                    enc.setComputePipelineState(&self.tile.sol_grad_pipe);
+                    for (index, buf) in [
+                        &self.tile.p_a4.buf,
+                        &self.tile.p_lj.buf,
+                        &self.tile.p_pwo.buf,
+                        &self.tile.p_typ.buf,
+                        &self.tile.packed_to_atom.buf,
+                        &self.tile.packed_to_group.buf,
+                        &self.tile.group_prange.buf,
+                        &self.lists.pp_near.buf,
+                        &self.tile.pp_special_bits.buf,
+                        &self.tile.p_excl_near.buf,
+                        &self.tile.p_excl_long_off.buf,
+                        &self.tile.p_excl_long_par.buf,
+                        &self.tile.p_p14_near.buf,
+                        &self.tile.p_p14_long_off.buf,
+                        &self.tile.p_p14_long_par.buf,
+                        &self.tile.p_lj2_near.buf,
+                        &self.tile.p_lj2_long_off.buf,
+                        &self.tile.p_lj2_long_par.buf,
+                        &self.lj.buf,
+                        &self.atoms_f4.buf,
+                        &self.tile.group_wrange.buf,
+                        &self.tile.pw_waters.buf,
+                        &self.out_grad.buf,
+                        &self.tile.uniforms.buf,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        // SAFETY: diagnostic timing of `pair_solute_packed`.
+                        unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, index) };
+                    }
+                    enc.dispatchThreads_threadsPerThreadgroup(size(sol_threads), size(sol_tg));
+                }),
+            );
+            let t_wat = run_timed(
+                &self.queue,
+                Box::new(|enc| {
+                    let nwat = self.tile.uni.nwat as usize;
+                    let wat_threads = (nwat * PACKED_WAT_LANES).div_ceil(wat_w) * wat_w;
+                    enc.setComputePipelineState(&self.tile.wat_grad_pipe);
+                    for (index, buf) in [
+                        &self.atoms_f4.buf,
+                        &self.tile.p_a4.buf,
+                        &self.tile.p_pwo.buf,
+                        &self.tile.group_prange.buf,
+                        &self.lists.wp_near.buf,
+                        &self.tile.ww_offsets.buf,
+                        &self.tile.ww_partners.buf,
+                        &self.out_grad.buf,
+                        &self.tile.uniforms.buf,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        // SAFETY: diagnostic timing of `pair_water_packed`.
+                        unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, index) };
+                    }
+                    enc.dispatchThreads_threadsPerThreadgroup(size(wat_threads), size(wat_tg));
+                }),
+            );
+            (t_sol, t_wat)
+        } else {
+            (0.0, 0.0)
+        };
         let t_pair_std = run_timed(
             &self.queue,
             Box::new(|enc| {
@@ -8365,12 +9635,15 @@ impl MetalPairs {
                 self.encode_bonded_phase1_full(enc, false);
             }),
         );
+        self.full.f_acc.as_mut_slice().fill([0; 6]);
+        self.full.f_acc32.as_mut_slice().fill([0; 3]);
         let t_aux = run_timed(
             &self.queue,
             Box::new(|enc| {
                 self.encode_aux_phase1(enc);
             }),
         );
+        self.full.f_acc.as_mut_slice().fill([0; 6]);
         let t_wpol = run_timed(
             &self.queue,
             Box::new(|enc| {
@@ -8378,6 +9651,8 @@ impl MetalPairs {
             }),
         );
         let saved_atoms = self.atoms.as_slice().to_vec();
+        let saved_atoms_f4 = self.atoms_f4.as_slice().to_vec();
+        let saved_p_a4 = self.tile.p_a4.as_slice().to_vec();
         let saved_x_old_hi = self.resident.x_old_hi.as_slice().to_vec();
         let saved_x_old_lo = self.resident.x_old_lo.as_slice().to_vec();
         let saved_vh = self.resident.v_hi.as_slice().to_vec();
@@ -8386,6 +9661,10 @@ impl MetalPairs {
         let saved_shells = self.full.wpol.shells.as_slice().to_vec();
         let restore = |this: &mut Self| {
             this.atoms.as_mut_slice().copy_from_slice(&saved_atoms);
+            this.atoms_f4
+                .as_mut_slice()
+                .copy_from_slice(&saved_atoms_f4);
+            this.tile.p_a4.as_mut_slice().copy_from_slice(&saved_p_a4);
             this.resident
                 .x_old_hi
                 .as_mut_slice()
@@ -8405,6 +9684,8 @@ impl MetalPairs {
                 .shells
                 .as_mut_slice()
                 .copy_from_slice(&saved_shells);
+            this.full.f_acc.as_mut_slice().fill([0; 6]);
+            this.full.f_acc32.as_mut_slice().fill([0; 3]);
             this.resident.batch_error_flag.as_mut_slice()[0] = 0;
             this.full.nonfinite_flag.as_mut_slice()[0] = 0;
         };
@@ -8417,7 +9698,11 @@ impl MetalPairs {
         let t_p1_with_wpol = run_timed(
             &self.queue,
             Box::new(|enc| {
-                self.encode_pair_forces(enc, false, true);
+                if use_tile {
+                    self.encode_pair_forces_tile(enc, false);
+                } else {
+                    self.encode_pair_forces(enc, false, true);
+                }
                 self.encode_q_phase1(enc);
                 self.encode_bonded_phase1_full(enc, false);
                 self.encode_aux_phase1(enc);
@@ -8440,7 +9725,11 @@ impl MetalPairs {
             let t_all = run_timed(
                 &self.queue,
                 Box::new(|enc| {
-                    self.encode_gpu_rebuild(enc);
+                    if use_tile {
+                        self.encode_gpu_rebuild_tile(enc);
+                    } else {
+                        self.encode_gpu_rebuild(enc);
+                    }
                 }),
             );
             let t_s1 = run_timed(
@@ -8473,19 +9762,35 @@ impl MetalPairs {
                 &self.queue,
                 Box::new(|enc| {
                     self.encode_rebuild_transpose(enc);
+                    if use_tile {
+                        self.encode_tile_builders(enc);
+                    }
                 }),
             );
-            let t_s4 = run_timed(
-                &self.queue,
-                Box::new(|enc| {
-                    self.encode_rebuild_count(enc);
-                }),
-            );
+            let t_s4 = if use_tile {
+                run_timed(
+                    &self.queue,
+                    Box::new(|enc| {
+                        self.encode_tile_builders(enc);
+                    }),
+                )
+            } else {
+                run_timed(
+                    &self.queue,
+                    Box::new(|enc| {
+                        self.encode_rebuild_count(enc);
+                    }),
+                )
+            };
             let t_s5 = run_timed(
                 &self.queue,
                 Box::new(|enc| {
                     self.encode_rebuild_lrf(enc);
-                    self.encode_rebuild_fill(enc);
+                    if use_tile {
+                        self.encode_tile_finalize(enc);
+                    } else {
+                        self.encode_rebuild_fill(enc);
+                    }
                 }),
             );
             let t_lrf = run_timed(
@@ -8494,12 +9799,21 @@ impl MetalPairs {
                     self.encode_rebuild_lrf(enc);
                 }),
             );
-            let t_s6 = run_timed(
-                &self.queue,
-                Box::new(|enc| {
-                    self.encode_rebuild_fill(enc);
-                }),
-            );
+            let t_s6 = if use_tile {
+                run_timed(
+                    &self.queue,
+                    Box::new(|enc| {
+                        self.encode_tile_finalize(enc);
+                    }),
+                )
+            } else {
+                run_timed(
+                    &self.queue,
+                    Box::new(|enc| {
+                        self.encode_rebuild_fill(enc);
+                    }),
+                )
+            };
             (t_all, t_s1, t_s2, t_pp, t_pw, t_s3, t_s4, t_s5, t_lrf, t_s6)
         } else {
             (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -8576,27 +9890,433 @@ impl MetalPairs {
             }),
         );
         restore(self);
+
+        // --- Stage 0 extended diagnostics: counts, sub-kernels, full-step gap, and silicon floors ---
+        let nwat = (self.natom - self.nat_solute) / 3;
+        let off_sl = self.offsets.as_slice();
+        let (mut pp_ent, mut pw_ent, mut wp_o_ent, mut wp_h_ent, mut ww_ent) =
+            (0usize, 0usize, 0usize, 0usize, 0usize);
+        for off in &off_sl[..self.nat_solute] {
+            pp_ent += (off[1] - off[0]) as usize;
+            pw_ent += (off[3] - off[2]) as usize;
+        }
+        for w in 0..nwat {
+            let o = self.nat_solute + 3 * w;
+            wp_o_ent += (off_sl[o][1] - off_sl[o][0]) as usize;
+            ww_ent += (off_sl[o][3] - off_sl[o][2]) as usize;
+            wp_h_ent += (off_sl[o + 1][1] - off_sl[o + 1][0]) as usize;
+            wp_h_ent += (off_sl[o + 2][1] - off_sl[o + 2][0]) as usize;
+        }
+        let qu = self.q.uni;
+        let qp_qs = &self.q.qp_qstates.as_slice()[..qu.n_qp_q as usize];
+        let qp_lj_sl = self.q.qp_lj.as_slice();
+        let mut qp_soft_states = 0usize;
+        let mut qp_plain_states = 0usize;
+        for qs in qp_qs {
+            let row = (qs.lj_row as usize) * (qu.n_qp_types as usize);
+            let any_rlj = qp_lj_sl[row..row + qu.n_qp_types as usize]
+                .iter()
+                .any(|l| l.rlj2 > 0.0);
+            if qs.qf > 0.0 || any_rlj {
+                qp_soft_states += 1;
+            } else {
+                qp_plain_states += 1;
+            }
+        }
+        let qw_qs = &self.q.qw_qstates.as_slice()[..qu.n_qw_q as usize];
+        let qw_soft_states = qw_qs
+            .iter()
+            .filter(|qs| qs.o_rlj2 > 0.0 || qs.o_rq2 > 0.0 || qs.h_rq2 > 0.0)
+            .count();
+        let wpol_counts: Vec<u32> = self.full.wpol.shells.as_slice()[..nsh]
+            .iter()
+            .map(|s| s.n_insh)
+            .collect();
+        let (avg_lrf_sol, avg_lrf_wat) = if self.lists.active {
+            let ng = (self.lists.uni.ncgp_solute + self.lists.uni.nwat) as usize;
+            let ppw = self.lists.uni.pp_words as usize;
+            let pww = self.lists.uni.pw_words as usize;
+            let ncgp = self.lists.uni.ncgp_solute as usize;
+            let ppf = self.lists.pp_field.as_slice();
+            let pwf = self.lists.pw_field.as_slice();
+            let wpf = self.lists.wp_field.as_slice();
+            let wwf = self.lists.ww_field.as_slice();
+            let mut s_cnt = 0usize;
+            let mut w_cnt = 0usize;
+            for g in 0..ncgp {
+                s_cnt += ppf[g * ppw..(g + 1) * ppw]
+                    .iter()
+                    .map(|x| x.count_ones() as usize)
+                    .sum::<usize>();
+                w_cnt += pwf[g * pww..(g + 1) * pww]
+                    .iter()
+                    .map(|x| x.count_ones() as usize)
+                    .sum::<usize>();
+            }
+            for w in 0..nwat {
+                s_cnt += wpf[w * ppw..(w + 1) * ppw]
+                    .iter()
+                    .map(|x| x.count_ones() as usize)
+                    .sum::<usize>();
+                w_cnt += wwf[w * pww..(w + 1) * pww]
+                    .iter()
+                    .map(|x| x.count_ones() as usize)
+                    .sum::<usize>();
+            }
+            (
+                s_cnt as f64 / ng.max(1) as f64,
+                w_cnt as f64 / ng.max(1) as f64,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+
+        // Observed-step & sub-kernel breakdown
+        let t_pair_en = run_timed(
+            &self.queue,
+            Box::new(|enc| {
+                if use_tile {
+                    self.encode_pair_forces_tile(enc, true);
+                } else {
+                    self.encode_pair_forces(enc, true, true);
+                }
+            }),
+        );
+        restore(self);
+        let t_combine_en = run_timed(
+            &self.queue,
+            Box::new(|enc| {
+                self.encode_combine(enc, true);
+            }),
+        );
+        restore(self);
+        let t_qp_p = run_timed(
+            &self.queue,
+            Box::new(|enc| {
+                let sz = |w| MTLSize {
+                    width: w,
+                    height: 1,
+                    depth: 1,
+                };
+                let n_qp_tg = (qu.n_qp_partners as usize).div_ceil(64);
+                enc.setComputePipelineState(&self.q.qp_pipe);
+                for (index, buf) in [
+                    &self.atoms_f4.buf,
+                    &self.q.qp_qstates.buf,
+                    &self.q.qp_lj.buf,
+                    &self.q.qp_soft.buf,
+                    &self.q.qp_partners.buf,
+                    &self.q.q_out.buf,
+                    &self.q.uniforms.buf,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    // SAFETY: diagnostic timing of `qp_forces_gapsys`.
+                    unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, index) };
+                }
+                enc.dispatchThreadgroups_threadsPerThreadgroup(sz(n_qp_tg), sz(64));
+            }),
+        );
+        let t_qp_q = run_timed(
+            &self.queue,
+            Box::new(|enc| {
+                let sz = |w| MTLSize {
+                    width: w,
+                    height: 1,
+                    depth: 1,
+                };
+                enc.setComputePipelineState(&self.q.qp_q_pipe);
+                for (index, buf) in [
+                    &self.atoms_f4.buf,
+                    &self.q.qp_qstates.buf,
+                    &self.q.qp_lj.buf,
+                    &self.q.qp_soft.buf,
+                    &self.q.qp_partners.buf,
+                    &self.q.qp_part.buf,
+                    &self.q.uniforms.buf,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    // SAFETY: diagnostic timing of `qp_q_forces_gapsys`.
+                    unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, index) };
+                }
+                enc.dispatchThreadgroups_threadsPerThreadgroup(sz(qu.n_qp_q as usize), sz(128));
+            }),
+        );
+        let t_qw_p = run_timed(
+            &self.queue,
+            Box::new(|enc| {
+                let sz = |w| MTLSize {
+                    width: w,
+                    height: 1,
+                    depth: 1,
+                };
+                enc.setComputePipelineState(&self.q.qw_pipe);
+                for (index, buf) in [
+                    &self.atoms_f4.buf,
+                    &self.q.qw_qstates.buf,
+                    &self.q.qw_h_lj.buf,
+                    &self.q.qw_h_soft.buf,
+                    &self.q.qw_atoms.buf,
+                    &self.q.q_out.buf,
+                    &self.q.uniforms.buf,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    // SAFETY: diagnostic timing of `qw_forces_gapsys`.
+                    unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, index) };
+                }
+                enc.dispatchThreadgroups_threadsPerThreadgroup(sz(qu.n_qw_sg as usize), sz(64));
+            }),
+        );
+        let t_qw_q = run_timed(
+            &self.queue,
+            Box::new(|enc| {
+                let sz = |w| MTLSize {
+                    width: w,
+                    height: 1,
+                    depth: 1,
+                };
+                enc.setComputePipelineState(&self.q.qw_q_pipe);
+                for (index, buf) in [
+                    &self.atoms_f4.buf,
+                    &self.q.qw_qstates.buf,
+                    &self.q.qw_h_lj.buf,
+                    &self.q.qw_h_soft.buf,
+                    &self.q.qw_atoms.buf,
+                    &self.q.qw_part.buf,
+                    &self.q.uniforms.buf,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    // SAFETY: diagnostic timing of `qw_q_forces_gapsys`.
+                    unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, index) };
+                }
+                enc.dispatchThreadgroups_threadsPerThreadgroup(sz(qu.n_qw_q as usize), sz(128));
+            }),
+        );
+        let time_lincs_one = |this: &Self, pipe: &Pipeline, tg_w: usize, count: usize| -> f64 {
+            run_timed(
+                &this.queue,
+                Box::new(|enc| {
+                    let sz = |w| MTLSize {
+                        width: w,
+                        height: 1,
+                        depth: 1,
+                    };
+                    enc.setComputePipelineState(pipe);
+                    for (index, buf) in [
+                        &this.atoms.buf,
+                        &this.resident.x_old_hi.buf,
+                        &this.resident.x_old_lo.buf,
+                        &this.resident.lincs_comps.buf,
+                        &this.resident.lincs_atoms.buf,
+                        &this.resident.lincs_constrs.buf,
+                        &this.resident.lincs_coups.buf,
+                        &this.resident.batch_error_flag.buf,
+                        &this.resident.lincs_uniforms.buf,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        // SAFETY: diagnostic timing of single LINCS bucket.
+                        unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, index) };
+                    }
+                    enc.dispatchThreads_threadsPerThreadgroup(sz(count), sz(tg_w));
+                }),
+            )
+        };
+        {
+            let cmd = self.queue.commandBuffer().unwrap();
+            let enc = cmd
+                .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+                .unwrap();
+            self.encode_combine_and_leap_grad(&enc);
+            enc.endEncoding();
+            cmd.commit();
+            cmd.waitUntilCompleted();
+        }
+        let t_lincs_s1 = time_lincs_one(
+            self,
+            &self.resident.lincs_single_pipe,
+            self.resident.lincs_single_width,
+            self.resident.n_lincs_single,
+        );
+        restore(self);
+        {
+            let cmd = self.queue.commandBuffer().unwrap();
+            let enc = cmd
+                .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+                .unwrap();
+            self.encode_combine_and_leap_grad(&enc);
+            enc.endEncoding();
+            cmd.commit();
+            cmd.waitUntilCompleted();
+        }
+        let t_lincs_s2 = time_lincs_one(
+            self,
+            &self.resident.lincs_star2_pipe,
+            self.resident.lincs_star2_width,
+            self.resident.n_lincs_star2,
+        );
+        restore(self);
+        {
+            let cmd = self.queue.commandBuffer().unwrap();
+            let enc = cmd
+                .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+                .unwrap();
+            self.encode_combine_and_leap_grad(&enc);
+            enc.endEncoding();
+            cmd.commit();
+            cmd.waitUntilCompleted();
+        }
+        let t_lincs_s3 = time_lincs_one(
+            self,
+            &self.resident.lincs_star3_pipe,
+            self.resident.lincs_star3_width,
+            self.resident.n_lincs_star3,
+        );
+        restore(self);
+
+        // Isolate `combine_and_leap_grad` terms via CombineUniforms feature toggles.
+        let saved_cu = self.full.combine_uniforms.as_slice()[0];
+        let time_comb_with = |this: &mut Self, f: &dyn Fn(&mut CombineUniforms)| -> f64 {
+            let mut cu = saved_cu;
+            f(&mut cu);
+            this.full.combine_uniforms.as_mut_slice()[0] = cu;
+            let t = run_timed(
+                &this.queue,
+                Box::new(|enc| {
+                    this.encode_combine_and_leap_grad(enc);
+                }),
+            );
+            this.full.combine_uniforms.as_mut_slice()[0] = saved_cu;
+            restore(this);
+            t
+        };
+        let t_cl_nolrf = time_comb_with(self, &|cu| cu.has_lrf = 0);
+        let t_cl_nobond = time_comb_with(self, &|cu| cu.bonded_active = 0);
+        let t_cl_nofix = time_comb_with(self, &|cu| cu.fix_active = 0);
+        let t_cl_noq = time_comb_with(self, &|cu| cu.q_active = 0);
+        let t_cl_bare = time_comb_with(self, &|cu| {
+            cu.pairs_active = 0;
+            cu.bonded_active = 0;
+            cu.q_active = 0;
+            cu.aux_active = 0;
+            cu.has_lrf = 0;
+            cu.fix_active = 0;
+            cu.wpol_active = 0;
+        });
+
+        // Full-step warm timing (100 real steps in 1 CB) matching `submit_gpu_batch`.
+        let run_full_steps = |this: &mut Self, with_reb: bool, with_obs: bool| -> f64 {
+            let encode_100 = |s_ref: &Self, enc: &ProtocolObject<dyn MTLComputeCommandEncoder>| {
+                for s in 0..100usize {
+                    let obs = with_obs && (s == 0 || s % 10 == 0 || s % 25 == 0);
+                    if s > 0 {
+                        s_ref.encode_temp_update(enc, 0);
+                    }
+                    if with_reb && s % 25 == 0 {
+                        if use_tile {
+                            s_ref.encode_gpu_rebuild_tile(enc);
+                        } else {
+                            s_ref.encode_gpu_rebuild(enc);
+                        }
+                    }
+                    if use_tile {
+                        s_ref.encode_pair_forces_tile(enc, obs);
+                    } else {
+                        s_ref.encode_pair_forces(enc, obs, true);
+                    }
+                    s_ref.encode_q_phase1(enc);
+                    s_ref.encode_bonded_phase1_full(enc, obs);
+                    s_ref.encode_aux_phase1(enc);
+                    s_ref.encode_wpol_shells_at(enc, nsh, &s_ref.resident.step_wpol_unis.buf, 0);
+                    enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+                    if !obs {
+                        s_ref.encode_combine_and_leap_grad(enc);
+                    } else {
+                        s_ref.encode_combine(enc, true);
+                        enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+                        s_ref.encode_leap_frog_save(enc, 0);
+                        s_ref.encode_reduce_obs_energies(enc, 0);
+                    }
+                    enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+                    s_ref.encode_lincs(enc);
+                    s_ref.encode_settle(enc);
+                    enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+                    s_ref.encode_vel_and_ekin(enc, 0);
+                    enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+                }
+                s_ref.encode_temp_update(enc, 0);
+            };
+            // Warmup CB
+            {
+                let cmd = this.queue.commandBuffer().unwrap();
+                let enc = cmd
+                    .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+                    .unwrap();
+                encode_100(this, &enc);
+                enc.endEncoding();
+                cmd.commit();
+                cmd.waitUntilCompleted();
+            }
+            restore(this);
+            // Timed CB
+            let cmd = this.queue.commandBuffer().unwrap();
+            let enc = cmd
+                .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+                .unwrap();
+            encode_100(this, &enc);
+            enc.endEncoding();
+            cmd.commit();
+            cmd.waitUntilCompleted();
+            let ms = 1000.0 * (cmd.GPUEndTime() - cmd.GPUStartTime()) / 100.0;
+            restore(this);
+            ms
+        };
+        let t_full_unobs = run_full_steps(self, false, false);
+        let t_full_reb = run_full_steps(self, true, false);
+        let t_full_prod = run_full_steps(self, true, true);
+
+        let tc = self.tile.tile_counts.as_slice();
+        let sum_no_reb = t_p1_with_wpol + t_combine_leap + t_lincs_settle + t_vel;
         format!(
             "GPU kernel breakdown ({n_rep} reps, ms/call):\n  \
-             pair_forces(grad): {t_pair:.4} (std={t_pair_std:.4}, sol={t_pair_sol:.4}, wat={t_pair_wat:.4}, fast={}, spc_zero_h={})\n  \
-             q_phase1:          {t_q1:.4}\n  \
-             q_phase2:          {t_q2:.4}\n  \
-             bonded_terms:      {t_bonded:.4}\n  \
-             aux_terms:         {t_aux:.4}\n  \
-             watpol_shells:     {t_wpol:.4} (nsh={nsh})\n  \
+             pair_forces(grad): {t_pair:.4} (packed={use_tile}: sol={t_tile_sol:.4}, wat={t_tile_wat:.4}; leg_sol={t_pair_sol:.4}, leg_wat={t_pair_wat:.4}, std={t_pair_std:.4}, en={t_pair_en:.4}, fast={}, spc_zero_h={})\n  \
+             q_phase1:          {t_q1:.4} (qp_p={t_qp_p:.4}, qp_q={t_qp_q:.4}, qw_p={t_qw_p:.4}, qw_q={t_qw_q:.4})\n  \
+             q_phase2(unused):  {t_q2:.4}\n  \
+             bonded_terms_acc:  {t_bonded:.4}\n  \
+             aux_terms_acc:     {t_aux:.4}\n  \
+             watpol_shells:     {t_wpol:.4} (nsh={nsh}, pop={wpol_counts:?})\n  \
              phase1_conc(+wpol):{t_p1_with_wpol:.4}\n  \
-             combine_leap(fusd):{t_combine_leap:.4} (unfused={:.4}: comb={t_combine:.4} + leap={t_leap:.4})\n  \
-             lincs:             {t_lincs:.4} (s1={}, s2={}, s3={}, oth={}, err={lincs_err_flag}, conc+settle={t_lincs_settle:.4})\n  \
+             combine_leap(fusd):{t_combine_leap:.4} (unfused={:.4}: comb={t_combine:.4} + leap={t_leap:.4}; comb_en={t_combine_en:.4})\n    \
+               comb_leap abl:   nolrf={t_cl_nolrf:.4}, nobond={t_cl_nobond:.4}, nofix={t_cl_nofix:.4}, noq={t_cl_noq:.4}, bare={t_cl_bare:.4}\n  \
+             lincs:             {t_lincs:.4} (s1={}={t_lincs_s1:.4}, s2={}={t_lincs_s2:.4}, s3={}={t_lincs_s3:.4}, oth={}, err={lincs_err_flag}, conc+settle={t_lincs_settle:.4})\n  \
              settle:            {t_settle:.4}\n  \
              vel_and_ekin:      {t_vel:.4}\n  \
-             temp_update:       {t_temp:.4}\n  \
+             temp_update(ovlp): {t_temp:.4}\n  \
              gpu_list_lrf_reb:  {t_rebuild:.4} ({:.4} ms/step @ 25)\n    \
                s1(bounds+ww):   {t_reb_s1:.4}\n    \
                s2(pp+pw):       {t_reb_s2:.4} (pp={t_reb_pp:.4}, pw={t_reb_pw:.4})\n    \
-               s3(transpose):   {t_reb_s3:.4}\n    \
-               s4(count):       {t_reb_s4:.4}\n    \
-               s5(lrf+fill):    {t_reb_s5:.4} (lrf={t_reb_lrf:.4}, fill={t_reb_s6:.4})\n  \
-             sum_phases:        {:.4}\n",
+               s3(trans+build): {t_reb_s3:.4} (builders={t_reb_s4:.4})\n    \
+               s4(lrf+fin):     {t_reb_s5:.4} (lrf={t_reb_lrf:.4}, fin/fill={t_reb_s6:.4})\n  \
+             sum_phases:        {:.4}\n\
+             Full-step 100-step warm CB (ms/step):\n  \
+               unobs(no reb):   {t_full_unobs:.4}  (vs sum_phases-reb={sum_no_reb:.4})\n  \
+               unobs(+reb/25):  {t_full_reb:.4}\n  \
+               prod(obs+reb):   {t_full_prod:.4}\n\
+             System counts:\n  \
+               natom={}, nat_solute={}, nwat={}, ncgp_solute={}, n_act={}\n  \
+               packed counts:   pw_waters={}, ww_partners={}, total_compact={}\n  \
+               neigh entries:   pp={pp_ent}, pw={pw_ent} ({} wat), wp_o={wp_o_ent}, wp_h_DEAD={wp_h_ent}, ww={ww_ent}, total={}\n  \
+               unique pairs:    pp={}, pw={}, ww={} (9x atom pairs={})\n  \
+               Q states:        qp={} (plain={qp_plain_states}, soft={qp_soft_states}, partners={}, types={}), qw={} (soft={qw_soft_states}, waters={})\n  \
+               LRF avg sources: sol_groups={avg_lrf_sol:.1}, waters={avg_lrf_wat:.1}\n",
             self.fast_kernels,
             self.uni.spc_water_zero_h_lj,
             t_combine + t_leap,
@@ -8608,13 +10328,26 @@ impl MetalPairs {
                 - self.resident.n_lincs_star2
                 - self.resident.n_lincs_star3,
             t_rebuild / 25.0,
-            t_p1_with_wpol
-                + t_q2
-                + t_combine_leap
-                + t_lincs_settle
-                + t_vel
-                + t_temp
-                + t_rebuild / 25.0
+            sum_no_reb + t_rebuild / 25.0,
+            self.natom,
+            self.nat_solute,
+            nwat,
+            self.lists.uni.ncgp_solute,
+            self.tile.uni.n_act,
+            tc[0],
+            tc[1],
+            tc[4],
+            pw_ent / 3,
+            pp_ent + pw_ent + wp_o_ent + wp_h_ent + ww_ent,
+            pp_ent / 2,
+            pw_ent / 3,
+            ww_ent / 2,
+            (ww_ent / 2) * 9,
+            qu.n_qp_q,
+            qu.n_qp_partners,
+            qu.n_qp_types,
+            qu.n_qw_q,
+            qu.n_qw_waters,
         )
     }
 

@@ -9,17 +9,15 @@ struct Atom {
     uint typ;
 };
 
-// Flattened by active (Q atom, state) so inner loops have no per-state array
-// indexing or dynamic state branches and stay register-light.
+// Flattened by active (Q atom, state) with `lam` pre-multiplied into `q`, `c12`,
+// `c6`, `k_rep`, `k_att` at `sync_q` time (24 bytes; zero per-pair `lam` multiply).
 struct QpQState {
     uint atom;
     uint lj_row;
     float q;
-    float lam;
     float qf;
     float sigma_qi;
     uint pad0;
-    uint pad1;
 };
 
 struct QpLj {
@@ -41,11 +39,10 @@ struct QpPartner {
     uint pad;
 };
 
+// Active (Q atom, state) water parameters with `lam` pre-multiplied (64 bytes).
 struct QwQState {
     uint atom;
     uint h_has_lj;
-    float lam;
-    uint pad0;
     float o_c12;
     float o_c6;
     float o_rlj2;
@@ -60,8 +57,6 @@ struct QwQState {
     float h_rq2;
     float h_inv_rq;
     float h_k_el;
-    uint pad1;
-    uint pad2;
 };
 
 struct QUniforms {
@@ -76,7 +71,7 @@ struct QUniforms {
     uint n_q_reduce;
     uint n_qw_h_base;
     uint any_h_has_lj;
-    uint pad2;
+    uint pad0;
 };
 
 static inline void sum3(thread float3 &h, thread float3 &l, float3 t) {
@@ -103,6 +98,7 @@ static inline void simd_reduce3_hl(thread float3 &h, thread float3 &l, ushort si
 }
 
 // Cancellation-free Gapsys LJ radial force factor dV/dr/r (s = 1 - r/r_lj).
+// Coefficients `c12`, `c6`, `k_rep`, `k_att` already include the state `lam`.
 static inline float gapsys_lj_dv(float r2, float ir2, float ir,
                                  float c12, float c6, float rlj2, float inv_rlj,
                                  float k_rep, float k_att) {
@@ -123,6 +119,7 @@ static inline float gapsys_lj_dv(float r2, float ir2, float ir,
 }
 
 // Cancellation-free Gapsys Coulomb radial force factor dV/dr/r (s = 1 - r/r_q).
+// Coefficients `qq`, `k_el` already include the state `lam`.
 static inline float gapsys_el_dv_pre(float r2, float ir2, float ir,
                                      float qq, float rq2, float inv_rq, float k_el) {
     if (qq == 0.0f) {
@@ -138,11 +135,10 @@ static inline float gapsys_el_dv_pre(float r2, float ir2, float ir,
     return -(qq * ir) * ir2;
 }
 
-// Shared Q-solute pair force evaluation (exact antisymmetry between partner and Q passes).
-static inline float3 qp_pair_force(float3 hj, float qj, float qj_abs, uint ctyp,
-                                   float3 hi, float qq_q, float lam, float qf,
-                                   float sigma_qi, const device QpLj *lj_row,
-                                   const device QpSoft *soft_row) {
+// Shared Q-solute pair force evaluation (exact Newton's 3rd law pair force).
+static inline float3 qp_pair_force(float3 hj, float qj, float qj_abs,
+                                   float3 hi, float qq_q, float qf, float sigma_qi,
+                                   QpLj l, bool need_soft, QpSoft sf) {
     float3 dx = hj - hi;
     float r2 = dx.x * dx.x + dx.y * dx.y + dx.z * dx.z;
     if (!(r2 > 0.0f)) {
@@ -150,11 +146,9 @@ static inline float3 qp_pair_force(float3 hj, float qj, float qj_abs, uint ctyp,
     }
     float ir = rsqrt(r2);
     float ir2 = ir * ir;
-    QpLj l = lj_row[ctyp];
     float dv_lj = 0.0f;
     if (l.c12 != 0.0f || l.c6 != 0.0f) {
-        if (r2 < l.rlj2) {
-            QpSoft sf = soft_row[ctyp];
+        if (need_soft) {
             float u_s = 1.0f - (r2 * ir) * l.inv_rlj;
             if (u_s < 0.0f) {
                 u_s = 0.0f;
@@ -187,12 +181,11 @@ static inline float3 qp_pair_force(float3 hj, float qj, float qj_abs, uint ctyp,
             dv_el = -(qq * ir) * ir2;
         }
     }
-    return ((dv_lj + dv_el) * lam) * dx;
+    return (dv_lj + dv_el) * dx;
 }
 
-// Gapsys Q-solute partner forces: 128-thread TG cooperatively tiles 64 Q-states
-// + Q-atom positions in threadgroup memory, eliminating 128x redundant device reads;
-// overwrites `q_out[partner]`.
+// 1a. Partner-parallel Gapsys Q-solute forces (writes `q_out[patom]`).
+// `partners` are sorted by `(ctyp, atom)` so SIMD lanes broadcast uniform `lj_row[ctyp]`.
 kernel void qp_forces_gapsys(const device float4 *atoms_f4 [[buffer(0)]],
                              const device QpQState *qstates [[buffer(1)]],
                              const device QpLj *qp_lj [[buffer(2)]],
@@ -205,7 +198,7 @@ kernel void qp_forces_gapsys(const device float4 *atoms_f4 [[buffer(0)]],
     threadgroup QpQState sh_qs[64u];
     threadgroup float3 sh_hi[64u];
 
-    uint tid = tg_id * 128u + ltid;
+    uint tid = tg_id * 64u + ltid;
     bool active = tid < qu.n_qp_partners;
     uint patom = 0u;
     uint ctyp = 0u;
@@ -234,10 +227,15 @@ kernel void qp_forces_gapsys(const device float4 *atoms_f4 [[buffer(0)]],
         if (active) {
             for (uint m = 0u; m < tile_n; m++) {
                 QpQState qa = sh_qs[m];
-                uint base = qa.lj_row * qu.n_qp_types;
-                sum3(gh, gl, qp_pair_force(hj, qj, qj_abs, ctyp,
-                                           sh_hi[m], qa.q, qa.lam,
-                                           qa.qf, qa.sigma_qi, qp_lj + base, qp_soft + base));
+                uint idx = qa.lj_row * qu.n_qp_types + ctyp;
+                QpLj l = qp_lj[idx];
+                float3 dx = hj - sh_hi[m];
+                float r2 = dx.x * dx.x + dx.y * dx.y + dx.z * dx.z;
+                bool need_soft = (l.c12 != 0.0f || l.c6 != 0.0f) && (r2 < l.rlj2);
+                QpSoft sf = need_soft ? qp_soft[idx] : QpSoft{0.0f, 0.0f};
+                float3 f = qp_pair_force(hj, qj, qj_abs, sh_hi[m], qa.q, qa.qf, qa.sigma_qi,
+                                         l, need_soft, sf);
+                sum3(gh, gl, f);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -250,8 +248,8 @@ kernel void qp_forces_gapsys(const device float4 *atoms_f4 [[buffer(0)]],
     }
 }
 
-// Gapsys Q-solute Q-atom forces: 128 threads (4 SIMD groups) per active Q-state `k`,
-// lanes stride over `partners` and reduce deterministically into `qp_part[k]`.
+// 1b. Q-state-parallel Gapsys Q-solute forces (128-thread TG per Q-state `k`,
+// writes `qp_part[k]`). Stages `lj_row` and `soft_row` into TG memory when `n_qp_types <= 64`.
 kernel void qp_q_forces_gapsys(const device float4 *atoms_f4 [[buffer(0)]],
                                const device QpQState *qstates [[buffer(1)]],
                                const device QpLj *qp_lj [[buffer(2)]],
@@ -264,34 +262,50 @@ kernel void qp_q_forces_gapsys(const device float4 *atoms_f4 [[buffer(0)]],
                                ushort lane [[thread_index_in_simdgroup]],
                                ushort simd_id [[simdgroup_index_in_threadgroup]],
                                ushort simd_w [[threads_per_simdgroup]]) {
-    threadgroup float3 sh_gh[4u];
-    threadgroup float3 sh_gl[4u];
+    threadgroup QpLj sh_lj[64u];
+    threadgroup QpSoft sh_soft[64u];
+    threadgroup float3 sh_h[4u];
+    threadgroup float3 sh_l[4u];
     if (k >= qu.n_qp_q) {
         return;
     }
     QpQState qa = qstates[k];
     float3 hi = atoms_f4[qa.atom].xyz;
-    const device QpLj *lj_row = qp_lj + qa.lj_row * qu.n_qp_types;
-    const device QpSoft *soft_row = qp_soft + qa.lj_row * qu.n_qp_types;
-    float3 gh = float3(0.0f), gl = float3(0.0f);
+    uint base = qa.lj_row * qu.n_qp_types;
+    bool lj_cached = qu.n_qp_types <= 64u;
+    if (lj_cached && ltid < qu.n_qp_types) {
+        sh_lj[ltid] = qp_lj[base + ltid];
+        sh_soft[ltid] = qp_soft[base + ltid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    float3 gh = float3(0.0f), gl = float3(0.0f);
     for (uint j = ltid; j < qu.n_qp_partners; j += 128u) {
         QpPartner pt = partners[j];
         float4 aj0 = atoms_f4[pt.atom];
-        sum3(gh, gl, -qp_pair_force(aj0.xyz, aj0.w, pt.qj_abs, pt.ctyp,
-                                    hi, qa.q, qa.lam, qa.qf, qa.sigma_qi, lj_row, soft_row));
+        QpLj l = lj_cached ? sh_lj[pt.ctyp] : qp_lj[base + pt.ctyp];
+        float3 dx = aj0.xyz - hi;
+        float r2 = dx.x * dx.x + dx.y * dx.y + dx.z * dx.z;
+        bool need_soft = (l.c12 != 0.0f || l.c6 != 0.0f) && (r2 < l.rlj2);
+        QpSoft sf = need_soft
+            ? (lj_cached ? sh_soft[pt.ctyp] : qp_soft[base + pt.ctyp])
+            : QpSoft{0.0f, 0.0f};
+        float3 f = qp_pair_force(aj0.xyz, aj0.w, pt.qj_abs, hi, qa.q, qa.qf, qa.sigma_qi,
+                                 l, need_soft, sf);
+        sum3(gh, gl, -f);
     }
+
     simd_reduce3_hl(gh, gl, simd_w);
     if (lane == 0u) {
-        sh_gh[simd_id] = gh;
-        sh_gl[simd_id] = gl;
+        sh_h[simd_id] = gh;
+        sh_l[simd_id] = gl;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (ltid == 0u) {
-        float3 th = sh_gh[0], tl = sh_gl[0];
+        float3 th = sh_h[0], tl = sh_l[0];
         for (uint s = 1u; s < 4u; s++) {
-            sum3(th, tl, sh_gh[s]);
-            tl += sh_gl[s];
+            sum3(th, tl, sh_h[s]);
+            tl += sh_l[s];
         }
         device float *dst = qp_part + 8u * k;
         dst[0] = th.x; dst[1] = th.y; dst[2] = th.z;
@@ -300,9 +314,8 @@ kernel void qp_q_forces_gapsys(const device float4 *atoms_f4 [[buffer(0)]],
     }
 }
 
-// Gapsys Q-water partner forces: 128-thread TG cooperatively tiles 32 Q-states
-// + Q-atom positions in threadgroup memory; O atoms packed into the first
-// `n_qw_o_sg` TGs and H1/H2 atoms into the remaining TGs (uniform `is_o` per TG).
+// 2a. Water-atom-parallel Gapsys Q-water forces (writes `q_out[watom]`).
+// O atoms live in the first `n_qw_o_sg` TGs; H1/H2 atoms in the remaining TGs.
 kernel void qw_forces_gapsys(const device float4 *atoms_f4 [[buffer(0)]],
                              const device QwQState *qstates [[buffer(1)]],
                              const device QpLj *qw_h_lj [[buffer(2)]],
@@ -312,12 +325,11 @@ kernel void qw_forces_gapsys(const device float4 *atoms_f4 [[buffer(0)]],
                              constant QUniforms &qu [[buffer(6)]],
                              uint tg_id [[threadgroup_position_in_grid]],
                              uint ltid [[thread_index_in_threadgroup]]) {
-    threadgroup QwQState sh_qs[32u];
+    threadgroup QwQState sh_qs[64u];
     threadgroup float4 sh_hq[64u];
-    threadgroup float sh_lam[64u];
     threadgroup float3 sh_hi[64u];
 
-    uint tid = tg_id * 128u + ltid;
+    uint tid = tg_id * 64u + ltid;
     uint watom = qw_atoms[tid];
     bool active = watom != 0xffffffffu;
     bool is_o = tg_id < qu.n_qw_o_sg;
@@ -325,8 +337,8 @@ kernel void qw_forces_gapsys(const device float4 *atoms_f4 [[buffer(0)]],
     float3 gh = float3(0.0f), gl = float3(0.0f);
 
     if (is_o) {
-        for (uint k0 = 0u; k0 < qu.n_qw_q; k0 += 32u) {
-            uint tile_n = min(32u, qu.n_qw_q - k0);
+        for (uint k0 = 0u; k0 < qu.n_qw_q; k0 += 64u) {
+            uint tile_n = min(64u, qu.n_qw_q - k0);
             if (ltid < tile_n) {
                 QwQState qa = qstates[k0 + ltid];
                 sh_qs[ltid] = qa;
@@ -338,8 +350,9 @@ kernel void qw_forces_gapsys(const device float4 *atoms_f4 [[buffer(0)]],
                     QwQState qa = sh_qs[m];
                     float3 dx = hj - sh_hi[m];
                     float r2 = dx.x * dx.x + dx.y * dx.y + dx.z * dx.z;
+                    float3 f;
                     if (!(r2 > 0.0f)) {
-                        gh = float3(NAN);
+                        f = float3(NAN);
                     } else {
                         float ir = rsqrt(r2);
                         float ir2 = ir * ir;
@@ -348,8 +361,9 @@ kernel void qw_forces_gapsys(const device float4 *atoms_f4 [[buffer(0)]],
                                                    qa.o_k_rep, qa.o_k_att);
                         float dv_el = gapsys_el_dv_pre(r2, ir2, ir,
                                                        qa.o_qq, qa.o_rq2, qa.o_inv_rq, qa.o_k_el);
-                        sum3(gh, gl, ((dv_lj + dv_el) * qa.lam) * dx);
+                        f = (dv_lj + dv_el) * dx;
                     }
+                    sum3(gh, gl, f);
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -360,7 +374,6 @@ kernel void qw_forces_gapsys(const device float4 *atoms_f4 [[buffer(0)]],
             if (ltid < tile_n) {
                 const device QwQState &qa = qstates[k0 + ltid];
                 sh_hq[ltid] = float4(qa.h_qq, qa.h_rq2, qa.h_inv_rq, qa.h_k_el);
-                sh_lam[ltid] = qa.lam;
                 sh_hi[ltid] = atoms_f4[qa.atom].xyz;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -369,21 +382,23 @@ kernel void qw_forces_gapsys(const device float4 *atoms_f4 [[buffer(0)]],
                     float4 hq = sh_hq[m];
                     float3 dx = hj - sh_hi[m];
                     float r2 = dx.x * dx.x + dx.y * dx.y + dx.z * dx.z;
+                    float3 f;
                     if (!(r2 > 0.0f)) {
-                        gh = float3(NAN);
+                        f = float3(NAN);
                     } else {
                         float ir = rsqrt(r2);
                         float ir2 = ir * ir;
                         float dv_el = gapsys_el_dv_pre(r2, ir2, ir, hq.x, hq.y, hq.z, hq.w);
-                        sum3(gh, gl, (dv_el * sh_lam[m]) * dx);
+                        f = dv_el * dx;
                     }
+                    sum3(gh, gl, f);
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     } else {
-        for (uint k0 = 0u; k0 < qu.n_qw_q; k0 += 32u) {
-            uint tile_n = min(32u, qu.n_qw_q - k0);
+        for (uint k0 = 0u; k0 < qu.n_qw_q; k0 += 64u) {
+            uint tile_n = min(64u, qu.n_qw_q - k0);
             if (ltid < tile_n) {
                 QwQState qa = qstates[k0 + ltid];
                 sh_qs[ltid] = qa;
@@ -395,8 +410,9 @@ kernel void qw_forces_gapsys(const device float4 *atoms_f4 [[buffer(0)]],
                     QwQState qa = sh_qs[m];
                     float3 dx = hj - sh_hi[m];
                     float r2 = dx.x * dx.x + dx.y * dx.y + dx.z * dx.z;
+                    float3 f;
                     if (!(r2 > 0.0f)) {
-                        gh = float3(NAN);
+                        f = float3(NAN);
                     } else {
                         float ir = rsqrt(r2);
                         float ir2 = ir * ir;
@@ -410,8 +426,9 @@ kernel void qw_forces_gapsys(const device float4 *atoms_f4 [[buffer(0)]],
                                                  l.c12, l.c6, l.rlj2, l.inv_rlj,
                                                  sf.k_rep, sf.k_att);
                         }
-                        sum3(gh, gl, ((dv_lj + dv_el) * qa.lam) * dx);
+                        f = (dv_lj + dv_el) * dx;
                     }
+                    sum3(gh, gl, f);
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -425,9 +442,8 @@ kernel void qw_forces_gapsys(const device float4 *atoms_f4 [[buffer(0)]],
     }
 }
 
-// Gapsys Q-water Q-atom forces: 256 threads (8 SIMD groups) per active Q-state `k`,
-// lanes stride over water oxygens `o = qw_atoms[i]` and evaluate O, H1 (`o+1`), H2 (`o+2`)
-// together for contiguous cache-line access, then reduce deterministically into `qw_part[k]`.
+// 2b. Q-state-parallel Gapsys Q-water forces (128-thread TG per Q-state `k`,
+// reads oxygen indices from `qw_atoms[0..n_qw_waters]` and writes `qw_part[k]`).
 kernel void qw_q_forces_gapsys(const device float4 *atoms_f4 [[buffer(0)]],
                                const device QwQState *qstates [[buffer(1)]],
                                const device QpLj *qw_h_lj [[buffer(2)]],
@@ -440,94 +456,72 @@ kernel void qw_q_forces_gapsys(const device float4 *atoms_f4 [[buffer(0)]],
                                ushort lane [[thread_index_in_simdgroup]],
                                ushort simd_id [[simdgroup_index_in_threadgroup]],
                                ushort simd_w [[threads_per_simdgroup]]) {
-    threadgroup float3 sh_gh[8u];
-    threadgroup float3 sh_gl[8u];
+    threadgroup float3 sh_h[4u];
+    threadgroup float3 sh_l[4u];
     if (k >= qu.n_qw_q) {
         return;
     }
-    const device QwQState &qa = qstates[k];
+    QwQState qa = qstates[k];
     float3 hi = atoms_f4[qa.atom].xyz;
-    float lam = qa.lam;
-    float o_c12 = qa.o_c12, o_c6 = qa.o_c6, o_rlj2 = qa.o_rlj2, o_inv_rlj = qa.o_inv_rlj;
-    float o_k_rep = qa.o_k_rep, o_k_att = qa.o_k_att;
-    float o_qq = qa.o_qq, o_rq2 = qa.o_rq2, o_inv_rq = qa.o_inv_rq, o_k_el = qa.o_k_el;
-    float h_qq = qa.h_qq, h_rq2 = qa.h_rq2, h_inv_rq = qa.h_inv_rq, h_k_el = qa.h_k_el;
-    uint h_has_lj = qa.h_has_lj;
-    float3 gh = float3(0.0f), gl = float3(0.0f);
+    bool h_lj = qa.h_has_lj != 0u;
+    QpLj hl = h_lj ? qw_h_lj[k] : QpLj{0.0f, 0.0f, 0.0f, 0.0f};
+    QpSoft hsf = h_lj ? qw_h_soft[k] : QpSoft{0.0f, 0.0f};
 
-    if (h_has_lj == 0u) {
-        for (uint i = ltid; i < qu.n_qw_waters; i += 256u) {
-            uint o = qw_atoms[i];
-            float3 dxo = atoms_f4[o].xyz - hi;
-            float r2o = dxo.x * dxo.x + dxo.y * dxo.y + dxo.z * dxo.z;
-            if (!(r2o > 0.0f)) {
-                gh = float3(NAN);
+    float3 gh = float3(0.0f), gl = float3(0.0f);
+    for (uint j = ltid; j < qu.n_qw_waters; j += 128u) {
+        uint o = qw_atoms[j];
+        // Oxygen site
+        {
+            float3 dx = atoms_f4[o].xyz - hi;
+            float r2 = dx.x * dx.x + dx.y * dx.y + dx.z * dx.z;
+            float3 f;
+            if (!(r2 > 0.0f)) {
+                f = float3(NAN);
             } else {
-                float ir = rsqrt(r2o);
+                float ir = rsqrt(r2);
                 float ir2 = ir * ir;
-                float dv_lj = gapsys_lj_dv(r2o, ir2, ir, o_c12, o_c6, o_rlj2, o_inv_rlj,
-                                           o_k_rep, o_k_att);
-                float dv_el = gapsys_el_dv_pre(r2o, ir2, ir, o_qq, o_rq2, o_inv_rq, o_k_el);
-                sum3(gh, gl, -((dv_lj + dv_el) * lam) * dxo);
+                float dv_lj = gapsys_lj_dv(r2, ir2, ir,
+                                           qa.o_c12, qa.o_c6, qa.o_rlj2, qa.o_inv_rlj,
+                                           qa.o_k_rep, qa.o_k_att);
+                float dv_el = gapsys_el_dv_pre(r2, ir2, ir,
+                                               qa.o_qq, qa.o_rq2, qa.o_inv_rq, qa.o_k_el);
+                f = (dv_lj + dv_el) * dx;
             }
-            for (uint s = 1u; s <= 2u; s++) {
-                float3 dxh = atoms_f4[o + s].xyz - hi;
-                float r2h = dxh.x * dxh.x + dxh.y * dxh.y + dxh.z * dxh.z;
-                if (!(r2h > 0.0f)) {
-                    gh = float3(NAN);
-                } else {
-                    float ir = rsqrt(r2h);
-                    float ir2 = ir * ir;
-                    float dv_el = gapsys_el_dv_pre(r2h, ir2, ir, h_qq, h_rq2, h_inv_rq, h_k_el);
-                    sum3(gh, gl, -(dv_el * lam) * dxh);
-                }
-            }
+            sum3(gh, gl, -f);
         }
-    } else {
-        QpLj hl = qw_h_lj[k];
-        QpSoft hs = qw_h_soft[k];
-        for (uint i = ltid; i < qu.n_qw_waters; i += 256u) {
-            uint o = qw_atoms[i];
-            float3 dxo = atoms_f4[o].xyz - hi;
-            float r2o = dxo.x * dxo.x + dxo.y * dxo.y + dxo.z * dxo.z;
-            if (!(r2o > 0.0f)) {
-                gh = float3(NAN);
+        // H1 and H2 sites
+        for (uint h = 1u; h <= 2u; h++) {
+            float3 dx = atoms_f4[o + h].xyz - hi;
+            float r2 = dx.x * dx.x + dx.y * dx.y + dx.z * dx.z;
+            float3 f;
+            if (!(r2 > 0.0f)) {
+                f = float3(NAN);
             } else {
-                float ir = rsqrt(r2o);
+                float ir = rsqrt(r2);
                 float ir2 = ir * ir;
-                float dv_lj = gapsys_lj_dv(r2o, ir2, ir, o_c12, o_c6, o_rlj2, o_inv_rlj,
-                                           o_k_rep, o_k_att);
-                float dv_el = gapsys_el_dv_pre(r2o, ir2, ir, o_qq, o_rq2, o_inv_rq, o_k_el);
-                sum3(gh, gl, -((dv_lj + dv_el) * lam) * dxo);
+                float dv_el = gapsys_el_dv_pre(r2, ir2, ir,
+                                               qa.h_qq, qa.h_rq2, qa.h_inv_rq, qa.h_k_el);
+                float dv_lj = h_lj
+                    ? gapsys_lj_dv(r2, ir2, ir, hl.c12, hl.c6, hl.rlj2, hl.inv_rlj,
+                                   hsf.k_rep, hsf.k_att)
+                    : 0.0f;
+                f = (dv_lj + dv_el) * dx;
             }
-            for (uint s = 1u; s <= 2u; s++) {
-                float3 dxh = atoms_f4[o + s].xyz - hi;
-                float r2h = dxh.x * dxh.x + dxh.y * dxh.y + dxh.z * dxh.z;
-                if (!(r2h > 0.0f)) {
-                    gh = float3(NAN);
-                } else {
-                    float ir = rsqrt(r2h);
-                    float ir2 = ir * ir;
-                    float dv_el = gapsys_el_dv_pre(r2h, ir2, ir, h_qq, h_rq2, h_inv_rq, h_k_el);
-                    float dv_lj = gapsys_lj_dv(r2h, ir2, ir, hl.c12, hl.c6, hl.rlj2, hl.inv_rlj,
-                                               hs.k_rep, hs.k_att);
-                    sum3(gh, gl, -((dv_lj + dv_el) * lam) * dxh);
-                }
-            }
+            sum3(gh, gl, -f);
         }
     }
 
     simd_reduce3_hl(gh, gl, simd_w);
     if (lane == 0u) {
-        sh_gh[simd_id] = gh;
-        sh_gl[simd_id] = gl;
+        sh_h[simd_id] = gh;
+        sh_l[simd_id] = gl;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (ltid == 0u) {
-        float3 th = sh_gh[0], tl = sh_gl[0];
-        for (uint s = 1u; s < 8u; s++) {
-            sum3(th, tl, sh_gh[s]);
-            tl += sh_gl[s];
+        float3 th = sh_h[0], tl = sh_l[0];
+        for (uint s = 1u; s < 4u; s++) {
+            sum3(th, tl, sh_h[s]);
+            tl += sh_l[s];
         }
         device float *dst = qw_part + 8u * k;
         dst[0] = th.x; dst[1] = th.y; dst[2] = th.z;
@@ -536,9 +530,8 @@ kernel void qw_q_forces_gapsys(const device float4 *atoms_f4 [[buffer(0)]],
     }
 }
 
-// Phase 2 Q-atom reduction: reduces `qp_part` and `qw_part` into Q-atom slots
-// of `q_out` with compensated f32 two-sum, leaving non-Q partner/water slots
-// untouched.
+// Phase 2 Q-atom reduction (for `submit_step` path): sums the up to 4 per-Q-state
+// partials (`qp0, qp1, qw0, qw1`) into Q-atom slots of `q_out`.
 kernel void q_reduce_gapsys(const device uint4 *q_reduce_slots [[buffer(0)]],
                             const device uint *q_reduce_atoms [[buffer(1)]],
                             const device float *qp_part [[buffer(2)]],
@@ -552,22 +545,22 @@ kernel void q_reduce_gapsys(const device uint4 *q_reduce_slots [[buffer(0)]],
     uint atom = q_reduce_atoms[idx];
     uint4 qs = q_reduce_slots[idx];
     float3 qgh = float3(0.0f), qgl = float3(0.0f);
-    if (qs.x != 0xffffffffu && qu.n_qp_partners > 0u) {
+    if (qs.x != 0xffffffffu) {
         const device float *p = qp_part + 8u * qs.x;
         sum3(qgh, qgl, float3(p[0], p[1], p[2]));
         qgl += float3(p[3], p[4], p[5]);
     }
-    if (qs.y != 0xffffffffu && qu.n_qp_partners > 0u) {
+    if (qs.y != 0xffffffffu) {
         const device float *p = qp_part + 8u * qs.y;
         sum3(qgh, qgl, float3(p[0], p[1], p[2]));
         qgl += float3(p[3], p[4], p[5]);
     }
-    if (qs.z != 0xffffffffu && qu.n_qw_waters > 0u) {
+    if (qs.z != 0xffffffffu) {
         const device float *p = qw_part + 8u * qs.z;
         sum3(qgh, qgl, float3(p[0], p[1], p[2]));
         qgl += float3(p[3], p[4], p[5]);
     }
-    if (qs.w != 0xffffffffu && qu.n_qw_waters > 0u) {
+    if (qs.w != 0xffffffffu) {
         const device float *p = qw_part + 8u * qs.w;
         sum3(qgh, qgl, float3(p[0], p[1], p[2]));
         qgl += float3(p[3], p[4], p[5]);
