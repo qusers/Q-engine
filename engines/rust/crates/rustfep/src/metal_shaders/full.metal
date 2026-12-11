@@ -313,6 +313,184 @@ static inline Ds ds_sqrt(Ds a) {
     return two_sum(x, corr);
 }
 
+struct Ds3 {
+    Ds x;
+    Ds y;
+    Ds z;
+};
+
+static inline Ds ds_neg(Ds a) {
+    return Ds{-a.hi, -a.lo};
+}
+
+static inline Ds ds_div(Ds a, Ds b) {
+    float inv_b = 1.0f / b.hi;
+    float q1 = a.hi * inv_b;
+    Ds r = ds_sub(a, ds_mul(b, Ds{q1, 0.0f}));
+    float q2 = r.hi * inv_b;
+    r = ds_sub(r, ds_mul(b, Ds{q2, 0.0f}));
+    float q3 = r.hi * inv_b;
+    Ds s = two_sum(q1, q2);
+    return ds_add(s, Ds{q3, 0.0f});
+}
+
+static inline bool ds_gt(Ds a, Ds b) {
+    Ds d = ds_sub(a, b);
+    return (d.hi > 0.0f) || (d.hi == 0.0f && d.lo > 0.0f);
+}
+
+static inline bool ds_isfinite(Ds a) {
+    return isfinite(a.hi) && isfinite(a.lo);
+}
+
+static inline Ds3 ds3_from_atom(Atom a) {
+    float3 h = float3(a.hi);
+    float3 l = float3(a.lo);
+    return Ds3{Ds{h.x, l.x}, Ds{h.y, l.y}, Ds{h.z, l.z}};
+}
+
+static inline Ds3 ds3_add(Ds3 a, Ds3 b) {
+    return Ds3{ds_add(a.x, b.x), ds_add(a.y, b.y), ds_add(a.z, b.z)};
+}
+
+static inline Ds3 ds3_sub(Ds3 a, Ds3 b) {
+    return Ds3{ds_sub(a.x, b.x), ds_sub(a.y, b.y), ds_sub(a.z, b.z)};
+}
+
+static inline Ds3 ds3_scale(Ds3 a, Ds s) {
+    return Ds3{ds_mul(a.x, s), ds_mul(a.y, s), ds_mul(a.z, s)};
+}
+
+static inline Ds ds3_dot(Ds3 a, Ds3 b) {
+    return ds_add(ds_add(ds_mul(a.x, b.x), ds_mul(a.y, b.y)), ds_mul(a.z, b.z));
+}
+
+// Double-single (~48-bit) water polarisation shell classification and monotone
+// orientation ranking key matching CPU `SphereRestraints::watpol` (restraints.rs)
+// to `< 1e-13 Å` in radius and `< 2e-14 rad` in angle across `[0, pi]`:
+//   - `hemi == 0` (`scp >= 0`, `theta in [0, pi/2]`): `key = |u - v|^2 = 4 sin^2(theta/2)`
+//   - `hemi == 1` (`scp <  0`, `theta in (pi/2, pi]`): `key = -|u + v|^2 = -4 cos^2(theta/2)`
+// Both hemispheres are strictly increasing with `theta` with zero polar cancellation.
+// Returns `0` = not in shell `is` (healthy), `1` = in shell `is` (outputs set),
+// `-1` = inner/fixed water (only zeroed by `is == 0`), `-2` = pre-shell nonfinite
+// (only zeroed by `is == 0`), `-3` = in-shell nonfinite (zeroed by owning shell `is`).
+static inline int wpol_classify_and_key(const device Atom *atoms,
+                                        const device FixAtom *fix_atoms,
+                                        constant WpolUniforms &wu,
+                                        Ds3 xwcent_ds,
+                                        float inner_safe2,
+                                        uint is,
+                                        uint iw,
+                                        thread uint &out_packed_iw,
+                                        thread float &out_key_hi,
+                                        thread float &out_key_lo) {
+    uint o = wu.nat_solute + 3u * iw;
+    if ((fix_atoms[o].flags & 1u) != 0u) {
+        return -1;
+    }
+    Atom ao = atoms[o];
+    float3 rcu_f = (float3(ao.hi) - float3(wu.xwcent_hi))
+                 + (float3(ao.lo) - float3(wu.xwcent_lo));
+    float rc2_f = dot3(rcu_f, rcu_f);
+    if (rc2_f <= inner_safe2) {
+        if (is == 0u) {
+            Atom h1 = atoms[o + 1u];
+            Atom h2 = atoms[o + 2u];
+            float3 rmu_f = (float3(h1.hi) + float3(h2.hi) - 2.0f * float3(ao.hi))
+                         + (float3(h1.lo) + float3(h2.lo) - 2.0f * float3(ao.lo));
+            float rm2_f = dot3(rmu_f, rmu_f);
+            if (!(isfinite(rc2_f) && rc2_f > 0.0f && isfinite(rm2_f) && rm2_f > 0.0f)) {
+                return -2;
+            }
+        }
+        return -1;
+    }
+
+    Ds3 ao_ds = ds3_from_atom(ao);
+    Ds3 rcu_ds = ds3_sub(ao_ds, xwcent_ds);
+    Ds rc2_ds = ds3_dot(rcu_ds, rcu_ds);
+    if (!(ds_isfinite(rc2_ds) && rc2_ds.hi > 0.0f)) {
+        return -2;
+    }
+    Ds rc_ds = ds_sqrt(rc2_ds);
+    if (!(ds_isfinite(rc_ds) && rc_ds.hi > 0.0f)) {
+        return -2;
+    }
+    if (!ds_gt(rc_ds, Ds{wu.inner, 0.0f})) {
+        if (is == 0u) {
+            Atom h1 = atoms[o + 1u];
+            Atom h2 = atoms[o + 2u];
+            float3 rmu_f = (float3(h1.hi) + float3(h2.hi) - 2.0f * float3(ao.hi))
+                         + (float3(h1.lo) + float3(h2.lo) - 2.0f * float3(ao.lo));
+            float rm2_f = dot3(rmu_f, rmu_f);
+            if (!(isfinite(rm2_f) && rm2_f > 0.0f)) {
+                return -2;
+            }
+        }
+        return -1;
+    }
+    uint s = wu.nsh;
+    while (s >= 2u && ds_gt(rc_ds, Ds{wu.rout[s - 1u], 0.0f})) {
+        s -= 1u;
+    }
+    if (s - 1u != is) {
+        return 0;
+    }
+
+    Atom h1 = atoms[o + 1u];
+    Atom h2 = atoms[o + 2u];
+    Ds3 h1_ds = ds3_from_atom(h1);
+    Ds3 h2_ds = ds3_from_atom(h2);
+    Ds3 rmu_ds = ds3_sub(ds3_add(h1_ds, h2_ds), ds3_add(ao_ds, ao_ds));
+    Ds rm2_ds = ds3_dot(rmu_ds, rmu_ds);
+    if (!(ds_isfinite(rm2_ds) && rm2_ds.hi > 0.0f)) {
+        return -3;
+    }
+    Ds rm_ds = ds_sqrt(rm2_ds);
+    if (!(ds_isfinite(rm_ds) && rm_ds.hi > 0.0f)) {
+        return -3;
+    }
+    Ds one = Ds{1.0f, 0.0f};
+    Ds3 u_ds = ds3_scale(rmu_ds, ds_div(one, rm_ds));
+    Ds3 v_ds = ds3_scale(rcu_ds, ds_div(one, rc_ds));
+    Ds scp_ds = ds3_dot(u_ds, v_ds);
+    if (!ds_isfinite(scp_ds)) {
+        return -3;
+    }
+    uint hemi = (scp_ds.hi < 0.0f || (scp_ds.hi == 0.0f && scp_ds.lo < 0.0f)) ? 1u : 0u;
+    Ds key_ds;
+    if (hemi == 0u) {
+        Ds3 d = ds3_sub(u_ds, v_ds);
+        key_ds = ds3_dot(d, d);
+    } else {
+        Ds3 d = ds3_add(u_ds, v_ds);
+        key_ds = ds_neg(ds3_dot(d, d));
+    }
+    if (!ds_isfinite(key_ds)) {
+        return -3;
+    }
+    out_packed_iw = iw | (hemi << 31u);
+    out_key_hi = key_ds.hi;
+    out_key_lo = key_ds.lo;
+    return 1;
+}
+
+// Exact total order on `(hemisphere, Ds key, iw)` matching CPU selection sort
+// (`tdum[jw] < tmin`, first/smallest `iw` wins on exact tie).
+static inline bool wpol_key_less(uint pa, float a_hi, float a_lo,
+                                 uint pb, float b_hi, float b_lo) {
+    uint ha = pa >> 31u;
+    uint hb = pb >> 31u;
+    if (ha != hb) {
+        return ha < hb;
+    }
+    Ds d = ds_sub(Ds{a_hi, a_lo}, Ds{b_hi, b_lo});
+    if (d.hi != 0.0f || d.lo != 0.0f) {
+        return (d.hi < 0.0f) || (d.hi == 0.0f && d.lo < 0.0f);
+    }
+    return (pa & 0x7fffffffu) < (pb & 0x7fffffffu);
+}
+
 static inline float gapsys_lj_dv(float r2, float ir2, float ir,
                                  float c12, float c6, float rlj2, float inv_rlj,
                                  float k_rep, float k_att) {
@@ -538,7 +716,8 @@ kernel void watpol_shells(const device Atom *atoms [[buffer(0)]],
                           ushort simd_lane [[thread_index_in_simdgroup]],
                           ushort simd_id [[simdgroup_index_in_threadgroup]]) {
     threadgroup uint sh_iw[2048u];
-    threadgroup float sh_theta[2048u];
+    threadgroup float sh_key_hi[2048u];
+    threadgroup float sh_key_lo[2048u];
     threadgroup uint sh_sg_cnt[8u];
     threadgroup float sh_sum_h[8u];
     threadgroup float sh_sum_l[8u];
@@ -550,7 +729,7 @@ kernel void watpol_shells(const device Atom *atoms [[buffer(0)]],
         return;
     }
 
-    // Step 1: deterministic ascending-iw scan & shell classification.
+    // Step 1: deterministic ascending-iw scan & double-single shell classification.
     // Threadgroup `is == 0` zeroes `wpol_out` for fixed / inner (`rc <= inner`)
     // waters and checks their finiteness; each shell `is` owns its own waters,
     // so writes to `wpol_out` and `shells[is]` are strictly disjoint.
@@ -558,82 +737,45 @@ kernel void watpol_shells(const device Atom *atoms [[buffer(0)]],
     uint chunk = (nwat + 255u) / 256u;
     uint c0 = min(tid * chunk, nwat);
     uint c1 = min(c0 + chunk, nwat);
-    float inner_safe = max(0.0f, wu.inner - 1.0e-3f);
+    float inner_safe = max(0.0f, wu.inner - 1.0e-2f);
     float inner_safe2 = inner_safe * inner_safe;
+    float3 wh = float3(wu.xwcent_hi);
+    float3 wl = float3(wu.xwcent_lo);
+    Ds3 xwcent_ds = Ds3{Ds{wh.x, wl.x}, Ds{wh.y, wl.y}, Ds{wh.z, wl.z}};
     uint my_iw[4];
-    float my_th[4];
+    float my_kh[4];
+    float my_kl[4];
     uint cnt = 0u;
     for (uint iw = c0; iw < c1; iw++) {
-        uint o = wu.nat_solute + 3u * iw;
-        if ((fix_atoms[o].flags & 1u) != 0u) {
-            if (is == 0u) {
-                wpol_out[3u * iw + 0u] = float4(0.0f);
-                wpol_out[3u * iw + 1u] = float4(0.0f);
-                wpol_out[3u * iw + 2u] = float4(0.0f);
-            }
-            continue;
-        }
-        Atom ao = atoms[o];
-        float3 rcu = (float3(ao.hi) - float3(wu.xwcent_hi))
-                   + (float3(ao.lo) - float3(wu.xwcent_lo));
-        float rc2 = dot3(rcu, rcu);
-        if (rc2 <= inner_safe2) {
-            if (is == 0u) {
-                wpol_out[3u * iw + 0u] = float4(0.0f);
-                wpol_out[3u * iw + 1u] = float4(0.0f);
-                wpol_out[3u * iw + 2u] = float4(0.0f);
-                Atom h1 = atoms[o + 1u];
-                Atom h2 = atoms[o + 2u];
-                float3 rmu = (float3(h1.hi) + float3(h2.hi) - 2.0f * float3(ao.hi))
-                           + (float3(h1.lo) + float3(h2.lo) - 2.0f * float3(ao.lo));
-                float rm2 = dot3(rmu, rmu);
-                if (!(isfinite(rc2) && rc2 > 0.0f && isfinite(rm2) && rm2 > 0.0f)) {
-                    atomic_store_explicit(nonfinite_flag, 1u, memory_order_relaxed);
-                }
-            }
-            continue;
-        }
-        float rc = sqrt(rc2);
-        if (!(rc > wu.inner)) {
-            if (is == 0u) {
-                wpol_out[3u * iw + 0u] = float4(0.0f);
-                wpol_out[3u * iw + 1u] = float4(0.0f);
-                wpol_out[3u * iw + 2u] = float4(0.0f);
-                Atom h1 = atoms[o + 1u];
-                Atom h2 = atoms[o + 2u];
-                float3 rmu = (float3(h1.hi) + float3(h2.hi) - 2.0f * float3(ao.hi))
-                           + (float3(h1.lo) + float3(h2.lo) - 2.0f * float3(ao.lo));
-                float rm2 = dot3(rmu, rmu);
-                if (!(isfinite(rc) && rc > 0.0f && isfinite(rm2) && rm2 > 0.0f)) {
-                    atomic_store_explicit(nonfinite_flag, 1u, memory_order_relaxed);
-                }
-            }
-            continue;
-        }
-        uint s = wu.nsh;
-        while (s >= 2u && rc > wu.rout[s - 1u]) {
-            s -= 1u;
-        }
-        if (s - 1u == is) {
-            Atom h1 = atoms[o + 1u];
-            Atom h2 = atoms[o + 2u];
-            float3 rmu = (float3(h1.hi) + float3(h2.hi) - 2.0f * float3(ao.hi))
-                       + (float3(h1.lo) + float3(h2.lo) - 2.0f * float3(ao.lo));
-            float rm = sqrt(dot3(rmu, rmu));
-            float scp = clamp_keep_nan(dot3(rmu / rm, rcu / rc), -1.0f, 1.0f);
-            float th = acos(scp);
-            if (!(isfinite(th) && isfinite(rc) && isfinite(rm))) {
-                atomic_store_explicit(nonfinite_flag, 1u, memory_order_relaxed);
-                wpol_out[3u * iw + 0u] = float4(0.0f);
-                wpol_out[3u * iw + 1u] = float4(0.0f);
-                wpol_out[3u * iw + 2u] = float4(0.0f);
-                continue;
-            }
+        uint packed_iw = 0u;
+        float kh = 0.0f, kl = 0.0f;
+        int rc_cls = wpol_classify_and_key(atoms, fix_atoms, wu, xwcent_ds, inner_safe2,
+                                           is, iw, packed_iw, kh, kl);
+        if (rc_cls == 1) {
             if (cnt < 4u) {
-                my_iw[cnt] = iw;
-                my_th[cnt] = th;
+                my_iw[cnt] = packed_iw;
+                my_kh[cnt] = kh;
+                my_kl[cnt] = kl;
             }
             cnt += 1u;
+        } else if (rc_cls == -1) {
+            if (is == 0u) {
+                wpol_out[3u * iw + 0u] = float4(0.0f);
+                wpol_out[3u * iw + 1u] = float4(0.0f);
+                wpol_out[3u * iw + 2u] = float4(0.0f);
+            }
+        } else if (rc_cls == -2) {
+            atomic_store_explicit(nonfinite_flag, 1u, memory_order_relaxed);
+            if (is == 0u) {
+                wpol_out[3u * iw + 0u] = float4(0.0f);
+                wpol_out[3u * iw + 1u] = float4(0.0f);
+                wpol_out[3u * iw + 2u] = float4(0.0f);
+            }
+        } else if (rc_cls == -3) {
+            atomic_store_explicit(nonfinite_flag, 1u, memory_order_relaxed);
+            wpol_out[3u * iw + 0u] = float4(0.0f);
+            wpol_out[3u * iw + 1u] = float4(0.0f);
+            wpol_out[3u * iw + 2u] = float4(0.0f);
         }
     }
     uint sg_off = simd_prefix_exclusive_sum(cnt);
@@ -664,43 +806,21 @@ kernel void watpol_shells(const device Atom *atoms [[buffer(0)]],
     if (cnt <= 4u) {
         for (uint k = 0u; k < cnt; k++) {
             sh_iw[pos + k] = my_iw[k];
-            sh_theta[pos + k] = my_th[k];
+            sh_key_hi[pos + k] = my_kh[k];
+            sh_key_lo[pos + k] = my_kl[k];
         }
     } else {
         for (uint iw = c0; iw < c1; iw++) {
-            uint o = wu.nat_solute + 3u * iw;
-            if ((fix_atoms[o].flags & 1u) != 0u) {
-                continue;
+            uint packed_iw = 0u;
+            float kh = 0.0f, kl = 0.0f;
+            int rc_cls = wpol_classify_and_key(atoms, fix_atoms, wu, xwcent_ds, inner_safe2,
+                                               is, iw, packed_iw, kh, kl);
+            if (rc_cls == 1) {
+                sh_iw[pos] = packed_iw;
+                sh_key_hi[pos] = kh;
+                sh_key_lo[pos] = kl;
+                pos += 1u;
             }
-            Atom ao = atoms[o];
-            float3 rcu = (float3(ao.hi) - float3(wu.xwcent_hi))
-                       + (float3(ao.lo) - float3(wu.xwcent_lo));
-            float rc = sqrt(dot3(rcu, rcu));
-            if (!(rc > wu.inner)) {
-                continue;
-            }
-            uint s = wu.nsh;
-            while (s >= 2u && rc > wu.rout[s - 1u]) {
-                s -= 1u;
-            }
-            if (int(s - 1u) != int(is)) {
-                continue;
-            }
-            Atom h1 = atoms[o + 1u];
-            Atom h2 = atoms[o + 2u];
-            float3 rmu = (float3(h1.hi) + float3(h2.hi) - 2.0f * float3(ao.hi))
-                       + (float3(h1.lo) + float3(h2.lo) - 2.0f * float3(ao.lo));
-            float rm = sqrt(dot3(rmu, rmu));
-            rmu /= rm;
-            rcu /= rc;
-            float scp = clamp_keep_nan(dot3(rmu, rcu), -1.0f, 1.0f);
-            float th = acos(scp);
-            if (!(isfinite(th) && isfinite(rc) && isfinite(rm))) {
-                continue;
-            }
-            sh_iw[pos] = iw;
-            sh_theta[pos] = th;
-            pos += 1u;
         }
     }
 
@@ -723,40 +843,41 @@ kernel void watpol_shells(const device Atom *atoms [[buffer(0)]],
         return;
     }
 
-    // Step 3: exact rank-counting and forces.
+    // Step 3: exact double-single rank-counting and forces.
     float my_sum_h = 0.0f, my_sum_l = 0.0f;
     float my_esum_h = 0.0f, my_esum_l = 0.0f;
     float cstb = shells[is].cstb;
     float tcorr = tg_tcorr;
     float fn = float(n_insh);
     for (uint m = tid; m < n_insh; m += 256u) {
-        uint iw = sh_iw[m];
-        float th = sh_theta[m];
+        uint pm = sh_iw[m];
+        uint hm = pm >> 31u;
+        uint iw = pm & 0x7fffffffu;
+        float km_hi = sh_key_hi[m];
+        float km_lo = sh_key_lo[m];
+        float abs_km = fabs(km_hi);
         uint k = 0u;
-        uint j = 0u;
-        for (; j + 4u <= n_insh; j += 4u) {
-            float t0 = sh_theta[j];
-            float t1 = sh_theta[j + 1u];
-            float t2 = sh_theta[j + 2u];
-            float t3 = sh_theta[j + 3u];
-            k += uint(t0 < th || (t0 == th && sh_iw[j] < iw));
-            k += uint(t1 < th || (t1 == th && sh_iw[j + 1u] < iw));
-            k += uint(t2 < th || (t2 == th && sh_iw[j + 2u] < iw));
-            k += uint(t3 < th || (t3 == th && sh_iw[j + 3u] < iw));
-        }
-        for (; j < n_insh; j++) {
-            float tj = sh_theta[j];
-            k += uint(tj < th || (tj == th && sh_iw[j] < iw));
+        for (uint j = 0u; j < n_insh; j++) {
+            uint pj = sh_iw[j];
+            uint hj = pj >> 31u;
+            if (hj != hm) {
+                k += uint(hj < hm);
+            } else {
+                float kj_hi = sh_key_hi[j];
+                // Fast exact shortcut when `|kj_hi - km_hi| >> |kj_lo - km_lo|` (|lo| <= 2^-24 |hi|):
+                // skips loading `sh_key_lo[j]` and `ds_sub` on >99.99% of pairs with zero approximation.
+                if (fabs(kj_hi - km_hi) > 1.0e-5f * (fabs(kj_hi) + abs_km)) {
+                    k += uint(kj_hi < km_hi);
+                } else {
+                    k += uint(wpol_key_less(pj, kj_hi, sh_key_lo[j], pm, km_hi, km_lo));
+                }
+            }
         }
         float il = float(k + 1u);
         float arg = 1.0f + (1.0f - 2.0f * il) / fn;
         float t0 = acos(clamp_keep_nan(arg, -1.0f, 1.0f));
         t0 -= 3.0f * sin(t0) * cstb / 2.0f;
         t0 = clamp_keep_nan(t0, 0.0f, wu.pi_f32);
-        sum1(my_sum_h, my_sum_l, th);
-        float dev = th - t0 + tcorr;
-        sum1(my_esum_h, my_esum_l, 0.5f * wu.fkwpol * (dev * dev));
-        float dv = wu.fkwpol * dev;
 
         uint o = wu.nat_solute + 3u * iw;
         Atom ao = atoms[o];
@@ -771,6 +892,16 @@ kernel void watpol_shells(const device Atom *atoms [[buffer(0)]],
         float rc = sqrt(dot3(rcu, rcu));
         rcu /= rc;
         float scp = clamp_keep_nan(dot3(rmu, rcu), -1.0f, 1.0f);
+        float half_chord = clamp_keep_nan(
+            0.5f * sqrt(max(0.0f, (hm == 0u) ? km_hi : -km_hi)),
+            0.0f,
+            1.0f);
+        float th = (hm == 0u) ? (2.0f * asin(half_chord))
+                              : (wu.pi_f32 - 2.0f * asin(half_chord));
+        sum1(my_sum_h, my_sum_l, th);
+        float dev = th - t0 + tcorr;
+        sum1(my_esum_h, my_esum_l, 0.5f * wu.fkwpol * (dev * dev));
+        float dv = wu.fkwpol * dev;
         float3 p1 = rcu - rmu * scp;
         float3 p2 = rmu - rcu * scp;
         float lp1 = sqrt(dot3(p1, p1));

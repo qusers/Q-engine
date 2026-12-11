@@ -6917,18 +6917,13 @@ fn metal_c1_500step_oracle_beutler_linear_and_solute_shake() {
              SHAKE_max_gpu_it={max_shake_gpu_it}"
         );
 
-        // Dense every-step oracle stretch (steps 26..=58) for B and L: report per-step
-        // worst single-atom force error and flag F1 water-polarisation rank swaps
-        // (two waters of one shell, equal-and-opposite pattern) without loosening any
-        // bound on our own C1 terms.
+        // Strict dense every-step oracle stretch (steps 26..=58) for B and L:
+        // zero F1 allowance (rel RMS <= 1e-5 and single-atom error <= 5e-3 kcal/mol/Å).
         if run_dense {
             let shells0 = dense_shells_0.as_ref().expect("initial shells");
             oracle.make_pair_lists(dense_x_before.get(&25).expect("x_before[25]"));
-            let mut dense_worst_non_f1_rms = 0.0f64;
-            let mut dense_worst_non_f1_atom = 0.0f64;
-            let mut dense_worst_no_wpol_rms = 0.0f64;
-            let mut dense_worst_no_wpol_atom = 0.0f64;
-            let mut f1_swap_steps: Vec<usize> = Vec::new();
+            let mut dense_worst_rms = 0.0f64;
+            let mut dense_worst_atom = 0.0f64;
             let mut per_step_atoms: Vec<String> = Vec::with_capacity(33);
             for s in 26..=58 {
                 let x_enter = dense_x_before.get(&s).expect("dense x_before");
@@ -6946,89 +6941,35 @@ fn metal_c1_500step_oracle_beutler_linear_and_solute_shake() {
                 let tot_rms = rel_rms_error(&fchk.gpu_grad, &fchk.cpu_grad);
                 let mut worst_atom = 0.0f64;
                 let mut worst_atom_idx = 0usize;
-                let mut sq_diff_nw = 0.0f64;
-                let mut sq_ref_nw = 0.0f64;
-                let mut worst_atom_nw = 0.0f64;
-                let mut worst_atom_nw_idx = 0usize;
                 for i in 0..oracle.natom {
                     let k = 3 * i;
                     let mut d2_tot = 0.0f64;
-                    let mut d2_nw = 0.0f64;
                     for c in 0..3 {
                         let dt = fchk.gpu_grad[k + c] - fchk.cpu_grad[k + c];
                         d2_tot += dt * dt;
-                        let g_nw = fchk.gpu_grad[k + c] - fchk.watpol_gpu[k + c];
-                        let r_nw = fchk.cpu_grad[k + c] - fchk.watpol_cpu[k + c];
-                        let dn = g_nw - r_nw;
-                        d2_nw += dn * dn;
-                        sq_diff_nw += dn * dn;
-                        sq_ref_nw += r_nw * r_nw;
                     }
                     let e_tot = d2_tot.sqrt();
                     if e_tot > worst_atom {
                         worst_atom = e_tot;
                         worst_atom_idx = i;
                     }
-                    let e_nw = d2_nw.sqrt();
-                    if e_nw > worst_atom_nw {
-                        worst_atom_nw = e_nw;
-                        worst_atom_nw_idx = i;
-                    }
                 }
-                let nw_rms = (sq_diff_nw / sq_ref_nw).sqrt();
                 assert!(
-                    nw_rms <= 1e-5,
-                    "C1(b) dense {tag} step {s}: non-watpol rel RMS {nw_rms:.3e} > 1e-5"
+                    tot_rms <= 1e-5,
+                    "C1(b) dense {tag} step {s}: rel RMS {tot_rms:.3e} > 1e-5"
                 );
                 assert!(
-                    worst_atom_nw <= 5e-3,
-                    "C1(b) dense {tag} step {s}: non-watpol atom {worst_atom_nw_idx} error \
-                     {worst_atom_nw:.3e} > 5e-3 kcal/mol/A"
+                    worst_atom <= 5e-3,
+                    "C1(b) dense {tag} step {s}: atom {worst_atom_idx} error \
+                     {worst_atom:.3e} > 5e-3 kcal/mol/A"
                 );
-                dense_worst_no_wpol_rms = dense_worst_no_wpol_rms.max(nw_rms);
-                dense_worst_no_wpol_atom = dense_worst_no_wpol_atom.max(worst_atom_nw);
-
-                if tot_rms > 1e-5 || worst_atom > 5e-3 {
-                    let swaps = classify_f1_watpol_rank_swaps(
-                        &oracle.restraints,
-                        x_enter,
-                        &fchk.watpol_gpu,
-                        &fchk.watpol_cpu,
-                        5e-3,
-                    );
-                    assert!(
-                        !swaps.is_empty(),
-                        "C1(b) dense {tag} step {s}: non-F1 violation: tot_rms={tot_rms:.3e}, \
-                         worst_atom={worst_atom:.3e} (atom {worst_atom_idx}), nw_rms={nw_rms:.3e}"
-                    );
-                    f1_swap_steps.push(s);
-                    let swap_desc: Vec<String> = swaps
-                        .iter()
-                        .map(|sw| {
-                            format!(
-                                "sh{} w{}/w{} (|dtheta|={:.2e} rad, ddev={:+.3e}/{:+.3e})",
-                                sw.shell, sw.w1, sw.w2, sw.dtheta, sw.ddev1, sw.ddev2
-                            )
-                        })
-                        .collect();
-                    println!(
-                        "C1(b) dense {tag} step {s} [F1 WATPOL RANK SWAP]: tot_rms={tot_rms:.3e}, \
-                         worst_atom={worst_atom:.3e} (atom {worst_atom_idx}), \
-                         non_wpol_rms={nw_rms:.3e}, non_wpol_atom={worst_atom_nw:.3e}; {}",
-                        swap_desc.join("; ")
-                    );
-                    per_step_atoms.push(format!("{s}:{worst_atom:.2e}[F1]"));
-                } else {
-                    dense_worst_non_f1_rms = dense_worst_non_f1_rms.max(tot_rms);
-                    dense_worst_non_f1_atom = dense_worst_non_f1_atom.max(worst_atom);
-                    per_step_atoms.push(format!("{s}:{worst_atom:.2e}"));
-                }
+                dense_worst_rms = dense_worst_rms.max(tot_rms);
+                dense_worst_atom = dense_worst_atom.max(worst_atom);
+                per_step_atoms.push(format!("{s}:{worst_atom:.2e}"));
             }
             println!(
-                "C1(b) dense {tag} (steps 26..=58, 33 steps): F1_swap_steps={f1_swap_steps:?}, \
-                 non_F1 worst_rms={dense_worst_non_f1_rms:.3e} worst_atom={dense_worst_non_f1_atom:.3e}, \
-                 all_steps non_wpol worst_rms={dense_worst_no_wpol_rms:.3e} \
-                 worst_atom={dense_worst_no_wpol_atom:.3e}"
+                "C1(b) dense {tag} (steps 26..=58, 33 steps, strict): \
+                 worst_rms={dense_worst_rms:.3e} worst_atom={dense_worst_atom:.3e}"
             );
             println!(
                 "C1(b) dense {tag} per-step worst |dF_atom| (kcal/mol/A): {}",
@@ -7036,130 +6977,6 @@ fn metal_c1_500step_oracle_beutler_linear_and_solute_shake() {
             );
         }
     }
-}
-
-/// Verified F1 water-polarisation f32 angle-ranking swap pair in a single shell.
-struct F1WatpolSwap {
-    shell: usize,
-    w1: usize,
-    w2: usize,
-    dtheta: f64,
-    ddev1: f64,
-    ddev2: f64,
-}
-
-/// Classifies all waters whose `watpol_gpu - watpol_cpu` single-atom force error
-/// exceeds `thresh` kcal/mol/Å as F1 angle-ranking swaps (two waters in one shell,
-/// near-equal f64 angles, equal-and-opposite `Δdev`). Returns empty if any
-/// offending water cannot be paired as a verified F1 swap.
-fn classify_f1_watpol_rank_swaps(
-    restraints: &rustfep::restraints::SphereRestraints,
-    x: &[f64],
-    watpol_gpu: &[f64],
-    watpol_cpu: &[f64],
-    thresh: f64,
-) -> Vec<F1WatpolSwap> {
-    let ns = restraints.nat_solute;
-    let nwat = restraints.nwat;
-    let mut offenders: Vec<(usize, usize, f64, f64)> = Vec::new();
-    for iw in 0..nwat {
-        let base = 3 * (ns + 3 * iw);
-        let mut wmax = 0.0f64;
-        for a in 0..3 {
-            let k = base + 3 * a;
-            let mut d2 = 0.0f64;
-            for c in 0..3 {
-                let d = watpol_gpu[k + c] - watpol_cpu[k + c];
-                d2 += d * d;
-            }
-            wmax = wmax.max(d2.sqrt());
-        }
-        if wmax <= thresh {
-            continue;
-        }
-        // Compute exact f64 shell, theta, and signed Δdev from H1 force difference.
-        let xo = [x[base], x[base + 1], x[base + 2]];
-        let xh1 = [x[base + 3], x[base + 4], x[base + 5]];
-        let xh2 = [x[base + 6], x[base + 7], x[base + 8]];
-        let rc_vec = [
-            xo[0] - restraints.xwcent[0],
-            xo[1] - restraints.xwcent[1],
-            xo[2] - restraints.xwcent[2],
-        ];
-        let rc = (rc_vec[0] * rc_vec[0] + rc_vec[1] * rc_vec[1] + rc_vec[2] * rc_vec[2]).sqrt();
-        let shell = restraints
-            .shells
-            .iter()
-            .position(|sh| rc >= f64::from(sh.rout - sh.dr) && rc < f64::from(sh.rout))
-            .unwrap_or(usize::MAX);
-        if shell == usize::MAX {
-            return Vec::new();
-        }
-        let rcu = rc_vec.map(|v| v / rc);
-        let mu_vec = [
-            xh1[0] + xh2[0] - 2.0 * xo[0],
-            xh1[1] + xh2[1] - 2.0 * xo[1],
-            xh1[2] + xh2[2] - 2.0 * xo[2],
-        ];
-        let rm = (mu_vec[0] * mu_vec[0] + mu_vec[1] * mu_vec[1] + mu_vec[2] * mu_vec[2]).sqrt();
-        let rmu = mu_vec.map(|v| v / rm);
-        let scp = (rmu[0] * rcu[0] + rmu[1] * rcu[1] + rmu[2] * rcu[2]).clamp(-1.0, 1.0);
-        let theta = scp.acos();
-        let p1 = [
-            rcu[0] - rmu[0] * scp,
-            rcu[1] - rmu[1] * scp,
-            rcu[2] - rmu[2] * scp,
-        ];
-        let p1n = (p1[0] * p1[0] + p1[1] * p1[1] + p1[2] * p1[2]).sqrt();
-        let u1 = p1.map(|v| v / p1n);
-        let dw_h1 = [
-            watpol_gpu[base + 3] - watpol_cpu[base + 3],
-            watpol_gpu[base + 4] - watpol_cpu[base + 4],
-            watpol_gpu[base + 5] - watpol_cpu[base + 5],
-        ];
-        let proj = dw_h1[0] * u1[0] + dw_h1[1] * u1[1] + dw_h1[2] * u1[2];
-        let ddev = -(proj * rm) / restraints.fkwpol;
-        offenders.push((iw, shell, theta, ddev));
-    }
-    if offenders.is_empty() || !offenders.len().is_multiple_of(2) {
-        return Vec::new();
-    }
-    // Pair offenders within the same shell by closest theta and verify equal-and-opposite Δdev.
-    let mut used = vec![false; offenders.len()];
-    let mut swaps = Vec::new();
-    for i in 0..offenders.len() {
-        if used[i] {
-            continue;
-        }
-        let (w1, sh1, th1, dd1) = offenders[i];
-        let mut best_j = None;
-        let mut best_dth = f64::INFINITY;
-        for (j, &(w2, sh2, th2, dd2)) in offenders.iter().enumerate().skip(i + 1) {
-            if used[j] || sh2 != sh1 {
-                continue;
-            }
-            let dth = (th1 - th2).abs();
-            let opp_err = (dd1 + dd2).abs() / dd1.abs().max(dd2.abs()).max(1e-15);
-            if dth < 1e-5 && opp_err < 0.05 && dth < best_dth {
-                best_dth = dth;
-                best_j = Some((j, w2, dd2));
-            }
-        }
-        let Some((j, w2, dd2)) = best_j else {
-            return Vec::new();
-        };
-        used[i] = true;
-        used[j] = true;
-        swaps.push(F1WatpolSwap {
-            shell: sh1,
-            w1,
-            w2,
-            dtheta: best_dth,
-            ddev1: dd1,
-            ddev2: dd2,
-        });
-    }
-    swaps
 }
 
 /// C1(c): Batch-size invariance (`1` / `25` / `max`) through full `qdyn::run_loaded_configured`
@@ -8018,4 +7835,193 @@ fn metal_c1b_profile_breakdown() {
         println!("{}", sys.metal_phase_breakdown(100).unwrap());
         println!("{}", sys.metal_c1b_obs_breakdown(&x, 60));
     }
+}
+
+/// F1 permanent dense oracle gate: evaluates the f64 CPU oracle at EVERY step of
+/// `26..=58` (33 steps) and `100..=132` (33 steps, crossing the step-100
+/// `theta_corr` update) on Gapsys (G), Beutler (B), and Linear (L). Asserts
+/// `||F_gpu - F_cpu||_2 / ||F_cpu||_2 <= 1e-5` and no single atom's Cartesian
+/// force-component error above `5e-3 kcal/mol/Å` on every step, with no
+/// allowance of any kind.
+#[test]
+fn metal_dense_oracle() {
+    const STEPS: usize = 133;
+    const STRETCH_1: std::ops::RangeInclusive<usize> = 26..=58;
+    const STRETCH_2: std::ops::RangeInclusive<usize> = 100..=132;
+
+    let mut violations: Vec<String> = Vec::new();
+    for (tag, kind) in [("G", "gapsys"), ("B", "beutler"), ("L", "linear")] {
+        let (mut sys, _, mut x, mut v) = c1_thrombin_system(kind, STEPS, str::to_string);
+        let (mut oracle, _, _, _) = c1_thrombin_system(kind, STEPS, str::to_string);
+        sys.set_metal(true).unwrap();
+        oracle.set_metal(true).unwrap();
+        sys.begin_md_run(&mut v);
+        sys.temperature(&mut v);
+
+        let nb = sys.nb_cycle;
+        let has_foreign = sys.foreign.is_some();
+        let shells_0 = sys.restraints.shells.clone();
+
+        // Split 0..133 into two GPU batches `(0..100)` and `(100..133)` so each
+        // stays well below `MAX_BATCH_SNAPS = 80` while preserving exact step-100
+        // pre-update `avtheta` / `theta_corr` shell state.
+        let mut x_before: std::collections::BTreeMap<usize, Vec<f64>> =
+            std::collections::BTreeMap::new();
+        let mut tfree_before: std::collections::BTreeMap<usize, f64> =
+            std::collections::BTreeMap::new();
+
+        // Batch 1: steps 0..100 (4 GPU list rebuilds: 0, 25, 50, 75; 46 snaps).
+        let specs1: Vec<_> = (0usize..100)
+            .map(|s| rustfep::md::GpuBatchStepSpec {
+                observed: s.is_multiple_of(25) || (s > 0 && s.is_multiple_of(10)),
+                foreign: has_foreign && s > 0 && s.is_multiple_of(10),
+                want_trj: (24..=57).contains(&s),
+                want_grms: false,
+                rebuild_lists: s.is_multiple_of(nb),
+            })
+            .collect();
+        let outs1 = sys
+            .step_gpu_batch(0, &specs1, &mut x, &mut v)
+            .unwrap()
+            .unwrap_or_else(|| panic!("F1 dense oracle {tag}: batch 1 did not activate"));
+        for (s, out) in outs1.iter().enumerate().take(58).skip(24) {
+            x_before.insert(s + 1, out.trj_x.clone().expect("batch 1 dense trj_x"));
+            tfree_before.insert(s + 1, out.temperatures.tfree);
+        }
+        let shells_before_100 = sys.restraints.shells.clone();
+        x_before.insert(100, x.clone());
+        tfree_before.insert(100, sys.last_tfree);
+
+        // Batch 2: steps 100..133 (2 GPU list rebuilds: 100, 125; 37 snaps).
+        let specs2: Vec<_> = (100..STEPS)
+            .map(|s| rustfep::md::GpuBatchStepSpec {
+                observed: s.is_multiple_of(25) || (s > 0 && s.is_multiple_of(10)),
+                foreign: has_foreign && s > 0 && s.is_multiple_of(10),
+                want_trj: (100..=131).contains(&s),
+                want_grms: false,
+                rebuild_lists: s.is_multiple_of(nb),
+            })
+            .collect();
+        let outs2 = sys
+            .step_gpu_batch(100, &specs2, &mut x, &mut v)
+            .unwrap()
+            .unwrap_or_else(|| panic!("F1 dense oracle {tag}: batch 2 did not activate"));
+        for (offset, out) in outs2.iter().enumerate().take(32) {
+            let s = 100 + offset;
+            x_before.insert(s + 1, out.trj_x.clone().expect("batch 2 dense trj_x"));
+            tfree_before.insert(s + 1, out.temperatures.tfree);
+        }
+        let shells_after_100 = sys.restraints.shells.clone();
+
+        let (_, rep) = sys.metal_report().unwrap();
+        assert!(
+            rep.contains("0 list rebuilds")
+                && rep.contains(&format!("GPU resident batches: 2 batches ({STEPS} steps,"))
+                && rep.contains("0 rollbacks")
+                && rep.contains("GPU list+LRF rebuilds: 6 rebuilds"),
+            "F1 dense oracle {tag}: unexpected batch report:\n{rep}"
+        );
+
+        let mut worst_rms = 0.0f64;
+        let mut worst_comp_all = 0.0f64;
+        let mut worst_comp_step = 0usize;
+        let mut worst_comp_atom = 0usize;
+        let mut per_step_s1: Vec<String> = Vec::with_capacity(33);
+        let mut per_step_s2: Vec<String> = Vec::with_capacity(33);
+
+        for (stretch_idx, range) in [STRETCH_1, STRETCH_2].into_iter().enumerate() {
+            let mut cur_epoch = usize::MAX;
+            for s in range {
+                let ep = (s / nb) * nb;
+                if ep != cur_epoch {
+                    let x_ep = x_before.get(&ep).expect("epoch start snapshot");
+                    oracle.make_pair_lists(x_ep);
+                    cur_epoch = ep;
+                }
+                let x_enter = x_before.get(&s).expect("step entry snapshot");
+                oracle.last_tfree = *tfree_before.get(&s).expect("step entry tfree");
+                oracle.restraints.shells = if s < 100 {
+                    shells_0.clone()
+                } else if s == 100 {
+                    shells_before_100.clone()
+                } else {
+                    shells_after_100.clone()
+                };
+
+                let (gpu_grad, cpu_grad, gpu_grad_only) = if kind == "gapsys" {
+                    let fchk = oracle.metal_full_force_check(s, x_enter).unwrap();
+                    assert!(
+                        fchk.full_gpu_active,
+                        "F1 dense oracle {tag} step {s}: full_gpu inactive"
+                    );
+                    (fchk.gpu_grad, fchk.cpu_grad, Some(fchk.gpu_grad_only))
+                } else {
+                    let fchk = oracle.metal_c1_force_check(s, x_enter).unwrap();
+                    assert!(
+                        fchk.full_gpu_active,
+                        "F1 dense oracle {tag} step {s}: C1 full_gpu inactive"
+                    );
+                    (fchk.gpu_grad, fchk.cpu_grad, None)
+                };
+
+                let mut step_rms = rel_rms_error(&gpu_grad, &cpu_grad);
+                let mut step_comp = 0.0f64;
+                let mut step_atom = 0usize;
+                for i in 0..oracle.natom {
+                    for c in 0..3 {
+                        let d = (gpu_grad[3 * i + c] - cpu_grad[3 * i + c]).abs();
+                        if d > step_comp {
+                            step_comp = d;
+                            step_atom = i;
+                        }
+                    }
+                }
+                if let Some(ref grad_only) = gpu_grad_only {
+                    let rms_fast = rel_rms_error(grad_only, &cpu_grad);
+                    step_rms = step_rms.max(rms_fast);
+                    for i in 0..oracle.natom {
+                        for c in 0..3 {
+                            let d = (grad_only[3 * i + c] - cpu_grad[3 * i + c]).abs();
+                            if d > step_comp {
+                                step_comp = d;
+                                step_atom = i;
+                            }
+                        }
+                    }
+                }
+
+                if step_rms > worst_rms {
+                    worst_rms = step_rms;
+                }
+                if step_comp > worst_comp_all {
+                    worst_comp_all = step_comp;
+                    worst_comp_step = s;
+                    worst_comp_atom = step_atom;
+                }
+                if step_rms > 1e-5 || step_comp > 5e-3 {
+                    violations.push(format!(
+                        "{tag} step {s}: rel_rms={step_rms:.3e}, max|dF_c|={step_comp:.3e} (atom {step_atom})"
+                    ));
+                }
+                let entry = format!("{s}:{step_comp:.2e}");
+                if stretch_idx == 0 {
+                    per_step_s1.push(entry);
+                } else {
+                    per_step_s2.push(entry);
+                }
+            }
+        }
+        println!(
+            "F1 dense oracle {tag} (26..=58 & 100..=132, 66 steps): worst rel_rms={worst_rms:.3e}, \
+             worst max|dF_c|={worst_comp_all:.3e} kcal/mol/A (step {worst_comp_step}, atom {worst_comp_atom})"
+        );
+        println!("  {tag} 26..=58 max|dF_c|: {}", per_step_s1.join(" "));
+        println!("  {tag} 100..=132 max|dF_c|: {}", per_step_s2.join(" "));
+    }
+    assert!(
+        violations.is_empty(),
+        "F1 dense oracle violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
 }
