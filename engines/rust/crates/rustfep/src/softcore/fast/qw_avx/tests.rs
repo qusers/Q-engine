@@ -374,6 +374,7 @@ fn qw_avx_fixture_dispatch_and_foreign_work() {
                     &[0.2, 0.8],
                     x,
                     false,
+                    None,
                 )
             };
             for (a, b) in work(&e).into_iter().zip(work(&es)) {

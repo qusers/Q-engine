@@ -181,6 +181,7 @@ pub(super) struct ParState {
 impl System {
     /// `make_pair_lists` (sphere).
     pub fn make_pair_lists(&mut self, x: &[f64]) {
+        self.work_near = None;
         if let Some(b) = self.pbc {
             (self.pairs, self.pp_refs) = self.sp.list_pbc(x, self.rcpp, Some(&b));
             self.par.pp = self.par.on.then(|| self.sp.rows(&self.pairs));
@@ -734,7 +735,9 @@ impl System {
         self.dlambda = next[0] - lam[0];
         // Gapsys NEQ: the radius tables follow the schedule (they stay at
         // this λ after the call; docs/neq.md, "Gapsys NEQ").
+        let t = profile::start();
         self.neq_tables(&lam);
+        profile::lap(profile::NEQ_TABLES, t);
         let (e, d) = self.pot_energy_at(istep, x, false);
         let state = |s: usize| {
             let q = e.q_bonded.get(s).copied().unwrap_or([0.0; 4]);
@@ -761,7 +764,11 @@ impl System {
         // The work increment of this step. Linear Hamiltonians: Q's
         // dU/dλ·Δλ (unchanged). Gapsys: H is not linear in λ, so the exact
         // H(λ_{i+1}, x_i) − H(λ_i, x_i), and dU/dλ reported as its slope.
-        match self.neq_work_increment(x, &e, next[1]) {
+        let t = profile::start();
+        self.neq_work_near(x);
+        let increment = self.neq_work_increment(x, &e, next[1]);
+        profile::lap(profile::NEQ_WORK, t);
+        match increment {
             Some(dw) => {
                 self.dwork = dw;
                 self.du_dlambda = if self.dlambda != 0.0 {

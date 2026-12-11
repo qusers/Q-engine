@@ -963,6 +963,25 @@ impl QwTables {
 }
 
 impl Nonlinear {
+    /// NEQ: builds the fast Q–water tables for `lambdas` once, before the
+    /// force blocks run ([`Nonlinear::set_lambdas`] drops them every step, and
+    /// every block that finds them missing builds its own copy). The same
+    /// tables `qw_energy_fast` would build.
+    pub(crate) fn prepare_fast_qw(
+        &mut self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        sv: &crate::solvent::Solvent,
+        lambdas: &[f64],
+    ) {
+        if sv.nwat == 0 || self.fast_qw.get().is_some_and(|t| t.lambdas == lambdas) {
+            return;
+        }
+        crate::par::profile::count(2);
+        let built = QwTables::new(self, qp, &self.water_params(qp, sp, sv, lambdas), lambdas);
+        self.fast_qw = std::sync::OnceLock::from(built);
+    }
+
     /// Fast-mode `nonbon2_qw_softcore` for the ordinary force call
     /// (`general == false`; the caller checks): per-state `(el, vdw)`.
     #[allow(clippy::too_many_arguments)]
@@ -980,6 +999,7 @@ impl Nonlinear {
         let tables = match self.fast_qw.get() {
             Some(t) if t.lambdas == lambdas => t,
             _ => {
+                crate::par::profile::count(2);
                 built = QwTables::new(self, qp, &self.water_params(qp, sp, sv, lambdas), lambdas);
                 // The first λ seen is cached (the run's); others are built
                 // per call (validation helpers).
