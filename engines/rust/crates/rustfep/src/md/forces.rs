@@ -335,7 +335,12 @@ impl System {
         };
         (self.pairs, self.par.pp, self.pw, self.ww) = (pairs, pp_rows, pw, ww);
         self.par.legacy_absent = direct.is_some();
-        if !(self.par.fast && self.gpu.is_none()) {
+        let need_cpu_fast = self.gpu.is_none()
+            || self
+                .foreign
+                .as_ref()
+                .is_some_and(|f| f.mode != crate::input::ForeignMode::Correction);
+        if !(self.par.fast && need_cpu_fast) {
             // No compact list outlives the mode it was built for.
             self.par.fast_pp.clear();
             self.par.fast_pw.clear();
@@ -357,41 +362,71 @@ impl System {
             let t = profile::start();
             self.par.ww_blocks = self.sv.ww_blocks(&self.ww);
             profile::lap(profile::WW_BLOCKS, t);
-            if self.gpu.is_none() {
-                use rayon::prelude::*;
-                let block = crate::par::block_range;
-                let pairs = &self.pairs;
-                let pw = &self.pw;
-                let use_spc_pw = self.sv.pw_spc_zero_h_lj(&self.sp) && pw.len().is_multiple_of(3);
-                self.par.fast_pp = (0..nb)
-                    .into_par_iter()
-                    .map(|k| crate::nonbonded::FastPairs::from_slice(&pairs[block(pairs.len(), k)]))
-                    .collect();
-                if use_spc_pw {
-                    let n_triples = pw.len() / 3;
-                    self.par.fast_pw = (0..nb)
+            if need_cpu_fast {
+                if let Some((pp_s, pw_s, ww_s)) = shells.as_ref() {
+                    // Match `direct_fast` pair ordering bit-for-bit so `ForeignMode::Direct`
+                    // and `Validate` produce 0-ULP bit-identical CPU fast-mode energies.
+                    self.par.fast_pp = pp_s.fast_pairs_blocks(&self.sp, nb);
+                    let (fast_pw, fast_pw_pairs) = match pw_s.fast_pw_blocks(&self.sp, &self.sv, nb)
+                    {
+                        Some(b) => (b, Vec::new()),
+                        None => {
+                            use rayon::prelude::*;
+                            let block = crate::par::block_range;
+                            let pw = &self.pw;
+                            let fp = (0..nb)
+                                .into_par_iter()
+                                .map(|k| {
+                                    crate::nonbonded::FastPairs::from_slice(&pw[block(pw.len(), k)])
+                                })
+                                .collect();
+                            (Vec::new(), fp)
+                        }
+                    };
+                    self.par.fast_pw = fast_pw;
+                    self.par.fast_pw_pairs = fast_pw_pairs;
+                    self.par.fast_ww = self.sv.ww_fast_applies(&self.sp).then(|| ww_s.fast_ww(nb));
+                } else {
+                    use rayon::prelude::*;
+                    let block = crate::par::block_range;
+                    let pairs = &self.pairs;
+                    let pw = &self.pw;
+                    let use_spc_pw =
+                        self.sv.pw_spc_zero_h_lj(&self.sp) && pw.len().is_multiple_of(3);
+                    self.par.fast_pp = (0..nb)
                         .into_par_iter()
                         .map(|k| {
-                            let r = block(n_triples, k);
-                            crate::solvent::FastPw::from_pw_triples(&pw[3 * r.start..3 * r.end])
+                            crate::nonbonded::FastPairs::from_slice(&pairs[block(pairs.len(), k)])
                         })
                         .collect();
-                    self.par.fast_pw_pairs.clear();
-                } else {
-                    self.par.fast_pw.clear();
-                    self.par.fast_pw_pairs = (0..nb)
-                        .into_par_iter()
-                        .map(|k| crate::nonbonded::FastPairs::from_slice(&pw[block(pw.len(), k)]))
-                        .collect();
+                    if use_spc_pw {
+                        let n_triples = pw.len() / 3;
+                        self.par.fast_pw = (0..nb)
+                            .into_par_iter()
+                            .map(|k| {
+                                let r = block(n_triples, k);
+                                crate::solvent::FastPw::from_pw_triples(&pw[3 * r.start..3 * r.end])
+                            })
+                            .collect();
+                        self.par.fast_pw_pairs.clear();
+                    } else {
+                        self.par.fast_pw.clear();
+                        self.par.fast_pw_pairs = (0..nb)
+                            .into_par_iter()
+                            .map(|k| {
+                                crate::nonbonded::FastPairs::from_slice(&pw[block(pw.len(), k)])
+                            })
+                            .collect();
+                    }
+                    self.par.fast_ww = self.sv.ww_fast_applies(&self.sp).then(|| {
+                        crate::solvent::FastWw::from_ww_list(
+                            &self.ww,
+                            self.nat_solute,
+                            self.sv.nwat,
+                            nb,
+                        )
+                    });
                 }
-                self.par.fast_ww = self.sv.ww_fast_applies(&self.sp).then(|| {
-                    crate::solvent::FastWw::from_ww_list(
-                        &self.ww,
-                        self.nat_solute,
-                        self.sv.nwat,
-                        nb,
-                    )
-                });
             } else {
                 self.par.fast_ww = None;
             }
@@ -942,7 +977,7 @@ impl System {
         if self.gpu.is_none()
             || self.pbc.is_some()
             || !(self.metal_full_forces && self.metal_q && self.metal_bonded)
-            || self.neq.is_some()
+            || (!allow_c1 && self.neq.is_some())
             || self.min_bonded_only
             || self.restraints.foreign
         {
@@ -973,6 +1008,10 @@ impl System {
         {
             return false;
         }
+        let neq_mode = self.neq.is_some();
+        if neq_mode && (self.q.is_none() || self.lambdas.len() != 2) {
+            return false;
+        }
         if let Some((qp, qb)) = &self.q {
             if !self.par.gpu_qw_cpu_fallback.is_empty() {
                 return false;
@@ -998,7 +1037,8 @@ impl System {
             });
             let c1_ok = allow_c1
                 && (qp.nonlinear.as_deref().is_some_and(|nl| {
-                    matches!(nl.method, crate::fep::SoftcoreMethod::Beutler { .. })
+                    !neq_mode
+                        && matches!(nl.method, crate::fep::SoftcoreMethod::Beutler { .. })
                         && !nl.general
                         && !has_qq_code2
                         && nl.nstates == 2
@@ -1006,6 +1046,7 @@ impl System {
                         && !qp.iqseq.is_empty()
                 }) || (qp.nonlinear.is_none()
                     && (1..=crate::fep::MAX_STATES).contains(&qp.nstates)
+                    && (!neq_mode || qp.nstates == 2)
                     && self.lambdas.len() == qp.nstates
                     && !qp.iqseq.is_empty()));
             if !gapsys_ok && !c1_ok {
@@ -1030,7 +1071,14 @@ impl System {
         gpu.sync(&self.sp, &self.sv)
             .unwrap_or_else(|e| panic!("{e}"));
         if let Some((qp, _)) = &self.q {
-            if allow_c1 {
+            if allow_c1 && neq_mode {
+                if !gpu
+                    .sync_q_batch_neq(&self.sp, &self.sv, Some(qp), &self.lambdas)
+                    .unwrap_or_else(|e| panic!("{e}"))
+                {
+                    return false;
+                }
+            } else if allow_c1 {
                 if !gpu
                     .sync_q_batch(&self.sp, &self.sv, Some(qp), &self.lambdas)
                     .unwrap_or_else(|e| panic!("{e}"))
@@ -1082,7 +1130,19 @@ impl System {
             return false;
         }
         let gpu = self.gpu.as_mut().unwrap();
-        if allow_c1 {
+        if allow_c1 && neq_mode {
+            gpu.sync_full_terms_batch_neq(
+                &self.sp,
+                &self.sv,
+                &self.restraints,
+                &self.input_restraints,
+                &self.bonded,
+                self.q.as_ref().map(|(qp, _)| qp),
+                self.q.as_ref().map(|(_, qb)| qb),
+                &self.lambdas,
+            )
+            .unwrap_or_else(|e| panic!("{e}"))
+        } else if allow_c1 {
             gpu.sync_full_terms_batch(
                 &self.sp,
                 &self.sv,
@@ -1211,14 +1271,13 @@ impl System {
             || self.gpu.is_none()
             || self.pbc.is_some()
             || !(self.metal_full_forces && self.metal_q && self.metal_bonded)
-            || self.neq.is_some()
             || self.min_bonded_only
             || self.restraints.foreign
-            || self
-                .foreign
-                .as_ref()
-                .is_some_and(|f| f.mode != crate::input::ForeignMode::Correction)
         {
+            return false;
+        }
+        let neq_mode = self.neq.is_some();
+        if neq_mode && (self.q.is_none() || self.lambdas.len() != 2) {
             return false;
         }
         let b = &self.bonded;
@@ -1249,11 +1308,17 @@ impl System {
             let has_qq_code2 = qp.qq.iter().any(|v| v.iter().any(|p| p.ljcod == 2));
             let q_ok = match qp.nonlinear.as_deref() {
                 Some(nl) => {
-                    matches!(
-                        nl.method,
-                        crate::fep::SoftcoreMethod::Gapsys { .. }
-                            | crate::fep::SoftcoreMethod::Beutler { .. }
-                    ) && !nl.general
+                    let method_ok = if neq_mode {
+                        matches!(nl.method, crate::fep::SoftcoreMethod::Gapsys { .. })
+                    } else {
+                        matches!(
+                            nl.method,
+                            crate::fep::SoftcoreMethod::Gapsys { .. }
+                                | crate::fep::SoftcoreMethod::Beutler { .. }
+                        )
+                    };
+                    method_ok
+                        && !nl.general
                         && !has_qq_code2
                         && nl.nstates == 2
                         && self.lambdas.len() == 2
@@ -1261,6 +1326,7 @@ impl System {
                 }
                 None => {
                     (1..=crate::fep::MAX_STATES).contains(&qp.nstates)
+                        && (!neq_mode || qp.nstates == 2)
                         && self.lambdas.len() == qp.nstates
                         && !qp.iqseq.is_empty()
                 }
@@ -1279,6 +1345,10 @@ impl System {
             && self.metal_gpu_lists
             && self.pbc.is_none()
             && self.nb_cycle > 0
+            && self
+                .foreign
+                .as_ref()
+                .is_none_or(|f| f.mode == crate::input::ForeignMode::Correction)
             && self.q.as_ref().is_none_or(|_| self.rcq > self.rexcl_o)
             && self.sp.ncgp_solute + self.sv.nwat == self.sp.groups.len()
             && (self.rc_lrf.is_none() || self.sp.groups.len() <= 65_536)
@@ -1317,18 +1387,50 @@ impl System {
 
     /// Full coverage gate for Increment 7/8 GPU-resident multi-step batching.
     fn prepare_gpu_batch(&mut self, gpu_lists: bool) -> bool {
-        if !self.metal_gpu_resident
-            || self
-                .foreign
-                .as_ref()
-                .is_some_and(|f| f.mode != crate::input::ForeignMode::Correction)
-        {
+        if !self.metal_gpu_resident {
             return false;
         }
         if !self.prepare_full_gpu_inner(false, gpu_lists, true) {
             return false;
         }
         self.sync_gpu_integrator()
+    }
+
+    /// Computes per-step NEQ λ and Gapsys scaling uniforms for GPU step `istep`.
+    pub(super) fn neq_step_params_at(&self, istep: usize) -> Option<NeqStepParams> {
+        let neq = self.neq?;
+        let lam = neq.schedule(istep, self.lambdas[0]);
+        let (lj_scale, q_factor) = if let Some((qp, _)) = &self.q
+            && let Some(nl) = qp.nonlinear.as_deref()
+            && let crate::fep::SoftcoreMethod::Gapsys { alpha_q, .. } = nl.method
+        {
+            let f0 = (1.0 - lam[0]).max(0.0).powf(1.0 / 6.0);
+            let f1 = (1.0 - lam[1]).max(0.0).powf(1.0 / 6.0);
+            (
+                [f0 as f32, f1 as f32],
+                [(alpha_q * f0) as f32, (alpha_q * f1) as f32],
+            )
+        } else {
+            ([0.0, 0.0], [0.0, 0.0])
+        };
+        Some(NeqStepParams {
+            lam: [lam[0] as f32, lam[1] as f32],
+            lj_scale,
+            q_factor,
+        })
+    }
+
+    /// Updates a pipelined next-batch handle's rollback snapshots (`saved_neq`,
+    /// `saved_morse`) after the previous batch's CPU snapshot evaluation finishes.
+    pub fn sync_pending_post_eval(&self, pending: &mut PendingGpuBatch) {
+        pending.saved_morse = self.morse.clone();
+        pending.saved_neq = NeqStepState {
+            work: self.work,
+            dwork: self.dwork,
+            du_dlambda: self.du_dlambda,
+            du_dlambda_linear: self.du_dlambda_linear,
+            dlambda: self.dlambda,
+        };
     }
 
     /// Pure snapshot evaluator for parallel post-batch Rayon processing
@@ -1648,18 +1750,32 @@ impl System {
         let saved_last_tfree = self.last_tfree;
         let saved_shells = self.restraints.shells.clone();
         let saved_morse = self.morse.clone();
+        let saved_neq = NeqStepState {
+            work: self.work,
+            dwork: self.dwork,
+            du_dlambda: self.du_dlambda,
+            du_dlambda_linear: self.du_dlambda_linear,
+            dlambda: self.dlambda,
+        };
 
+        let is_neq = self.neq.is_some();
         let inject_at = self.metal_inject_batch_error_step.take();
         let requests: Vec<BatchStepRequest> = specs
             .iter()
             .enumerate()
-            .map(|(s, sp)| BatchStepRequest {
-                istep: start_step + s,
-                observed: sp.observed || sp.foreign,
-                want_trj: sp.want_trj,
-                want_grms: sp.want_grms,
-                rebuild_lists: sp.rebuild_lists,
-                inject_error: inject_at == Some(s),
+            .map(|(s, sp)| {
+                let istep = start_step + s;
+                let observed = sp.observed || sp.foreign;
+                BatchStepRequest {
+                    istep,
+                    observed,
+                    want_snap_x: observed || is_neq,
+                    want_trj: sp.want_trj,
+                    want_grms: sp.want_grms,
+                    rebuild_lists: sp.rebuild_lists,
+                    inject_error: inject_at == Some(s),
+                    neq_step: self.neq_step_params_at(istep),
+                }
             })
             .collect();
         let with_q = self.q.is_some();
@@ -1689,6 +1805,7 @@ impl System {
             saved_last_tfree,
             saved_shells,
             saved_morse,
+            saved_neq,
             any_rebuild,
             with_q,
         }))
@@ -1724,6 +1841,7 @@ impl System {
             saved_last_tfree,
             saved_shells,
             saved_morse,
+            saved_neq,
             any_rebuild,
             with_q,
         } = pending;
@@ -1762,6 +1880,11 @@ impl System {
                     self.last_tfree = saved_last_tfree;
                     self.restraints.shells = saved_shells.clone();
                     self.morse = saved_morse.clone();
+                    self.work = saved_neq.work;
+                    self.dwork = saved_neq.dwork;
+                    self.du_dlambda = saved_neq.du_dlambda;
+                    self.du_dlambda_linear = saved_neq.du_dlambda_linear;
+                    self.dlambda = saved_neq.dlambda;
                     if attempt == 1 {
                         break;
                     }
@@ -1793,6 +1916,11 @@ impl System {
             self.last_tfree = saved_last_tfree;
             self.restraints.shells = saved_shells;
             self.morse = saved_morse;
+            self.work = saved_neq.work;
+            self.dwork = saved_neq.dwork;
+            self.du_dlambda = saved_neq.du_dlambda;
+            self.du_dlambda_linear = saved_neq.du_dlambda_linear;
+            self.dlambda = saved_neq.dlambda;
             self.hot_atoms.clear();
             if (self.gpu_lists_dirty || any_rebuild) && !specs[0].rebuild_lists {
                 let ex = if self.gpu_lists_dirty {
@@ -1806,6 +1934,7 @@ impl System {
                 };
                 self.make_pair_lists(&ex);
             }
+            let is_neq = self.neq.is_some();
             let mut outs = Vec::with_capacity(specs.len());
             for (s, sp) in specs.iter().enumerate() {
                 let istep = start_step + s;
@@ -1813,12 +1942,20 @@ impl System {
                 let (e, t) = self.step_impl_inner(istep, x, v, obs, sp.rebuild_lists)?;
                 let trj_x = sp.want_trj.then(|| x.to_vec());
                 let hot_atoms = self.hot_atoms.clone();
+                let neq_state = is_neq.then_some(NeqStepState {
+                    work: self.work,
+                    dwork: self.dwork,
+                    du_dlambda: self.du_dlambda,
+                    du_dlambda_linear: self.du_dlambda_linear,
+                    dlambda: self.dlambda,
+                });
                 outs.push(GpuBatchStepOut {
                     energies: obs.then_some(e),
                     temperatures: t,
                     trj_x,
                     grms: self.last_grms,
                     hot_atoms,
+                    neq_state,
                 });
             }
             return Ok(CompletedGpuBatch::Replayed(outs));
@@ -1846,6 +1983,7 @@ impl System {
             start_step,
             specs,
             outcome,
+            pre_last_tfree: saved_last_tfree,
         })
     }
 
@@ -1857,7 +1995,11 @@ impl System {
         start_step: usize,
         specs: &[GpuBatchStepSpec],
         outcome: BatchOutcome,
+        pre_last_tfree: f64,
     ) -> Result<Vec<GpuBatchStepOut>, String> {
+        if let Some(neq) = self.neq {
+            return self.eval_neq_batch_snapshots(neq, start_step, specs, outcome);
+        }
         let obs_indices: Vec<usize> = specs
             .iter()
             .enumerate()
@@ -1945,6 +2087,7 @@ impl System {
                     trj_x: res.trj_x,
                     grms: res.grms,
                     hot_atoms: Vec::new(),
+                    neq_state: None,
                 })
                 .collect();
             return Ok(outs);
@@ -2007,20 +2150,378 @@ impl System {
                     trj_x: res.trj_x,
                     grms: res.grms,
                     hot_atoms: Vec::new(),
+                    neq_state: None,
                 })
                 .collect();
             return Ok(outs);
         }
 
         let ns = self.lambdas.len();
+        let direct_foreign_mode = self
+            .foreign
+            .as_ref()
+            .is_some_and(|f| f.mode != crate::input::ForeignMode::Correction);
         let mut outs = Vec::with_capacity(specs.len());
+        let mut step_prev_tfree = pre_last_tfree;
         for (s, (sp, res)) in specs.iter().zip(outcome.steps).enumerate() {
             let istep = start_step + s;
             let obs = sp.observed || sp.foreign;
             let energies = if obs {
-                let fe = res.energies.expect("GPU observed energies");
                 let snap_x = res.obs_x.expect("GPU observed snapshot");
-                let mut e = Energies {
+                if sp.foreign && direct_foreign_mode {
+                    // ForeignMode::Direct / Validate: evaluate both the source
+                    // Hamiltonian and every foreign target on pure CPU f64
+                    // (fast mode) with frozen polarisation statistics and the
+                    // exact pre-step `last_tfree` so the background cancels
+                    // identically and every energy-table row is bit-identical
+                    // to CPU fast mode at `snap_x` and across batch sizes.
+                    let t_f = std::time::Instant::now();
+                    let saved_gpu = self.gpu.take();
+                    let saved_shells = self.restraints.shells.clone();
+                    let saved_morse = self.morse.clone();
+                    let saved_tfree = self.last_tfree;
+                    self.last_tfree = step_prev_tfree;
+                    self.restraints.foreign = true;
+                    let (mut e_cpu, _) = self.pot_energy_at(istep, &snap_x, false);
+                    self.restraints.foreign = false;
+                    let row = self.foreign_row(istep, &snap_x, &e_cpu);
+                    self.last_tfree = saved_tfree;
+                    self.restraints.shells = saved_shells;
+                    self.morse = saved_morse;
+                    self.gpu = saved_gpu;
+                    e_cpu.offd = self.offdiag(&snap_x);
+                    e_cpu.foreign = Some(row?);
+                    profile::add(profile::FOREIGN, t_f);
+                    Some(e_cpu)
+                } else {
+                    let fe = res.energies.expect("GPU observed energies");
+                    let mut e = Energies {
+                        pp_el: fe.pairs[0],
+                        pp_vdw: fe.pairs[1],
+                        pw_el: fe.pairs[2],
+                        pw_vdw: fe.pairs[3],
+                        ww_el: fe.pairs[4],
+                        ww_vdw: fe.pairs[5],
+                        bond: fe.bonded[0],
+                        angle: fe.bonded[1],
+                        torsion: fe.bonded[2],
+                        improper: fe.bonded[3],
+                        lrf: fe.lrf,
+                        fix: fe.fix,
+                        shell: fe.shell,
+                        radial: fe.radial,
+                        water_pol: fe.water_pol,
+                        q: vec![QEnergies::default(); ns],
+                        qw: vec![(0.0, 0.0); ns],
+                        born: self.born.clone(),
+                        ..Energies::default()
+                    };
+                    let t_q = std::time::Instant::now();
+                    self.eval_f64_q_and_restraint_energies(&snap_x, &mut e);
+                    e.offd = self.offdiag(&snap_x);
+                    profile::add(4, t_q);
+                    if sp.foreign {
+                        let t_f = std::time::Instant::now();
+                        e.foreign = Some(self.foreign_row(istep, &snap_x, &e)?);
+                        profile::add(profile::FOREIGN, t_f);
+                    }
+                    Some(e)
+                }
+            } else {
+                None
+            };
+            step_prev_tfree = res.temperatures.tfree;
+            outs.push(GpuBatchStepOut {
+                energies,
+                temperatures: res.temperatures,
+                trj_x: res.trj_x,
+                grms: res.grms,
+                hot_atoms: Vec::new(),
+                neq_state: None,
+            });
+        }
+        Ok(outs)
+    }
+
+    /// Per-step NEQ snapshot evaluation in f64 CPU arithmetic (P2): computes
+    /// every step's Q energies, exact work increment (`dwork`), and observed
+    /// energies from the GPU snapshot coordinates, bit-identical to CPU fast
+    /// mode at the GPU's positions and across thread counts (`m1` == `m4` == `m10`).
+    fn eval_neq_batch_snapshots(
+        &mut self,
+        neq: Neq,
+        start_step: usize,
+        specs: &[GpuBatchStepSpec],
+        outcome: BatchOutcome,
+    ) -> Result<Vec<GpuBatchStepOut>, String> {
+        let t_obs = std::time::Instant::now();
+        let base_lam0 = self.lambdas[0];
+        let nsteps = specs.len();
+        let n_coords = 3 * self.natom;
+        let steps = outcome.steps;
+
+        // 1. Q-bonded terms sequentially in step order to preserve persistent
+        // `MorseState` across coupled terms (`qb.state`).
+        let mut qb_all: Vec<[[f64; 4]; 2]> = vec![[[0.0; 4]; 2]; nsteps];
+        if let Some((_, qb)) = &self.q {
+            let qb_non_empty = !qb.bonds.is_empty()
+                || !qb.angles.is_empty()
+                || !qb.torsions.is_empty()
+                || !qb.impropers.is_empty();
+            if qb_non_empty {
+                let mut scratch_d = vec![0.0; n_coords];
+                for s in 0..nsteps {
+                    let lam = neq.schedule(start_step + s, base_lam0);
+                    let snap_x = steps[s].obs_x.as_deref().expect("NEQ snapshot coords");
+                    for st in 0..2 {
+                        qb_all[s][st] =
+                            qb.state(st, lam[st], snap_x, &mut scratch_d, &mut self.morse);
+                    }
+                }
+            }
+        }
+
+        // 2. Per-step independent Q-nonbonded, restraint, solvent-bonded, and
+        // Gapsys correction-work evaluation (identical block order per step).
+        struct NeqSnapEval {
+            q: [QEnergies; 2],
+            qw: [(f64, f64); 2],
+            restraints: RestraintEnergies,
+            w_bonded: [f64; 4],
+            offd: Vec<crate::energy_file::OffDiagonal>,
+            nl_dwork: Option<f64>,
+        }
+        let nb = crate::par::blocks();
+        let block = crate::par::block_range;
+        let (sp, sv, bonded, qp_list, qw_list, input_restraints, born, off_diagonals) = (
+            &self.sp,
+            &self.sv,
+            &self.bonded,
+            &self.qp_list,
+            &self.qw_list,
+            &self.input_restraints,
+            &self.born,
+            &self.off_diagonals,
+        );
+        let (qp, _) = self.q.as_ref().expect("NEQ requires Q atoms");
+        let base_nl = qp.nonlinear.as_deref();
+
+        let eval_one =
+            |s: usize, local_nl: &mut Option<Nonlinear>, scratch_d: &mut [f64]| -> NeqSnapEval {
+                let istep = start_step + s;
+                let lam = neq.schedule(istep, base_lam0);
+                let next = neq.schedule(istep + 1, base_lam0);
+                let snap_x = steps[s].obs_x.as_deref().expect("NEQ snapshot coords");
+                let mut q = [QEnergies::default(); 2];
+                let mut qw = [(0.0, 0.0); 2];
+                let restraints = input_restraints.energy(&lam, snap_x, scratch_d);
+                let nl_dwork = if let Some(nl) = local_nl.as_mut() {
+                    nl.set_lambdas(&lam);
+                    for k in 0..nb {
+                        let mut o_q = [QEnergies::default(); 2];
+                        nl.qp_energies_only_fast(
+                            qp,
+                            sp,
+                            &qp_list[block(qp_list.len(), k)],
+                            &qp.has_q14,
+                            &lam,
+                            snap_x,
+                            &mut o_q,
+                        );
+                        let o_qw = if sv.nwat > 0 {
+                            nl.qw_energies_only_fast(
+                                qp,
+                                sp,
+                                sv,
+                                &qw_list[block(qw_list.len(), k)],
+                                &lam,
+                                snap_x,
+                            )
+                        } else {
+                            vec![(0.0, 0.0); 2]
+                        };
+                        for st in 0..2 {
+                            q[st].qp_el += o_q[st].qp_el;
+                            q[st].qp_vdw += o_q[st].qp_vdw;
+                            qw[st].0 += o_qw[st].0;
+                            qw[st].1 += o_qw[st].1;
+                        }
+                    }
+                    let mut er_q = [QEnergies::default(); 2];
+                    nl.qq_energy(qp, sp, &lam, snap_x, scratch_d, &mut er_q);
+                    for st in 0..2 {
+                        (q[st].qq_el, q[st].qq_vdw) = (er_q[st].qq_el, er_q[st].qq_vdw);
+                        q[st].qp_el += er_q[st].qp_el;
+                        q[st].qp_vdw += er_q[st].qp_vdw;
+                    }
+                    let totals: [f64; 2] = std::array::from_fn(|st| {
+                        let qb = qb_all[s][st];
+                        let qx_el = q[st].qq_el + q[st].qp_el + qw[st].0;
+                        let qx_vdw = q[st].qq_vdw + q[st].qp_vdw + qw[st].1;
+                        let r = restraints.states.get(st).copied().unwrap_or(0.0);
+                        let mut tot = qb[0] + qb[1] + qb[2] + qb[3] + qx_el + qx_vdw + r;
+                        if let Some(&b) = born.get(st) {
+                            tot += b;
+                        }
+                        tot
+                    });
+                    let w = nl.correction_work_serial_blocks(
+                        qp,
+                        sp,
+                        sv,
+                        qp_list,
+                        qw_list,
+                        &lam,
+                        &totals,
+                        &[next[1]],
+                        snap_x,
+                    );
+                    Some(w[0])
+                } else {
+                    for k in 0..nb {
+                        let mut o_q = [QEnergies::default(); 2];
+                        qp.qp_energy_fast(
+                            sp,
+                            &qp_list[block(qp_list.len(), k)],
+                            &lam,
+                            snap_x,
+                            scratch_d,
+                            &mut o_q,
+                        );
+                        let o_qw = if sv.nwat > 0 {
+                            sv.qw_energy_fast(
+                                sp,
+                                qp,
+                                &qw_list[block(qw_list.len(), k)],
+                                &lam,
+                                snap_x,
+                                scratch_d,
+                            )
+                        } else {
+                            vec![(0.0, 0.0); 2]
+                        };
+                        for st in 0..2 {
+                            q[st].qp_el += o_q[st].qp_el;
+                            q[st].qp_vdw += o_q[st].qp_vdw;
+                            qw[st].0 += o_qw[st].0;
+                            qw[st].1 += o_qw[st].1;
+                        }
+                    }
+                    let mut er_q = [QEnergies::default(); 2];
+                    qp.qq_energy(sp, &lam, snap_x, scratch_d, &mut er_q);
+                    for st in 0..2 {
+                        (q[st].qq_el, q[st].qq_vdw) = (er_q[st].qq_el, er_q[st].qq_vdw);
+                        q[st].qp_el += er_q[st].qp_el;
+                        q[st].qp_vdw += er_q[st].qp_vdw;
+                    }
+                    None
+                };
+                let w_bonded = if specs[s].observed && Self::has_water_bonded(bonded) {
+                    Self::eval_solvent_bonded_fast(bonded, snap_x, scratch_d)
+                } else {
+                    [0.0; 4]
+                };
+                let offd = if specs[s].observed {
+                    off_diagonals
+                        .iter()
+                        .map(|&(i, j, k, l, a, mu)| {
+                            let d = |c: usize| snap_x[3 * l + c] - snap_x[3 * k + c];
+                            let r = (d(0) * d(0) + d(1) * d(1) + d(2) * d(2)).sqrt();
+                            crate::energy_file::OffDiagonal {
+                                i,
+                                j,
+                                hij: a * (-mu * r).exp(),
+                                rkl: r,
+                            }
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                NeqSnapEval {
+                    q,
+                    qw,
+                    restraints,
+                    w_bonded,
+                    offd,
+                    nl_dwork,
+                }
+            };
+
+        let evals: Vec<NeqSnapEval> = if nsteps > 1 && crate::par::threads() > 1 {
+            use rayon::prelude::*;
+            (0..nsteps)
+                .into_par_iter()
+                .map_init(
+                    || (base_nl.cloned(), vec![0.0; n_coords]),
+                    |(local_nl, scratch_d), s| eval_one(s, local_nl, scratch_d),
+                )
+                .collect()
+        } else {
+            let mut local_nl = base_nl.cloned();
+            let mut scratch_d = vec![0.0; n_coords];
+            (0..nsteps)
+                .map(|s| eval_one(s, &mut local_nl, &mut scratch_d))
+                .collect()
+        };
+        profile::add(4, t_obs);
+
+        // 3. Accumulate work strictly sequentially in step order (matching
+        // `pot_energy_for_energies` + `step_impl_inner` bit-for-bit).
+        let mut outs = Vec::with_capacity(nsteps);
+        for (s, ((sp, res), ev)) in specs.iter().zip(steps).zip(evals).enumerate() {
+            let istep = start_step + s;
+            let lam = neq.schedule(istep, base_lam0);
+            let next = neq.schedule(istep + 1, base_lam0);
+            self.dlambda = next[0] - lam[0];
+            let q1 = qb_all[s][0];
+            let q2 = qb_all[s][1];
+            let el1 = ev.q[0].qq_el + ev.q[0].qp_el + ev.qw[0].0;
+            let vdw1 = ev.q[0].qq_vdw + ev.q[0].qp_vdw + ev.qw[0].1;
+            let el2 = ev.q[1].qq_el + ev.q[1].qp_el + ev.qw[1].0;
+            let vdw2 = ev.q[1].qq_vdw + ev.q[1].qp_vdw + ev.qw[1].1;
+            let r1 = ev.restraints.states.first().copied().unwrap_or(0.0);
+            let r2 = ev.restraints.states.get(1).copied().unwrap_or(0.0);
+            let du = (q2[0] - q1[0])
+                + (q2[1] - q1[1])
+                + (q2[2] - q1[2])
+                + (q2[3] - q1[3])
+                + (el2 - el1)
+                + (vdw2 - vdw1)
+                + (r2 - r1);
+            let du = if let [b1, b2] = self.born[..] {
+                du + b2 - b1
+            } else {
+                du
+            };
+            self.du_dlambda_linear = -du;
+            match ev.nl_dwork {
+                Some(dw) => {
+                    self.dwork = dw;
+                    self.du_dlambda = if self.dlambda != 0.0 {
+                        dw / self.dlambda
+                    } else {
+                        -du
+                    };
+                }
+                None => {
+                    self.du_dlambda = -du;
+                    self.dwork = self.du_dlambda * self.dlambda;
+                }
+            }
+            if neq.in_window(istep) {
+                self.work += self.dwork;
+            }
+            let neq_state = Some(NeqStepState {
+                work: self.work,
+                dwork: self.dwork,
+                du_dlambda: self.du_dlambda,
+                du_dlambda_linear: self.du_dlambda_linear,
+                dlambda: self.dlambda,
+            });
+            let energies = if sp.observed || sp.foreign {
+                let fe = res.energies.expect("GPU observed energies");
+                Some(Energies {
                     pp_el: fe.pairs[0],
                     pp_vdw: fe.pairs[1],
                     pw_el: fe.pairs[2],
@@ -2031,26 +2532,23 @@ impl System {
                     angle: fe.bonded[1],
                     torsion: fe.bonded[2],
                     improper: fe.bonded[3],
+                    w_bond: ev.w_bonded[0],
+                    w_angle: ev.w_bonded[1],
+                    w_torsion: ev.w_bonded[2],
+                    w_improper: ev.w_bonded[3],
                     lrf: fe.lrf,
                     fix: fe.fix,
                     shell: fe.shell,
                     radial: fe.radial,
                     water_pol: fe.water_pol,
-                    q: vec![QEnergies::default(); ns],
-                    qw: vec![(0.0, 0.0); ns],
+                    restraints: ev.restraints,
+                    q: ev.q.to_vec(),
+                    qw: ev.qw.to_vec(),
+                    q_bonded: qb_all[s].to_vec(),
                     born: self.born.clone(),
+                    offd: ev.offd,
                     ..Energies::default()
-                };
-                let t_q = std::time::Instant::now();
-                self.eval_f64_q_and_restraint_energies(&snap_x, &mut e);
-                e.offd = self.offdiag(&snap_x);
-                profile::add(4, t_q);
-                if sp.foreign {
-                    let t_f = std::time::Instant::now();
-                    e.foreign = Some(self.foreign_row(istep, &snap_x, &e)?);
-                    profile::add(profile::FOREIGN, t_f);
-                }
-                Some(e)
+                })
             } else {
                 None
             };
@@ -2060,7 +2558,12 @@ impl System {
                 trj_x: res.trj_x,
                 grms: res.grms,
                 hot_atoms: Vec::new(),
+                neq_state,
             });
+        }
+        if nsteps > 0 {
+            let last_lam = neq.schedule(start_step + nsteps - 1, base_lam0);
+            self.neq_tables(&last_lam);
         }
         Ok(outs)
     }
@@ -2094,9 +2597,13 @@ impl System {
                 start_step,
                 specs,
                 outcome,
-            } => Ok(Some(
-                self.eval_gpu_batch_snapshots(start_step, &specs, outcome)?,
-            )),
+                pre_last_tfree,
+            } => Ok(Some(self.eval_gpu_batch_snapshots(
+                start_step,
+                &specs,
+                outcome,
+                pre_last_tfree,
+            )?)),
         }
     }
 
