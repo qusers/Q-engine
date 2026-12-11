@@ -949,14 +949,14 @@ impl System {
             return false;
         }
         let b = &self.bonded;
-        if b.bonds.len() != b.nbonds_solute
+        let has_water_bonded = b.bonds.len() != b.nbonds_solute
             || b.angles.len() != b.nangles_solute
             || b.torsions.len() != b.ntors_solute
-            || b.impropers.len() != b.nimps_solute
-        {
+            || b.impropers.len() != b.nimps_solute;
+        if !allow_c1 && has_water_bonded {
             return false;
         }
-        if !self.input_restraints.gpu_covered() {
+        if !allow_c1 && !self.input_restraints.gpu_covered() {
             return false;
         }
         if self.restraints.wpol_restr
@@ -974,18 +974,24 @@ impl System {
             return false;
         }
         if let Some((qp, qb)) = &self.q {
-            if !self.par.gpu_qw_cpu_fallback.is_empty()
-                || !qb.bonds.is_empty()
-                || !qb.angles.is_empty()
-                || !qb.torsions.is_empty()
-                || !qb.impropers.is_empty()
-                || qp.qq.iter().any(|v| v.iter().any(|p| p.ljcod == 2))
-            {
+            if !self.par.gpu_qw_cpu_fallback.is_empty() {
                 return false;
             }
+            let qb_non_empty = !qb.bonds.is_empty()
+                || !qb.angles.is_empty()
+                || !qb.torsions.is_empty()
+                || !qb.impropers.is_empty();
+            if !allow_c1 && qb_non_empty {
+                return false;
+            }
+            if qb_non_empty && !Self::q_bonded_is_valid(qb, self.natom, self.lambdas.len()) {
+                return false;
+            }
+            let has_qq_code2 = qp.qq.iter().any(|v| v.iter().any(|p| p.ljcod == 2));
             let gapsys_ok = qp.nonlinear.as_deref().is_some_and(|nl| {
                 matches!(nl.method, crate::fep::SoftcoreMethod::Gapsys { .. })
                     && !nl.general
+                    && !has_qq_code2
                     && nl.nstates == 2
                     && self.lambdas.len() == 2
                     && !qp.iqseq.is_empty()
@@ -994,12 +1000,13 @@ impl System {
                 && (qp.nonlinear.as_deref().is_some_and(|nl| {
                     matches!(nl.method, crate::fep::SoftcoreMethod::Beutler { .. })
                         && !nl.general
+                        && !has_qq_code2
                         && nl.nstates == 2
                         && self.lambdas.len() == 2
                         && !qp.iqseq.is_empty()
                 }) || (qp.nonlinear.is_none()
-                    && qp.nstates == 2
-                    && self.lambdas.len() == 2
+                    && (1..=crate::fep::MAX_STATES).contains(&qp.nstates)
+                    && self.lambdas.len() == qp.nstates
                     && !qp.iqseq.is_empty()));
             if !gapsys_ok && !c1_ok {
                 return false;
@@ -1007,14 +1014,16 @@ impl System {
             if !c1_ok && !self.par.gpu_qp_cpu_fallback.is_empty() {
                 return false;
             }
-            if c1_ok
-                && self
+            if c1_ok {
+                let is_nonlinear = qp.nonlinear.is_some();
+                if self
                     .par
                     .gpu_qp_cpu_fallback
                     .iter()
-                    .any(|p| p.ljcod == 2 || p.ljcod < 1 || p.ljcod > 3)
-            {
-                return false;
+                    .any(|p| p.ljcod < 1 || p.ljcod > 3 || (is_nonlinear && p.ljcod == 2))
+                {
+                    return false;
+                }
             }
         }
         let gpu = self.gpu.as_mut().unwrap();
@@ -1079,7 +1088,9 @@ impl System {
                 &self.sv,
                 &self.restraints,
                 &self.input_restraints,
+                &self.bonded,
                 self.q.as_ref().map(|(qp, _)| qp),
+                self.q.as_ref().map(|(_, qb)| qb),
                 &self.lambdas,
             )
             .unwrap_or_else(|e| panic!("{e}"))
@@ -1094,6 +1105,103 @@ impl System {
             )
             .unwrap_or_else(|e| panic!("{e}"))
         }
+    }
+
+    pub(super) fn q_bonded_is_valid(
+        qb: &crate::qbonded::QBonded,
+        natom: usize,
+        nstates: usize,
+    ) -> bool {
+        if !(1..=crate::fep::MAX_STATES).contains(&nstates) {
+            return false;
+        }
+        let check_terms = |list: &[crate::qbonded::Term], arity: usize, ntypes: usize| {
+            list.iter().all(|t| {
+                t.atoms.len() == arity
+                    && t.cod.len() >= nstates
+                    && t.atoms.iter().all(|&a| a < natom)
+                    && t.cod[..nstates]
+                        .iter()
+                        .all(|&c| c <= 0 || (c as usize) <= ntypes)
+            })
+        };
+        let nb = qb.bonds.len();
+        check_terms(&qb.bonds, 2, qb.bond_types.len())
+            && check_terms(&qb.angles, 3, qb.angle_types.len())
+            && check_terms(&qb.torsions, 4, qb.torsion_types.len())
+            && check_terms(&qb.impropers, 4, qb.improper_types.len())
+            && qb.angle_couplings.iter().all(|c| c.bond < nb)
+            && qb.torsion_couplings.iter().all(|c| c.bond < nb)
+            && qb.improper_couplings.iter().all(|c| c.bond < nb)
+    }
+
+    /// True iff evaluating `qb.state(0..nstates)` from a fresh `MorseState` is
+    /// independent of prior steps (every coupled bond is written at some state
+    /// `<= s` whenever any coupled term is active at state `s`).
+    fn q_bonded_pure_morse(qb: &crate::qbonded::QBonded, nstates: usize) -> bool {
+        let bond_ready = |ib: usize, s: usize| (0..=s).any(|k| qb.bonds[ib].cod[k] > 0);
+        for c in &qb.angle_couplings {
+            if let Some(t) = qb.angles.get(c.term)
+                && (0..nstates).any(|s| t.cod[s] > 0 && !bond_ready(c.bond, s))
+            {
+                return false;
+            }
+        }
+        for c in &qb.torsion_couplings {
+            if let Some(t) = qb.torsions.get(c.term)
+                && (0..nstates).any(|s| t.cod[s] > 0 && !bond_ready(c.bond, s))
+            {
+                return false;
+            }
+        }
+        for c in &qb.improper_couplings {
+            if let Some(t) = qb.impropers.get(c.term)
+                && (0..nstates).any(|s| t.cod[s] > 0 && !bond_ready(c.bond, s))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn has_water_bonded(b: &BondedTerms) -> bool {
+        b.bonds.len() > b.nbonds_solute
+            || b.angles.len() > b.nangles_solute
+            || b.torsions.len() > b.ntors_solute
+            || b.impropers.len() > b.nimps_solute
+    }
+
+    /// Evaluates solvent/flexible-water bonded terms (`nbonds_solute..`, etc.)
+    /// in the exact `0..nb` block order of CPU fast mode (`fast_terms`),
+    /// returning `[w_bond, w_angle, w_torsion, w_improper]` and adding the
+    /// gradient to `d`.
+    pub(super) fn eval_solvent_bonded_fast(b: &BondedTerms, x: &[f64], d: &mut [f64]) -> [f64; 4] {
+        if !Self::has_water_bonded(b) {
+            return [0.0; 4];
+        }
+        let nb = crate::par::blocks();
+        let block = crate::par::block_range;
+        let mut out = [0.0f64; 4];
+        for k in 0..nb {
+            let piece = |r: std::ops::Range<usize>| {
+                let p = block(r.len(), k);
+                r.start + p.start..r.start + p.end
+            };
+            out[0] += b.bond(piece(b.nbonds_solute..b.bonds.len()), x, d);
+            let rw = b.nangles_solute..b.angles.len();
+            out[1] += b.angle_mode::<true>(piece(rw.clone()), x, d);
+            if b.ff_type == FF_CHARMM {
+                out[1] += b.urey_bradley(piece(rw), x, d);
+            }
+            out[2] += b.torsion_mode::<true>(piece(b.ntors_solute..b.torsions.len()), x, d);
+            out[3] += b.improper_mode::<true>(piece(b.nimps_solute..b.impropers.len()), x, d);
+        }
+        out
+    }
+
+    /// CPU oracle for solvent/flexible-water bonded terms (adds gradient to `d`).
+    pub(super) fn cpu_solvent_bonded_terms(&self, x: &[f64], d: &mut [f64]) -> [f64; 4] {
+        Self::eval_solvent_bonded_fast(&self.bonded, x, d)
     }
 
     /// Fast structural pre-check for GPU-resident multi-step batching (does not
@@ -1114,14 +1222,14 @@ impl System {
             return false;
         }
         let b = &self.bonded;
-        if b.bonds.len() != b.nbonds_solute
-            || b.angles.len() != b.nangles_solute
-            || b.torsions.len() != b.ntors_solute
-            || b.impropers.len() != b.nimps_solute
+        if !matches!(
+            b.ff_type,
+            crate::bonded::FF_GROMOS | crate::bonded::FF_AMBER | crate::bonded::FF_CHARMM
+        ) || b.nbonds_solute > b.bonds.len()
+            || b.nangles_solute > b.angles.len()
+            || b.ntors_solute > b.torsions.len()
+            || b.nimps_solute > b.impropers.len()
         {
-            return false;
-        }
-        if !self.input_restraints.gpu_covered() {
             return false;
         }
         if self.restraints.wpol_restr
@@ -1131,14 +1239,14 @@ impl System {
             return false;
         }
         if let Some((qp, qb)) = &self.q {
-            if !qb.bonds.is_empty()
+            let qb_non_empty = !qb.bonds.is_empty()
                 || !qb.angles.is_empty()
                 || !qb.torsions.is_empty()
-                || !qb.impropers.is_empty()
-                || qp.qq.iter().any(|v| v.iter().any(|p| p.ljcod == 2))
-            {
+                || !qb.impropers.is_empty();
+            if qb_non_empty && !Self::q_bonded_is_valid(qb, self.natom, self.lambdas.len()) {
                 return false;
             }
+            let has_qq_code2 = qp.qq.iter().any(|v| v.iter().any(|p| p.ljcod == 2));
             let q_ok = match qp.nonlinear.as_deref() {
                 Some(nl) => {
                     matches!(
@@ -1146,11 +1254,16 @@ impl System {
                         crate::fep::SoftcoreMethod::Gapsys { .. }
                             | crate::fep::SoftcoreMethod::Beutler { .. }
                     ) && !nl.general
+                        && !has_qq_code2
                         && nl.nstates == 2
                         && self.lambdas.len() == 2
                         && !qp.iqseq.is_empty()
                 }
-                None => qp.nstates == 2 && self.lambdas.len() == 2 && !qp.iqseq.is_empty(),
+                None => {
+                    (1..=crate::fep::MAX_STATES).contains(&qp.nstates)
+                        && self.lambdas.len() == qp.nstates
+                        && !qp.iqseq.is_empty()
+                }
             };
             if !q_ok {
                 return false;
@@ -1219,15 +1332,18 @@ impl System {
     }
 
     /// Pure snapshot evaluator for parallel post-batch Rayon processing
-    /// (nonlinear Gapsys energy-only + empty `q_bonded` + `ForeignMode::Correction`):
-    /// takes only `Sync` references to immutable system data and runs the exact
-    /// `0..nb` block loop serially inside each snapshot task so outputs are
-    /// bit-identical across CPU thread counts (`m1` == `m4` == `m10`).
+    /// (nonlinear Gapsys/Beutler energy-only + pure-Morse `q_bonded` +
+    /// `ForeignMode::Correction`): takes only `Sync` references to immutable
+    /// system data and runs the exact `0..nb` block loop serially inside each
+    /// snapshot task so outputs are bit-identical across CPU thread counts
+    /// (`m1` == `m4` == `m10`).
     #[allow(clippy::too_many_arguments)]
     fn eval_observed_snapshot_sync(
         sp: &SolutePairs,
         sv: &Solvent,
+        bonded: &BondedTerms,
         qp: &QPairs,
+        qb: &crate::qbonded::QBonded,
         nl: &Nonlinear,
         qp_list: &[crate::qnonbonded::QPPair],
         qw_list: &[usize],
@@ -1266,6 +1382,10 @@ impl System {
             born: born.to_vec(),
             ..Energies::default()
         };
+        if Self::has_water_bonded(bonded) {
+            [e.w_bond, e.w_angle, e.w_torsion, e.w_improper] =
+                Self::eval_solvent_bonded_fast(bonded, snap_x, rest_d);
+        }
         e.restraints = input_restraints.energy(lambdas, snap_x, rest_d);
         for k in 0..nb {
             let mut o_q = vec![QEnergies::default(); ns];
@@ -1306,8 +1426,19 @@ impl System {
             a.qp_el += v.qp_el;
             a.qp_vdw += v.qp_vdw;
         }
-        // `can_par_obs` checked `qb` has zero bonds/angles/torsions/impropers.
-        e.q_bonded.resize(ns, [0.0; 4]);
+        if qb.bonds.is_empty()
+            && qb.angles.is_empty()
+            && qb.torsions.is_empty()
+            && qb.impropers.is_empty()
+        {
+            e.q_bonded.resize(ns, [0.0; 4]);
+        } else {
+            let mut local_morse = crate::qbonded::MorseState::new(qb.bonds.len());
+            for (s, &l) in lambdas.iter().enumerate() {
+                e.q_bonded
+                    .push(qb.state(s, l, snap_x, rest_d, &mut local_morse));
+            }
+        }
         e.offd = off_diagonals
             .iter()
             .map(|&(i, j, k, l, a, mu)| {
@@ -1366,15 +1497,17 @@ impl System {
     }
 
     /// Pure snapshot evaluator for parallel post-batch Rayon processing on
-    /// linear Q-atom systems (empty `q_bonded`, no foreign work or Correction):
+    /// linear Q-atom systems (pure-Morse `q_bonded`, no foreign work):
     /// runs the exact `0..nb` block loop of `qp_energy_fast` and `qw_energy_fast`
-    /// in fixed block order so `e.q`, `e.qw`, and `e.restraints` are bit-identical
-    /// to CPU fast mode across CPU thread counts (`m1` == `m4` == `m10`).
+    /// in fixed block order so `e.q`, `e.qw`, `e.q_bonded`, and `e.restraints`
+    /// are bit-identical to CPU fast mode across CPU thread counts (`m1` == `m4` == `m10`).
     #[allow(clippy::too_many_arguments)]
     fn eval_observed_snapshot_linear_sync(
         sp: &SolutePairs,
         sv: &Solvent,
+        bonded: &BondedTerms,
         qp: &QPairs,
+        qb: &crate::qbonded::QBonded,
         qp_list: &[crate::qnonbonded::QPPair],
         qw_list: &[usize],
         lambdas: &[f64],
@@ -1409,6 +1542,10 @@ impl System {
             born: born.to_vec(),
             ..Energies::default()
         };
+        if Self::has_water_bonded(bonded) {
+            [e.w_bond, e.w_angle, e.w_torsion, e.w_improper] =
+                Self::eval_solvent_bonded_fast(bonded, snap_x, scratch_d);
+        }
         e.restraints = input_restraints.energy(lambdas, snap_x, scratch_d);
         for k in 0..nb {
             let mut o_q = vec![QEnergies::default(); ns];
@@ -1448,7 +1585,19 @@ impl System {
             a.qp_el += v.qp_el;
             a.qp_vdw += v.qp_vdw;
         }
-        e.q_bonded.resize(ns, [0.0; 4]);
+        if qb.bonds.is_empty()
+            && qb.angles.is_empty()
+            && qb.torsions.is_empty()
+            && qb.impropers.is_empty()
+        {
+            e.q_bonded.resize(ns, [0.0; 4]);
+        } else {
+            let mut local_morse = crate::qbonded::MorseState::new(qb.bonds.len());
+            for (s, &l) in lambdas.iter().enumerate() {
+                e.q_bonded
+                    .push(qb.state(s, l, snap_x, scratch_d, &mut local_morse));
+            }
+        }
         e.offd = off_diagonals
             .iter()
             .map(|&(i, j, k, l, a, mu)| {
@@ -1498,6 +1647,7 @@ impl System {
         let saved_tscale_excl = self.tscale_excl;
         let saved_last_tfree = self.last_tfree;
         let saved_shells = self.restraints.shells.clone();
+        let saved_morse = self.morse.clone();
 
         let inject_at = self.metal_inject_batch_error_step.take();
         let requests: Vec<BatchStepRequest> = specs
@@ -1523,6 +1673,7 @@ impl System {
                 self.tscale_excl,
                 self.last_tfree,
                 &self.restraints,
+                &self.morse,
                 with_q,
                 &requests,
             )?;
@@ -1537,6 +1688,7 @@ impl System {
             saved_tscale_excl,
             saved_last_tfree,
             saved_shells,
+            saved_morse,
             any_rebuild,
             with_q,
         }))
@@ -1571,6 +1723,7 @@ impl System {
             saved_tscale_excl,
             saved_last_tfree,
             saved_shells,
+            saved_morse,
             any_rebuild,
             with_q,
         } = pending;
@@ -1587,13 +1740,14 @@ impl System {
                     self.tscale_excl,
                     self.last_tfree,
                     &self.restraints,
+                    &self.morse,
                     with_q,
                     &requests,
                 )?;
             }
             let finish = {
                 let gpu = self.gpu.as_mut().expect("Metal active");
-                gpu.finish_gpu_batch(x, v, &mut self.restraints.shells)
+                gpu.finish_gpu_batch(x, v, &mut self.restraints.shells, &mut self.morse)
             };
             match finish {
                 BatchFinish::Ok(out) => {
@@ -1607,6 +1761,7 @@ impl System {
                     self.tscale_excl = saved_tscale_excl;
                     self.last_tfree = saved_last_tfree;
                     self.restraints.shells = saved_shells.clone();
+                    self.morse = saved_morse.clone();
                     if attempt == 1 {
                         break;
                     }
@@ -1637,6 +1792,7 @@ impl System {
             self.tscale_excl = saved_tscale_excl;
             self.last_tfree = saved_last_tfree;
             self.restraints.shells = saved_shells;
+            self.morse = saved_morse;
             self.hot_atoms.clear();
             if (self.gpu_lists_dirty || any_rebuild) && !specs[0].rebuild_lists {
                 let ex = if self.gpu_lists_dirty {
@@ -1711,10 +1867,7 @@ impl System {
             && crate::par::threads() > 1
             && self.q.as_ref().is_some_and(|(qp, qb)| {
                 qp.nonlinear.as_deref().is_some_and(|nl| !nl.general)
-                    && qb.bonds.is_empty()
-                    && qb.angles.is_empty()
-                    && qb.torsions.is_empty()
-                    && qb.impropers.is_empty()
+                    && Self::q_bonded_pure_morse(qb, self.lambdas.len())
             })
             && self
                 .foreign
@@ -1724,11 +1877,7 @@ impl System {
             && crate::par::threads() > 1
             && self.foreign.is_none()
             && self.q.as_ref().is_some_and(|(qp, qb)| {
-                qp.nonlinear.is_none()
-                    && qb.bonds.is_empty()
-                    && qb.angles.is_empty()
-                    && qb.torsions.is_empty()
-                    && qb.impropers.is_empty()
+                qp.nonlinear.is_none() && Self::q_bonded_pure_morse(qb, self.lambdas.len())
             });
 
         let n_coords = 3 * self.natom;
@@ -1736,9 +1885,10 @@ impl System {
             use rayon::prelude::*;
             let t_obs = std::time::Instant::now();
             let steps = outcome.steps;
-            let (sp, sv, lambdas, qp_list, qw_list, input_restraints, born, off_diagonals) = (
+            let (sp, sv, bonded, lambdas, qp_list, qw_list, input_restraints, born, off_diagonals) = (
                 &self.sp,
                 &self.sv,
+                &self.bonded,
                 &self.lambdas,
                 &self.qp_list,
                 &self.qw_list,
@@ -1746,7 +1896,7 @@ impl System {
                 &self.born,
                 &self.off_diagonals,
             );
-            let (qp, _) = self.q.as_ref().expect("Q atoms");
+            let (qp, qb) = self.q.as_ref().expect("Q atoms");
             let nl = qp.nonlinear.as_deref().expect("nonlinear");
             let foreign = self.foreign.as_ref();
             let fast = self.fast();
@@ -1760,7 +1910,9 @@ impl System {
                         let e = Self::eval_observed_snapshot_sync(
                             sp,
                             sv,
+                            bonded,
                             qp,
+                            qb,
                             nl,
                             qp_list,
                             qw_list,
@@ -1802,9 +1954,10 @@ impl System {
             use rayon::prelude::*;
             let t_obs = std::time::Instant::now();
             let steps = outcome.steps;
-            let (sp, sv, lambdas, qp_list, qw_list, input_restraints, born, off_diagonals) = (
+            let (sp, sv, bonded, lambdas, qp_list, qw_list, input_restraints, born, off_diagonals) = (
                 &self.sp,
                 &self.sv,
+                &self.bonded,
                 &self.lambdas,
                 &self.qp_list,
                 &self.qw_list,
@@ -1812,7 +1965,7 @@ impl System {
                 &self.born,
                 &self.off_diagonals,
             );
-            let (qp, _) = self.q.as_ref().expect("Q atoms");
+            let (qp, qb) = self.q.as_ref().expect("Q atoms");
             let eval_results: Vec<(usize, Energies)> = obs_indices
                 .into_par_iter()
                 .map_init(
@@ -1823,7 +1976,9 @@ impl System {
                         let e = Self::eval_observed_snapshot_linear_sync(
                             sp,
                             sv,
+                            bonded,
                             qp,
+                            qb,
                             qp_list,
                             qw_list,
                             lambdas,
@@ -1988,6 +2143,10 @@ impl System {
         if nonlinear_energy_only {
             use rayon::prelude::*;
             let mut rest_d = vec![0.0; x.len()];
+            if Self::has_water_bonded(&self.bonded) {
+                [e.w_bond, e.w_angle, e.w_torsion, e.w_improper] =
+                    Self::eval_solvent_bonded_fast(&self.bonded, x, &mut rest_d);
+            }
             e.restraints = self.input_restraints.energy(&self.lambdas, x, &mut rest_d);
             let (qp, qb) = self.q.as_ref().expect("Q atoms");
             let nl = qp.nonlinear.as_deref().expect("nonlinear");
@@ -2060,6 +2219,10 @@ impl System {
         }
         let (bufs_blocks, bufs_rest) = bufs.split_at_mut(nb);
         bufs_rest[0].fill(0.0);
+        if Self::has_water_bonded(&self.bonded) {
+            [e.w_bond, e.w_angle, e.w_torsion, e.w_improper] =
+                Self::eval_solvent_bonded_fast(&self.bonded, x, &mut bufs_rest[0]);
+        }
         e.restraints = self
             .input_restraints
             .energy(&self.lambdas, x, &mut bufs_rest[0]);
@@ -2140,7 +2303,7 @@ impl System {
             .as_ref()
             .map_or(0.0, |lrf| lrf.energy(&self.sp, x, d));
         [e.bond, e.angle, e.torsion, e.improper] = self.cpu_solute_bonded_terms(x, d);
-        [e.w_bond, e.w_angle, e.w_torsion, e.w_improper] = [0.0; 4];
+        [e.w_bond, e.w_angle, e.w_torsion, e.w_improper] = self.cpu_solvent_bonded_terms(x, d);
         (e.fix, e.shell) = self.restraints.fix_shell(x, d);
         e.restraints = self.input_restraints.energy(&self.lambdas, x, d);
         if self.sv.nwat > 0 {
@@ -3065,6 +3228,7 @@ impl System {
         let (
             sp,
             sv,
+            bonded,
             lambdas,
             qp_list,
             qw_list,
@@ -3076,6 +3240,7 @@ impl System {
         ) = (
             &self.sp,
             &self.sv,
+            &self.bonded,
             &self.lambdas,
             &self.qp_list,
             &self.qw_list,
@@ -3085,6 +3250,7 @@ impl System {
             self.foreign.as_ref(),
             self.par.fast,
         );
+        let (_, qb) = self.q.as_ref().expect("Q atoms");
         let t_par = Instant::now();
         let fe = FullGpuEnergies::default();
         let n_coords = x.len();
@@ -3097,7 +3263,9 @@ impl System {
                         Self::eval_observed_snapshot_sync(
                             sp,
                             sv,
+                            bonded,
                             qp,
+                            qb,
                             nl,
                             qp_list,
                             qw_list,
@@ -3125,7 +3293,9 @@ impl System {
                         Self::eval_observed_snapshot_linear_sync(
                             sp,
                             sv,
+                            bonded,
                             qp,
+                            qb,
                             qp_list,
                             qw_list,
                             lambdas,

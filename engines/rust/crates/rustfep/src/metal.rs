@@ -33,13 +33,14 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::bonded::{BondedTerms, FF_AMBER, FF_CHARMM, FF_GROMOS};
-use crate::fep::{PI_F32, SoftcoreMethod};
+use crate::fep::{MAX_STATES, PI_F32, SoftcoreMethod};
 use crate::lincs::{FATAL_ERROR as LINCS_FATAL_ERROR, Lincs};
 use crate::lrf::Lrf;
 use crate::md::{BOLTZ, ExcludedThermostat, Temperatures};
 use crate::neighbours::{ATOM_MASK, NeighbourTable};
 use crate::nonbonded::{Pair, SolutePairs};
 use crate::prestrain::InputRestraints;
+use crate::qbonded::{MorseState, QBonded};
 use crate::qnonbonded::{QPPair, QPairs};
 use crate::restraints::{Shell, SphereRestraints};
 use crate::settle::Settle;
@@ -162,6 +163,11 @@ const Q_LINEAR_SHADER: &str = include_str!("metal_shaders/q_linear.metal");
 /// Double-single (`Ds`) SHAKE constraint kernels for Q main and Q dev strict rules (Increment 10 / C1).
 const SHAKE_SHADER: &str = include_str!("metal_shaders/shake.metal");
 
+/// Q-atom bonded terms, LJ code-2 exponential Q-Q pairs, multi-state Q-atom
+/// reduction, `seq` mode 1/2 centre restraints, and solvent/flexible-water
+/// bonded terms (Increment 11 / C2).
+const C2_SHADER: &str = include_str!("metal_shaders/c2_terms.metal");
+
 /// Element types of [`Shared`] buffers: plain `f32`/`u32` data without
 /// padding, valid for every bit pattern (implemented below only for such
 /// types; the trait is private to this module).
@@ -236,6 +242,18 @@ impl Plain for GpuShakeMol {}
 impl Plain for GpuShakeAtom {}
 impl Plain for GpuShakeConstr {}
 impl Plain for ShakeUniforms {}
+impl Plain for AuxQqExp {}
+impl Plain for AuxQqExpUniforms {}
+impl Plain for AuxSeqGroup {}
+impl Plain for AuxSeqMember {}
+impl Plain for WaterBondedUniforms {}
+impl Plain for GpuQBond {}
+impl Plain for GpuQBondState {}
+impl Plain for GpuQAngle {}
+impl Plain for GpuQUrey {}
+impl Plain for GpuQTorsion {}
+impl Plain for GpuQImproper {}
+impl Plain for QBondedUniforms {}
 
 /// The shader's `Atom`: position words, charge and type (32 bytes).
 #[repr(C)]
@@ -1078,6 +1096,207 @@ struct ShakeUniforms {
     pad2: u32,
 }
 
+/// Linear Q-Q LJ code-2 (exponential repulsion) entry for `aux_qq_exp` (48 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct AuxQqExp {
+    i: u32,
+    j: u32,
+    slot_i: u32,
+    slot_j: u32,
+    a: f32,
+    b: f32,
+    b_lib: f32,
+    sc: f32,
+    qq: f32,
+    lam: f32,
+    has_lib_disp: u32,
+    pad: u32,
+}
+
+/// Uniforms for `aux_qq_exp` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct AuxQqExpUniforms {
+    n_qq: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
+/// Group descriptor for `aux_seq_center` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct AuxSeqGroup {
+    start: u32,
+    count: u32,
+    pad0: u32,
+    pad1: u32,
+}
+
+/// Member record for `aux_seq_center` (48 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct AuxSeqMember {
+    atom: u32,
+    slot: u32,
+    w_pos: f32,
+    w_force: f32,
+    x0_hi: [f32; 3],
+    pad0: f32,
+    x0_lo: [f32; 3],
+    pad1: f32,
+}
+
+/// Uniforms for `water_bonded_terms` (64 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct WaterBondedUniforms {
+    nbonds: u32,
+    nangles: u32,
+    ntors: u32,
+    nimps: u32,
+    angle_tid0: u32,
+    tors_tid0: u32,
+    imp_tid0: u32,
+    total_tids: u32,
+    bond_slot0: u32,
+    angle_slot0: u32,
+    tors_slot0: u32,
+    imp_slot0: u32,
+    ff_type: u32,
+    qgpu_singularity: u32,
+    two_pi: f32,
+    pad0: u32,
+}
+
+/// Q-atom bond descriptor for `q_bonded_bonds` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct GpuQBond {
+    i: u32,
+    j: u32,
+    pad0: u32,
+    pad1: u32,
+}
+
+/// Per-(bond, state) record for `q_bonded_bonds` (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct GpuQBondState {
+    active: u32,
+    slot_i: u32,
+    slot_j: u32,
+    pad: u32,
+    dmz: f32,
+    amz: f32,
+    r0: f32,
+    fk: f32,
+}
+
+/// Active (angle, state) record for `q_bonded_rest` (64 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct GpuQAngle {
+    i: u32,
+    j: u32,
+    k: u32,
+    state: u32,
+    slot_i: u32,
+    slot_j0: u32,
+    slot_j1: u32,
+    slot_k: u32,
+    couple_bond: i32,
+    bi: u32,
+    bj: u32,
+    pad: u32,
+    fk: f32,
+    ang0: f32,
+    lam: f32,
+    pad2: f32,
+}
+
+/// Coupled CHARMM Urey-Bradley record for `q_bonded_rest` (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct GpuQUrey {
+    i: u32,
+    k: u32,
+    state: u32,
+    couple_bond: u32,
+    bi: u32,
+    bj: u32,
+    ureyfk: f32,
+    ureyr0: f32,
+}
+
+/// Active (torsion, state) record for `q_bonded_rest` (80 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct GpuQTorsion {
+    i: u32,
+    j: u32,
+    k: u32,
+    l: u32,
+    state: u32,
+    slot0: u32,
+    couple_bond: i32,
+    bi: u32,
+    bj: u32,
+    rmult_abs_int: u32,
+    rmult_sign: i32,
+    pad: u32,
+    fk: f32,
+    rmult: f32,
+    deltor: f32,
+    lam: f32,
+    phase_sin: f32,
+    phase_cos: f32,
+    limit_k: f32,
+    pad2: f32,
+}
+
+/// Active (improper, state) record for `q_bonded_rest` (64 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct GpuQImproper {
+    i: u32,
+    j: u32,
+    k: u32,
+    l: u32,
+    state: u32,
+    slot0: u32,
+    couple_bond: i32,
+    couple_flag: u32,
+    bi: u32,
+    bj: u32,
+    fk: f32,
+    imp0: f32,
+    lam: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
+}
+
+/// Uniforms for `q_bonded_bonds` and `q_bonded_rest` (112 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct QBondedUniforms {
+    nstates: u32,
+    n_qbonds: u32,
+    n_qangles: u32,
+    n_qurey: u32,
+    n_qtors: u32,
+    n_qimps: u32,
+    urey_tid0: u32,
+    tors_tid0: u32,
+    imp_tid0: u32,
+    rest_total_tids: u32,
+    qgpu_singularity: u32,
+    two_pi: f32,
+    lambdas: [f32; 16],
+}
+
 const _: () = assert!(size_of::<QpQStateBeutler>() == 32);
 const _: () = assert!(size_of::<QpLjBeutler>() == 16);
 const _: () = assert!(size_of::<QwQStateBeutler>() == 48);
@@ -1274,7 +1493,7 @@ struct QKeyC1 {
     qvdw_flag: bool,
     crg_ow: u32,
     crg_hw: u32,
-    lambdas: [u64; 2],
+    lambdas: Vec<u64>,
     table_lambdas: Vec<u64>,
     list_gen: u64,
 }
@@ -1286,6 +1505,8 @@ struct QState {
     qw_pipe: Pipeline,
     qw_q_pipe: Pipeline,
     q_reduce_pipe: Pipeline,
+    q_reduce_multi_pipe: Pipeline,
+    q_reduce_multi_width: usize,
     qp_beutler_pipe: Pipeline,
     qp_q_beutler_pipe: Pipeline,
     qw_beutler_pipe: Pipeline,
@@ -1318,8 +1539,14 @@ struct QState {
     /// by `combine_forces` / `combine_and_leap_grad`.
     q_reduce_atoms: Shared<u32>,
     q_reduce_slots: Shared<[u32; 4]>,
-    /// Per-atom index into `q_reduce_slots` (`u16::MAX` for non-Q atoms).
+    /// Per-atom index into `q_reduce_slots` (`u16::MAX` for non-Q atoms, or for all
+    /// atoms when `q_reduce_multi` is active so Phase 3 reads `q_out` written by
+    /// `q_reduce_multi`).
     q_atom_reduce_idx: Shared<u16>,
+    /// CSR slot lists for `nstates != 2`, read by `q_reduce_multi`.
+    q_reduce_multi_offsets: Shared<u32>,
+    q_reduce_multi_slots: Shared<u32>,
+    q_reduce_multi: bool,
     uniforms: Shared<QUniforms>,
     uni: QUniforms,
     /// Host mirror of GPU-covered solute partners and waters.
@@ -1872,6 +2099,8 @@ struct AuxKey {
     angle: Vec<(usize, usize, usize, u64, u64, usize)>,
     wall: Vec<(usize, usize, u64, u64, u64, u64, bool)>,
     xwcent: [u64; 3],
+    water_bonded: Option<BondedKey>,
+    q_bonded: Option<QBonded>,
 }
 
 struct AuxState {
@@ -1881,13 +2110,32 @@ struct AuxState {
     c1_uniforms: Shared<AuxQqC1Uniforms>,
     c1_kind: QKind,
     c1_n_qq: usize,
+    qqs_exp: Shared<AuxQqExp>,
+    exp_uniforms: Shared<AuxQqExpUniforms>,
+    n_qq_exp: usize,
+    seq_groups: Shared<AuxSeqGroup>,
+    seq_members: Shared<AuxSeqMember>,
+    n_seq_groups: usize,
+    wb_bonds: Shared<GpuBond>,
+    wb_angles: Shared<GpuAngle>,
+    wb_torsions: Shared<GpuTorsion>,
+    wb_impropers: Shared<GpuImproper>,
+    wb_uniforms: Shared<WaterBondedUniforms>,
+    wb_uni: WaterBondedUniforms,
+    qb_bonds: Shared<GpuQBond>,
+    qb_bond_states: Shared<GpuQBondState>,
+    qb_angles: Shared<GpuQAngle>,
+    qb_ureys: Shared<GpuQUrey>,
+    qb_torsions: Shared<GpuQTorsion>,
+    qb_impropers: Shared<GpuQImproper>,
+    qb_morse_persist: Shared<[f32; 4]>,
+    qb_morse_by_state: Shared<[f32; 4]>,
+    qb_uniforms: Shared<QBondedUniforms>,
+    qb_uni: QBondedUniforms,
     poses: Shared<AuxPos>,
     dists: Shared<AuxDist>,
     angles: Shared<AuxAngle>,
     walls: Shared<AuxWall>,
-    slots: Shared<[f32; 3]>,
-    atom_offsets: Shared<u32>,
-    atom_slots: Shared<u32>,
     uniforms: Shared<AuxUniforms>,
     uni: AuxUniforms,
     key: Option<AuxKey>,
@@ -1904,6 +2152,11 @@ struct FullState {
     aux_pipe: Pipeline,
     aux_qq_beutler_pipe: Pipeline,
     aux_qq_linear_pipe: Pipeline,
+    aux_qq_exp_pipe: Pipeline,
+    aux_seq_center_pipe: Pipeline,
+    water_bonded_pipe: Pipeline,
+    q_bonded_bonds_pipe: Pipeline,
+    q_bonded_rest_pipe: Pipeline,
     wpol_shells_pipe: Pipeline,
     combine_pipe_grad: Pipeline,
     combine_leap_pipe: Pipeline,
@@ -1926,6 +2179,10 @@ struct FullState {
     aux_width: usize,
     aux_qq_beutler_width: usize,
     aux_qq_linear_width: usize,
+    aux_qq_exp_width: usize,
+    water_bonded_width: usize,
+    q_bonded_bonds_width: usize,
+    q_bonded_rest_width: usize,
     combine_grad_width: usize,
     combine_leap_width: usize,
 }
@@ -1937,6 +2194,15 @@ pub enum FullTerm {
     Restraints,
     Watpol,
     Qq,
+}
+
+/// Which C2 term to evaluate in isolation in [`MetalPairs::check_c2_isolated`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum C2Term {
+    QBonded,
+    WaterBonded,
+    QqExp,
+    SeqCenter,
 }
 
 fn split_hi_lo(v: f64) -> (f32, f32) {
@@ -2254,6 +2520,7 @@ struct PendingBatch {
     with_bonded: bool,
     with_q: bool,
     with_wpol: bool,
+    with_qbonds: bool,
     nsh: usize,
     rwat_bits: u64,
     fk_wsphere_bits: u64,
@@ -2465,6 +2732,7 @@ struct GpuResident {
     key: Option<IntegratorKey>,
     active: bool,
     state_resident: bool,
+    morse_resident: bool,
     last_downloaded_x: Vec<f64>,
     last_downloaded_v: Vec<f64>,
     last_downloaded_thermo: Option<[u64; 6]>,
@@ -2961,6 +3229,21 @@ impl MetalPairs {
         let shake_general_pipe = compile_pipe(&shake_lib, "SHAKE", "shake_general_components")?;
         let inject_batch_error_pipe = compile_pipe(&shake_lib, "SHAKE", "inject_batch_error")?;
 
+        let c2_lib = device
+            .newLibraryWithSource_options_error(&NSString::from_str(C2_SHADER), Some(&options))
+            .map_err(|e| {
+                format!(
+                    "Metal: C2 shader compilation failed: {}",
+                    e.localizedDescription()
+                )
+            })?;
+        let q_reduce_multi_pipe = compile_pipe(&c2_lib, "C2", "q_reduce_multi")?;
+        let aux_qq_exp_pipe = compile_pipe(&c2_lib, "C2", "aux_qq_exp")?;
+        let aux_seq_center_pipe = compile_pipe(&c2_lib, "C2", "aux_seq_center")?;
+        let water_bonded_pipe = compile_pipe(&c2_lib, "C2", "water_bonded_terms")?;
+        let q_bonded_bonds_pipe = compile_pipe(&c2_lib, "C2", "q_bonded_bonds")?;
+        let q_bonded_rest_pipe = compile_pipe(&c2_lib, "C2", "q_bonded_rest")?;
+
         let bonded_src_grad = format!("#define WANT_ENERGIES 0\n{BONDED_SHADER}");
         let bonded_lib = device
             .newLibraryWithSource_options_error(
@@ -3144,6 +3427,8 @@ impl MetalPairs {
                 && qp_q_linear_pipe.maxTotalThreadsPerThreadgroup() >= 128
                 && qw_linear_pipe.maxTotalThreadsPerThreadgroup() >= 128
                 && qw_q_linear_pipe.maxTotalThreadsPerThreadgroup() >= 256
+                && aux_seq_center_pipe.maxTotalThreadsPerThreadgroup() >= 256
+                && aux_seq_center_pipe.threadExecutionWidth() == 32
                 && qp_q_pipe.threadExecutionWidth() == 32
                 && qw_pipe.threadExecutionWidth() == 32
                 && qw_q_pipe.threadExecutionWidth() == 32
@@ -3174,6 +3459,11 @@ impl MetalPairs {
         let aux_width = aux_pipe.threadExecutionWidth().max(1);
         let aux_qq_beutler_width = aux_qq_beutler_pipe.threadExecutionWidth().max(1);
         let aux_qq_linear_width = aux_qq_linear_pipe.threadExecutionWidth().max(1);
+        let q_reduce_multi_width = q_reduce_multi_pipe.threadExecutionWidth().max(1);
+        let aux_qq_exp_width = aux_qq_exp_pipe.threadExecutionWidth().max(1);
+        let water_bonded_width = water_bonded_pipe.threadExecutionWidth().max(1);
+        let q_bonded_bonds_width = q_bonded_bonds_pipe.threadExecutionWidth().max(1);
+        let q_bonded_rest_width = q_bonded_rest_pipe.threadExecutionWidth().max(1);
         let combine_grad_width = combine_pipe_grad.threadExecutionWidth().max(1);
         let combine_leap_width = combine_leap_pipe.threadExecutionWidth().max(1);
         let lincs_width = lincs_pipe.threadExecutionWidth().max(1);
@@ -3217,6 +3507,8 @@ impl MetalPairs {
             qw_pipe,
             qw_q_pipe,
             q_reduce_pipe,
+            q_reduce_multi_pipe,
+            q_reduce_multi_width,
             qp_beutler_pipe,
             qp_q_beutler_pipe,
             qw_beutler_pipe,
@@ -3247,6 +3539,9 @@ impl MetalPairs {
             q_reduce_atoms: Shared::new(&device, 1)?,
             q_reduce_slots: Shared::new(&device, 1)?,
             q_atom_reduce_idx,
+            q_reduce_multi_offsets: Shared::new(&device, 1)?,
+            q_reduce_multi_slots: Shared::new(&device, 1)?,
+            q_reduce_multi: false,
             uniforms: q_uniforms,
             uni: q_uni,
             host_qp_partners: Vec::new(),
@@ -3265,6 +3560,11 @@ impl MetalPairs {
             aux_pipe,
             aux_qq_beutler_pipe,
             aux_qq_linear_pipe,
+            aux_qq_exp_pipe,
+            aux_seq_center_pipe,
+            water_bonded_pipe,
+            q_bonded_bonds_pipe,
+            q_bonded_rest_pipe,
             wpol_shells_pipe,
             combine_pipe_grad,
             combine_leap_pipe,
@@ -3299,13 +3599,32 @@ impl MetalPairs {
                 c1_uniforms: Shared::new(&device, 1)?,
                 c1_kind: QKind::None,
                 c1_n_qq: 0,
+                qqs_exp: Shared::new(&device, 1)?,
+                exp_uniforms: Shared::new(&device, 1)?,
+                n_qq_exp: 0,
+                seq_groups: Shared::new(&device, 1)?,
+                seq_members: Shared::new(&device, 1)?,
+                n_seq_groups: 0,
+                wb_bonds: Shared::new(&device, 1)?,
+                wb_angles: Shared::new(&device, 1)?,
+                wb_torsions: Shared::new(&device, 1)?,
+                wb_impropers: Shared::new(&device, 1)?,
+                wb_uniforms: Shared::new(&device, 1)?,
+                wb_uni: WaterBondedUniforms::default(),
+                qb_bonds: Shared::new(&device, 1)?,
+                qb_bond_states: Shared::new(&device, 1)?,
+                qb_angles: Shared::new(&device, 1)?,
+                qb_ureys: Shared::new(&device, 1)?,
+                qb_torsions: Shared::new(&device, 1)?,
+                qb_impropers: Shared::new(&device, 1)?,
+                qb_morse_persist: Shared::new(&device, 1)?,
+                qb_morse_by_state: Shared::new(&device, 1)?,
+                qb_uniforms: Shared::new(&device, 1)?,
+                qb_uni: QBondedUniforms::default(),
                 poses: Shared::new(&device, 1)?,
                 dists: Shared::new(&device, 1)?,
                 angles: Shared::new(&device, 1)?,
                 walls: Shared::new(&device, 1)?,
-                slots: Shared::new(&device, 1)?,
-                atom_offsets: Shared::new(&device, natom + 1)?,
-                atom_slots: Shared::new(&device, 1)?,
                 uniforms: Shared::new(&device, 1)?,
                 uni: AuxUniforms::default(),
                 key: None,
@@ -3320,6 +3639,10 @@ impl MetalPairs {
             aux_width,
             aux_qq_beutler_width,
             aux_qq_linear_width,
+            aux_qq_exp_width,
+            water_bonded_width,
+            q_bonded_bonds_width,
+            q_bonded_rest_width,
             combine_grad_width,
             combine_leap_width,
         };
@@ -3390,6 +3713,7 @@ impl MetalPairs {
             key: None,
             active: false,
             state_resident: false,
+            morse_resident: false,
             last_downloaded_x: Vec::new(),
             last_downloaded_v: Vec::new(),
             last_downloaded_thermo: None,
@@ -4220,6 +4544,7 @@ impl MetalPairs {
         self.q.key = Some(key);
         self.q.key_c1 = None;
         self.q.active = true;
+        self.q.q_reduce_multi = false;
         self.q.batch_kind = QKind::Gapsys;
         Ok(())
     }
@@ -4290,7 +4615,7 @@ impl MetalPairs {
             qvdw_flag: qp.qvdw_flag,
             crg_ow: sv.crg_ow.to_bits(),
             crg_hw: sv.crg_hw.to_bits(),
-            lambdas: [lambdas[0].to_bits(), lambdas[1].to_bits()],
+            lambdas: lambdas.iter().map(|v| v.to_bits()).collect(),
             table_lambdas: nl.table_lambdas.clone(),
             list_gen: self.q.list_gen,
         };
@@ -4298,6 +4623,7 @@ impl MetalPairs {
             if self.q.batch_kind != QKind::Beutler {
                 self.q.q_out.as_mut_slice().fill([0.0; 8]);
                 self.q.batch_kind = QKind::Beutler;
+                self.q.q_reduce_multi = false;
             }
             return Ok(true);
         }
@@ -4546,6 +4872,7 @@ impl MetalPairs {
         self.q.uni = qu;
         self.q.uniforms.as_mut_slice()[0] = qu;
         self.q.key_c1 = Some(key);
+        self.q.q_reduce_multi = false;
         self.q.batch_kind = QKind::Beutler;
         Ok(true)
     }
@@ -4559,7 +4886,8 @@ impl MetalPairs {
     ) -> Result<bool, String> {
         self.q.active = false;
         self.q.key = None;
-        if qp.nstates != 2 || lambdas.len() != 2 || qp.iqseq.is_empty() {
+        let ns = qp.nstates;
+        if !(1..=MAX_STATES).contains(&ns) || lambdas.len() != ns || qp.iqseq.is_empty() {
             self.q.batch_kind = QKind::None;
             return Ok(false);
         }
@@ -4573,7 +4901,7 @@ impl MetalPairs {
             qvdw_flag: qp.qvdw_flag,
             crg_ow: sv.crg_ow.to_bits(),
             crg_hw: sv.crg_hw.to_bits(),
-            lambdas: [lambdas[0].to_bits(), lambdas[1].to_bits()],
+            lambdas: lambdas.iter().map(|v| v.to_bits()).collect(),
             table_lambdas: Vec::new(),
             list_gen: self.q.list_gen,
         };
@@ -4581,6 +4909,7 @@ impl MetalPairs {
             if self.q.batch_kind != QKind::Linear {
                 self.q.q_out.as_mut_slice().fill([0.0; 8]);
                 self.q.batch_kind = QKind::Linear;
+                self.q.q_reduce_multi = ns != 2;
             }
             return Ok(true);
         }
@@ -4632,10 +4961,19 @@ impl MetalPairs {
 
         let mut qp_qstates = Vec::new();
         let mut qp_lj = Vec::new();
-        let mut q_slots = vec![[u32::MAX; 4]; nqat];
+        let mut q_slots_2 = if ns == 2 {
+            vec![[u32::MAX; 4]; nqat]
+        } else {
+            Vec::new()
+        };
+        let mut q_slots_multi: Vec<Vec<u32>> = if ns != 2 {
+            vec![Vec::new(); nqat]
+        } else {
+            Vec::new()
+        };
         for iq in 0..nqat {
             let atom = qp.iqseq[iq];
-            for s in 0..2 {
+            for s in 0..ns {
                 if lambdas[s] == 0.0 {
                     continue;
                 }
@@ -4665,7 +5003,11 @@ impl MetalPairs {
                         pad: 0.0,
                     });
                 }
-                q_slots[iq][s] = lj_row;
+                if ns == 2 {
+                    q_slots_2[iq][s] = lj_row;
+                } else {
+                    q_slots_multi[iq].push(lj_row);
+                }
                 qp_qstates.push(QpQStateLinear {
                     atom: atom as u32,
                     lj_row,
@@ -4681,7 +5023,7 @@ impl MetalPairs {
             let ns_sol = sp.nat_solute;
             for iq in 0..nqat {
                 let atom = qp.iqseq[iq];
-                for s in 0..2 {
+                for s in 0..ns {
                     if lambdas[s] == 0.0 {
                         continue;
                     }
@@ -4751,7 +5093,11 @@ impl MetalPairs {
                     }
                     let h_has_lj = u32::from(h_lj[0] != 0.0 || h_lj[1] != 0.0);
                     let slot = qw_qstates.len() as u32;
-                    q_slots[iq][2 + s] = slot;
+                    if ns == 2 {
+                        q_slots_2[iq][2 + s] = slot;
+                    } else {
+                        q_slots_multi[iq].push(slot | 0x8000_0000u32);
+                    }
                     qw_h_lj.push(QpLjLinear {
                         c12: f32_chk(h_lj[0]),
                         c6: f32_chk(h_lj[1]),
@@ -4782,24 +5128,37 @@ impl MetalPairs {
         }
 
         let mut q_reduce_atoms = Vec::with_capacity(nqat);
-        let mut q_reduce_slots = Vec::with_capacity(nqat);
+        let mut q_reduce_slots = Vec::new();
+        let mut q_reduce_multi_offsets = Vec::new();
+        let mut q_reduce_multi_slots = Vec::new();
         let mut q_atom_reduce_idx = vec![u16::MAX; self.natom];
-        for iq in 0..nqat {
-            let mut slots = q_slots[iq];
-            if qp_partners.is_empty() {
-                slots[0] = u32::MAX;
-                slots[1] = u32::MAX;
-            }
-            if slots != [u32::MAX; 4] {
-                let idx = q_reduce_atoms.len();
-                if idx >= u16::MAX as usize {
-                    self.q.batch_kind = QKind::None;
-                    return Ok(false);
+        if ns == 2 {
+            for iq in 0..nqat {
+                let mut slots = q_slots_2[iq];
+                if qp_partners.is_empty() {
+                    slots[0] = u32::MAX;
+                    slots[1] = u32::MAX;
                 }
-                let atom = qp.iqseq[iq];
-                q_atom_reduce_idx[atom] = idx as u16;
-                q_reduce_atoms.push(atom as u32);
-                q_reduce_slots.push(slots);
+                if slots != [u32::MAX; 4] {
+                    let idx = q_reduce_atoms.len();
+                    if idx >= u16::MAX as usize {
+                        self.q.batch_kind = QKind::None;
+                        return Ok(false);
+                    }
+                    let atom = qp.iqseq[iq];
+                    q_atom_reduce_idx[atom] = idx as u16;
+                    q_reduce_atoms.push(atom as u32);
+                    q_reduce_slots.push(slots);
+                }
+            }
+        } else {
+            q_reduce_multi_offsets.push(0u32);
+            for iq in 0..nqat {
+                if !q_slots_multi[iq].is_empty() {
+                    q_reduce_atoms.push(qp.iqseq[iq] as u32);
+                    q_reduce_multi_slots.extend_from_slice(&q_slots_multi[iq]);
+                    q_reduce_multi_offsets.push(q_reduce_multi_slots.len() as u32);
+                }
             }
         }
 
@@ -4856,12 +5215,29 @@ impl MetalPairs {
         }
         if self.q.q_reduce_atoms.len < q_reduce_atoms.len() {
             self.q.q_reduce_atoms = Shared::new(&self.device, q_reduce_atoms.len().max(1))?;
-            self.q.q_reduce_slots = Shared::new(&self.device, q_reduce_slots.len().max(1))?;
         }
         self.q.q_reduce_atoms.as_mut_slice()[..q_reduce_atoms.len()]
             .copy_from_slice(&q_reduce_atoms);
-        self.q.q_reduce_slots.as_mut_slice()[..q_reduce_slots.len()]
-            .copy_from_slice(&q_reduce_slots);
+        if ns == 2 {
+            if self.q.q_reduce_slots.len < q_reduce_slots.len() {
+                self.q.q_reduce_slots = Shared::new(&self.device, q_reduce_slots.len().max(1))?;
+            }
+            self.q.q_reduce_slots.as_mut_slice()[..q_reduce_slots.len()]
+                .copy_from_slice(&q_reduce_slots);
+        } else {
+            if self.q.q_reduce_multi_offsets.len < q_reduce_multi_offsets.len() {
+                self.q.q_reduce_multi_offsets =
+                    Shared::new(&self.device, q_reduce_multi_offsets.len().max(1))?;
+            }
+            self.q.q_reduce_multi_offsets.as_mut_slice()[..q_reduce_multi_offsets.len()]
+                .copy_from_slice(&q_reduce_multi_offsets);
+            if self.q.q_reduce_multi_slots.len < q_reduce_multi_slots.len() {
+                self.q.q_reduce_multi_slots =
+                    Shared::new(&self.device, q_reduce_multi_slots.len().max(1))?;
+            }
+            self.q.q_reduce_multi_slots.as_mut_slice()[..q_reduce_multi_slots.len()]
+                .copy_from_slice(&q_reduce_multi_slots);
+        }
         self.q
             .q_atom_reduce_idx
             .as_mut_slice()
@@ -4885,6 +5261,7 @@ impl MetalPairs {
         self.q.uni = qu;
         self.q.uniforms.as_mut_slice()[0] = qu;
         self.q.key_c1 = Some(key);
+        self.q.q_reduce_multi = ns != 2;
         self.q.batch_kind = QKind::Linear;
         Ok(true)
     }
@@ -5231,6 +5608,31 @@ impl MetalPairs {
             height: 1,
             depth: 1,
         };
+        if self.q.q_reduce_multi {
+            encoder.setComputePipelineState(&self.q.q_reduce_multi_pipe);
+            for (index, buffer) in [
+                &self.q.q_reduce_atoms.buf,
+                &self.q.q_reduce_multi_offsets.buf,
+                &self.q.q_reduce_multi_slots.buf,
+                &self.q.qp_part.buf,
+                &self.q.qw_part.buf,
+                &self.q.q_out.buf,
+                &self.q.uniforms.buf,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // SAFETY: the seven bindings of `q_reduce_multi`, offset 0, buffers
+                // owned by `self`. Reads `qp_part`/`qw_part` written in Phase 1
+                // and writes validated unique Q-atom slots of `q_out`.
+                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+            }
+            encoder.dispatchThreads_threadsPerThreadgroup(
+                size(self.q.uni.n_q_reduce as usize),
+                size(self.q.q_reduce_multi_width),
+            );
+            return;
+        }
         let q_red_w = self.q.q_reduce_pipe.threadExecutionWidth().max(1);
         encoder.setComputePipelineState(&self.q.q_reduce_pipe);
         for (index, buffer) in [
@@ -7860,11 +8262,13 @@ impl MetalPairs {
         if !self.sync_fix_and_radial(sv, restraints)? {
             return Ok(false);
         }
-        self.sync_aux_inner(sp, input, qp, lambdas, false)
+        self.sync_aux_inner(sp, input, qp, None, None, lambdas, false)
     }
 
-    /// Syncs `fix_shell`/`radial` and `aux_terms` (including Beutler and linear
-    /// `Q–Q` + code-1/3 `Q–solute` fallback pairs) for the GPU-resident batch path.
+    /// Syncs `fix_shell`/`radial` and `aux_terms` (including Beutler/linear
+    /// `Q–Q` + fallback pairs, LJ code-2 exponential Q–Q, `seq` mode 1/2,
+    /// solvent/flexible-water bonded terms, and Q-atom bonded terms) for the
+    /// GPU-resident batch path.
     #[allow(clippy::too_many_arguments)]
     pub fn sync_full_terms_batch(
         &mut self,
@@ -7872,7 +8276,9 @@ impl MetalPairs {
         sv: &Solvent,
         restraints: &SphereRestraints,
         input: &InputRestraints,
+        bonded: &BondedTerms,
         qp: Option<&QPairs>,
+        qb: Option<&QBonded>,
         lambdas: &[f64],
     ) -> Result<bool, String> {
         assert!(
@@ -7882,7 +8288,7 @@ impl MetalPairs {
         if !self.sync_fix_and_radial(sv, restraints)? {
             return Ok(false);
         }
-        self.sync_aux_inner(sp, input, qp, lambdas, true)
+        self.sync_aux_inner(sp, input, qp, Some(bonded), qb, lambdas, true)
     }
 
     fn sync_fix_and_radial(
@@ -7991,18 +8397,35 @@ impl MetalPairs {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sync_aux_inner(
         &mut self,
         sp: &SolutePairs,
         input: &InputRestraints,
         qp: Option<&QPairs>,
+        bonded: Option<&BondedTerms>,
+        qb: Option<&QBonded>,
         lambdas: &[f64],
         allow_c1: bool,
     ) -> Result<bool, String> {
-        if !input.gpu_covered() {
+        if !allow_c1 && !input.gpu_covered() {
             self.full.aux.key = None;
             return Ok(false);
         }
+        let has_water_bonded = allow_c1
+            && bonded.is_some_and(|b| {
+                b.bonds.len() > b.nbonds_solute
+                    || b.angles.len() > b.nangles_solute
+                    || b.torsions.len() > b.ntors_solute
+                    || b.impropers.len() > b.nimps_solute
+            });
+        let has_q_bonded = allow_c1
+            && qb.is_some_and(|q| {
+                !q.bonds.is_empty()
+                    || !q.angles.is_empty()
+                    || !q.torsions.is_empty()
+                    || !q.impropers.is_empty()
+            });
         let q_kind = match qp {
             None => QKind::None,
             Some(q) => match q.nonlinear.as_deref() {
@@ -8073,6 +8496,12 @@ impl MetalPairs {
                 })
                 .collect(),
             xwcent: input.xwcent().map(f64::to_bits),
+            water_bonded: if has_water_bonded {
+                bonded.map(BondedKey::new)
+            } else {
+                None
+            },
+            q_bonded: if has_q_bonded { qb.cloned() } else { None },
         };
         if self.full.aux.key.as_ref() == Some(&key) {
             return Ok(true);
@@ -8088,10 +8517,11 @@ impl MetalPairs {
             f
         };
 
-        // 1. Q-Q / Q-solute-in-qq terms (Gapsys, or Beutler/linear on the C1 batch path).
+        // 1. Q-Q / Q-solute-in-qq terms (Gapsys, or Beutler/linear on the C1/C2 batch path).
         let mut qqs: Vec<AuxQq> = Vec::new();
         let mut qqs_beutler: Vec<AuxQqBeutler> = Vec::new();
         let mut qqs_linear: Vec<AuxQqLinear> = Vec::new();
+        let mut qqs_exp: Vec<AuxQqExp> = Vec::new();
         let mut c1_kind = QKind::None;
         if let Some(qp) = qp {
             match q_kind {
@@ -8362,7 +8792,7 @@ impl MetalPairs {
                     for s in 0..qp.nstates {
                         let lam = lambdas[s];
                         for p in &qp.qq[s] {
-                            if p.ljcod == 2 || p.ljcod < 1 || p.ljcod > 3 {
+                            if p.ljcod < 1 || p.ljcod > 3 {
                                 self.full.aux.key = None;
                                 return Ok(false);
                             }
@@ -8403,27 +8833,56 @@ impl MetalPairs {
                             if p.ljcod == 3 {
                                 qq *= sp.el14_scale;
                             }
-                            if lam == 0.0 || (a == 0.0 && b == 0.0 && qq == 0.0) {
-                                continue;
+                            if let Some(qu) = qj
+                                && qp.qvdw_flag
+                                && p.ljcod == 2
+                            {
+                                let has_lib_disp = qp.lib_charges && !sp.geometric;
+                                let b_lib = if has_lib_disp {
+                                    qp.qbvdw[qi.typ as usize][0] * qp.qbvdw[qu.typ as usize][0]
+                                } else {
+                                    0.0
+                                };
+                                if lam == 0.0 || (a == 0.0 && b_lib == 0.0 && qq == 0.0) {
+                                    continue;
+                                }
+                                qqs_exp.push(AuxQqExp {
+                                    i: i as u32,
+                                    j: j as u32,
+                                    slot_i: 0,
+                                    slot_j: 0,
+                                    a: f32_chk(a),
+                                    b: f32_chk(b),
+                                    b_lib: f32_chk(b_lib),
+                                    sc: f32_chk(sc),
+                                    qq: f32_chk(qq),
+                                    lam: f32_chk(lam),
+                                    has_lib_disp: u32::from(has_lib_disp),
+                                    pad: 0,
+                                });
+                            } else {
+                                if lam == 0.0 || (a == 0.0 && b == 0.0 && qq == 0.0) {
+                                    continue;
+                                }
+                                qqs_linear.push(AuxQqLinear {
+                                    i: i as u32,
+                                    j: j as u32,
+                                    slot_i: 0,
+                                    slot_j: 0,
+                                    c12: f32_chk(a),
+                                    c6: f32_chk(b),
+                                    sc: f32_chk(sc),
+                                    qq: f32_chk(qq),
+                                    lam: f32_chk(lam),
+                                    pad0: 0,
+                                    pad1: 0,
+                                    pad2: 0,
+                                });
                             }
-                            qqs_linear.push(AuxQqLinear {
-                                i: i as u32,
-                                j: j as u32,
-                                slot_i: 0,
-                                slot_j: 0,
-                                c12: f32_chk(a),
-                                c6: f32_chk(b),
-                                sc: f32_chk(sc),
-                                qq: f32_chk(qq),
-                                lam: f32_chk(lam),
-                                pad0: 0,
-                                pad1: 0,
-                                pad2: 0,
-                            });
                         }
-                        // Also pack any code-1/3 `cpu_qp` fallback pairs (partial runs or 1-4).
+                        // Also pack any code-1/2/3 `cpu_qp` fallback pairs (partial runs or 1-4).
                         for &p in &self.q.host_cpu_qp {
-                            if p.ljcod == 2 || p.ljcod < 1 || p.ljcod > 3 {
+                            if p.ljcod < 1 || p.ljcod > 3 {
                                 self.full.aux.key = None;
                                 return Ok(false);
                             }
@@ -8471,7 +8930,8 @@ impl MetalPairs {
             }
         }
 
-        // 2. Input restraints: seq0 + pos -> AuxPos, dist -> AuxDist, angle -> AuxAngle, wall -> AuxWall.
+        // 2. Input restraints: seq0 + pos -> AuxPos, seq1/2 -> AuxSeqGroup/Member,
+        //    dist -> AuxDist, angle -> AuxAngle, wall -> AuxWall.
         let wgt = |s: usize| -> Option<f64> {
             if s == 0 {
                 Some(1.0)
@@ -8480,12 +8940,74 @@ impl MetalPairs {
             }
         };
         let heavy = input.heavy();
+        let mass = input.mass();
         let xtop = input.xtop();
         let mut poses: Vec<AuxPos> = Vec::new();
+        let mut seq_groups: Vec<AuxSeqGroup> = Vec::new();
+        let mut seq_members: Vec<AuxSeqMember> = Vec::new();
         for &(a, b, fk, ih, mode) in input.seq() {
-            if mode == 1 || mode == 2 || a > b || b >= n || xtop.len() < 3 * (b + 1) {
+            if a > b || b >= n || xtop.len() < 3 * (b + 1) {
                 self.full.aux.key = None;
                 return Ok(false);
+            }
+            if mode == 1 || mode == 2 {
+                if !allow_c1 || mass.len() <= b {
+                    self.full.aux.key = None;
+                    return Ok(false);
+                }
+                let mut count = 0usize;
+                let mut total_mass = 0.0f64;
+                for i in a..=b {
+                    if heavy[i] || ih {
+                        count += 1;
+                        total_mass += mass[i];
+                    }
+                }
+                let div = if mode == 1 { count as f64 } else { total_mass };
+                if div <= 0.0 {
+                    continue;
+                }
+                let start = seq_members.len() as u32;
+                let inv_div = 1.0 / div;
+                let m12 = f64::from(12.010f32);
+                for i in a..=b {
+                    if heavy[i] || ih {
+                        let (x0_hi, x0_lo) = split_vec3(
+                            [xtop[3 * i], xtop[3 * i + 1], xtop[3 * i + 2]],
+                            self.origin,
+                        );
+                        if !x0_hi.iter().chain(&x0_lo).all(|v| v.is_finite()) {
+                            self.full.aux.key = None;
+                            return Ok(false);
+                        }
+                        let w_pos = if mode == 1 {
+                            inv_div
+                        } else {
+                            mass[i] * inv_div
+                        };
+                        let w_force = if mode == 1 { fk * mass[i] / m12 } else { fk };
+                        seq_members.push(AuxSeqMember {
+                            atom: i as u32,
+                            slot: 0,
+                            w_pos: f32_chk(w_pos),
+                            w_force: f32_chk(w_force),
+                            x0_hi,
+                            pad0: 0.0,
+                            x0_lo,
+                            pad1: 0.0,
+                        });
+                    }
+                }
+                let cnt = seq_members.len() as u32 - start;
+                if cnt > 0 {
+                    seq_groups.push(AuxSeqGroup {
+                        start,
+                        count: cnt,
+                        pad0: 0,
+                        pad1: 0,
+                    });
+                }
+                continue;
             }
             let fk_f = f32_chk(fk);
             for i in a..=b {
@@ -8603,64 +9125,395 @@ impl MetalPairs {
             }
         }
 
+        // 3. Solvent / flexible-water bonded terms (C2 batch path).
+        let mut wb_bonds: Vec<GpuBond> = Vec::new();
+        let mut wb_angles: Vec<GpuAngle> = Vec::new();
+        let mut wb_torsions: Vec<GpuTorsion> = Vec::new();
+        let mut wb_impropers: Vec<GpuImproper> = Vec::new();
+        let (mut wb_ff_type, mut wb_qgpu_sing) = (0u32, 0u32);
+        if has_water_bonded && let Some(b) = bonded {
+            if !matches!(b.ff_type, FF_GROMOS | FF_AMBER | FF_CHARMM)
+                || b.nbonds_solute > b.bonds.len()
+                || b.nangles_solute > b.angles.len()
+                || b.ntors_solute > b.torsions.len()
+                || b.nimps_solute > b.impropers.len()
+            {
+                self.full.aux.key = None;
+                return Ok(false);
+            }
+            wb_ff_type = b.ff_type as u32;
+            wb_qgpu_sing = u32::from(b.qgpu_singularity);
+            for t in &b.bonds[b.nbonds_solute..] {
+                if t.i >= n || t.j >= n || t.cod < 1 {
+                    self.full.aux.key = None;
+                    return Ok(false);
+                }
+                let Some(&(fk64, bnd064)) = b.bond_params.get(t.cod as usize - 1) else {
+                    self.full.aux.key = None;
+                    return Ok(false);
+                };
+                wb_bonds.push(GpuBond {
+                    i: t.i as u32,
+                    j: t.j as u32,
+                    fk: f32_chk(fk64),
+                    bnd0: f32_chk(bnd064),
+                });
+            }
+            for t in &b.angles[b.nangles_solute..] {
+                if t.i >= n || t.j >= n || t.k >= n || t.cod < 1 {
+                    self.full.aux.key = None;
+                    return Ok(false);
+                }
+                let Some(&p) = b.angle_params.get(t.cod as usize - 1) else {
+                    self.full.aux.key = None;
+                    return Ok(false);
+                };
+                if b.ff_type == FF_CHARMM {
+                    if !p.ureyfk.is_finite() {
+                        self.full.aux.key = None;
+                        return Ok(false);
+                    }
+                    if p.ureyfk > 0.0 {
+                        wb_bonds.push(GpuBond {
+                            i: t.i as u32,
+                            j: t.k as u32,
+                            fk: f32_chk(2.0 * p.ureyfk),
+                            bnd0: f32_chk(p.ureyr0),
+                        });
+                    }
+                }
+                wb_angles.push(GpuAngle {
+                    i: t.i as u32,
+                    j: t.j as u32,
+                    k: t.k as u32,
+                    fk: f32_chk(p.fk),
+                    ang0: f32_chk(p.ang0),
+                });
+            }
+            for t in &b.torsions[b.ntors_solute..] {
+                if t.cod < 1 {
+                    self.full.aux.key = None;
+                    return Ok(false);
+                }
+                let Some(&p) = b.torsion_params.get(t.cod as usize - 1) else {
+                    self.full.aux.key = None;
+                    return Ok(false);
+                };
+                if p.fk == 0.0 {
+                    continue;
+                }
+                if t.i >= n || t.j >= n || t.k >= n || t.l >= n {
+                    self.full.aux.key = None;
+                    return Ok(false);
+                }
+                if !p.fk.is_finite()
+                    || !p.rmult.is_finite()
+                    || !p.deltor.is_finite()
+                    || !p.paths.is_finite()
+                {
+                    self.full.aux.key = None;
+                    return Ok(false);
+                }
+                let rmult_fk = p.rmult * p.fk;
+                let limit_k = p.fk * (p.rmult * p.rmult) * p.paths;
+                if !rmult_fk.is_finite() || !limit_k.is_finite() {
+                    self.full.aux.key = None;
+                    return Ok(false);
+                }
+                let rmult_int = if (1.0..=6.0).contains(&p.rmult) && p.rmult == p.rmult.round() {
+                    p.rmult as u32
+                } else {
+                    0
+                };
+                let (ps, pc) = crate::bonded::sin_cos(f64::from(p.deltor));
+                wb_torsions.push(GpuTorsion {
+                    i: t.i as u32,
+                    j: t.j as u32,
+                    k: t.k as u32,
+                    l: t.l as u32,
+                    rmult: p.rmult,
+                    deltor: p.deltor,
+                    paths: p.paths,
+                    rmult_fk,
+                    limit_k,
+                    phase_sin: ps as f32,
+                    phase_cos: pc as f32,
+                    rmult_int,
+                    fk: p.fk,
+                });
+            }
+            for t in &b.impropers[b.nimps_solute..] {
+                if t.i >= n || t.j >= n || t.k >= n || t.l >= n || t.cod < 1 {
+                    self.full.aux.key = None;
+                    return Ok(false);
+                }
+                let Some(&p) = b.improper_params.get(t.cod as usize - 1) else {
+                    self.full.aux.key = None;
+                    return Ok(false);
+                };
+                if !p.fk.is_finite() || !p.imp0.is_finite() {
+                    self.full.aux.key = None;
+                    return Ok(false);
+                }
+                if b.ff_type == FF_AMBER && (!(2.0 * p.fk).is_finite() || !(4.0 * p.fk).is_finite())
+                {
+                    self.full.aux.key = None;
+                    return Ok(false);
+                }
+                let (ps, pc) = crate::bonded::sin_cos(f64::from(p.imp0));
+                wb_impropers.push(GpuImproper {
+                    i: t.i as u32,
+                    j: t.j as u32,
+                    k: t.k as u32,
+                    l: t.l as u32,
+                    fk: p.fk,
+                    imp0: p.imp0,
+                    phase_sin: ps as f32,
+                    phase_cos: pc as f32,
+                });
+            }
+        }
+
+        // 4. Q-atom bonded terms (C2 batch path).
+        let mut qb_bonds: Vec<GpuQBond> = Vec::new();
+        let mut qb_bond_states: Vec<GpuQBondState> = Vec::new();
+        let mut qb_angles: Vec<GpuQAngle> = Vec::new();
+        let mut qb_ureys: Vec<GpuQUrey> = Vec::new();
+        let mut qb_torsions: Vec<GpuQTorsion> = Vec::new();
+        let mut qb_impropers: Vec<GpuQImproper> = Vec::new();
+        let mut qb_qgpu_sing = 0u32;
+        let mut qb_lambdas = [0.0f32; 16];
+        let mut qb_nstates = 0usize;
+        if has_q_bonded && let Some(qb) = qb {
+            let ns = lambdas.len();
+            if ns == 0 || ns > MAX_STATES {
+                self.full.aux.key = None;
+                return Ok(false);
+            }
+            qb_nstates = ns;
+            qb_qgpu_sing = u32::from(qb.qgpu_singularity);
+            for (s, &lam) in lambdas.iter().enumerate() {
+                qb_lambdas[s] = f32_chk(lam);
+            }
+            let find_coupling = |list: &[crate::qbonded::Coupling],
+                                 idx: usize,
+                                 first: bool|
+             -> Option<crate::qbonded::Coupling> {
+                let mut found = None;
+                for c in list {
+                    if c.term == idx {
+                        found = Some(*c);
+                        if first {
+                            break;
+                        }
+                    }
+                }
+                found
+            };
+            for t in &qb.bonds {
+                if t.atoms.len() != 2 || t.cod.len() < ns || t.atoms[0] >= n || t.atoms[1] >= n {
+                    self.full.aux.key = None;
+                    return Ok(false);
+                }
+                qb_bonds.push(GpuQBond {
+                    i: t.atoms[0] as u32,
+                    j: t.atoms[1] as u32,
+                    pad0: 0,
+                    pad1: 0,
+                });
+                for s in 0..ns {
+                    let ic = t.cod[s];
+                    if ic > 0 {
+                        let Some(&p) = qb.bond_types.get(ic as usize - 1) else {
+                            self.full.aux.key = None;
+                            return Ok(false);
+                        };
+                        qb_bond_states.push(GpuQBondState {
+                            active: 1,
+                            slot_i: 0,
+                            slot_j: 0,
+                            pad: 0,
+                            dmz: f32_chk(p.dmz),
+                            amz: f32_chk(p.amz),
+                            r0: f32_chk(p.r0),
+                            fk: f32_chk(p.fk),
+                        });
+                    } else {
+                        qb_bond_states.push(GpuQBondState::default());
+                    }
+                }
+            }
+            for (ia, t) in qb.angles.iter().enumerate() {
+                if t.atoms.len() != 3
+                    || t.cod.len() < ns
+                    || t.atoms[0] >= n
+                    || t.atoms[1] >= n
+                    || t.atoms[2] >= n
+                {
+                    self.full.aux.key = None;
+                    return Ok(false);
+                }
+                let coup_first = find_coupling(&qb.angle_couplings, ia, true);
+                let coup_last = find_coupling(&qb.angle_couplings, ia, false);
+                if let Some(c) = coup_first
+                    && c.bond >= qb.bonds.len()
+                {
+                    self.full.aux.key = None;
+                    return Ok(false);
+                }
+                if let Some(c) = coup_last
+                    && c.bond >= qb.bonds.len()
+                {
+                    self.full.aux.key = None;
+                    return Ok(false);
+                }
+                for s in 0..ns {
+                    let ic = t.cod[s];
+                    if ic <= 0 {
+                        continue;
+                    }
+                    let Some(&p) = qb.angle_types.get(ic as usize - 1) else {
+                        self.full.aux.key = None;
+                        return Ok(false);
+                    };
+                    qb_angles.push(GpuQAngle {
+                        i: t.atoms[0] as u32,
+                        j: t.atoms[1] as u32,
+                        k: t.atoms[2] as u32,
+                        state: s as u32,
+                        slot_i: 0,
+                        slot_j0: 0,
+                        slot_j1: 0,
+                        slot_k: 0,
+                        couple_bond: coup_first.map_or(-1, |c| c.bond as i32),
+                        bi: coup_first.map_or(0, |c| qb_bonds[c.bond].i),
+                        bj: coup_first.map_or(0, |c| qb_bonds[c.bond].j),
+                        pad: 0,
+                        fk: f32_chk(p.fk),
+                        ang0: f32_chk(p.ang0),
+                        lam: f32_chk(lambdas[s]),
+                        pad2: 0.0,
+                    });
+                    if qb.charmm
+                        && p.ureyfk != 0.0
+                        && let Some(c) = coup_last
+                    {
+                        qb_ureys.push(GpuQUrey {
+                            i: t.atoms[0] as u32,
+                            k: t.atoms[2] as u32,
+                            state: s as u32,
+                            couple_bond: c.bond as u32,
+                            bi: qb_bonds[c.bond].i,
+                            bj: qb_bonds[c.bond].j,
+                            ureyfk: f32_chk(p.ureyfk),
+                            ureyr0: f32_chk(p.ureyr0),
+                        });
+                    }
+                }
+            }
+            for (ip, t) in qb.torsions.iter().enumerate() {
+                if t.atoms.len() != 4 || t.cod.len() < ns || t.atoms.iter().any(|&a| a >= n) {
+                    self.full.aux.key = None;
+                    return Ok(false);
+                }
+                let coup = find_coupling(&qb.torsion_couplings, ip, false);
+                if let Some(c) = coup
+                    && c.bond >= qb.bonds.len()
+                {
+                    self.full.aux.key = None;
+                    return Ok(false);
+                }
+                for s in 0..ns {
+                    let ic = t.cod[s];
+                    if ic <= 0 {
+                        continue;
+                    }
+                    let Some(&p) = qb.torsion_types.get(ic as usize - 1) else {
+                        self.full.aux.key = None;
+                        return Ok(false);
+                    };
+                    let rm_abs = p.rmult.abs();
+                    let rmult_abs_int = if (1.0..=6.0).contains(&rm_abs) && rm_abs == rm_abs.round()
+                    {
+                        rm_abs as u32
+                    } else {
+                        0
+                    };
+                    let rmult_sign = if p.rmult < 0.0 { -1 } else { 1 };
+                    let (ps, pc) = crate::bonded::sin_cos(p.deltor);
+                    qb_torsions.push(GpuQTorsion {
+                        i: t.atoms[0] as u32,
+                        j: t.atoms[1] as u32,
+                        k: t.atoms[2] as u32,
+                        l: t.atoms[3] as u32,
+                        state: s as u32,
+                        slot0: 0,
+                        couple_bond: coup.map_or(-1, |c| c.bond as i32),
+                        bi: coup.map_or(0, |c| qb_bonds[c.bond].i),
+                        bj: coup.map_or(0, |c| qb_bonds[c.bond].j),
+                        rmult_abs_int,
+                        rmult_sign,
+                        pad: 0,
+                        fk: f32_chk(p.fk),
+                        rmult: f32_chk(p.rmult),
+                        deltor: f32_chk(p.deltor),
+                        lam: f32_chk(lambdas[s]),
+                        phase_sin: f32_chk(ps),
+                        phase_cos: f32_chk(pc),
+                        limit_k: f32_chk(p.fk * (p.rmult * p.rmult)),
+                        pad2: 0.0,
+                    });
+                }
+            }
+            for (ip, t) in qb.impropers.iter().enumerate() {
+                if t.atoms.len() != 4 || t.cod.len() < ns || t.atoms.iter().any(|&a| a >= n) {
+                    self.full.aux.key = None;
+                    return Ok(false);
+                }
+                let coup = find_coupling(&qb.improper_couplings, ip, false);
+                if let Some(c) = coup
+                    && c.bond >= qb.bonds.len()
+                {
+                    self.full.aux.key = None;
+                    return Ok(false);
+                }
+                for s in 0..ns {
+                    let ic = t.cod[s];
+                    if ic <= 0 {
+                        continue;
+                    }
+                    let Some(&p) = qb.improper_types.get(ic as usize - 1) else {
+                        self.full.aux.key = None;
+                        return Ok(false);
+                    };
+                    qb_impropers.push(GpuQImproper {
+                        i: t.atoms[0] as u32,
+                        j: t.atoms[1] as u32,
+                        k: t.atoms[2] as u32,
+                        l: t.atoms[3] as u32,
+                        state: s as u32,
+                        slot0: 0,
+                        couple_bond: coup.map_or(-1, |c| c.bond as i32),
+                        couple_flag: coup.map_or(0, |c| u32::from(c.flag == 1)),
+                        bi: coup.map_or(0, |c| qb_bonds[c.bond].i),
+                        bj: coup.map_or(0, |c| qb_bonds[c.bond].j),
+                        fk: f32_chk(p.fk),
+                        imp0: f32_chk(p.imp0),
+                        lam: f32_chk(lambdas[s]),
+                        pad0: 0.0,
+                        pad1: 0.0,
+                        pad2: 0.0,
+                    });
+                }
+            }
+        }
+
         let (xwcent_hi, xwcent_lo) = split_vec3(input.xwcent(), self.origin);
         if !all_finite || !xwcent_hi.iter().chain(&xwcent_lo).all(|v| v.is_finite()) {
             self.full.aux.key = None;
             return Ok(false);
         }
 
-        // Assign contiguous slot indices and build deterministic per-atom CSR.
-        let mut slot_next = 0usize;
-        let mut counts = vec![0u32; n];
-        for t in &mut qqs {
-            t.slot_i = slot_next as u32;
-            t.slot_j = (slot_next + 1) as u32;
-            slot_next += 2;
-            counts[t.i as usize] += 1;
-            counts[t.j as usize] += 1;
-        }
-        for t in &mut qqs_beutler {
-            t.slot_i = slot_next as u32;
-            t.slot_j = (slot_next + 1) as u32;
-            slot_next += 2;
-            counts[t.i as usize] += 1;
-            counts[t.j as usize] += 1;
-        }
-        for t in &mut qqs_linear {
-            t.slot_i = slot_next as u32;
-            t.slot_j = (slot_next + 1) as u32;
-            slot_next += 2;
-            counts[t.i as usize] += 1;
-            counts[t.j as usize] += 1;
-        }
-        for t in &mut poses {
-            t.slot = slot_next as u32;
-            slot_next += 1;
-            counts[t.atom as usize] += 1;
-        }
-        for t in &mut dists {
-            t.slot_i = slot_next as u32;
-            t.slot_j = (slot_next + 1) as u32;
-            slot_next += 2;
-            counts[t.i as usize] += 1;
-            counts[t.j as usize] += 1;
-        }
-        for t in &mut angles {
-            t.slot_i = slot_next as u32;
-            t.slot_j0 = (slot_next + 1) as u32;
-            t.slot_j1 = (slot_next + 2) as u32;
-            t.slot_k = (slot_next + 3) as u32;
-            slot_next += 4;
-            counts[t.i as usize] += 1;
-            counts[t.j as usize] += 2;
-            counts[t.k as usize] += 1;
-        }
-        for t in &mut walls {
-            t.slot = slot_next as u32;
-            slot_next += 1;
-            counts[t.atom as usize] += 1;
-        }
-        let total_slots = slot_next;
         let round32 = |v: usize| v.div_ceil(32) * 32;
         let pos_tid0 = round32(qqs.len());
         let dist_tid0 = pos_tid0 + round32(poses.len());
@@ -8677,49 +9530,9 @@ impl MetalPairs {
         } else {
             qqs.len()
         };
-        if total_slots > (u32::MAX as usize / 2) || total_tids > (u32::MAX as usize / 2) {
+        if total_tids > (u32::MAX as usize / 2) {
             self.full.aux.key = None;
             return Ok(false);
-        }
-
-        let mut atom_offsets = vec![0u32; n + 1];
-        for a in 0..n {
-            atom_offsets[a + 1] = atom_offsets[a] + counts[a];
-        }
-        let mut cursor = atom_offsets[..n].to_vec();
-        let mut atom_slots = vec![0u32; total_slots];
-        let mut push_slot = |atom: u32, slot: u32| {
-            let p = cursor[atom as usize] as usize;
-            atom_slots[p] = slot;
-            cursor[atom as usize] += 1;
-        };
-        for t in &qqs {
-            push_slot(t.i, t.slot_i);
-            push_slot(t.j, t.slot_j);
-        }
-        for t in &qqs_beutler {
-            push_slot(t.i, t.slot_i);
-            push_slot(t.j, t.slot_j);
-        }
-        for t in &qqs_linear {
-            push_slot(t.i, t.slot_i);
-            push_slot(t.j, t.slot_j);
-        }
-        for t in &poses {
-            push_slot(t.atom, t.slot);
-        }
-        for t in &dists {
-            push_slot(t.i, t.slot_i);
-            push_slot(t.j, t.slot_j);
-        }
-        for t in &angles {
-            push_slot(t.i, t.slot_i);
-            push_slot(t.j, t.slot_j0);
-            push_slot(t.j, t.slot_j1);
-            push_slot(t.k, t.slot_k);
-        }
-        for t in &walls {
-            push_slot(t.atom, t.slot);
         }
 
         if self.full.aux.qqs.len < qqs.len() {
@@ -8747,6 +9560,140 @@ impl MetalPairs {
             pad1: 0,
             pad2: 0,
         };
+        if self.full.aux.qqs_exp.len < qqs_exp.len() {
+            self.full.aux.qqs_exp = Shared::new(&self.device, qqs_exp.len().max(1))?;
+        }
+        self.full.aux.qqs_exp.as_mut_slice()[..qqs_exp.len()].copy_from_slice(&qqs_exp);
+        self.full.aux.n_qq_exp = qqs_exp.len();
+        self.full.aux.exp_uniforms.as_mut_slice()[0] = AuxQqExpUniforms {
+            n_qq: qqs_exp.len() as u32,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+        if self.full.aux.seq_groups.len < seq_groups.len() {
+            self.full.aux.seq_groups = Shared::new(&self.device, seq_groups.len().max(1))?;
+        }
+        self.full.aux.seq_groups.as_mut_slice()[..seq_groups.len()].copy_from_slice(&seq_groups);
+        if self.full.aux.seq_members.len < seq_members.len() {
+            self.full.aux.seq_members = Shared::new(&self.device, seq_members.len().max(1))?;
+        }
+        self.full.aux.seq_members.as_mut_slice()[..seq_members.len()].copy_from_slice(&seq_members);
+        self.full.aux.n_seq_groups = seq_groups.len();
+
+        let wb_angle_tid0 = round32(wb_bonds.len());
+        let wb_tors_tid0 = wb_angle_tid0 + round32(wb_angles.len());
+        let wb_imp_tid0 = wb_tors_tid0 + round32(wb_torsions.len());
+        let wb_total_tids = if !wb_impropers.is_empty() {
+            wb_imp_tid0 + wb_impropers.len()
+        } else if !wb_torsions.is_empty() {
+            wb_tors_tid0 + wb_torsions.len()
+        } else if !wb_angles.is_empty() {
+            wb_angle_tid0 + wb_angles.len()
+        } else {
+            wb_bonds.len()
+        };
+        if self.full.aux.wb_bonds.len < wb_bonds.len() {
+            self.full.aux.wb_bonds = Shared::new(&self.device, wb_bonds.len().max(1))?;
+        }
+        self.full.aux.wb_bonds.as_mut_slice()[..wb_bonds.len()].copy_from_slice(&wb_bonds);
+        if self.full.aux.wb_angles.len < wb_angles.len() {
+            self.full.aux.wb_angles = Shared::new(&self.device, wb_angles.len().max(1))?;
+        }
+        self.full.aux.wb_angles.as_mut_slice()[..wb_angles.len()].copy_from_slice(&wb_angles);
+        if self.full.aux.wb_torsions.len < wb_torsions.len() {
+            self.full.aux.wb_torsions = Shared::new(&self.device, wb_torsions.len().max(1))?;
+        }
+        self.full.aux.wb_torsions.as_mut_slice()[..wb_torsions.len()].copy_from_slice(&wb_torsions);
+        if self.full.aux.wb_impropers.len < wb_impropers.len() {
+            self.full.aux.wb_impropers = Shared::new(&self.device, wb_impropers.len().max(1))?;
+        }
+        self.full.aux.wb_impropers.as_mut_slice()[..wb_impropers.len()]
+            .copy_from_slice(&wb_impropers);
+        let wb_uni = WaterBondedUniforms {
+            nbonds: wb_bonds.len() as u32,
+            nangles: wb_angles.len() as u32,
+            ntors: wb_torsions.len() as u32,
+            nimps: wb_impropers.len() as u32,
+            angle_tid0: wb_angle_tid0 as u32,
+            tors_tid0: wb_tors_tid0 as u32,
+            imp_tid0: wb_imp_tid0 as u32,
+            total_tids: wb_total_tids as u32,
+            bond_slot0: 0,
+            angle_slot0: 0,
+            tors_slot0: 0,
+            imp_slot0: 0,
+            ff_type: wb_ff_type,
+            qgpu_singularity: wb_qgpu_sing,
+            two_pi: 2.0 * PI_F32,
+            pad0: 0,
+        };
+        self.full.aux.wb_uni = wb_uni;
+        self.full.aux.wb_uniforms.as_mut_slice()[0] = wb_uni;
+
+        let qb_urey_tid0 = round32(qb_angles.len());
+        let qb_tors_tid0 = qb_urey_tid0 + round32(qb_ureys.len());
+        let qb_imp_tid0 = qb_tors_tid0 + round32(qb_torsions.len());
+        let qb_rest_total_tids = if !qb_impropers.is_empty() {
+            qb_imp_tid0 + qb_impropers.len()
+        } else if !qb_torsions.is_empty() {
+            qb_tors_tid0 + qb_torsions.len()
+        } else if !qb_ureys.is_empty() {
+            qb_urey_tid0 + qb_ureys.len()
+        } else {
+            qb_angles.len()
+        };
+        if self.full.aux.qb_bonds.len < qb_bonds.len() {
+            self.full.aux.qb_bonds = Shared::new(&self.device, qb_bonds.len().max(1))?;
+        }
+        self.full.aux.qb_bonds.as_mut_slice()[..qb_bonds.len()].copy_from_slice(&qb_bonds);
+        if self.full.aux.qb_bond_states.len < qb_bond_states.len() {
+            self.full.aux.qb_bond_states = Shared::new(&self.device, qb_bond_states.len().max(1))?;
+        }
+        self.full.aux.qb_bond_states.as_mut_slice()[..qb_bond_states.len()]
+            .copy_from_slice(&qb_bond_states);
+        if self.full.aux.qb_angles.len < qb_angles.len() {
+            self.full.aux.qb_angles = Shared::new(&self.device, qb_angles.len().max(1))?;
+        }
+        self.full.aux.qb_angles.as_mut_slice()[..qb_angles.len()].copy_from_slice(&qb_angles);
+        if self.full.aux.qb_ureys.len < qb_ureys.len() {
+            self.full.aux.qb_ureys = Shared::new(&self.device, qb_ureys.len().max(1))?;
+        }
+        self.full.aux.qb_ureys.as_mut_slice()[..qb_ureys.len()].copy_from_slice(&qb_ureys);
+        if self.full.aux.qb_torsions.len < qb_torsions.len() {
+            self.full.aux.qb_torsions = Shared::new(&self.device, qb_torsions.len().max(1))?;
+        }
+        self.full.aux.qb_torsions.as_mut_slice()[..qb_torsions.len()].copy_from_slice(&qb_torsions);
+        if self.full.aux.qb_impropers.len < qb_impropers.len() {
+            self.full.aux.qb_impropers = Shared::new(&self.device, qb_impropers.len().max(1))?;
+        }
+        self.full.aux.qb_impropers.as_mut_slice()[..qb_impropers.len()]
+            .copy_from_slice(&qb_impropers);
+        if self.full.aux.qb_morse_persist.len < qb_bonds.len() {
+            self.full.aux.qb_morse_persist = Shared::new(&self.device, qb_bonds.len().max(1))?;
+        }
+        let morse_state_len = qb_bonds.len() * qb_nstates;
+        if self.full.aux.qb_morse_by_state.len < morse_state_len {
+            self.full.aux.qb_morse_by_state = Shared::new(&self.device, morse_state_len.max(1))?;
+        }
+        self.resident.morse_resident = false;
+        let qb_uni = QBondedUniforms {
+            nstates: qb_nstates as u32,
+            n_qbonds: qb_bonds.len() as u32,
+            n_qangles: qb_angles.len() as u32,
+            n_qurey: qb_ureys.len() as u32,
+            n_qtors: qb_torsions.len() as u32,
+            n_qimps: qb_impropers.len() as u32,
+            urey_tid0: qb_urey_tid0 as u32,
+            tors_tid0: qb_tors_tid0 as u32,
+            imp_tid0: qb_imp_tid0 as u32,
+            rest_total_tids: qb_rest_total_tids as u32,
+            qgpu_singularity: qb_qgpu_sing,
+            two_pi: 2.0 * PI_F32,
+            lambdas: qb_lambdas,
+        };
+        self.full.aux.qb_uni = qb_uni;
+        self.full.aux.qb_uniforms.as_mut_slice()[0] = qb_uni;
         if self.full.aux.poses.len < poses.len() {
             self.full.aux.poses = Shared::new(&self.device, poses.len().max(1))?;
         }
@@ -8763,18 +9710,6 @@ impl MetalPairs {
             self.full.aux.walls = Shared::new(&self.device, walls.len().max(1))?;
         }
         self.full.aux.walls.as_mut_slice()[..walls.len()].copy_from_slice(&walls);
-        if self.full.aux.slots.len < total_slots {
-            self.full.aux.slots = Shared::new(&self.device, total_slots.max(1))?;
-        }
-        self.full
-            .aux
-            .atom_offsets
-            .as_mut_slice()
-            .copy_from_slice(&atom_offsets);
-        if self.full.aux.atom_slots.len < total_slots {
-            self.full.aux.atom_slots = Shared::new(&self.device, total_slots.max(1))?;
-        }
-        self.full.aux.atom_slots.as_mut_slice()[..total_slots].copy_from_slice(&atom_slots);
 
         let au = AuxUniforms {
             n_qq: qqs.len() as u32,
@@ -8933,9 +9868,225 @@ impl MetalPairs {
         encoder.dispatchThreads_threadsPerThreadgroup(size(self.full.aux.c1_n_qq), size(width));
     }
 
+    #[allow(unsafe_code)]
+    fn encode_aux_qq_exp_phase1(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        if self.full.aux.n_qq_exp == 0 {
+            return;
+        }
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        encoder.setComputePipelineState(&self.full.aux_qq_exp_pipe);
+        for (index, buffer) in [
+            &self.atoms.buf,
+            &self.full.aux.qqs_exp.buf,
+            &self.full.f_acc.buf,
+            &self.full.nonfinite_flag.buf,
+            &self.full.aux.exp_uniforms.buf,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // SAFETY: bindings 0..5 of `aux_qq_exp`, offset 0, buffers owned by `self`.
+            // Atom indices `< natom` validated in `sync_aux_inner`; forces accumulate into `f_acc`.
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        encoder.dispatchThreads_threadsPerThreadgroup(
+            size(self.full.aux.n_qq_exp),
+            size(self.full.aux_qq_exp_width),
+        );
+    }
+
+    #[allow(unsafe_code)]
+    fn encode_aux_seq_center_phase1(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        if self.full.aux.n_seq_groups == 0 {
+            return;
+        }
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        encoder.setComputePipelineState(&self.full.aux_seq_center_pipe);
+        for (index, buffer) in [
+            &self.atoms.buf,
+            &self.full.aux.seq_groups.buf,
+            &self.full.aux.seq_members.buf,
+            &self.full.f_acc.buf,
+            &self.full.nonfinite_flag.buf,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // SAFETY: bindings 0..5 of `aux_seq_center`, offset 0, buffers owned by `self`.
+            // Group ranges and member atom indices `< natom` validated in `sync_aux_inner`;
+            // forces accumulate directly into `f_acc`.
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            size(self.full.aux.n_seq_groups),
+            size(256),
+        );
+    }
+
+    #[allow(unsafe_code)]
+    fn encode_water_bonded_phase1(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        let total = self.full.aux.wb_uni.total_tids as usize;
+        if total == 0 {
+            return;
+        }
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        encoder.setComputePipelineState(&self.full.water_bonded_pipe);
+        for (index, buffer) in [
+            &self.atoms.buf,
+            &self.full.aux.wb_bonds.buf,
+            &self.full.aux.wb_angles.buf,
+            &self.full.aux.wb_torsions.buf,
+            &self.full.aux.wb_impropers.buf,
+            &self.full.f_acc.buf,
+            &self.full.nonfinite_flag.buf,
+            &self.full.aux.wb_uniforms.buf,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // SAFETY: bindings 0..8 of `water_bonded_terms`, offset 0, buffers owned by `self`.
+            // Atom indices `< natom` validated in `sync_aux_inner`; forces accumulate into `f_acc`.
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        encoder
+            .dispatchThreads_threadsPerThreadgroup(size(total), size(self.full.water_bonded_width));
+    }
+
+    #[allow(unsafe_code)]
+    fn encode_q_bonded_bonds_phase1(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        let n_qb = self.full.aux.qb_uni.n_qbonds as usize;
+        if n_qb == 0 {
+            return;
+        }
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        encoder.setComputePipelineState(&self.full.q_bonded_bonds_pipe);
+        for (index, buffer) in [
+            &self.atoms.buf,
+            &self.full.aux.qb_bonds.buf,
+            &self.full.aux.qb_bond_states.buf,
+            &self.full.aux.qb_morse_persist.buf,
+            &self.full.aux.qb_morse_by_state.buf,
+            &self.full.f_acc.buf,
+            &self.full.nonfinite_flag.buf,
+            &self.full.aux.qb_uniforms.buf,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // SAFETY: bindings 0..8 of `q_bonded_bonds`, offset 0, buffers owned by `self`.
+            // All bond/state/atom indices validated in `sync_aux_inner`; forces accumulate into `f_acc`.
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        encoder.dispatchThreads_threadsPerThreadgroup(
+            size(n_qb),
+            size(self.full.q_bonded_bonds_width),
+        );
+    }
+
+    #[allow(unsafe_code)]
+    fn encode_q_bonded_rest_phase2(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        let total = self.full.aux.qb_uni.rest_total_tids as usize;
+        if total == 0 {
+            return;
+        }
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        encoder.setComputePipelineState(&self.full.q_bonded_rest_pipe);
+        for (index, buffer) in [
+            &self.atoms.buf,
+            &self.full.aux.qb_angles.buf,
+            &self.full.aux.qb_ureys.buf,
+            &self.full.aux.qb_torsions.buf,
+            &self.full.aux.qb_impropers.buf,
+            &self.full.aux.qb_morse_by_state.buf,
+            &self.full.f_acc.buf,
+            &self.full.nonfinite_flag.buf,
+            &self.full.aux.qb_uniforms.buf,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // SAFETY: bindings 0..9 of `q_bonded_rest`, offset 0, buffers owned by `self`.
+            // All term, coupling-bond, and atom indices validated in `sync_aux_inner`;
+            // forces accumulate directly into `f_acc`.
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        encoder.dispatchThreads_threadsPerThreadgroup(
+            size(total),
+            size(self.full.q_bonded_rest_width),
+        );
+    }
+
+    fn upload_morse_state(&mut self, morse: &MorseState) {
+        let n_qb = self.full.aux.qb_uni.n_qbonds as usize;
+        if n_qb == 0 {
+            return;
+        }
+        let dst = self.full.aux.qb_morse_persist.as_mut_slice();
+        for ib in 0..n_qb {
+            let e = morse.e_morse_d.get(ib).copied().unwrap_or(0.0) as f32;
+            let dm = morse.d_morse_i.get(ib).copied().unwrap_or([0.0; 3]);
+            dst[ib] = [e, dm[0] as f32, dm[1] as f32, dm[2] as f32];
+        }
+    }
+
+    fn download_morse_state(&self, morse: &mut MorseState) {
+        let n_qb = self.full.aux.qb_uni.n_qbonds as usize;
+        if n_qb == 0 {
+            return;
+        }
+        let src = self.full.aux.qb_morse_persist.as_slice();
+        if morse.e_morse_d.len() < n_qb {
+            morse.e_morse_d.resize(n_qb, 0.0);
+            morse.d_morse_i.resize(n_qb, [0.0; 3]);
+            morse.d_morse_j.resize(n_qb, [0.0; 3]);
+        }
+        for ib in 0..n_qb {
+            let v = src[ib];
+            morse.e_morse_d[ib] = f64::from(v[0]);
+            let dmi = [f64::from(v[1]), f64::from(v[2]), f64::from(v[3])];
+            morse.d_morse_i[ib] = dmi;
+            morse.d_morse_j[ib] = [-dmi[0], -dmi[1], -dmi[2]];
+        }
+    }
+
+    fn has_any_aux_batch(&self) -> bool {
+        self.full.aux.uni.total_tids > 0
+            || (self.full.aux.c1_n_qq > 0
+                && matches!(self.full.aux.c1_kind, QKind::Beutler | QKind::Linear))
+            || self.full.aux.n_qq_exp > 0
+            || self.full.aux.n_seq_groups > 0
+            || self.full.aux.wb_uni.total_tids > 0
+            || self.full.aux.qb_uni.n_qbonds > 0
+            || self.full.aux.qb_uni.rest_total_tids > 0
+    }
+
     fn encode_aux_phase1_batch(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
         self.encode_aux_phase1(encoder);
         self.encode_aux_qq_c1_phase1(encoder);
+        self.encode_aux_qq_exp_phase1(encoder);
+        self.encode_aux_seq_center_phase1(encoder);
+        self.encode_water_bonded_phase1(encoder);
+        self.encode_q_bonded_bonds_phase1(encoder);
     }
 
     fn make_wpol_uniforms(
@@ -10661,6 +11812,7 @@ impl MetalPairs {
         tscale_excl: f64,
         last_tfree: f64,
         restraints: &SphereRestraints,
+        morse: &MorseState,
         with_q: bool,
         requests: &[BatchStepRequest],
     ) -> Result<(), String> {
@@ -10689,9 +11841,9 @@ impl MetalPairs {
                 _ => (0, false, 0),
             };
         let run_aux = self.full.aux.uni.total_tids > 0;
-        let run_aux_c1 = self.full.aux.c1_n_qq > 0
-            && matches!(self.full.aux.c1_kind, QKind::Beutler | QKind::Linear);
-        let any_aux = run_aux || run_aux_c1;
+        let any_aux = self.has_any_aux_batch();
+        let run_qb_rest = self.full.aux.qb_uni.rest_total_tids > 0;
+        let with_qbonds = self.full.aux.qb_uni.n_qbonds > 0;
         let nsh = restraints.shells.len();
         let run_wpol = restraints.wpol_restr && nwat > 0 && nsh > 0 && nsh <= 16;
 
@@ -10742,6 +11894,9 @@ impl MetalPairs {
         if !xv_resident {
             self.upload_positions(x);
             self.upload_velocities(v);
+        }
+        if with_qbonds && (!xv_resident || !self.resident.morse_resident) {
+            self.upload_morse_state(morse);
         }
         if !(self.resident.state_resident
             && self.resident.last_downloaded_thermo == Some(thermo_key))
@@ -10886,11 +12041,22 @@ impl MetalPairs {
                     wpol_off,
                 );
             }
-            // Barrier 1: Phase 1 (and overlapped `temp_update(s-1)`) -> Phase 3.
-            // Q-atom reduction is fused inline in Phase 3 for all Q kinds,
-            // eliminating `q_phase2` + Barrier 2.
+            // Barrier 1: Phase 1 (and overlapped `temp_update(s-1)`) -> Phase 2 / Phase 3.
+            // 2-state Q-atom reduction is fused inline in Phase 3, so Phase 2 + Barrier 2
+            // run only for multi-state Q (`nstates != 2`) or Q-bonded rest terms.
             encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
 
+            let run_q_phase2 = run_q && self.q.q_reduce_multi;
+            if run_q_phase2 || run_qb_rest {
+                if run_q_phase2 {
+                    self.encode_q_phase2_batch(&encoder);
+                }
+                if run_qb_rest {
+                    self.encode_q_bonded_rest_phase2(&encoder);
+                }
+                // Barrier 2: Phase 2 -> Phase 3.
+                encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            }
             if !obs && !req.want_grms {
                 // Fused Phase 3 + Phase 4: total force reduction + `Ds` leap-frog in registers
                 // (eliminates `f_tot` write/read, redundant `atoms` load, and Barrier 3).
@@ -10948,6 +12114,7 @@ impl MetalPairs {
             with_bonded: run_bonded,
             with_q: run_q,
             with_wpol: run_wpol,
+            with_qbonds,
             nsh,
             rwat_bits: restraints.rwat.to_bits(),
             fk_wsphere_bits: restraints.fk_wsphere.to_bits(),
@@ -10972,21 +12139,23 @@ impl MetalPairs {
             }
             self.full.wpol.last_shells.clear();
             self.resident.state_resident = false;
+            self.resident.morse_resident = false;
             self.resident.last_downloaded_thermo = None;
         }
     }
 
     /// Waits for [`Self::submit_gpu_batch`], checks GPU error/nonfinite/overflow
-    /// flags, downloads final `(x, v, thermo_state, shells)` and per-step
+    /// flags, downloads final `(x, v, thermo_state, shells, morse)` and per-step
     /// temperatures / snapshots. Returns [`BatchFinish::CapacityOverflow`] when
     /// `neigh` capacity was exceeded during a GPU list rebuild (caller grows
     /// `neigh` and retries), or [`BatchFinish::Error`] on any physics error
-    /// (leaving caller's `(x, v, shells)` untouched for single-step rollback).
+    /// (leaving caller's `(x, v, shells, morse)` untouched for single-step rollback).
     pub fn finish_gpu_batch(
         &mut self,
         x: &mut [f64],
         v: &mut [f64],
         shells: &mut [Shell],
+        morse: &mut MorseState,
     ) -> BatchFinish {
         let PendingBatch {
             command,
@@ -10995,6 +12164,7 @@ impl MetalPairs {
             with_bonded,
             with_q,
             with_wpol,
+            with_qbonds,
             nsh,
             rwat_bits,
             fk_wsphere_bits,
@@ -11029,6 +12199,7 @@ impl MetalPairs {
             self.tile.lists_valid = false;
             self.full.wpol.last_shells.clear();
             self.resident.state_resident = false;
+            self.resident.morse_resident = false;
             self.resident.last_downloaded_thermo = None;
             self.stats.wait += wait_s;
             self.stats.turnaround += turnaround_s;
@@ -11189,6 +12360,7 @@ impl MetalPairs {
                     fk_wsphere_bits,
                 ]);
                 self.resident.state_resident = true;
+                self.resident.morse_resident = with_qbonds;
             } else {
                 ok = false;
             }
@@ -11205,6 +12377,7 @@ impl MetalPairs {
             }
             self.full.wpol.last_shells.clear();
             self.resident.state_resident = false;
+            self.resident.morse_resident = false;
             self.resident.last_downloaded_thermo = None;
             self.stats.resident_rollbacks += 1;
             self.stats.wait += wait_s;
@@ -11212,6 +12385,10 @@ impl MetalPairs {
             self.stats.gpu += gpu_s;
             self.stats.read += t_read.elapsed().as_secs_f64();
             return BatchFinish::Error;
+        }
+
+        if with_qbonds {
+            self.download_morse_state(morse);
         }
 
         if with_wpol {
@@ -11677,10 +12854,16 @@ impl MetalPairs {
         self.upload_positions(x);
 
         let run_aux_restraints = term == FullTerm::Restraints && self.full.aux.uni.total_tids > 0;
+        let run_aux_seq = term == FullTerm::Restraints && self.full.aux.n_seq_groups > 0;
         let run_aux_qq_gapsys =
             term == FullTerm::Qq && self.full.aux.c1_n_qq == 0 && self.full.aux.uni.total_tids > 0;
         let run_aux_qq_c1 = term == FullTerm::Qq && self.full.aux.c1_n_qq > 0;
-        let any_aux = run_aux_restraints || run_aux_qq_gapsys || run_aux_qq_c1;
+        let run_aux_qq_exp = term == FullTerm::Qq && self.full.aux.n_qq_exp > 0;
+        let any_aux = run_aux_restraints
+            || run_aux_seq
+            || run_aux_qq_gapsys
+            || run_aux_qq_c1
+            || run_aux_qq_exp;
         let run_wpol =
             term == FullTerm::Watpol && restraints.wpol_restr && nwat > 0 && nsh > 0 && nsh <= 16;
         if run_aux_restraints || run_aux_qq_gapsys {
@@ -11733,8 +12916,14 @@ impl MetalPairs {
         if run_aux_restraints || run_aux_qq_gapsys {
             self.encode_aux_phase1(&encoder);
         }
+        if run_aux_seq {
+            self.encode_aux_seq_center_phase1(&encoder);
+        }
         if run_aux_qq_c1 {
             self.encode_aux_qq_c1_phase1(&encoder);
+        }
+        if run_aux_qq_exp {
+            self.encode_aux_qq_exp_phase1(&encoder);
         }
         if run_wpol {
             self.encode_wpol_shells(&encoder, nsh);
@@ -11795,6 +12984,110 @@ impl MetalPairs {
         }
     }
 
+    /// C2 diagnostic hook: evaluates one C2 term (`QBonded`, `WaterBonded`,
+    /// `QqExp`, or `SeqCenter`) in isolation through `f_acc` + `combine_forces`
+    /// without touching `self.stats`. Returns `false` if GPU flagged nonfinite.
+    pub fn check_c2_isolated(
+        &mut self,
+        term: C2Term,
+        x: &[f64],
+        morse: &MorseState,
+        d_out: &mut [f64],
+    ) -> bool {
+        assert!(
+            self.pending.is_none() && self.resident.pending_batch.is_none(),
+            "Metal: check during a GPU pass"
+        );
+        self.resident.state_resident = false;
+        self.resident.morse_resident = false;
+        assert_eq!(d_out.len(), 3 * self.natom);
+        let n = self.natom;
+        self.full.nonfinite_flag.as_mut_slice()[0] = 0;
+        self.full.f_acc.as_mut_slice().fill([0; 6]);
+        self.full.f_acc32.as_mut_slice().fill([0; 3]);
+        self.upload_positions(x);
+        if term == C2Term::QBonded && self.full.aux.qb_uni.n_qbonds > 0 {
+            self.upload_morse_state(morse);
+        }
+        self.full.combine_uniforms.as_mut_slice()[0] = CombineUniforms {
+            natom: n as u32,
+            nat_solute: self.nat_solute as u32,
+            n_bonded_atoms: 0,
+            pairs_active: 0,
+            bonded_active: 0,
+            q_active: 0,
+            aux_active: 1,
+            has_lrf: 0,
+            fix_active: 0,
+            wpol_active: 0,
+            r_eff_hi: 0.0,
+            r_eff_lo: 0.0,
+            fk_wsphere: 0.0,
+            dwmz: 0.0,
+            awmz: 0.0,
+            use_thermo_reff: 0,
+            xwcent_hi: [0.0; 3],
+            pad1: 0.0,
+            xwcent_lo: [0.0; 3],
+            pad2: 0.0,
+        };
+        let command = self
+            .queue
+            .commandBuffer()
+            .expect("Metal: no command buffer");
+        let encoder = command
+            .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+            .expect("Metal: no compute encoder");
+        match term {
+            C2Term::QBonded => {
+                self.encode_q_bonded_bonds_phase1(&encoder);
+                encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+                self.encode_q_bonded_rest_phase2(&encoder);
+                encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            }
+            C2Term::WaterBonded => {
+                self.encode_water_bonded_phase1(&encoder);
+                encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            }
+            C2Term::QqExp => {
+                self.encode_aux_qq_c1_phase1(&encoder);
+                self.encode_aux_qq_exp_phase1(&encoder);
+                encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            }
+            C2Term::SeqCenter => {
+                self.encode_aux_seq_center_phase1(&encoder);
+                encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            }
+        }
+        self.encode_combine(&encoder, false);
+        encoder.endEncoding();
+        command.commit();
+        command.waitUntilCompleted();
+        if command.status() != MTLCommandBufferStatus::Completed {
+            let why = command
+                .error()
+                .map_or_else(String::new, |e| e.localizedDescription().to_string());
+            panic!("Metal: C2 isolated check failed: {why}");
+        }
+        if self.full.nonfinite_flag.as_slice()[0] != 0 {
+            self.full.nonfinite_flag.as_mut_slice()[0] = 0;
+            self.full.f_acc.as_mut_slice().fill([0; 6]);
+            self.full.f_acc32.as_mut_slice().fill([0; 3]);
+            return false;
+        }
+        let two = |h: f32, l: f32| f64::from(h) + f64::from(l);
+        for (r, g) in self
+            .full
+            .f_tot
+            .as_slice()
+            .iter()
+            .zip(d_out.as_chunks_mut::<3>().0)
+        {
+            *g = [two(r[0], r[3]), two(r[1], r[4]), two(r[2], r[5])];
+        }
+        true
+    }
+
     /// C1 diagnostic hook: runs one full-GPU force + energy pass (ordinary pairs,
     /// Beutler/linear/Gapsys Q-pairs + Q-Q, solute bonded, LRF, restraints,
     /// watpol) into `(d_out, FullGpuEnergies)` without touching `self.stats`.
@@ -11805,6 +13098,7 @@ impl MetalPairs {
         istep: usize,
         last_tfree: f64,
         restraints: &SphereRestraints,
+        morse: &MorseState,
         with_bonded: bool,
         with_q: bool,
         d_out: &mut [f64],
@@ -11815,6 +13109,7 @@ impl MetalPairs {
             "Metal: check during a GPU pass"
         );
         self.resident.state_resident = false;
+        self.resident.morse_resident = false;
         assert_eq!(d_out.len(), 3 * self.natom);
         let n = self.natom;
         let nwat = (self.natom - self.nat_solute) / 3;
@@ -11830,9 +13125,8 @@ impl MetalPairs {
             (0, false)
         };
         let run_aux = self.full.aux.uni.total_tids > 0;
-        let run_aux_c1 = self.full.aux.c1_n_qq > 0
-            && matches!(self.full.aux.c1_kind, QKind::Beutler | QKind::Linear);
-        let any_aux = run_aux || run_aux_c1;
+        let any_aux = self.has_any_aux_batch();
+        let run_qb_rest = self.full.aux.qb_uni.rest_total_tids > 0;
         let nsh = shells_out.len();
         let run_wpol = restraints.wpol_restr && nwat > 0 && nsh > 0 && nsh <= 16;
 
@@ -11840,6 +13134,9 @@ impl MetalPairs {
         self.full.f_acc.as_mut_slice().fill([0; 6]);
         self.full.f_acc32.as_mut_slice().fill([0; 3]);
         self.upload_positions(x);
+        if self.full.aux.qb_uni.n_qbonds > 0 {
+            self.upload_morse_state(morse);
+        }
         if run_aux && self.full.aux.uni.term_mask != 3 {
             self.full.aux.uni.term_mask = 3;
             self.full.aux.uniforms.as_mut_slice()[0] = self.full.aux.uni;
@@ -11904,6 +13201,16 @@ impl MetalPairs {
             self.encode_wpol_shells(&encoder, nsh);
         }
         encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        let run_q_phase2 = run_q && self.q.q_reduce_multi;
+        if run_q_phase2 || run_qb_rest {
+            if run_q_phase2 {
+                self.encode_q_phase2_batch(&encoder);
+            }
+            if run_qb_rest {
+                self.encode_q_bonded_rest_phase2(&encoder);
+            }
+            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        }
         self.encode_combine(&encoder, true);
         encoder.endEncoding();
         command.commit();
@@ -12374,6 +13681,7 @@ impl MetalPairs {
         let saved_vl = self.resident.v_lo.as_slice().to_vec();
         let saved_thermo = self.resident.thermo_state.as_slice().to_vec();
         let saved_shells = self.full.wpol.shells.as_slice().to_vec();
+        let saved_morse = self.full.aux.qb_morse_persist.as_slice().to_vec();
         let restore = |this: &mut Self| {
             this.atoms.as_mut_slice().copy_from_slice(&saved_atoms);
             this.atoms_f4
@@ -12399,6 +13707,11 @@ impl MetalPairs {
                 .shells
                 .as_mut_slice()
                 .copy_from_slice(&saved_shells);
+            this.full
+                .aux
+                .qb_morse_persist
+                .as_mut_slice()
+                .copy_from_slice(&saved_morse);
             this.full.f_acc.as_mut_slice().fill([0; 6]);
             this.full.f_acc32.as_mut_slice().fill([0; 3]);
             this.resident.batch_error_flag.as_mut_slice()[0] = 0;
@@ -13180,6 +14493,17 @@ impl MetalPairs {
                     s_ref.encode_aux_phase1_batch(enc);
                     s_ref.encode_wpol_shells_at(enc, nsh, &s_ref.resident.step_wpol_unis.buf, 0);
                     enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+                    let run_q_p2 = s_ref.q.batch_kind != QKind::None && s_ref.q.q_reduce_multi;
+                    let run_qb_p2 = s_ref.full.aux.qb_uni.rest_total_tids > 0;
+                    if run_q_p2 || run_qb_p2 {
+                        if run_q_p2 {
+                            s_ref.encode_q_phase2_batch(enc);
+                        }
+                        if run_qb_p2 {
+                            s_ref.encode_q_bonded_rest_phase2(enc);
+                        }
+                        enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+                    }
                     if !obs {
                         s_ref.encode_combine_and_leap_grad(enc);
                     } else {
