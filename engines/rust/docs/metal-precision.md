@@ -73,3 +73,34 @@ remove it).
 What this cannot deliver: a Metal replicate that follows the CPU
 replicate of the same seed. Trajectories separate within picoseconds
 from any rounding difference.
+
+## Amendment after P0 (2026-12-12, before any kernel change)
+
+P0 (the sub-agent's run; the evaluator's rerun is in progress and its
+figures are the ones the keep rules use) shows something the plan did
+not anticipate: on G the **Gapsys Q-pair kernels** have a relative RMS
+error of 3.7e-5, against 2.8e-7 (Beutler) and 5.5e-7 (linear), and
+carry G's worst single component (5.7e-4 kcal/mol/Å, on Q atoms). By
+the sub-agent's reading of the source, `q_gapsys.metal` forms
+displacements from the high parts of the positions only and sums at
+2^17 / 2^18, where the Beutler and linear kernels use hi + lo
+displacements and 2^35. These are the forces on the perturbed atoms.
+The total-force bound of the gates (1e-5) was met because the class is
+small next to the whole force.
+
+New stage, run first:
+- **PQ, Gapsys Q-pair kernels at the precision of the Beutler and
+  linear ones** (hi + lo displacements, the same accumulation scale),
+  equilibrium one-pass kernels and the NEQ two-pass ones. Keep rule:
+  PR-1, and the class `Q pairs (all)` on G at most 1e-6 relative RMS
+  (the level B and L already have, with margin) with its worst
+  component at most 5e-5 kcal/mol/Å; no other class or total more than
+  5 % worse.
+
+Order: PQ, P1 (ordinary and water bonded terms first, Q-atom bonded
+terms as small local edits: another branch has repaired those kernels),
+P2, P3. Also noted from P0, no stage planned: torsions (3e-6),
+water polarisation (8e-6 to 9e-6 relative on a small force), and the
+GPU list builder deciding a pair at the cut-off in f32 (consistent
+within a GPU run; differs from the CPU's list for a pair within
+rounding of 10 Å).
