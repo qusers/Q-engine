@@ -104,7 +104,7 @@ def compare(m, f):
 
 def main():
     a = argparse.ArgumentParser()
-    a.add_argument("--system", default="gapsys", choices=["gapsys", "beutler", "linear"])
+    a.add_argument("--system", default="gapsys", choices=["gapsys", "beutler", "linear", "gapsys_qb", "beutler_qb"])
     args = a.parse_args()
     global OBS
     data, producers, rows = {}, {}, set()
@@ -118,7 +118,7 @@ def main():
             producers[e] = sorted({json.loads((root / f"rustfep_{e}_{s}" / "done.json").read_text())["provenance"]["source"]
                                    for s in seeds})
     else:
-        root = ROOT / ("build/p6" if args.system == "gapsys" else "build/p6_beutler")
+        root = ROOT / ("build/p6" if args.system == "gapsys" else f"build/p6_{args.system}")
         seeds = [s for s in range(4001, 4041) if all((root / f"{e}_{s}" / "done.json").exists() for e in ("metal", "fast"))]
         for e in ("metal", "fast"):
             data[e] = [replica(root / f"{e}_{s}" / "energy_table.csv") for s in seeds]
