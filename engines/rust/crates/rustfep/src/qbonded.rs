@@ -3,7 +3,7 @@
 //!
 //! For each state Q evaluates the terms with that state's parameter code
 //! (0 = absent). It accumulates the unweighted state energy and adds the
-//! gradient weighted by the state's λ. Q's behaviour is kept exactly:
+//! gradient weighted by the state's λ.
 //! - Q bonds are Morse (`D(e^{-2aΔ} − 2e^{-aΔ})`) plus harmonic `½kΔ²`;
 //!   either part is zero for a given type. The gradient loop updates atom i
 //!   before atom j.
@@ -14,8 +14,8 @@
 //!   Morse bond's `EMorseD` (1 if the bond is compressed). The bond's
 //!   Morse gradient times the unweighted term energy is added. `qangle`
 //!   uses the first matching coupling, the others the last.
-//! - `qurey_bradley` adds the Urey–Bradley energy but never its own
-//!   gradient (only the coupling part): a bug in Q, reproduced here.
+//! - Unlike Q, apply the Urey–Bradley distance gradient as well as the
+//!   coupling contribution (docs/q-bonded-gradients.md, #46).
 //! - `EMorseD` and the Morse gradients persist between calls. A bond
 //!   absent in the current state keeps the values of the last state that
 //!   had it ([`MorseState`]).
@@ -132,7 +132,7 @@ impl QBonded {
         let b = self.qbond(state, lambda, x, d, morse);
         let mut a = self.qangle(state, lambda, x, d, morse);
         if self.charmm {
-            a = self.qurey_bradley(state, x, d, morse, a);
+            a = self.qurey_bradley(state, lambda, x, d, morse, a);
         }
         let t = self.qtorsion(state, lambda, x, d, morse);
         let i = self.qimproper(state, lambda, x, d, morse);
@@ -264,7 +264,15 @@ impl QBonded {
     }
 
     /// Adds Urey–Bradley energies to the state's angle energy `e`.
-    fn qurey_bradley(&self, s: usize, x: &[f64], d: &mut [f64], m: &MorseState, mut e: f64) -> f64 {
+    fn qurey_bradley(
+        &self,
+        s: usize,
+        lambda: f64,
+        x: &[f64],
+        d: &mut [f64],
+        m: &MorseState,
+        mut e: f64,
+    ) -> f64 {
         for (ia, t) in self.angles.iter().enumerate() {
             let ic = t.cod[s];
             if ic <= 0 || self.angle_types[ic as usize - 1].ureyfk == 0.0 {
@@ -278,6 +286,14 @@ impl QBonded {
             let ru = dik - p.ureyr0;
             let eurey = p.ureyfk * (ru * ru);
             e += eurey * gamma;
+            if lambda != 0.0 && gamma != 0.0 {
+                let du = 2.0 * p.ureyfk * gamma * lambda;
+                let scale = if p.ureyr0 == 0.0 { du } else { du * ru / dik };
+                for c in 0..3 {
+                    d[k3 + c] += scale * r[c];
+                    d[i3 + c] -= scale * r[c];
+                }
+            }
             self.add_morse(bond, eurey, d, m);
         }
         e

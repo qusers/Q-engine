@@ -55,3 +55,35 @@ not ordinary CHARMM angles. They don't address torsion limits (#49).
    No performance, restart-continuity or sampled ΔG claim.
 4. Format and Clippy must pass. Commit #46 and #47 separately. No
    switch to emulate the faulty derivatives.
+
+## Reproduce the checks
+
+Use a private checkout with the fixture families in the README,
+including `bonded_cases.py` before `evb_md_cases.py`. The Metal tests
+require a Mac with Metal and the solvated, soft-core and benzene
+fixtures. Run each heavy command through `python3 scripts/bench/locked.py`.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked -p rustfep --features metal --lib --tests -- -D warnings
+cargo test --locked -p rustfep --test qbonded_gradients --test qbonded_oracle \
+  --test evb_oracle -- --nocapture
+cargo test --locked -p rustfep --features metal --test metal_gate -- \
+  metal_c2_ metal_c3_ --test-threads=1 --nocapture
+(cd reference/system && grep -E '  (bonded|evb)/' ../fixtures.sha256 | shasum -a 256 -c -)
+```
+
+## #46: distance derivative
+
+The original CPU returned zero for component 0 of the uncoupled
+spring at λ = 0.25. The five-point derivative was −1.05 kcal/mol/Å,
+the analytic value. On Metal, the upload omitted uncoupled springs
+entirely. Coupled springs contributed only the derivative of γ.
+The repair uploads both kinds. The equilibrium kernel reads the state
+weight and the NEQ kernel reads the weight for the current step.
+
+The corrected CPU passed the analytic and five-point tests. T2.2
+and the original T7.2 passed unchanged. On the M4, relative L2
+gradient errors were 3.08e-8 (isolated uncoupled), 2.56e-7 (coupled)
+and at most 2.15e-6 (full NEQ force at steps 25 and 75 of the linear
+schedule). Both isolated net gradients were zero. C2 and C3 passed.
