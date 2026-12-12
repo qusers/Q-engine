@@ -456,6 +456,8 @@ pub struct Finished {
     pub q: Vec<QStateEnergies>,
     pub temperatures: crate::md::Temperatures,
     pub system: System,
+    #[cfg(test)]
+    pub(crate) skipped_lincs_reproject: bool,
 }
 
 /// One qdyn run on a loaded system from `start`: writes `outputs`, calls
@@ -1072,6 +1074,8 @@ pub fn run_loaded_configured(
         q: eq,
         temperatures: t,
         system: sys,
+        #[cfg(test)]
+        skipped_lincs_reproject: skip_lincs_reproject,
     })
 }
 
@@ -1467,6 +1471,824 @@ fep                       system.fep
             err.contains("lincs_reproject_restart must be on or off"),
             "{err}"
         );
+    }
+
+    /// Small 24-atom spherical system (12-atom benzene solute + 4 SPC `HOH`
+    /// waters inside a 12 Å sphere, arithmetic vdW combination rule) built in
+    /// memory for IV.4 (`docs/restart-continuity-on-integration.md`). Under
+    /// `constraint_rules dev` with `LINCS SETTLE`, the 12 benzene bonds form a
+    /// single coupled 12-constraint LINCS Neumann component and the 4 waters
+    /// use SETTLE.
+    fn iv4_benzene_water_topology() -> Topology {
+        use crate::topology::{
+            Angle, AngleType, AtomType, Bond, BondType, Boundary, ChargeGroup, Dihedral,
+            ImproperType, MAX_NBR_RANGE, Residue, TorsionType,
+        };
+
+        let nat_solute = 12usize;
+        let nwat = 4usize;
+        let nat_pro = nat_solute + 3 * nwat;
+        let mut xtop = Vec::with_capacity(3 * nat_pro);
+
+        // Benzene ring: carbons 1..=6 at R_cc = 1.40 A with slight +-0.02 A
+        // out-of-plane pucker; hydrogens 7..=12 at R_cc + R_ch = 2.49 A.
+        let r_cc = 1.40f64;
+        let r_ch = 1.09f64;
+        for m in 0..6 {
+            let theta = (m as f64) * std::f64::consts::PI / 3.0;
+            let z = if m % 2 == 0 { 0.02 } else { -0.02 };
+            xtop.extend_from_slice(&[r_cc * theta.cos(), r_cc * theta.sin(), z]);
+        }
+        for m in 0..6 {
+            let theta = (m as f64) * std::f64::consts::PI / 3.0;
+            let z = if m % 2 == 0 { 0.02 } else { -0.02 };
+            let r = r_cc + r_ch;
+            xtop.extend_from_slice(&[r * theta.cos(), r * theta.sin(), z]);
+        }
+
+        // Four SPC waters (d_OH = 1.0 A, d_HH = 2 * sqrt(2/3) A) well inside r = 12 A.
+        let d_hh = 2.0 * (2.0f64 / 3.0).sqrt();
+        let half_hh = 0.5 * d_hh;
+        let oh_y = (1.0 - half_hh * half_hh).sqrt();
+        let water_origins = [
+            [5.2, 0.5, 0.3],
+            [-5.1, -0.4, 0.2],
+            [0.3, 5.3, -0.4],
+            [-0.4, -5.2, -0.3],
+        ];
+        for o in water_origins {
+            xtop.extend_from_slice(&o);
+            xtop.extend_from_slice(&[o[0] + half_hh, o[1] + oh_y, o[2]]);
+            xtop.extend_from_slice(&[o[0] - half_hh, o[1] + oh_y, o[2]]);
+        }
+        assert_eq!(xtop.len(), 3 * nat_pro);
+
+        let mut iac = vec![1i32; 6];
+        iac.extend(std::iter::repeat_n(2, 6));
+        for _ in 0..nwat {
+            iac.extend_from_slice(&[3, 4, 4]);
+        }
+
+        let mut bonds = Vec::new();
+        for m in 0..6i32 {
+            bonds.push(Bond {
+                i: m + 1,
+                j: ((m + 1) % 6) + 1,
+                cod: 1,
+            });
+        }
+        for m in 0..6i32 {
+            bonds.push(Bond {
+                i: m + 1,
+                j: m + 7,
+                cod: 2,
+            });
+        }
+        let nbonds_solute = bonds.len() as i32;
+        for w in 0..nwat as i32 {
+            let o = nat_solute as i32 + 3 * w + 1;
+            bonds.push(Bond {
+                i: o,
+                j: o + 1,
+                cod: 3,
+            });
+            bonds.push(Bond {
+                i: o,
+                j: o + 2,
+                cod: 3,
+            });
+            bonds.push(Bond {
+                i: o + 1,
+                j: o + 2,
+                cod: 4,
+            });
+        }
+
+        let bond_types = vec![
+            BondType {
+                fk: 938.0,
+                bnd0: 1.40,
+                sybyl: "ar".into(),
+            },
+            BondType {
+                fk: 734.0,
+                bnd0: 1.09,
+                sybyl: "1".into(),
+            },
+            BondType {
+                fk: 1000.0,
+                bnd0: 1.0,
+                sybyl: "1".into(),
+            },
+            BondType {
+                fk: 1000.0,
+                bnd0: d_hh,
+                sybyl: "1".into(),
+            },
+        ];
+
+        let mut angles = Vec::new();
+        for m in 0..6i32 {
+            let prev = ((m + 5) % 6) + 1;
+            let curr = m + 1;
+            let next = ((m + 1) % 6) + 1;
+            let h = m + 7;
+            angles.push(Angle {
+                i: prev,
+                j: curr,
+                k: next,
+                cod: 1,
+            });
+            angles.push(Angle {
+                i: prev,
+                j: curr,
+                k: h,
+                cod: 2,
+            });
+            angles.push(Angle {
+                i: next,
+                j: curr,
+                k: h,
+                cod: 2,
+            });
+        }
+        let nangles_solute = angles.len() as i32;
+        let hoh_deg = (-1.0f64 / 3.0).acos().to_degrees();
+        for w in 0..nwat as i32 {
+            let o = nat_solute as i32 + 3 * w + 1;
+            angles.push(Angle {
+                i: o + 1,
+                j: o,
+                k: o + 2,
+                cod: 3,
+            });
+        }
+        let angle_types = vec![
+            AngleType {
+                fk: 126.0,
+                ang0: 120.0,
+                ureyfk: 0.0,
+                ureyr0: 0.0,
+            },
+            AngleType {
+                fk: 70.0,
+                ang0: 120.0,
+                ureyfk: 0.0,
+                ureyr0: 0.0,
+            },
+            AngleType {
+                fk: 100.0,
+                ang0: hoh_deg,
+                ureyfk: 0.0,
+                ureyr0: 0.0,
+            },
+        ];
+
+        let mut torsions = Vec::new();
+        let mut impropers = Vec::new();
+        for m in 0..6i32 {
+            let a = m + 1;
+            let b = ((m + 1) % 6) + 1;
+            let c = ((m + 2) % 6) + 1;
+            let d = ((m + 3) % 6) + 1;
+            torsions.push(Dihedral {
+                i: a,
+                j: b,
+                k: c,
+                l: d,
+                cod: 1,
+            });
+            let prev = ((m + 5) % 6) + 1;
+            impropers.push(Dihedral {
+                i: prev,
+                j: a,
+                k: b,
+                l: m + 7,
+                cod: 1,
+            });
+        }
+        let torsion_types = vec![TorsionType {
+            fk: 14.5,
+            rmult: 2.0,
+            deltor: 180.0,
+            paths: 1.0,
+        }];
+        let improper_types = vec![ImproperType {
+            fk: 10.5,
+            imp0: 0.0,
+        }];
+
+        // Shortest-path bond distances in benzene for 1-2/1-3 exclusions and 1-4 neighbours.
+        let mut dist = [[99usize; 12]; 12];
+        for (i, row) in dist.iter_mut().enumerate() {
+            row[i] = 0;
+        }
+        for b in &bonds[..nbonds_solute as usize] {
+            let (u, v) = (b.i as usize - 1, b.j as usize - 1);
+            dist[u][v] = 1;
+            dist[v][u] = 1;
+        }
+        for k in 0..12 {
+            for i in 0..12 {
+                for j in 0..12 {
+                    dist[i][j] = dist[i][j].min(dist[i][k] + dist[k][j]);
+                }
+            }
+        }
+        let mut listex = vec![[false; MAX_NBR_RANGE]; nat_solute];
+        let mut list14 = vec![[false; MAX_NBR_RANGE]; nat_solute];
+        let (mut nexnbrs, mut n14nbrs) = (0i32, 0i32);
+        for (i, (ex_row, l14_row)) in listex.iter_mut().zip(&mut list14).enumerate() {
+            for (j, &d) in dist[i].iter().enumerate().skip(i + 1) {
+                if d <= 2 {
+                    ex_row[j - i - 1] = true;
+                    nexnbrs += 1;
+                } else if d == 3 {
+                    l14_row[j - i - 1] = true;
+                    n14nbrs += 1;
+                }
+            }
+        }
+
+        let mut crg = vec![-0.115f32; 6];
+        crg.extend(std::iter::repeat_n(0.115f32, 6));
+        for _ in 0..nwat {
+            crg.extend_from_slice(&[-0.82, 0.41, 0.41]);
+        }
+
+        let mut charge_groups = vec![ChargeGroup {
+            iswitch: 1,
+            first: 1,
+            last: 12,
+        }];
+        for w in 0..nwat as i32 {
+            let o = nat_solute as i32 + 3 * w + 1;
+            charge_groups.push(ChargeGroup {
+                iswitch: o,
+                first: o,
+                last: o + 2,
+            });
+        }
+        let cgpatom: Vec<i32> = (1..=nat_pro as i32).collect();
+
+        let atom_types = vec![
+            AtomType {
+                mass: 12.011,
+                avdw: [1.90, 1.90, 1.90],
+                bvdw: [0.10, 0.10, 0.05],
+                name: "CA".into(),
+                sybyl: "C.ar".into(),
+            },
+            AtomType {
+                mass: 1.008,
+                avdw: [1.25, 1.25, 1.25],
+                bvdw: [0.03, 0.03, 0.015],
+                name: "HA".into(),
+                sybyl: "H".into(),
+            },
+            AtomType {
+                mass: 15.9994,
+                avdw: [1.7683, 1.7683, 1.7683],
+                bvdw: [0.1520, 0.1520, 0.1520],
+                name: "OW".into(),
+                sybyl: "O.3".into(),
+            },
+            AtomType {
+                mass: 1.008,
+                avdw: [0.0, 0.0, 0.0],
+                bvdw: [0.0, 0.0, 0.0],
+                name: "HW".into(),
+                sybyl: "H".into(),
+            },
+        ];
+        let heavy: Vec<bool> = iac
+            .iter()
+            .map(|&c| atom_types[c as usize - 1].mass >= 4.0)
+            .collect();
+
+        let mut residues = vec![Residue {
+            start: 1,
+            name: "BNZ".into(),
+        }];
+        let mut istart_mol = vec![1i32];
+        for w in 0..nwat as i32 {
+            let o = nat_solute as i32 + 3 * w + 1;
+            residues.push(Residue {
+                start: o,
+                name: "HOH".into(),
+            });
+            istart_mol.push(o);
+        }
+
+        Topology {
+            version: 5.01,
+            title: "benzene + 4 HOH sphere (IV.4)".into(),
+            date: "2026-12-12".into(),
+            pdb_file: String::new(),
+            lib_files: String::new(),
+            forcefield: "AMBER/arithmetic".into(),
+            prm_file: String::new(),
+            ff_type: 1,
+            nat_pro,
+            nat_solute,
+            xtop,
+            iac,
+            bonds,
+            nbonds_solute,
+            bond_types,
+            angles,
+            nangles_solute,
+            angle_types,
+            torsions,
+            ntors_solute: 6,
+            torsion_types,
+            impropers,
+            nimps_solute: 6,
+            imp_type: 1,
+            improper_types,
+            crg,
+            charge_groups,
+            ncgp_solute: 1,
+            iuse_switch_atom: 1,
+            cgpatom,
+            ivdw_rule: 2,
+            el14_scale: 0.83333333,
+            coulomb_constant: 332.0,
+            atom_types,
+            lj2: Vec::new(),
+            heavy,
+            n14nbrs,
+            list14,
+            list14long: Vec::new(),
+            nexnbrs,
+            listex,
+            listexlong: Vec::new(),
+            residues,
+            nres_solute: 1,
+            istart_mol,
+            solvent_type: 0,
+            boundary: Boundary::Sphere {
+                rexcl_o: 12.0,
+                rexcl_i: None,
+                rwat: 12.0,
+                xpcent: [0.0; 3],
+                xwcent: [0.0; 3],
+                nexats: 0,
+                nexwat: 0,
+                excl: vec![false; nat_pro],
+            },
+        }
+    }
+
+    fn iv4_fep_text(d_state1: f64, d_state2: f64) -> String {
+        format!(
+            "[FEP]
+states 2
+
+[atoms]
+1 1
+2 4
+3 7
+4 10
+
+[atom_types]
+CA1 1.90 0.10 0.0 0.0 1.90 0.05 12.011
+CA2 1.85 0.14 0.0 0.0 1.85 0.07 12.011
+HA1 1.25 0.03 0.0 0.0 1.25 0.015 1.008
+HA2 1.15 0.02 0.0 0.0 1.15 0.010 1.008
+
+[change_atoms]
+1 CA1 CA2
+2 CA1 CA2
+3 HA1 HA2
+4 HA1 HA2
+
+[change_charges]
+1 -0.115 -0.245
+2 -0.115  0.015
+3  0.115  0.180
+4  0.115  0.050
+
+[shake_constraints]
+1 2 {d_state1:.10} {d_state2:.10}
+"
+        )
+    }
+
+    fn iv4_input_text(
+        steps: usize,
+        lam: [f64; 2],
+        is_restart: bool,
+        reproject_restart: bool,
+    ) -> String {
+        let seed_lines = if is_restart {
+            "restart                   restart.re\n"
+        } else {
+            ""
+        };
+        let md_seed = if is_restart {
+            ""
+        } else {
+            "random_seed               112\ninitial_temperature       300.0\n"
+        };
+        let reproject_line = if reproject_restart {
+            "lincs_reproject_restart   on\n"
+        } else {
+            ""
+        };
+        format!(
+            "[MD]
+steps                     {steps}
+stepsize                  1.0
+temperature               300.0
+bath_coupling             10.0
+{md_seed}constraint_rules          dev
+constrain_solute          on
+constrain_solvent         on
+constraint_algorithm      LINCS SETTLE
+{reproject_line}lrf                       on
+separate_scaling          on
+
+[cut-offs]
+solute_solvent            10.0
+solute_solute             10.0
+solvent_solvent           10.0
+q_atom                    99.0
+lrf                       99.0
+
+[sphere]
+shell_force               10.0
+shell_radius              10.0
+
+[solvent]
+radial_force              60.0
+polarization              on
+polarization_force        20.0
+charge_correction         off
+
+[intervals]
+output                    5
+non_bond                  10
+energy                    5
+trajectory                5
+
+[files]
+topology                  system.top
+fep                       system.fep
+{seed_lines}final                     final.re
+energy                    run.en
+trajectory                run.dcd
+
+[lambdas]
+{:.6} {:.6}
+",
+            lam[0], lam[1]
+        )
+    }
+
+    fn f64_max_lincs_rel_error(lincs: &crate::lincs::Lincs, x: &[f64]) -> (f64, usize, f64) {
+        let dist = |i: usize, j: usize| -> f64 {
+            let dx = x[3 * i] - x[3 * j];
+            let dy = x[3 * i + 1] - x[3 * j + 1];
+            let dz = x[3 * i + 2] - x[3 * j + 2];
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        };
+        let mut max_err = 0.0f64;
+        let mut worst = 0usize;
+        let mut q_err = 0.0f64;
+        for k in 0..lincs.len() {
+            let r = dist(lincs.atom_i[k], lincs.atom_j[k]);
+            let rel = (r / lincs.target[k] - 1.0).abs();
+            assert!(
+                rel.is_finite(),
+                "non-finite LINCS distance at constraint {k}"
+            );
+            if k == 0 {
+                q_err = rel;
+            }
+            if rel > max_err {
+                max_err = rel;
+                worst = k;
+            }
+        }
+        (max_err, worst, q_err)
+    }
+
+    fn strip_md_loop_timing(log: &[u8]) -> String {
+        String::from_utf8_lossy(log)
+            .lines()
+            .filter(|l| !l.starts_with("MD loop: "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Criterion IV.4 (`docs/restart-continuity-on-integration.md`): two-window
+    /// FEP chain with a lambda-dependent Q `[shake_constraints]` bond under
+    /// LINCS (`constraint_rules dev`, `LINCS SETTLE`), covering:
+    /// - (a) target shift > 1e-6 relative: `lincs_satisfied` false, projection
+    ///   runs, window 1 byte-identical to `lincs_reproject_restart on` (base);
+    /// - (b) target shift < 1e-6 relative (initially within tolerance):
+    ///   projection skipped, after step 1 all LINCS constraints hold to <= 1e-6
+    ///   against the new targets in f64;
+    /// - (c) same targets, new lambda (plain chained window): projection
+    ///   skipped, step-0 difference <= 2.2e-7 A.
+    #[test]
+    fn lincs_restart_changed_lambda_and_targets_iv4() {
+        let top = iv4_benzene_water_topology();
+        let natom = top.nat_pro;
+        let lam0 = [0.75, 0.25];
+        let lam1 = [0.25, 0.75];
+        let n_steps = 25usize;
+
+        let cases = [
+            ("a_gt_tol", 1.38, 1.46),
+            ("b_lt_tol", 1.399_999_3, 1.400_000_7),
+            ("c_same_target", 1.40, 1.40),
+        ];
+
+        for (mode, fast) in [("exact", false), ("fast", true)] {
+            for &(case_name, d1, d2) in &cases {
+                let loaded = Loaded {
+                    fep: Some(fep::load(&iv4_fep_text(d1, d2), &top).unwrap()),
+                    top: top.clone(),
+                };
+                let t0 = lam0[0] * d1 + lam0[1] * d2;
+                let t1 = lam1[0] * d1 + lam1[1] * d2;
+                let rel_target_shift = ((t1 - t0) / t1).abs();
+
+                struct Iv4Run {
+                    fin: Finished,
+                    re_path: PathBuf,
+                    re: Vec<u8>,
+                    en: Option<Vec<u8>>,
+                    dcd: Option<Vec<u8>>,
+                    frames: Vec<crate::energy_table::Frame>,
+                    log: Vec<u8>,
+                }
+
+                let run_one = |tag: &str,
+                               steps: usize,
+                               lam: [f64; 2],
+                               restart: Option<PathBuf>,
+                               reproject_on: bool|
+                 -> Iv4Run {
+                    let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+                    let dir = std::env::temp_dir().join(format!(
+                        "rustfep_iv4_{mode}_{case_name}_{tag}_{}_{id}",
+                        std::process::id()
+                    ));
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let inp =
+                        input::parse(&iv4_input_text(steps, lam, restart.is_some(), reproject_on))
+                            .unwrap();
+                    let out = Outputs {
+                        energy: (steps > 0).then(|| dir.join("run.en")),
+                        trajectory: (steps > 0).then(|| dir.join("run.dcd")),
+                        restart: Some(dir.join("final.re")),
+                    };
+                    let start = match restart {
+                        None => Start::Topology,
+                        Some(path) => Start::RestartFile {
+                            path,
+                            name: "restart.re".into(),
+                        },
+                    };
+                    let mut frames = Vec::new();
+                    let mut log = Vec::new();
+                    let fin = run_loaded_configured(
+                        &inp,
+                        &loaded,
+                        start,
+                        &out,
+                        |f| frames.push(table_frame(&inp, &f)),
+                        &mut log,
+                        |sys| {
+                            sys.set_metal(false)?;
+                            sys.set_fast(fast);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                    let re_path = dir.join("final.re");
+                    let re = std::fs::read(&re_path).unwrap();
+                    let en = out.energy.as_ref().map(|p| std::fs::read(p).unwrap());
+                    let dcd = out.trajectory.as_ref().map(|p| std::fs::read(p).unwrap());
+                    Iv4Run {
+                        fin,
+                        re_path,
+                        re,
+                        en,
+                        dcd,
+                        frames,
+                        log,
+                    }
+                };
+
+                // Window 0: N = 25 steps at lambda0 from topology + Maxwell velocities.
+                let w0 = run_one("w0", n_steps, lam0, None, false);
+                assert!(!w0.fin.skipped_lincs_reproject);
+                assert_eq!(w0.fin.system.constraints.lincs_solute, 12);
+                assert_eq!(w0.fin.system.constraints.settle_constraints, 12);
+                assert_eq!(w0.fin.system.shake.constraints(), 0);
+                let w0_lincs = w0.fin.system.constraints.lincs.as_ref().unwrap();
+                assert_eq!(w0_lincs.components(), (0, 0, 12));
+                assert!((w0_lincs.target[0] - t0).abs() <= 1e-15);
+
+                let w0_re = Restart::read(&w0.re, natom, false).unwrap();
+                let (w0_end_err, _, w0_end_q_err) = f64_max_lincs_rel_error(w0_lincs, &w0_re.x);
+                assert!(
+                    w0_end_err > 1.0e-12 && w0_end_err <= 1.0e-6,
+                    "{mode} {case_name}: expected post-step LINCS residual in (1e-12, 1e-6], got {w0_end_err:.3e}"
+                );
+
+                // Inspect Window 1 startup state before `run_loaded_configured` touches `x`.
+                let inp_w1_probe =
+                    input::parse(&iv4_input_text(n_steps, lam1, true, false)).unwrap();
+                let sys_w1_probe =
+                    System::try_new(&loaded.top, loaded.fep.as_ref(), &inp_w1_probe).unwrap();
+                let w1_lincs_probe = sys_w1_probe.constraints.lincs.as_ref().unwrap();
+                assert!((w1_lincs_probe.target[0] - t1).abs() <= 1e-15);
+                let satisfied_at_w1_start = sys_w1_probe.constraints.lincs_satisfied(&w0_re.x);
+                let (pre_err, pre_worst, pre_q_err) =
+                    f64_max_lincs_rel_error(w1_lincs_probe, &w0_re.x);
+
+                // Run Window 1 at steps = 0 (step-0 check), steps = 1 (after first step), and steps = 25.
+                let w1_0_off = run_one("w1_s0_off", 0, lam1, Some(w0.re_path.clone()), false);
+                let w1_0_on = run_one("w1_s0_on", 0, lam1, Some(w0.re_path.clone()), true);
+
+                let w1_1_off = run_one("w1_s1_off", 1, lam1, Some(w0.re_path.clone()), false);
+                let w1_1_on = run_one("w1_s1_on", 1, lam1, Some(w0.re_path.clone()), true);
+
+                let w1_n_off = run_one("w1_sn_off", n_steps, lam1, Some(w0.re_path.clone()), false);
+                let w1_n_on = run_one("w1_sn_on", n_steps, lam1, Some(w0.re_path.clone()), true);
+
+                // `lincs_reproject_restart on` (base path) never skips `project_initial`.
+                assert!(!w1_0_on.fin.skipped_lincs_reproject);
+                assert!(!w1_1_on.fin.skipped_lincs_reproject);
+                assert!(!w1_n_on.fin.skipped_lincs_reproject);
+
+                // In-memory `Start::State` continuation takes the same branch and writes the same `final.re`.
+                {
+                    let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+                    let dir = std::env::temp_dir().join(format!(
+                        "rustfep_iv4_{mode}_{case_name}_state_{}_{id}",
+                        std::process::id()
+                    ));
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let inp_s = input::parse(&iv4_input_text(n_steps, lam1, true, false)).unwrap();
+                    let out_s = Outputs {
+                        energy: Some(dir.join("run.en")),
+                        trajectory: Some(dir.join("run.dcd")),
+                        restart: Some(dir.join("final.re")),
+                    };
+                    let mut log_s = Vec::new();
+                    let fin_s = run_loaded_configured(
+                        &inp_s,
+                        &loaded,
+                        Start::State(w0.fin.state.clone()),
+                        &out_s,
+                        |_| {},
+                        &mut log_s,
+                        |sys| {
+                            sys.set_metal(false)?;
+                            sys.set_fast(fast);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        fin_s.skipped_lincs_reproject,
+                        w1_n_off.fin.skipped_lincs_reproject
+                    );
+                    assert_eq!(std::fs::read(dir.join("final.re")).unwrap(), w1_n_off.re);
+                }
+
+                let (dx0, dv0) = max_re_diff(&w1_0_off.re, &w1_0_on.re, natom);
+                let (dx1, dv1) = max_re_diff(&w1_1_off.re, &w1_1_on.re, natom);
+                let (dxn, dvn) = max_re_diff(&w1_n_off.re, &w1_n_on.re, natom);
+
+                let dupot0 = (w1_0_off.fin.energies.totals(&lam1).potential
+                    - w1_0_on.fin.energies.totals(&lam1).potential)
+                    .abs();
+                let dupot1 = (w1_1_off.fin.energies.totals(&lam1).potential
+                    - w1_1_on.fin.energies.totals(&lam1).potential)
+                    .abs();
+                let dupotn = (w1_n_off.fin.energies.totals(&lam1).potential
+                    - w1_n_on.fin.energies.totals(&lam1).potential)
+                    .abs();
+                let deq1 = (w1_1_off.fin.q[0].total - w1_1_on.fin.q[0].total)
+                    .abs()
+                    .max((w1_1_off.fin.q[1].total - w1_1_on.fin.q[1].total).abs());
+                let deqn = (w1_n_off.fin.q[0].total - w1_n_on.fin.q[0].total)
+                    .abs()
+                    .max((w1_n_off.fin.q[1].total - w1_n_on.fin.q[1].total).abs());
+
+                let lincs_1_off = w1_1_off.fin.system.constraints.lincs.as_ref().unwrap();
+                let (step1_err_state, step1_worst, step1_q_err) =
+                    f64_max_lincs_rel_error(lincs_1_off, &w1_1_off.fin.state.x);
+                let r1_off = Restart::read(&w1_1_off.re, natom, false).unwrap();
+                let (step1_err_re, _, _) = f64_max_lincs_rel_error(lincs_1_off, &r1_off.x);
+                assert_eq!(step1_err_state.to_bits(), step1_err_re.to_bits());
+
+                let lincs_n_off = w1_n_off.fin.system.constraints.lincs.as_ref().unwrap();
+                let (stepn_err, _, stepn_q_err) =
+                    f64_max_lincs_rel_error(lincs_n_off, &w1_n_off.fin.state.x);
+
+                println!(
+                    "IV.4 [{mode:5}] {case_name:13}: t0={t0:.9} -> t1={t1:.9} (d_rel={rel_target_shift:.3e}) | \
+                     w0_end_err={w0_end_err:.3e} (q={w0_end_q_err:.3e}) | \
+                     w1_pre_err={pre_err:.3e} (worst={pre_worst}, q={pre_q_err:.3e}), lincs_satisfied={satisfied_at_w1_start}, \
+                     skipped={} | step0: max|dx|={dx0:.3e} A, max|dv|={dv0:.3e}, |dUpot|={dupot0:.3e} | \
+                     step1: f64_err={step1_err_state:.3e} (worst={step1_worst}, q={step1_q_err:.3e}), \
+                     max|dx|={dx1:.3e} A, max|dv|={dv1:.3e}, |dUpot|={dupot1:.3e}, max|dEQ|={deq1:.3e} | \
+                     step{n_steps}: f64_err={stepn_err:.3e} (q={stepn_q_err:.3e}), \
+                     max|dx|={dxn:.3e} A, max|dv|={dvn:.3e}, |dUpot|={dupotn:.3e}, max|dEQ|={deqn:.3e}",
+                    w1_n_off.fin.skipped_lincs_reproject
+                );
+
+                match case_name {
+                    "a_gt_tol" => {
+                        assert!(rel_target_shift > 1.0e-6);
+                        assert!(!satisfied_at_w1_start);
+                        assert!(pre_err > 1.0e-6);
+                        assert!(!w1_0_off.fin.skipped_lincs_reproject);
+                        assert!(!w1_1_off.fin.skipped_lincs_reproject);
+                        assert!(!w1_n_off.fin.skipped_lincs_reproject);
+                        assert_eq!(
+                            w1_0_off.re, w1_0_on.re,
+                            "{mode} case (a): step-0 final.re differs"
+                        );
+                        assert_eq!(
+                            w1_1_off.re, w1_1_on.re,
+                            "{mode} case (a): step-1 final.re differs"
+                        );
+                        assert_eq!(
+                            w1_n_off.re, w1_n_on.re,
+                            "{mode} case (a): step-25 final.re differs"
+                        );
+                        assert_eq!(w1_n_off.en, w1_n_on.en, "{mode} case (a): run.en differs");
+                        assert_eq!(
+                            w1_n_off.dcd, w1_n_on.dcd,
+                            "{mode} case (a): run.dcd differs"
+                        );
+                        assert_eq!(
+                            w1_n_off.frames, w1_n_on.frames,
+                            "{mode} case (a): energy_table frames differ"
+                        );
+                        assert_eq!(
+                            strip_md_loop_timing(&w1_n_off.log),
+                            strip_md_loop_timing(&w1_n_on.log),
+                            "{mode} case (a): run log differs"
+                        );
+                        assert!(step1_err_state <= 1.0e-6);
+                        assert!(stepn_err <= 1.0e-6);
+                    }
+                    "b_lt_tol" => {
+                        assert!(rel_target_shift > 0.0 && rel_target_shift < 1.0e-6);
+                        assert!(satisfied_at_w1_start);
+                        assert!(pre_err <= 1.0e-6);
+                        assert!(w1_0_off.fin.skipped_lincs_reproject);
+                        assert!(w1_1_off.fin.skipped_lincs_reproject);
+                        assert!(w1_n_off.fin.skipped_lincs_reproject);
+                        assert_eq!(w1_0_off.fin.state.x, w0_re.x);
+                        assert_eq!(w1_0_off.fin.state.v, w0_re.v);
+                        assert!(
+                            step1_err_state <= 1.0e-6,
+                            "{mode} case (b): post-step-1 LINCS error {step1_err_state:.3e} > 1e-6"
+                        );
+                        assert!(
+                            stepn_err <= 1.0e-6,
+                            "{mode} case (b): post-step-{n_steps} LINCS error {stepn_err:.3e} > 1e-6"
+                        );
+                    }
+                    "c_same_target" => {
+                        assert_eq!(rel_target_shift, 0.0);
+                        assert!(
+                            (w0.fin.energies.totals(&lam0).potential
+                                - w1_0_off.fin.energies.totals(&lam1).potential)
+                                .abs()
+                                > 1.0e-3,
+                            "{mode} case (c): lambda change must alter Hamiltonian potential"
+                        );
+                        assert!(satisfied_at_w1_start);
+                        assert!(pre_err <= 1.0e-6);
+                        assert!(w1_0_off.fin.skipped_lincs_reproject);
+                        assert!(w1_1_off.fin.skipped_lincs_reproject);
+                        assert!(w1_n_off.fin.skipped_lincs_reproject);
+                        assert_eq!(w1_0_off.fin.state.x, w0_re.x);
+                        assert_eq!(w1_0_off.fin.state.v, w0_re.v);
+                        assert_eq!(dv0, 0.0);
+                        assert!(
+                            dx0 > 0.0 && dx0 <= 2.2e-7,
+                            "{mode} case (c): expected step-0 max|dx| in (0, 2.2e-7] A, got {dx0:.3e}"
+                        );
+                        assert!(step1_err_state <= 1.0e-6);
+                        assert!(stepn_err <= 1.0e-6);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
     }
 
     #[cfg(all(feature = "metal", target_os = "macos"))]
