@@ -59,3 +59,18 @@ intact.
   separate coupled-group regression and fix rather than weakening
   any bound. No claim about long-time drift, free energies, speed,
   restart continuity or the outcome of prior campaign gates.
+
+### Cross-group check before changing the solver
+
+The frozen all-bond thrombin kernel contains atoms assigned to
+multiple SHAKE groups. Also test a synthetic chain split across
+groups: one initially satisfied pair, then another that moves
+their common atom. Show whether per-molecule strict convergence
+alone passes the existing bounds. Require any shared groups
+to converge as a unit on CPU and Metal, including a transitive
+overlap. Keep constraint targets, membership, bond removals and
+degrees of freedom unchanged. Independent groups must keep their
+order and solve independently. Preserve the original group
+partition only for explicit unpatched-Q comparisons. Exercise the
+CPU parallel and serial paths and the Metal solute case. Fail
+rather than accept non-convergence.
