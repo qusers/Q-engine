@@ -1297,7 +1297,7 @@ struct GpuQTorsion {
     lam: f32,
     phase_sin: f32,
     phase_cos: f32,
-    limit_k: f32,
+    pad1: f32,
     pad2: f32,
 }
 
@@ -1316,9 +1316,9 @@ struct GpuQImproper {
     bi: u32,
     bj: u32,
     fk: f32,
-    imp0: f32,
+    phase_sin: f32,
     lam: f32,
-    pad0: f32,
+    phase_cos: f32,
     pad1: f32,
     pad2: f32,
 }
@@ -10809,7 +10809,7 @@ impl MetalPairs {
                         lam: f32_chk(lambdas[s]),
                         phase_sin: f32_chk(ps),
                         phase_cos: f32_chk(pc),
-                        limit_k: f32_chk(p.fk * (p.rmult * p.rmult)),
+                        pad1: 0.0,
                         pad2: 0.0,
                     });
                 }
@@ -10835,6 +10835,7 @@ impl MetalPairs {
                         self.full.aux.key = None;
                         return Ok(false);
                     };
+                    let (ps, pc) = crate::bonded::sin_cos(p.imp0);
                     qb_impropers.push(GpuQImproper {
                         i: t.atoms[0] as u32,
                         j: t.atoms[1] as u32,
@@ -10847,9 +10848,9 @@ impl MetalPairs {
                         bi: coup.map_or(0, |c| qb_bonds[c.bond].i),
                         bj: coup.map_or(0, |c| qb_bonds[c.bond].j),
                         fk: f32_chk(p.fk),
-                        imp0: f32_chk(p.imp0),
+                        phase_sin: f32_chk(ps),
                         lam: f32_chk(lambdas[s]),
-                        pad0: 0.0,
+                        phase_cos: f32_chk(pc),
                         pad1: 0.0,
                         pad2: 0.0,
                     });

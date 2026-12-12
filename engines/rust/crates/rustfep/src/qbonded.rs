@@ -7,9 +7,9 @@
 //! - Q bonds are Morse (`D(e^{-2aΔ} − 2e^{-aΔ})`) plus harmonic `½kΔ²`;
 //!   either part is zero for a given type. The gradient loop updates atom i
 //!   before atom j.
-//! - The Q-term routines divide by `bj*bk` and `bj**2` (the ordinary
-//!   routines multiply by precomputed inverses), and clamp `sin` to
-//!   `1e-12`. Q impropers are always harmonic, whatever the force field.
+//! - Preserve Q's division order away from planar dihedrals. Near a
+//!   plane, use a signed angle and regular Cartesian derivatives (#49).
+//!   Q impropers are always harmonic, whatever the force field.
 //! - Couplings scale a term by the Morse factor (1 on compression,
 //!   0 for an absent bond) or its complement (improper flag 1).
 //!   Differentiate both factors of the product. `qangle` uses the
@@ -19,7 +19,7 @@
 //! - Do not reuse Morse values across states or steps. Q can leave
 //!   these undefined for missing bonds (#47).
 
-use crate::fep::{Fep, PI_F32, QAngleType, QBondType, QImproperType, QTorsionType};
+use crate::fep::{Fep, QAngleType, QBondType, QImproperType, QTorsionType};
 
 const SMALL: f32 = 1.0e-12;
 
@@ -73,7 +73,8 @@ pub struct QBonded {
     /// CHARMM force field: Urey–Bradley terms are evaluated.
     pub charmm: bool,
     /// Q branch `1ba96fe8` (see `BondedTerms::qgpu_singularity`) for
-    /// `qangle` and `qtorsion`; nonlinear soft-core runs only.
+    /// `qangle` and nonplanar `qtorsion` grouping; nonlinear runs only.
+    /// Both modes use the same planar derivatives (#49).
     pub qgpu_singularity: bool,
 }
 
@@ -320,16 +321,11 @@ impl QBonded {
             let pe = p.fk * (1.0 + cos);
             e += pe * gamma;
             let dv = -(p.rmult * p.fk * sin * gamma * lambda);
-            if self.qgpu_singularity {
-                // Q branch: dv/sin φ, or the analytic limit near 0 and π.
-                let sp = g.phi.sin();
-                let dv = if sp.abs() < 1.0e-6 {
-                    let c = if g.scp < 0.0 { -1.0 } else { 1.0 };
-                    p.fk * (p.rmult * p.rmult) * gamma * lambda * cos / c
-                } else {
-                    -dv / sp
-                };
-                g.apply_unit(&t.atoms, dv, d);
+            if g.near_plane() {
+                g.apply_planar(&t.atoms, dv, d);
+            } else if self.qgpu_singularity {
+                // Keep Q dev's grouping away from the plane.
+                g.apply_unit(&t.atoms, -dv / g.phi.sin(), d);
             } else {
                 g.apply(&t.atoms, dv, d);
             }
@@ -339,7 +335,7 @@ impl QBonded {
     }
 
     fn qimproper(&self, s: usize, lambda: f64, x: &[f64], d: &mut [f64], m: &MorseState) -> f64 {
-        let pi = f64::from(PI_F32);
+        use std::f64::consts::TAU;
         let mut e = 0.0;
         for (ip, t) in self.impropers.iter().enumerate() {
             let ic = t.cod[s];
@@ -350,12 +346,23 @@ impl QBonded {
             let (gamma, bond) = Self::coupling(&self.improper_couplings, ip, false, m);
             let g = Dihedral::new(&t.atoms, x);
             let mut arg = g.phi - p.imp0;
-            arg -= 2.0 * pi * (arg / (2.0 * pi)).round();
+            // Wrap the geometric angle, not its stored f32 conversion
+            // constant. The exact antipode uses the negative half turn.
+            if arg.abs() >= std::f64::consts::PI {
+                arg -= TAU * (arg / TAU).round();
+                if arg == std::f64::consts::PI {
+                    arg = -arg;
+                }
+            }
             let mut dv = p.fk * arg;
             let pe = 0.5 * dv * arg;
             e += pe * gamma;
             dv = dv * gamma * lambda;
-            g.apply(&t.atoms, dv, d);
+            if g.near_plane() {
+                g.apply_planar(&t.atoms, dv, d);
+            } else {
+                g.apply(&t.atoms, dv, d);
+            }
             self.add_morse(bond, pe, d, m);
         }
         e
@@ -383,7 +390,39 @@ struct Dihedral {
     phi: f64,
 }
 
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
 impl Dihedral {
+    fn ill_conditioned(cos: f64) -> bool {
+        // Relative roundoff in the acos gradient scales as ε/sin²φ.
+        // Switch before it reaches ~1e-8, in either bonded mode.
+        1.0 - cos.abs() <= 1e-8
+    }
+
+    fn near_plane(&self) -> bool {
+        Self::ill_conditioned(self.scp)
+    }
+
+    /// Blondel–Karplus form, as in the Metal dihedral accumulator.
+    /// No assumption that dU/dφ vanishes at 0 or ±π.
+    fn apply_planar(&self, atoms: &[usize], dv: f64, d: &mut [f64]) {
+        let axis2 = dot(self.rjk, self.rjk);
+        let scale = dv * axis2.sqrt();
+        let ci = dot(self.rji, self.rjk) / axis2;
+        let cl = dot(self.rkl, self.rjk) / axis2;
+        for c in 0..3 {
+            let gi = (scale / (self.bj * self.bj)) * self.rnj[c];
+            let gl = -(scale / (self.bk * self.bk)) * self.rnk[c];
+            let h = ci * gi + cl * gl;
+            d[3 * atoms[0] + c] += gi;
+            d[3 * atoms[1] + c] += h - gi;
+            d[3 * atoms[2] + c] -= h + gl;
+            d[3 * atoms[3] + c] += gl;
+        }
+    }
+
     fn new(atoms: &[usize], x: &[f64]) -> Dihedral {
         let at = |a: usize, c: usize| x[3 * atoms[a] + c];
         let rji = [
@@ -415,13 +454,19 @@ impl Dihedral {
         let bk = (rnk[0] * rnk[0] + rnk[1] * rnk[1] + rnk[2] * rnk[2]).sqrt();
         let scp =
             ((rnj[0] * rnk[0] + rnj[1] * rnk[1] + rnj[2] * rnk[2]) / (bj * bk)).clamp(-1.0, 1.0);
-        let mut phi = scp.acos();
         let sgn = rjk[0] * (rnj[1] * rnk[2] - rnj[2] * rnk[1])
             + rjk[1] * (rnj[2] * rnk[0] - rnj[0] * rnk[2])
             + rjk[2] * (rnj[0] * rnk[1] - rnj[1] * rnk[0]);
-        if sgn < 0.0 {
-            phi = -phi;
-        }
+        let phi = if Self::ill_conditioned(scp) {
+            let axis = dot(rjk, rjk).sqrt();
+            // The triple product gives the sign and first-order angle
+            // even after the cosine has rounded to ±1.
+            (sgn / (axis * bj * bk)).atan2(scp)
+        } else if sgn < 0.0 {
+            -scp.acos()
+        } else {
+            scp.acos()
+        };
         Dihedral {
             rji,
             rjk,

@@ -59,8 +59,10 @@ Taken (commits `ebb00769..998f7498`, `src/q6`):
   benzene ring, so its torsions take the limit path and Q main's
   `-1/sin φ` gradient differs (by up to 1e-6 kcal/mol/Å). rustFEP applies
   it **only with the nonlinear methods** (`BondedTerms::qgpu_singularity`,
-  `QBonded::qgpu_singularity`), so nonlinear inputs follow the branch
-  throughout and every STANDARD input keeps Q main's bonded forces.
+  `QBonded::qgpu_singularity`) in this historical comparison.
+  **Later correction:** [#49](q-planar-derivatives.md) uses regular
+  Cartesian derivatives for planar Q torsions and impropers in both
+  modes. The ordinary terms and angle clamps aren't part of that change.
 
 Not taken (other ports, or outside `src/q6` physics):
 
