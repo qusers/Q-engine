@@ -207,7 +207,7 @@ struct GpuQUrey {
     uint i;
     uint k;
     uint state;
-    uint couple_bond;
+    int couple_bond;
     uint bi;
     uint bj;
     float ureyfk;
@@ -1249,7 +1249,7 @@ kernel void q_bonded_bonds_neq(const device Atom *atoms [[buffer(0)]],
     GpuQBond b = bonds[ib];
     float3 r = disp(atoms[b.i], atoms[b.j]);
     float len = sqrt(dot3(r, r));
-    float4 ms = morse_persist[ib];
+    float4 ms = float4(0.0f);
     for (uint s = 0u; s < qbu.nstates; s++) {
         GpuQBondState st = bond_states[ib * qbu.nstates + s];
         if (st.active != 0u) {
@@ -1286,6 +1286,9 @@ kernel void q_bonded_bonds_neq(const device Atom *atoms [[buffer(0)]],
                 f_acc_add3(f_acc, b.i, -q_fj);
                 f_acc_add3(f_acc, b.j, q_fj);
             }
+        } else {
+            // Dissociated bond: neither factor nor gradient carries over.
+            ms = float4(0.0f);
         }
         morse_by_state[s * qbu.n_qbonds + ib] = ms;
     }
@@ -1380,15 +1383,29 @@ kernel void q_bonded_rest_neq(const device Atom *atoms [[buffer(0)]],
         float3 r = disp(atoms[u.i], atoms[u.k]);
         float dik = sqrt(dot3(r, r));
         float ru = dik - u.ureyr0;
-        float eurey = u.ureyfk * (ru * ru);
-        float4 ms = morse_by_state[u.state * qbu.n_qbonds + u.couple_bond];
-        float3 mb = ms.yzw * eurey;
-        long3 q_mb;
-        if (!f_quant3(mb, q_mb)) {
-            atomic_fetch_or_explicit(nonfinite_flag, 1u, memory_order_relaxed);
-        } else {
-            f_acc_add3(f_acc, u.bi, q_mb);
-            f_acc_add3(f_acc, u.bj, -q_mb);
+        float gamma = 1.0f;
+        if (u.couple_bond >= 0) {
+            float4 ms = morse_by_state[u.state * qbu.n_qbonds + uint(u.couple_bond)];
+            gamma = ms.x;
+            long3 q_mb;
+            if (f_quant3(ms.yzw * (u.ureyfk * (ru * ru)), q_mb)) {
+                f_acc_add3(f_acc, u.bi, q_mb);
+                f_acc_add3(f_acc, u.bj, -q_mb);
+            } else {
+                atomic_fetch_or_explicit(nonfinite_flag, 1u, memory_order_relaxed);
+            }
+        }
+        float lam = neq.lam[u.state];
+        if (lam != 0.0f && gamma != 0.0f) {
+            float du = 2.0f * u.ureyfk * gamma * lam;
+            float scale = u.ureyr0 == 0.0f ? du : du * ru / dik;
+            long3 q_gk;
+            if (f_quant3(scale * r, q_gk)) {
+                f_acc_add3(f_acc, u.i, -q_gk);
+                f_acc_add3(f_acc, u.k, q_gk);
+            } else {
+                atomic_fetch_or_explicit(nonfinite_flag, 1u, memory_order_relaxed);
+            }
         }
     } else if (tid >= qbu.tors_tid0 && tid < qbu.tors_tid0 + qbu.n_qtors) {
         uint idx = tid - qbu.tors_tid0;
@@ -1475,8 +1492,9 @@ kernel void q_bonded_rest_neq(const device Atom *atoms [[buffer(0)]],
         float3 dmi = float3(0.0f);
         if (im.couple_bond >= 0) {
             float4 ms = morse_by_state[im.state * qbu.n_qbonds + uint(im.couple_bond)];
-            gamma = (im.couple_flag == 1u) ? (1.0f - ms.x) : ms.x;
-            dmi = ms.yzw;
+            bool complement = im.couple_flag == 1u;
+            gamma = complement ? (1.0f - ms.x) : ms.x;
+            dmi = complement ? -ms.yzw : ms.yzw;
         }
         float dv = dv_raw * gamma * lam;
         float dv_eff = (fabs(sin_phi) < 1.0e-12f) ? (dv * (sin_phi / 1.0e-12f)) : dv;
