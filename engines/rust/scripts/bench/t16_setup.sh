@@ -33,3 +33,12 @@ export PATH="$HOME/micromamba/envs/qligfep_new/bin:$PATH"
 "$PY" -m QligFEP.CLI.setupFEP -FF AMBER14sb -c HABROK -r 25 -b auto --start 0.5 -R 5 -S sigmoidal -ts 2fs \
     -clean dcd inp -j mapping.json -log info -rest hybridization_p -rs 42 -sc gapsys --minimize > "$T/setupFEP.log" 2>&1
 ls -d 1.water/FEP_* 2.protein/FEP_* | wc -l
+# The Python module the campaign runs through, built with the Metal
+# feature into its own environment (needs uv). Not rebuilt if present:
+# the campaign table refuses rows of another build.
+if [ ! -d "$T/venv" ]; then
+    uv venv --python 3.13 "$T/venv"
+    uv pip install --python "$T/venv/bin/python" maturin
+    (cd "$ROOT/crates/rustfep-py" && VIRTUAL_ENV="$T/venv" "$T/venv/bin/maturin" develop --release --features metal > "$T/maturin.log" 2>&1)
+fi
+"$T/venv/bin/python" -c "import rustfep; assert rustfep.METAL_AVAILABLE; print('rustfep module with Metal: ok')"
