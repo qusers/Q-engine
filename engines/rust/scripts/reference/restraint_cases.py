@@ -21,6 +21,9 @@ energies, EQ, shell state), <case>.f64 (per dumped frame: x, v, d,
 each natom*3 binary64), <case>.top, na_water.fep, <case>_driver.inp,
 <case>_driver.en (and na_water_born_driver.re).
 
+The T6.2 build alone applies sequence-centre.patch to Q's p_restrain
+after the dump patch (docs/sequence-centre.md). No other terms change.
+
 Usage: python3 scripts/reference/restraint_cases.py /absolute/path/to/Q
 """
 import json
@@ -82,7 +85,9 @@ CASES = {
 
 def main():
     q = Path(sys.argv[1]).resolve()
-    executable, _ = qr.build(q)
+    qr.BUILD = ROOT / "build/qdyn-restraints"
+    patch = ROOT / "reference/q6/sequence-centre.patch"
+    executable, build = qr.build(q, extra_patch=patch)
     import q_topology
     OUT.mkdir(parents=True, exist_ok=True)
     fep = qr.na_fep_text("geometric")
@@ -115,6 +120,7 @@ def main():
         (OUT / f"{name}.top").write_text(text)
         (OUT / f"{name}.f64").write_bytes(struct.pack(f"<{len(values)}d", *values))
         record = {"case": name, "q_revision": qr.REVISION, "synthetic": True, "topology": f"{name}.top",
+                  "patch_sha256": build["patch_sha256"], "sequence_centre_patch_sha256": build["extra_patch_sha256"],
                   "source_topology": f"test/data/topology/{BASE_TOP}", "topology_sha256": qr.sha(text.encode()),
                   "fep": "na_water.fep", "input": inp, "run": spec["run"], "lambdas": LAMBDAS,
                   "natom": dump["natom"], "nat_solute": dump["nat_solute"], "dump_stride": spec["stride"],

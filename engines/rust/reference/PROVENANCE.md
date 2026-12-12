@@ -54,6 +54,16 @@ unless `RUSTFEP_INPUT_DUMP` is set. `scripts/reference/input_corpus.py`
 writes `reference/system/inputs/` (about 20 MB), which is hash-checked and
 regenerates byte for byte.
 
+## Sequence restraint oracle (T6.2)
+
+Only `scripts/reference/restraint_cases.py` applies
+[q6/sequence-centre.patch](q6/sequence-centre.patch) after the dump
+patch, in `build/qdyn-restraints`. It changes only the two centre
+gradients in `p_restrain` (see [the derivation](../docs/sequence-centre.md)).
+Both case records include the two patch hashes. The Born case uses no
+sequence restraints. Other builds, including the T6.1 mode-0 oracle,
+use no centre patch.
+
 ## MC_volume oracle (T7.5c)
 
 `reference/q6/rustfep-mcvolume.patch` is rustFEP's own patch, applied after
