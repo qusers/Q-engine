@@ -1261,14 +1261,14 @@ struct GpuQAngle {
     pad2: f32,
 }
 
-/// Coupled CHARMM Urey-Bradley record for `q_bonded_rest` (32 bytes).
+/// CHARMM Urey-Bradley record for `q_bonded_rest` (32 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 struct GpuQUrey {
     i: u32,
     k: u32,
     state: u32,
-    couple_bond: u32,
+    couple_bond: i32,
     bi: u32,
     bj: u32,
     ureyfk: f32,
@@ -10746,17 +10746,14 @@ impl MetalPairs {
                         lam: f32_chk(lambdas[s]),
                         pad2: 0.0,
                     });
-                    if qb.charmm
-                        && p.ureyfk != 0.0
-                        && let Some(c) = coup_last
-                    {
+                    if qb.charmm && p.ureyfk != 0.0 {
                         qb_ureys.push(GpuQUrey {
                             i: t.atoms[0] as u32,
                             k: t.atoms[2] as u32,
                             state: s as u32,
-                            couple_bond: c.bond as u32,
-                            bi: qb_bonds[c.bond].i,
-                            bj: qb_bonds[c.bond].j,
+                            couple_bond: coup_last.map_or(-1, |c| c.bond as i32),
+                            bi: coup_last.map_or(0, |c| qb_bonds[c.bond].i),
+                            bj: coup_last.map_or(0, |c| qb_bonds[c.bond].j),
                             ureyfk: f32_chk(p.ureyfk),
                             ureyr0: f32_chk(p.ureyr0),
                         });

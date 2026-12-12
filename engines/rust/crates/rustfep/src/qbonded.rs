@@ -3,28 +3,27 @@
 //!
 //! For each state Q evaluates the terms with that state's parameter code
 //! (0 = absent). It accumulates the unweighted state energy and adds the
-//! gradient weighted by the state's λ. Q's behaviour is kept exactly:
+//! gradient weighted by the state's λ.
 //! - Q bonds are Morse (`D(e^{-2aΔ} − 2e^{-aΔ})`) plus harmonic `½kΔ²`;
 //!   either part is zero for a given type. The gradient loop updates atom i
 //!   before atom j.
 //! - The Q-term routines divide by `bj*bk` and `bj**2` (the ordinary
 //!   routines multiply by precomputed inverses), and clamp `sin` to
 //!   `1e-12`. Q impropers are always harmonic, whatever the force field.
-//! - Couplings scale an angle, torsion or improper term by the coupled
-//!   Morse bond's `EMorseD` (1 if the bond is compressed). The bond's
-//!   Morse gradient times the unweighted term energy is added. `qangle`
-//!   uses the first matching coupling, the others the last.
-//! - `qurey_bradley` adds the Urey–Bradley energy but never its own
-//!   gradient (only the coupling part): a bug in Q, reproduced here.
-//! - `EMorseD` and the Morse gradients persist between calls. A bond
-//!   absent in the current state keeps the values of the last state that
-//!   had it ([`MorseState`]).
+//! - Couplings scale a term by the Morse factor (1 on compression,
+//!   0 for an absent bond) or its complement (improper flag 1).
+//!   Differentiate both factors of the product. `qangle` uses the
+//!   first matching coupling, the others the last.
+//! - Unlike Q, apply the Urey–Bradley distance gradient as well as the
+//!   coupling contribution (docs/q-bonded-gradients.md, #46).
+//! - Do not reuse Morse values across states or steps. Q can leave
+//!   these undefined for missing bonds (#47).
 
 use crate::fep::{Fep, PI_F32, QAngleType, QBondType, QImproperType, QTorsionType};
 
 const SMALL: f32 = 1.0e-12;
 
-/// Q's module arrays `EMorseD`, `dMorse_i`, `dMorse_j` (initially zero).
+/// Scratch for one state: the Morse factor and its λ-weighted gradients.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MorseState {
     pub e_morse_d: Vec<f64>,
@@ -132,7 +131,7 @@ impl QBonded {
         let b = self.qbond(state, lambda, x, d, morse);
         let mut a = self.qangle(state, lambda, x, d, morse);
         if self.charmm {
-            a = self.qurey_bradley(state, x, d, morse, a);
+            a = self.qurey_bradley(state, lambda, x, d, morse, a);
         }
         let t = self.qtorsion(state, lambda, x, d, morse);
         let i = self.qimproper(state, lambda, x, d, morse);
@@ -144,6 +143,11 @@ impl QBonded {
         for (ib, t) in self.bonds.iter().enumerate() {
             let ic = t.cod[s];
             if ic <= 0 {
+                // A missing bond is at the dissociated limit, not the
+                // previous state's geometry or lambda.
+                m.e_morse_d[ib] = 0.0;
+                m.d_morse_i[ib] = [0.0; 3];
+                m.d_morse_j[ib] = [0.0; 3];
                 continue;
             }
             let p = self.bond_types[ic as usize - 1];
@@ -175,13 +179,13 @@ impl QBonded {
         e
     }
 
-    /// The coupling of term `idx`: Q's `gamma` and the coupled bond.
+    /// Keep the selected coupling with γ so the gradient uses the same flag.
     fn coupling(
         list: &[Coupling],
         idx: usize,
         first: bool,
         m: &MorseState,
-    ) -> (f64, Option<usize>) {
+    ) -> (f64, Option<Coupling>) {
         let mut found = None;
         for c in list {
             if c.term == idx {
@@ -195,13 +199,15 @@ impl QBonded {
             None => (1.0, None),
             Some(c) => {
                 let g = m.e_morse_d[c.bond];
-                (if c.flag == 1 { 1.0 - g } else { g }, Some(c.bond))
+                (if c.flag == 1 { 1.0 - g } else { g }, Some(c))
             }
         }
     }
 
-    fn add_morse(&self, bond: Option<usize>, energy: f64, d: &mut [f64], m: &MorseState) {
-        if let Some(ib) = bond {
+    fn add_morse(&self, coupling: Option<Coupling>, energy: f64, d: &mut [f64], m: &MorseState) {
+        if let Some(Coupling { bond: ib, flag, .. }) = coupling {
+            // ∇(1 − g) = −∇g. d_morse already includes the state weight.
+            let energy = if flag == 1 { -energy } else { energy };
             let (i3, j3) = (3 * self.bonds[ib].atoms[0], 3 * self.bonds[ib].atoms[1]);
             for c in 0..3 {
                 d[i3 + c] += m.d_morse_i[ib][c] * energy;
@@ -264,7 +270,15 @@ impl QBonded {
     }
 
     /// Adds Urey–Bradley energies to the state's angle energy `e`.
-    fn qurey_bradley(&self, s: usize, x: &[f64], d: &mut [f64], m: &MorseState, mut e: f64) -> f64 {
+    fn qurey_bradley(
+        &self,
+        s: usize,
+        lambda: f64,
+        x: &[f64],
+        d: &mut [f64],
+        m: &MorseState,
+        mut e: f64,
+    ) -> f64 {
         for (ia, t) in self.angles.iter().enumerate() {
             let ic = t.cod[s];
             if ic <= 0 || self.angle_types[ic as usize - 1].ureyfk == 0.0 {
@@ -278,6 +292,14 @@ impl QBonded {
             let ru = dik - p.ureyr0;
             let eurey = p.ureyfk * (ru * ru);
             e += eurey * gamma;
+            if lambda != 0.0 && gamma != 0.0 {
+                let du = 2.0 * p.ureyfk * gamma * lambda;
+                let scale = if p.ureyr0 == 0.0 { du } else { du * ru / dik };
+                for c in 0..3 {
+                    d[k3 + c] += scale * r[c];
+                    d[i3 + c] -= scale * r[c];
+                }
+            }
             self.add_morse(bond, eurey, d, m);
         }
         e
