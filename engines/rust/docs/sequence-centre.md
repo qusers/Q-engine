@@ -95,7 +95,7 @@ comparison with only this change, including the uncertainty of the
 difference. Do not mix results across builds or adjust the spring
 constant to recover the old trajectories.
 
-### Water-leg comparison (planned, not run)
+### Water-leg comparison (predeclared at `7103da1`)
 
 I checked the regenerated T16 stage lists and input sections, not their
 results. All 14 water legs use mode 1 with a unit spring and heavy atoms
@@ -125,3 +125,22 @@ independent. Flag a shift above three combined standard errors in
 absolute value. A smaller difference is inconclusive, not proof that
 the change is harmless. Neither result justifies reverting to a
 nonconservative force.
+
+### Control provenance and analysis checks
+
+Use the original T16 CSV from `2ae13a6` as the control, not the
+integrated engine or a newer Metal build. The archived T16 module
+hash matches all selected rows. The engine sources at `e358e1c`
+and `c85f155` match. From there, only `prestrain.rs` and `metal.rs`
+change in the engine at `7103da1`. The bindings, lockfiles, campaign
+script and build options are unchanged. The stage inputs and seeds
+of each private water copy match all five corresponding T16 records.
+The control table SHA-256 is
+`97dbd18cbfdc20ba5da40563917d6a2d50d0390c113f8aa336daf17c248d04a2`.
+
+For the comparison script, check an analytic example with a known
+combined SE, including shifts at and above the threshold in both
+directions. Refuse duplicate or missing replicates, mixed builds,
+mismatched seeds or inputs, nonfinite results and incomplete GPU
+production before reporting a difference. Rollbacks and poor overlap
+are reported, not exclusions.
