@@ -104,3 +104,50 @@ water polarisation (8e-6 to 9e-6 relative on a small force), and the
 GPU list builder deciding a pair at the cut-off in f32 (consistent
 within a GPU run; differs from the CPU's list for a pair within
 rounding of 10 Å).
+
+## Stage PQ evaluated; stage PL added (2026-12-13, before any LRF change)
+
+**PQ, evaluator's run** (`build/pq_p0_eval.log`, `build/pq_gate.log`;
+patch `build/pq_candidate.patch`): `Q pairs (all)` on G 3.704e-5 →
+2.807e-7 relative RMS, worst component 5.720e-4 → 1.006e-5 kcal/mol/Å
+(rule: 1e-6 and 5e-5); G total 2.263e-6 → 1.908e-6 and 5.752e-4 →
+4.663e-4; other classes on G at most +1.6 %; B and L unchanged in every
+digit. CPU fast byte-identical to `rustfep_s4_e31fbb9` on five systems;
+Metal B, L and `linear_neq` byte-identical to `rustfep_s5_dfe5228`.
+**Not kept yet: PR-1 fails.** `metal_gate` 53 passed, 2 failed
+(`metal_inc8_500_step_tier_a_oracle_and_nve`,
+`metal_inc9_fast_kernels_and_fused_step_parity`), both on the LRF energy
+at step 499: 1.086e-4 against the bound `1e-5 · (1 + |E|)` = 4.87e-5.
+
+**The failure is a defect that was already there** (measured: the I8
+test with 30 checkpoints instead of 8, LRF energy of the batch against
+the CPU's, on the unmodified branch `73cf3ce` and on the PQ tree;
+`build/lrfdiag_base_73cf3ce.log`, `build/lrfdiag_pq.log`). The
+difference is 3e-6 to 1.8e-4 kcal/mol in both trees, whatever the size
+of the energy, which swings between −98 and +32 as large terms cancel.
+On the **unmodified** branch it exceeds the same bound at steps 124,
+175 and 199 and reaches it at 125; the gate's eight checkpoints happened
+to fall where the energy is large. On the PQ tree it exceeds it at 74,
+175, 425, 449, 475 and 499, and 499 is one of the eight. So the existing
+gate did not cover what its bound says. This energy is a non-Q term: it
+is printed and enters `Upot`, not the Q energies or foreign works, which
+are bit-identical to the CPU's.
+
+New stage, before P1:
+- **PL, the long-range-field build on the GPU** (`build_lrf_fields_fast`
+  in `lrf_fast.metal`, and whatever feeds it): accumulate the field
+  coefficients so that cancellation does not cost digits (compensated
+  or fixed-point or double-single sums; design is the sub-agent's).
+  Nothing else changes.
+- **Keep rule.** (i) PR-1: the whole gate passes, no existing test or
+  bound edited. (ii) A new permanent gate test: the 30-checkpoint
+  comparison above on G, and the same on B and L, with
+  `|E_gpu − E_cpu| ≤ 0.5 · 1e-5 · (1 + |E_cpu|)` at every checkpoint,
+  that is the existing rule with a factor 2 of margin. It must fail on
+  the tree without the PL change. (iii) P0 row `LRF (GPU-built)` on G
+  and L at most half its present relative RMS (1.39e-6, 1.39e-6); B's
+  row is dominated by a pair at the cut-off classified in f32 by the
+  list builder and is reported only. (iv) No other class or total more
+  than 5 % worse.
+- PQ and PL are then judged together: PQ is kept if PR-1 holds on the
+  combined tree.
