@@ -1,4 +1,4 @@
-use super::super::*;
+use super::*;
 use crate::solvent::Solvent;
 use crate::topology::{AtomType, Boundary, MAX_NBR_RANGE, Topology};
 
@@ -200,6 +200,39 @@ fn gapsys_near_lists_match_full_scan() {
         }
         // Else the comparison would be vacuous.
         assert!(inside, "no pair inside a soft-core radius");
+    }
+}
+
+// Snapshot workers evaluate the same blocks serially instead of spawning
+// an inner parallel loop. Change the targets after populating the cache.
+#[test]
+fn serial_blocks_match_parallel_work() {
+    let n = 5 * crate::par::blocks() + 1;
+    let pairs: Vec<_> = (0..n).map(pair).collect();
+    let waters: Vec<_> = (0..n).map(|i| 4 + 3 * (i % 4)).collect();
+    for geom in [false, true] {
+        for method in ["gapsys", "beutler"] {
+            let (nl, qp, sp, sv, x) = system_with(geom, method, true);
+            let fresh = nl.clone();
+            for targets in [&[0.0, 0.3, 1.0][..], &[0.2, 0.6, 0.9], &[0.6]] {
+                let serial = nl.correction_work_serial_blocks(
+                    &qp, &sp, &sv, &pairs, &waters, &SOURCE, &[0.0; 2], targets, &x,
+                );
+                for engine in [&nl, &fresh.clone()] {
+                    let parallel = engine.correction_work(
+                        &qp, &sp, &sv, &pairs, &waters, &SOURCE, &[0.0; 2], targets, &x, true, None,
+                    );
+                    assert_eq!(serial.len(), targets.len());
+                    assert!(serial.iter().all(|w| w.is_finite()));
+                    assert!(serial.iter().any(|&w| w != 0.0));
+                    assert_eq!(
+                        serial.iter().map(|w| w.to_bits()).collect::<Vec<_>>(),
+                        parallel.iter().map(|w| w.to_bits()).collect::<Vec<_>>(),
+                        "{method}, geom={geom}, targets={targets:?}"
+                    );
+                }
+            }
+        }
     }
 }
 

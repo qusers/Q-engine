@@ -229,6 +229,3 @@ pub(super) fn block(
             .collect(),
     )
 }
-
-#[cfg(test)]
-mod tests;

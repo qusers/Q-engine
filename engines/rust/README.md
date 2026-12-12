@@ -63,6 +63,20 @@ cargo run --release -p rustfep-cli -- qdyn md.inp --energy-table all.csv [--run 
 cargo run --release -p rustfep-cli -- bar energy_table.csv -T 298 [--skip 100] [--stride 1] [-o foreign_bar]
 ```
 
+### Modes: exact, fast, Metal
+
+| Mode | Selected by | What it is for |
+| --- | --- | --- |
+| exact | `RUSTFEP_FAST=0` (the library and test default) | Sums in serial Q's order: **bit-identical to the Fortran** on any thread count. It is the oracle that development is checked against, not a production mode. |
+| fast | the default of `rustfep qdyn` | The CPU production mode: block-ordered sums and vectorised kernels, the same result on any thread count, differing from exact mode in rounding only. |
+| Metal | `RUSTFEP_METAL=1` on a build with `--features metal` (macOS) | Fast mode with the MD step on the GPU in mixed precision (f32 pair terms, fixed-point and double-single sums); energies that enter the free energy are evaluated in f64 on the CPU at the output steps. Not for periodic boxes or minimisation, which run on the CPU. |
+
+A change to a kernel is validated in that order: exact mode against Q's
+fixtures byte for byte, fast mode against exact mode at the same positions,
+Metal against the f64 CPU kernels on the same positions and lists within a
+bound written beforehand ([docs/metal.md](docs/metal.md),
+[docs/metal-12x.md](docs/metal-12x.md)).
+
 Threads and modes (environment variables of `rustfep qdyn`):
 
 ```sh
@@ -82,9 +96,17 @@ comparisons with unpatched Q only: see [docs/watpol-minimize.md](docs/watpol-min
 `RUSTFEP_PROFILE=1` prints phase times; `RUSTFEP_SPIN=1` keeps idle
 workers polling (experimental). See [docs/4-thread-gap.md](docs/4-thread-gap.md).
 
-Metal GPU path (opt-in, macOS, mixed precision; design, policy and results
-in [docs/metal.md](docs/metal.md)). It needs the cargo feature `metal`;
-the default build contains none of it:
+Metal GPU path (opt-in, macOS, mixed precision; design and policy in
+[docs/metal.md](docs/metal.md), the GPU-resident step, its gates, results
+and limitations in [docs/metal-12x.md](docs/metal-12x.md)). It needs the
+cargo feature `metal`; the default build contains none of it. On a sphere
+run the whole step stays on the GPU for Gapsys, Beutler and linear
+soft-core, with SHAKE or LINCS + SETTLE, Q-atom bonded terms, restraints
+and NEQ switching (Gapsys and linear). The log line
+`Metal GPU-resident steps: N of M; rollbacks: R` says how many steps did.
+Known limits: no periodic boxes ([docs/metal-c4-pbc-assessment.md](docs/metal-c4-pbc-assessment.md)),
+a restarted Metal run is not bit-identical to an uninterrupted one, and
+CI does not build the feature:
 
 ```sh
 cargo build --release --features metal -p rustfep-cli
@@ -93,6 +115,12 @@ cargo test --release --features metal -p rustfep --test metal_gate   # static an
 RUSTFEP_THREADS=4 cargo test --release --features metal -p rustfep --test metal_gate -- --ignored --nocapture   # drift vs CPU spread, relaxed-gate replicas (~25 min)
 RUSTFEP_METAL=1 RUSTFEP_THREADS=4 cargo test --release --features metal -p rustfep --test relaxed_gate -- --ignored --nocapture
 python3 scripts/bench/metal_check.py                     # run-to-run and thread-count identity (feature build)
+python3 scripts/bench/metal_bench.py --label x --rounds 7 --short 500 --long 5500 --pause 20 --configs gapsys:m10,gapsys:f10   # ms/step, interleaved (takes the machine lock itself)
+python3 scripts/bench/metal_restart.py intervals --system gapsys --steps 1000 --binary target/release/rustfep   # trajectory independent of the output interval; `restart` for continuity
+python3 scripts/bench/metal_p6_drift.py run --engine metal && python3 scripts/bench/metal_p6_drift.py report   # NVE drift against fast mode ([--system beutler])
+python3 scripts/bench/metal_p6_dg.py run --engine metal && python3 scripts/bench/metal_p6_dg.py report         # 12-seed BAR against fast mode ([--system beutler])
+scripts/bench/t16_setup.sh && RUSTFEP_METAL=1 RUSTFEP_THREADS=4 build/t15/venv/bin/python scripts/bench/t16_metal_campaign.py run && python3 scripts/bench/t16_eval.py   # thrombin network on Metal against Q (docs/fe-new-features.md, T16; ~12 h)
+python3 scripts/bench/thrombin_bench.py --save base && python3 scripts/bench/metal_identity.py base   # a later build against a saved one, byte for byte (docs/perf-metal.md, C1)
 python3 scripts/bench/thrombin_bench.py --rounds 7 --configs rustfep_f4,rustfep_m4 --label metal   # feature build
 python3 scripts/reference/thrombin_dg.py metal && python3 scripts/reference/thrombin_dg.py metal-report   # ΔG replicas
 python3 scripts/reference/thrombin_dg.py metal --seeds 3001-3040 && python3 scripts/reference/thrombin_dg.py metal-hpc-report   # 40 replicas vs the habrok CPU replicas (~2.5 h); exits 1 if not met

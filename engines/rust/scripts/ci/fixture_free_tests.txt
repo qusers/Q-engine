@@ -74,9 +74,6 @@ rustfep::settle::tests::matches_converged_shake
 rustfep::settle::tests::selected_water_list
 rustfep::settle::tests::threaded_path_is_bit_identical
 rustfep::shake::tests::threaded_path_is_bit_identical
-[x86_64] rustfep::softcore::beutler_work::tests::beutler_work_matches_exact
-[x86_64] rustfep::softcore::beutler_work::tests::beutler_work_overlap_threshold
-[x86_64] rustfep::softcore::beutler_work::tests::gapsys_near_lists_match_full_scan
 rustfep::softcore::exterior::shadow::rounded_transition_and_signed_zero_terms
 rustfep::softcore::fast::qp_row_tests::beutler_nonpositive_lj_denominator_refuses_active_overlap - should panic
 rustfep::softcore::fast::qp_row_tests::beutler_rows_match_scalar_and_finite_differences
@@ -84,6 +81,10 @@ rustfep::softcore::fast::qp_row_tests::gapsys_refuses_active_overlap_even_with_s
 rustfep::softcore::fast::qp_row_tests::gapsys_rows_match_scalar_and_finite_differences
 [x86_64] rustfep::softcore::fast::qw_avx::tests::qw_avx_rows_match_scalar_and_finite_differences
 [x86_64] rustfep::softcore::fast::qw_avx::tests::qw_avx_singular_lanes_match_overlap_rules
+rustfep::softcore::work_tests::beutler_work_matches_exact
+rustfep::softcore::work_tests::beutler_work_overlap_threshold
+rustfep::softcore::work_tests::gapsys_near_lists_match_full_scan
+rustfep::softcore::work_tests::serial_blocks_match_parallel_work
 rustfep::solvent::group_box_tests::pruning_preserves_inclusive_atom_cutoff
 [x86_64] rustfep::solvent::pw_avx::tests::avx_gradient_differentiates_energy
 [x86_64] rustfep::solvent::pw_avx::tests::avx_matches_scalar_both_rules_all_tails
