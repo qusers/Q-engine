@@ -143,4 +143,34 @@ combined SE, including shifts at and above the threshold in both
 directions. Refuse duplicate or missing replicates, mixed builds,
 mismatched seeds or inputs, nonfinite results and incomplete GPU
 production before reporting a difference. Rollbacks and poor overlap
-are reported, not exclusions.
+are reported, not exclusions. T16 counts all steps in a batch even
+if the CPU replayed that batch. The step count establishes GPU-only
+production only if the production rollback count is also zero.
+
+To reproduce the corrected arm, use a separate checkout at `7103da1`
+and a private Metal Python build as in `scripts/bench/t16_setup.sh`.
+Use the original `build/t15/setup_sc2/1.water` inputs (including the
+stage scripts) in that checkout. Start with a new table. Each
+invocation holds the machine lock for one replica.
+
+```sh
+export RUSTFEP_METAL=1 RUSTFEP_THREADS=4 RUSTFEP_FAST=1
+for rep in 1 2 3 4 5; do
+  for edge in FEP_1a_1c FEP_6a_6e; do
+    python3 scripts/bench/locked.py build/t15/venv/bin/python \
+      scripts/bench/t16_metal_campaign.py run --table build/t15/centre_water.csv \
+      --only 1.water "$edge" "$rep"
+  done
+done
+```
+
+From the integration checkout, set `FIX` to the isolated checkout path.
+The comparison reads the original T16 CSV, not a reconstruction from
+rounded numbers.
+
+```sh
+python3 -m unittest scripts.bench.test_sequence_centre_eval
+git show 2ae13a6:docs/results/thrombin_t16_metal.csv > "$FIX/build/t15/control.csv"
+python3 scripts/bench/sequence_centre_eval.py \
+  "$FIX/build/t15/control.csv" "$FIX/build/t15/centre_water.csv"
+```
