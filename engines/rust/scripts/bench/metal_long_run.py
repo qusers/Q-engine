@@ -90,7 +90,8 @@ def run(engine, seed):
             try:
                 rss = int(subprocess.run(["ps", "-o", "rss=", "-p", str(p.pid)], capture_output=True, text=True).stdout)
                 with open(d / "stdout.log", "rb") as f:
-                    f.seek(max(0, f.seek(0, 2) - 16384))
+                    # A log interval is 1,000 thermostat lines, about 80 kB.
+                    f.seek(max(0, f.seek(0, 2) - 262144))
                     found = STEP.findall(f.read())
                 if found:
                     samples.append((time.monotonic() - t0, int(found[-1]), rss))
@@ -145,10 +146,12 @@ def report():
     rss50, rss_end = at(s, 50_000, 2), s[-1][2]
     mt, mu, mlast, n = tail_means(WORK / f"metal_{METAL_SEED}")
     fast = [tail_means(WORK / f"fast_{k}") for k in FAST_SEEDS]
-    assert all(f[2] == STEPS and f[3] == n for f in fast), [f[2:] for f in fast]
+    # The last energy row is the last multiple of the interval below STEPS
+    # (steps count from 0); every run must end on the same row.
+    assert all(f[2] == STEPS - 50 and f[3] == n for f in fast), [f[2:] for f in fast]
     ft, fu = [f[0] for f in fast], [f[1] for f in fast]
     z = lambda x, v: (x - st.mean(v)) / (st.stdev(v) * (1 + 1 / len(v)) ** 0.5)
-    met = {"completes": m["returncode"] == 0 and mlast == STEPS,
+    met = {"completes": m["returncode"] == 0 and mlast == STEPS - 50 and (WORK / f"metal_{METAL_SEED}" / "final.re").exists(),
            "memory": abs(rss_end / rss50 - 1) <= 0.05,
            "speed": abs(last / second - 1) <= 0.05,
            "temperature": min(ft) <= mt <= max(ft),
