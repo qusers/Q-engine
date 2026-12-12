@@ -83,6 +83,8 @@ rustfep::settle::tests::impossible_displacement_is_reported
 rustfep::settle::tests::matches_converged_shake
 rustfep::settle::tests::selected_water_list
 rustfep::settle::tests::threaded_path_is_bit_identical
+rustfep::shake::tests::coupled_groups_converge_together
+rustfep::shake::tests::legacy_water_rechecks_the_first_bond
 rustfep::shake::tests::threaded_path_is_bit_identical
 rustfep::softcore::exterior::shadow::rounded_transition_and_signed_zero_terms
 rustfep::softcore::fast::qp_row_tests::beutler_nonpositive_lj_denominator_refuses_active_overlap - should panic

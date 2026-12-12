@@ -131,8 +131,12 @@ fn lincs_failure_matches_q_dev() {
 }
 
 fn run(case: &str) {
-    let dir = scratch(case);
-    let summary = qdyn::run(&input_text(case), &dir, &mut std::io::sink()).unwrap();
+    run_with_input(case, &input_text(case), "constraints");
+}
+
+fn run_with_input(case: &str, text: &str, prefix: &str) {
+    let dir = scratch_in(prefix, case);
+    let summary = qdyn::run(text, &dir, &mut std::io::sink()).unwrap();
     for f in ["run.en", "run.dcd", "final.re"] {
         let ours = std::fs::read(dir.join(f)).unwrap();
         let want = std::fs::read(fixture(&format!("constraints/{case}/{f}"))).unwrap();
@@ -157,7 +161,17 @@ fn run(case: &str) {
 #[ignore = "long: cargo test --release --test constraints_oracle -- --ignored"]
 fn strict_shake_matches_q_dev() {
     for w in ["l0", "l5", "l10"] {
-        run(&format!("shake_strict_{w}"));
+        let name = format!("shake_strict_{w}");
+        run(&name);
+        // Same input without forcing dev rules: main keys alone must
+        // now produce Q dev's corrected files, including FEP distances.
+        let text =
+            std::fs::read_to_string(fixture(&format!("constraints/{name}/run.inp"))).unwrap();
+        assert_eq!(
+            input::parse(&text).unwrap().constraint_rules,
+            ConstraintRules::Main
+        );
+        run_with_input(&name, &text, "constraints_main_keys");
     }
 }
 
