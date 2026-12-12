@@ -98,7 +98,7 @@ cargo feature `metal`; the default build contains none of it. On a sphere
 run the whole step stays on the GPU for Gapsys, Beutler and linear
 soft-core, with SHAKE or LINCS + SETTLE, Q-atom bonded terms, restraints
 and NEQ switching (Gapsys and linear). The log line
-`Metal GPU-resident steps: N of M; rollbacks: R` says how many steps did.
+`Metal GPU-resident steps: N of M; rollbacks: R` counts the steps of batches handed to that path; a rolled-back batch is replayed on the CPU and still counted, so every step ran on the GPU only when N = M and R = 0.
 Known limits: no periodic boxes ([docs/metal-c4-pbc-assessment.md](docs/metal-c4-pbc-assessment.md)),
 a restarted Metal run is not bit-identical to an uninterrupted one, and
 CI does not build the feature:
