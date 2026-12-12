@@ -1,5 +1,6 @@
 //! Criterion T2.2 (docs/overnight-plan.md): two-state Q bonded terms and the
-//! ordinary bonded terms left after FEP removal agree with Q.
+//! ordinary bonded terms left after FEP removal agree with Q. The bonded
+//! benzene and Morse references include the #49 dihedral correction.
 
 use rustfep::bonded::BondedTerms;
 use rustfep::qbonded::{MorseState, QBonded};

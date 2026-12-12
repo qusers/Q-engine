@@ -2,7 +2,14 @@
 
 Base: `74341f3`. Q main `ebb00769` and merged dev `baf32470` have
 the same issues in `src/q6/md.f90`. These checks apply to Q atoms,
-not ordinary CHARMM angles. They don't address torsion limits (#49).
+not ordinary CHARMM angles.
+
+**Reference versions:** the results here describe commits `dc8ea26`
+(#46) and `55abc3f` (#47). To reproduce those original T2.2 and
+sign-only T7.2 comparisons, use the respective checkout and fixture
+manifest. The [later #49 correction](q-planar-derivatives.md) also
+changes dihedral geometry and improper wrapping in the bonded benzene
+references. Don't reuse earlier fixtures with the newer engine.
 
 ## Decisions before evaluation
 

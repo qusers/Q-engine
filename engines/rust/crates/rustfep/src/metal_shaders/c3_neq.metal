@@ -233,7 +233,7 @@ struct GpuQTorsion {
     float lam;
     float phase_sin;
     float phase_cos;
-    float limit_k;
+    float pad1;
     float pad2;
 };
 
@@ -249,9 +249,9 @@ struct GpuQImproper {
     uint bi;
     uint bj;
     float fk;
-    float imp0;
+    float phase_sin;
     float lam;
-    float pad0;
+    float phase_cos;
     float pad1;
     float pad2;
 };
@@ -1446,20 +1446,9 @@ kernel void q_bonded_rest_neq(const device Atom *atoms [[buffer(0)]],
             dmi = ms.yzw;
         }
         float dv = -(t.rmult * t.fk * sin_arg * gamma * lam);
-        float dv_eff;
-        if (qbu.qgpu_singularity != 0u) {
-            if (fabs(sin_phi) < 1.0e-6f) {
-                float c_sgn = (c < 0.0f) ? -1.0f : 1.0f;
-                dv_eff = -(t.limit_k * gamma * lam * cos_arg * c_sgn) * sin_phi;
-            } else {
-                dv_eff = dv;
-            }
-        } else if (fabs(sin_phi) < 1.0e-12f) {
-            dv_eff = dv * (sin_phi / 1.0e-12f);
-        } else {
-            dv_eff = dv;
-        }
-        bool ok = dihedral_acc_wide(dv_eff, rji, rjk, rkl, rnj, rnk, bj2inv, bk2inv,
+        // The Cartesian factors use the normals directly. Even at a
+        // plane a shifted torsion can have nonzero dU/dphi.
+        bool ok = dihedral_acc_wide(dv, rji, rjk, rkl, rnj, rnk, bj2inv, bk2inv,
                                     rjk2inv, rjk_len, t.i, t.j, t.k, t.l, f_acc);
         if (t.couple_bond >= 0) {
             float3 mb = dmi * pe;
@@ -1483,9 +1472,11 @@ kernel void q_bonded_rest_neq(const device Atom *atoms [[buffer(0)]],
         dihedral_geom(atoms[im.i], atoms[im.j], atoms[im.k], atoms[im.l],
                       rji, rjk, rkl, rnj, rnk, bj2inv, bk2inv, rjk2inv, rjk_len, scp, sin_phi);
         float c = clamp_keep_nan(scp, -1.0f, 1.0f);
-        float phi = atan2(sin_phi, c);
-        float arg = phi - im.imp0;
-        arg -= qbu.two_pi * round(arg / qbu.two_pi);
+        // Form the displacement before atan2: rounding phi to float pi
+        // before wrapping would reverse one side of the harmonic cusp.
+        float sd = sin_phi * im.phase_cos - c * im.phase_sin;
+        float cd = c * im.phase_cos + sin_phi * im.phase_sin;
+        float arg = (sd == 0.0f && cd < 0.0f) ? -0.5f * qbu.two_pi : atan2(sd, cd);
         float dv_raw = im.fk * arg;
         float pe = 0.5f * dv_raw * arg;
         float gamma = 1.0f;
@@ -1497,8 +1488,7 @@ kernel void q_bonded_rest_neq(const device Atom *atoms [[buffer(0)]],
             dmi = complement ? -ms.yzw : ms.yzw;
         }
         float dv = dv_raw * gamma * lam;
-        float dv_eff = (fabs(sin_phi) < 1.0e-12f) ? (dv * (sin_phi / 1.0e-12f)) : dv;
-        bool ok = dihedral_acc_wide(dv_eff, rji, rjk, rkl, rnj, rnk, bj2inv, bk2inv,
+        bool ok = dihedral_acc_wide(dv, rji, rjk, rkl, rnj, rnk, bj2inv, bk2inv,
                                     rjk2inv, rjk_len, im.i, im.j, im.k, im.l, f_acc);
         if (im.couple_bond >= 0) {
             float3 mb = dmi * pe;

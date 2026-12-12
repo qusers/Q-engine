@@ -540,9 +540,15 @@ impl BondedTerms {
         for t in self.impropers[range].iter().rev() {
             let p = self.improper_params[t.cod as usize - 1];
             let algebraic = FAST && p.phase.matches(p.imp0) && p.fk.is_finite();
-            let g = Geometry::new(t, x, false, algebraic);
+            let mut g = Geometry::new(t, x, false, algebraic);
             let (fk, imp0) = (f64::from(p.fk), f64::from(p.imp0));
             let dv = if periodic {
+                // At a cosine gap ≤ ε^(1/4), 1/|sin φ| magnifies roundoff
+                // at least 64-fold. Use Q's same rounded φ for the phase
+                // and the gradient denominator (docs/fast-benzene.md).
+                if algebraic && 1.0 - g.scp.abs() <= f64::EPSILON.sqrt().sqrt() {
+                    g.azimuth = Azimuth::Libm(g.phi());
+                }
                 let (sin, cos) = g.periodic(2.0, imp0, &p.phase);
                 e += fk * (1.0 + cos);
                 let dv = -(f64::from(2.0 * p.fk) * sin);

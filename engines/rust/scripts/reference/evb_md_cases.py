@@ -16,7 +16,8 @@ Writes reference/system/evb/benzene_evb.fep, benzene_evb_<label>.json
 benzene_evb_<label>.inp / .en (the run's input and Q's energy file).
 
 Only the T7.2 build applies qimproper-sign.patch after the dump patch
-to correct the flag-1 Morse gradient (docs/q-bonded-gradients.md).
+to correct the flag-1 Morse gradient (docs/q-bonded-gradients.md),
+then applies the same planar patch as the T2.2 bonded cases (#49).
 
 Usage: python3 scripts/reference/evb_md_cases.py /absolute/path/to/Q
 """
@@ -65,25 +66,26 @@ def evb_fep(text):
 
 def main():
     q = Path(sys.argv[1]).resolve()
-    qr.BUILD = ROOT / "build/qdyn-evb"
+    directory = ROOT / "build/qdyn-evb-planar"
     patch = ROOT / "reference/q6/qimproper-sign.patch"
-    executable, build = qr.build(q, extra_patch=patch)
+    executable, hashes = qr.planar_build(q, directory, sign_patch=patch)
     OUT.mkdir(parents=True, exist_ok=True)
     fep = evb_fep(SOURCE.read_text())
     (OUT / "benzene_evb.fep").write_text(fep)
     run = dict(qr.RUN_FEP, energy=5)
     for label, lambdas in qr.LAMBDAS.items():
         name = f"benzene_evb_{label}"
-        text, inp, dump = qr.run_case(executable, q, name, qr.CASES["benzene_geometric"], run, fep, lambdas)
+        text, inp, dump = qr.run_case(executable, q, name, qr.CASES["benzene_geometric"], run, fep, lambdas,
+                                      build_dir=directory)
         frames = [{"step": f["step"], "energies": f["energies"], "eq": f["eq"], "x": f["x"], "v": f["v"],
                    "d": f["d"]} for f in dump["frames"]]
         record = {"case": name, "q_revision": qr.REVISION, "synthetic": True, "base": "benzene_geometric",
-                  "patch_sha256": build["patch_sha256"], "qimproper_sign_patch_sha256": build["extra_patch_sha256"],
+                  **hashes,
                   "topology_sha256": qr.sha(text.encode()), "fep": "benzene_evb.fep", "input": inp, "run": run,
                   "lambdas": lambdas, "natom": dump["natom"], "frames": frames}
         (OUT / f"{name}.json").write_text(json.dumps(record, indent=1) + "\n")
         (OUT / f"{name}.inp").write_text(inp)
-        shutil.copyfile(qr.BUILD / "runs" / name / "run.en", OUT / f"{name}.en")
+        shutil.copyfile(directory / "runs" / name / "run.en", OUT / f"{name}.en")
         print(f"{name}: {len(frames)} frames, energy file {(OUT / f'{name}.en').stat().st_size} bytes")
 
 
