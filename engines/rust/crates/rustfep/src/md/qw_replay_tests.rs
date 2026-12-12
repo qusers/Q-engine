@@ -44,6 +44,35 @@ fn case(rule: &str, method: &str, lam: [f64; 2]) -> (System, Vec<f64>) {
     (sys, top.xtop)
 }
 
+/// GPU list setup bypasses the normal CPU rebuild. Swapping the two
+/// waters across the cutoff changes neither the list length nor the
+/// skin validity. WorkNear must still be discarded on replacement.
+#[test]
+fn gpu_list_setup_invalidates_neq_work_pairs() {
+    let (mut sys, mut x) = case("arithmetic", "gapsys", [0.5, 0.5]);
+    sys.rcq = sys.rexcl_o / 2.0;
+    let mut oxygens = (sys.nat_solute..sys.natom)
+        .step_by(3)
+        .filter(|&i| !sys.sp.excl[i]);
+    let a = oxygens.next().unwrap();
+    let b = oxygens.next().unwrap();
+    let [cx, cy, cz] = sys.xpcent;
+    let cutoff = cx + sys.rcq;
+    x[3 * a..3 * a + 3].copy_from_slice(&[cutoff - 0.1, cy, cz]);
+    x[3 * b..3 * b + 3].copy_from_slice(&[cutoff + 0.1, cy, cz]);
+    sys.ensure_q_lists_for_gpu(&x);
+    let len = sys.qw_list.len();
+    assert!(sys.qw_list.contains(&a) && !sys.qw_list.contains(&b));
+    sys.neq_work_near(&x);
+    assert!(sys.work_near.is_some());
+
+    x.swap(3 * a, 3 * b);
+    sys.ensure_q_lists_for_gpu(&x);
+    assert_eq!(sys.qw_list.len(), len);
+    assert!(!sys.qw_list.contains(&a) && sys.qw_list.contains(&b));
+    assert!(sys.work_near.is_none());
+}
+
 fn seed(n: usize) -> Vec<f64> {
     (0..n)
         .map(|k| [-0.0, 0.03125, 0.0, -2.75, 17.33][k % 5])

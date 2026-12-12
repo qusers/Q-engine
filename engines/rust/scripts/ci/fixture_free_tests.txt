@@ -60,6 +60,8 @@ rustfep::nonbonded::fast_pp_lanes::mixed_rows_match_scalar_policy_a
 rustfep::nonbonded::fast_pp_lanes::mixed_rows_pass_five_point_fd
 rustfep::nonbonded::fast_pp_lanes::one_four_tail_scaling_order
 rustfep::nonbonded::fast_pp_lanes::runtime_dispatch_uses_four_independent_lanes
+rustfep::prestrain::tests::centre_gradient_matches_energy
+rustfep::prestrain::tests::geometric_centre_shares_one_spring
 rustfep::prmfile::tests::comments_follow_q
 rustfep::prmfile::tests::keys_are_case_sensitive_and_stop_at_valueless_lines
 rustfep::prmfile::tests::text_before_a_section_fails
