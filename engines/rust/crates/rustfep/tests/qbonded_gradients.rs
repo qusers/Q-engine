@@ -1,5 +1,5 @@
 //! Q bonded derivatives independent of the Fortran gradient (#46, #47).
-use rustfep::fep::{QAngleType, QBondType};
+use rustfep::fep::{QAngleType, QBondType, QImproperType, QTorsionType};
 use rustfep::qbonded::{Coupling, MorseState, QBonded, Term};
 
 // Keep the Morse pair separate so neither factor of the product rule
@@ -85,6 +85,71 @@ fn check_derivative(q: &QBonded, x: &[f64], lambda: f64) {
             (fd - g).abs() <= 1e-6 * (1. + g.abs()),
             "λ={lambda} component {i}: FD {fd} vs {g}"
         );
+    }
+}
+
+fn morse_terms(flag: i32) -> QBonded {
+    let mut q = spring(true);
+    q.angle_types[0].fk = 6.0;
+    q.angles[0].cod[1] = 1;
+    let term = Term {
+        atoms: vec![0, 1, 2, 3],
+        cod: vec![1, 1],
+    };
+    q.torsions.push(term.clone());
+    q.torsion_types.push(QTorsionType {
+        fk: 1.7,
+        rmult: 2.,
+        deltor: 0.,
+    });
+    q.torsion_couplings.push(coupled_term());
+    q.impropers.push(term);
+    q.improper_types.push(QImproperType { fk: 5., imp0: 0.1 });
+    q.improper_couplings.push(Coupling {
+        flag,
+        ..coupled_term()
+    });
+    q
+}
+
+#[test]
+fn morse_product_rule() {
+    for flag in [0, 1] {
+        let q = morse_terms(flag);
+        for length in [1., 1.75] {
+            for lambda in [0., 0.25, 1.] {
+                check_derivative(&q, &positions(length), lambda);
+            }
+        }
+    }
+}
+
+#[test]
+fn absent_morse_bond_is_dissociated() {
+    for flag in [0, 1] {
+        let mut q = morse_terms(flag);
+        q.bonds[0].cod[1] = 0;
+        // An absent bond turns off every ordinary coupling; with
+        // flag 1 only the uncoupled improper survives.
+        let mut limit = q.clone();
+        limit.angles[0].cod[1] = 0;
+        limit.torsions[0].cod[1] = 0;
+        limit.impropers[0].cod[1] = flag;
+        limit.improper_couplings.clear();
+        let x = positions(1.75);
+        let mut cache = MorseState::new(1);
+        let expected = evaluate(&limit, &x, 1, 0.25, &mut cache);
+        assert_eq!(expected.0[3] > 0., flag == 1);
+        assert_eq!(evaluate(&q, &x, 1, 0.25, &mut cache), expected);
+
+        // A previous state at a different geometry and λ must not
+        // change the energy or feed its weighted gradient into state 2.
+        evaluate(&q, &positions(1.5), 0, 0.75, &mut cache);
+        assert!(cache.e_morse_d[0] > 0.);
+        let got = evaluate(&q, &x, 1, 0.25, &mut cache);
+        assert_eq!(got.0, expected.0, "flag {flag}: stale coupling energy");
+        assert_eq!(got.1, expected.1, "flag {flag}: stale coupling gradient");
+        assert_eq!(cache, MorseState::new(1));
     }
 }
 

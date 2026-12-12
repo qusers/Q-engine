@@ -1249,7 +1249,7 @@ kernel void q_bonded_bonds_neq(const device Atom *atoms [[buffer(0)]],
     GpuQBond b = bonds[ib];
     float3 r = disp(atoms[b.i], atoms[b.j]);
     float len = sqrt(dot3(r, r));
-    float4 ms = morse_persist[ib];
+    float4 ms = float4(0.0f);
     for (uint s = 0u; s < qbu.nstates; s++) {
         GpuQBondState st = bond_states[ib * qbu.nstates + s];
         if (st.active != 0u) {
@@ -1286,6 +1286,9 @@ kernel void q_bonded_bonds_neq(const device Atom *atoms [[buffer(0)]],
                 f_acc_add3(f_acc, b.i, -q_fj);
                 f_acc_add3(f_acc, b.j, q_fj);
             }
+        } else {
+            // Dissociated bond: neither factor nor gradient carries over.
+            ms = float4(0.0f);
         }
         morse_by_state[s * qbu.n_qbonds + ib] = ms;
     }
@@ -1489,8 +1492,9 @@ kernel void q_bonded_rest_neq(const device Atom *atoms [[buffer(0)]],
         float3 dmi = float3(0.0f);
         if (im.couple_bond >= 0) {
             float4 ms = morse_by_state[im.state * qbu.n_qbonds + uint(im.couple_bond)];
-            gamma = (im.couple_flag == 1u) ? (1.0f - ms.x) : ms.x;
-            dmi = ms.yzw;
+            bool complement = im.couple_flag == 1u;
+            gamma = complement ? (1.0f - ms.x) : ms.x;
+            dmi = complement ? -ms.yzw : ms.yzw;
         }
         float dv = dv_raw * gamma * lam;
         float dv_eff = (fabs(sin_phi) < 1.0e-12f) ? (dv * (sin_phi / 1.0e-12f)) : dv;

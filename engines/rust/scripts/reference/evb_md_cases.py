@@ -15,6 +15,9 @@ Writes reference/system/evb/benzene_evb.fep, benzene_evb_<label>.json
 (Q's dump: frames with energies, per-state EQ, x, v, d), and
 benzene_evb_<label>.inp / .en (the run's input and Q's energy file).
 
+Only the T7.2 build applies qimproper-sign.patch after the dump patch
+to correct the flag-1 Morse gradient (docs/q-bonded-gradients.md).
+
 Usage: python3 scripts/reference/evb_md_cases.py /absolute/path/to/Q
 """
 import json
@@ -62,7 +65,9 @@ def evb_fep(text):
 
 def main():
     q = Path(sys.argv[1]).resolve()
-    executable, _ = qr.build(q)
+    qr.BUILD = ROOT / "build/qdyn-evb"
+    patch = ROOT / "reference/q6/qimproper-sign.patch"
+    executable, build = qr.build(q, extra_patch=patch)
     OUT.mkdir(parents=True, exist_ok=True)
     fep = evb_fep(SOURCE.read_text())
     (OUT / "benzene_evb.fep").write_text(fep)
@@ -73,6 +78,7 @@ def main():
         frames = [{"step": f["step"], "energies": f["energies"], "eq": f["eq"], "x": f["x"], "v": f["v"],
                    "d": f["d"]} for f in dump["frames"]]
         record = {"case": name, "q_revision": qr.REVISION, "synthetic": True, "base": "benzene_geometric",
+                  "patch_sha256": build["patch_sha256"], "qimproper_sign_patch_sha256": build["extra_patch_sha256"],
                   "topology_sha256": qr.sha(text.encode()), "fep": "benzene_evb.fep", "input": inp, "run": run,
                   "lambdas": lambdas, "natom": dump["natom"], "frames": frames}
         (OUT / f"{name}.json").write_text(json.dumps(record, indent=1) + "\n")
