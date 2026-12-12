@@ -31,8 +31,9 @@ and combinations with SHAKE, and `dev`'s stricter SHAKE convergence rule.
 
 ## Semantics in rustFEP
 
-**Which rules apply.** rustFEP keeps Q `main`'s behaviour unless an input
-asks for Q `dev`'s constraint rules:
+**Which rules apply.** rustFEP uses Q `main`'s key interpretation unless
+an input asks for Q `dev`'s constraint rules. [#51](shake-convergence.md)
+corrects SHAKE convergence under both interpretations:
 
 - `[MD] constraint_rules dev|main` (rustFEP key; Q ignores it) selects them
   explicitly.
@@ -41,11 +42,11 @@ asks for Q `dev`'s constraint rules:
   `constrain_hydrogens` or `constraint_algorithm`. Otherwise `main` rules
   apply. `constraint_rules main` together with a `dev`-only key is an error.
 
-Rationale: every existing input (all fixtures use `shake_*` keys or none)
-keeps reproducing Q `main` bit for bit, while an input written for Q `dev`'s
-new keys means what it means to Q `dev`. The deviation: an input with only
-legacy `shake_*` keys (or no constraint keys) needs `constraint_rules dev` to
-get Q `dev`'s strict SHAKE (or, with no keys, `dev`'s LINCS/SETTLE default).
+Under main rules, `shake_*` keys or no constraint keys select SHAKE,
+with solvent on by default. This no longer implies bit identity with
+Q main: its ready bits can leave coupled bonds outside tolerance.
+Use `constraint_algorithm LINCS SETTLE` for the production protocol.
+The historical acceptance results below describe their original builds.
 
 **Under `dev` rules** (all as in Q `dev`'s `initialize` and `init_constraints`):
 
@@ -74,9 +75,10 @@ partitions) is replaced by a threaded path that performs exactly the serial
 algorithm's floating-point operations: per-constraint and per-row loops are
 independent, and the position update gathers, per atom, its constraints'
 corrections in increasing constraint order (the serial order). SETTLE runs
-per water and SHAKE per molecule in parallel. The result is bit-identical to
-serial Q `dev` on any thread count, in exact and fast mode (the constraint
-solvers have no fast-mode variant).
+per water and SHAKE per atom-disjoint group in parallel. All thread
+counts use the same constraint arithmetic, in exact and fast mode.
+If SHAKE groups share atoms, rustFEP solves them together. In that case
+even Q `dev`'s per-molecule stopping decisions can differ.
 
 ## Acceptance criteria
 
