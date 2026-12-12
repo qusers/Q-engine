@@ -78,7 +78,10 @@ def run(engine, seed):
     env = dict(os.environ, RUSTFEP_FAST="1", RUSTFEP_METAL="1" if engine == "metal" else "0",
                RUSTFEP_THREADS="4" if engine == "metal" else "10")
     samples = []
-    t0 = time.time()
+    # time.monotonic() does not advance while the machine sleeps (the first
+    # attempt slept twice for 15 minutes with the lid closed, which
+    # caffeinate -i does not prevent, and wall-clock samples were useless).
+    t0 = time.monotonic()
     with open(d / "stdout.log", "wb") as out:
         p = subprocess.Popen([str(EXE), "qdyn", "run.inp"], cwd=d, stdout=out, stderr=subprocess.STDOUT, env=env)
 
@@ -89,7 +92,8 @@ def run(engine, seed):
                 with open(d / "stdout.log", "rb") as f:
                     f.seek(max(0, f.seek(0, 2) - 16384))
                     found = STEP.findall(f.read())
-                samples.append((time.time() - t0, int(found[-1]) if found else 0, rss))
+                if found:
+                    samples.append((time.monotonic() - t0, int(found[-1]), rss))
             except (ValueError, OSError):
                 pass
             time.sleep(1.0)
@@ -99,7 +103,7 @@ def run(engine, seed):
     code = p.wait()
     th.join()
     log = (d / "stdout.log").read_text(errors="replace")
-    info = {"engine": engine, "seed": seed, "returncode": code, "seconds": time.time() - t0, "samples": samples,
+    info = {"engine": engine, "seed": seed, "returncode": code, "seconds": time.monotonic() - t0, "samples": samples,
             "metal_active": "Metal mode:" in log, "source": SOURCE,
             "executable_sha256": hashlib.sha256(EXE.read_bytes()).hexdigest(),
             "report_lines": [l for l in log.splitlines() if "GPU resident batches" in l or "GPU-resident steps" in l

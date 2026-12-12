@@ -66,6 +66,12 @@ def one(root, system, engine, direction, k):
     eq = ms.input_text(system, EQ_STEPS, direction=direction, seed=seed)
     assert eq.count(SCALING) == 1 and switch.count(SCALING) == 1
     eq = eq.replace(SCALING, "")
+    # The equilibration writes no energies: an equilibrium Gapsys run with
+    # energy output needs [foreign_lambdas], and nothing reads them here.
+    for old, new in ((f"energy                    {ms.ENERGY_INTERVAL}", "energy                    0"),
+                     ("\nenergy                    run.en", "")):
+        assert eq.count(old) == 1, old
+        eq = eq.replace(old, new)
     env = dict(os.environ, RUSTFEP_FAST="1", RUSTFEP_THREADS="4", RUSTFEP_METAL="1" if engine == "metal" else "0")
     logs = {}
     for stage, text in (("eq", eq), ("switch", switch)):
