@@ -8411,6 +8411,44 @@ fn c2_check_isolated_term(
     (rel, net)
 }
 
+/// Independent gradient oracle for #48. A unit translation of the ligand
+/// under a unit spring adds 1/N to each heavy atom's x gradient, even if
+/// the CPU and GPU happen to share the same bug.
+#[test]
+fn metal_c2_geometric_centre_unit_spring() {
+    let (mut sys, inp, _, _) = c2_thrombin_system("linear_seq1", 10, |s| {
+        let (prefix, _) = s.split_once("[sequence_restraints]").unwrap();
+        format!("{prefix}[sequence_restraints]\n4806 4909 1.0 0 1\n")
+    });
+    let r = &inp.sequence_restraints[0];
+    let range = r.i as usize - 1..r.j as usize;
+    let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+    let mut x = top.xtop;
+    let n = range.clone().filter(|&i| top.heavy[i]).count();
+    assert!(n > 1 && n < range.len());
+    for i in range.clone() {
+        x[3 * i] += 1.0;
+    }
+    sys.set_metal(true).unwrap();
+    sys.make_pair_lists(&x);
+    assert!(sys.can_gpu_batch());
+    let (gpu, _) = sys
+        .metal_c2_term_check(rustfep::metal::C2Term::SeqCenter, &x)
+        .expect("isolated centre dispatch");
+    for (i, g) in gpu.as_chunks::<3>().0.iter().enumerate() {
+        let gx = if range.contains(&i) && top.heavy[i] {
+            1.0 / n as f64
+        } else {
+            0.0
+        };
+        assert!(
+            (g[0] - gx).abs() <= 1e-7 && g[1].abs() <= 1e-7 && g[2].abs() <= 1e-7,
+            "atom {}: {g:?} vs [{gx}, 0, 0]",
+            i + 1
+        );
+    }
+}
+
 /// C2(a): static per-term parity for every new C2 term kind, including
 /// close-to-singular geometries (torsion near 180°, angle near 0° & 180°,
 /// Morse far from equilibrium), both combination rules (arithmetic & geometric),

@@ -62,7 +62,7 @@ cargo run --release -p rustfep-cli -- bar energy_table.csv -T 298 [--skip 100] [
 
 | Mode | Selected by | What it is for |
 | --- | --- | --- |
-| exact | `RUSTFEP_FAST=0` (the library and test default) | Sums in serial Q's order: **bit-identical to the Fortran** on any thread count. It is the oracle that development is checked against, not a production mode. |
+| exact | `RUSTFEP_FAST=0` (the library and test default) | Uses serial Q's summation order on any thread count. The validation reference includes deliberate repairs to Q (see below). |
 | fast | the default of `rustfep qdyn` | The CPU production mode: block-ordered sums and vectorised kernels, the same result on any thread count, differing from exact mode in rounding only. |
 | Metal | `RUSTFEP_METAL=1` on a build with `--features metal` (macOS) | Fast mode with the MD step on the GPU in mixed precision (f32 pair terms, fixed-point and double-single sums); energies that enter the free energy are evaluated in f64 on the CPU at the output steps. Not for periodic boxes or minimisation, which run on the CPU. |
 
@@ -76,12 +76,19 @@ Threads and modes (environment variables of `rustfep qdyn`):
 
 ```sh
 RUSTFEP_THREADS=4 rustfep qdyn run.inp                  # fast mode (the command's default): same result on any thread count; rounding differs from serial Q, as Q MPI's does
-RUSTFEP_THREADS=4 RUSTFEP_FAST=0 rustfep qdyn run.inp   # exact mode: bit-identical to serial Q on any thread count (slower on threads; the library and test default)
+RUSTFEP_THREADS=4 RUSTFEP_FAST=0 rustfep qdyn run.inp   # exact mode: serial Q summation order (the library and test default)
 cargo test --release --test fast_mode                   # fast mode vs default mode (static terms, short trajectories)
 python3 scripts/bench/fast_mode_check.py                # fast mode: thread-count invariance; default mode: identity with Q
 python3 scripts/bench/thrombin_bench.py                 # speed benchmark (rustfep_tN default, rustfep_fN fast mode; run on mains power)
 python3 scripts/reference/thrombin_dg.py fast && python3 scripts/reference/thrombin_dg.py fast-report  # fast-mode ΔG replicas vs Q (~25 min)
 ```
+
+For `[sequence_restraints]` to the geometric or mass centre (last field
+`1` or `2`), rustFEP applies one spring to the centre. All modes distribute
+its force by atom count or mass fraction, unlike Q `ebb00769`. The energy
+at fixed coordinates is unchanged, but trajectories can change. Don't
+pool affected windows from before and after the
+[centre force correction](docs/sequence-centre.md). Mode `0` is unchanged.
 
 After a steepest-descent minimisation rustFEP clears the water-polarisation
 averages, which Q `ebb00769` does not (a Q defect; deliberate deviation).
@@ -142,7 +149,7 @@ python3 scripts/reference/qfep_csv_cases.py $Q            # Q dev qfep energies.
 python3 scripts/reference/qdyn_cases.py $Q                # qdyn driver cases (~3 min)
 python3 scripts/reference/qgpu_cases.py $Q                # QGPU CPU build + reference logs (~1 min)
 python3 scripts/reference/solvent_cases.py $Q             # geometric water fixtures (~30 s)
-python3 scripts/reference/restraint_cases.py $Q           # restraint and Born fixtures (~20 s)
+python3 scripts/reference/restraint_cases.py $Q           # T6.2: local centre gradient repair and Born control
 python3 scripts/reference/qatom_cases.py $Q               # Q-atom option fixtures (~20 s)
 python3 scripts/reference/evb_md_cases.py $Q              # EVB fixtures (~5 s)
 python3 scripts/reference/pbc_cases.py $Q                 # periodic-box fixtures via Q's qprep, NPT/control_box (~1 min)

@@ -10266,7 +10266,6 @@ impl MetalPairs {
             }
         };
         let heavy = input.heavy();
-        let mass = input.mass();
         let xtop = input.xtop();
         let mut poses: Vec<AuxPos> = Vec::new();
         let mut seq_groups: Vec<AuxSeqGroup> = Vec::new();
@@ -10277,52 +10276,35 @@ impl MetalPairs {
                 return Ok(false);
             }
             if mode == 1 || mode == 2 {
-                if !allow_c1 || mass.len() <= b {
+                if !allow_c1 || input.mass().len() <= b {
                     self.full.aux.key = None;
                     return Ok(false);
                 }
-                let mut count = 0usize;
-                let mut total_mass = 0.0f64;
-                for i in a..=b {
-                    if heavy[i] || ih {
-                        count += 1;
-                        total_mass += mass[i];
-                    }
-                }
-                let div = if mode == 1 { count as f64 } else { total_mass };
+                let members = input.centre_members(a, b, ih, mode);
+                let div: f64 = members.clone().map(|(_, weight)| weight).sum();
                 if div <= 0.0 {
                     continue;
                 }
                 let start = seq_members.len() as u32;
-                let inv_div = 1.0 / div;
-                let m12 = f64::from(12.010f32);
-                for i in a..=b {
-                    if heavy[i] || ih {
-                        let (x0_hi, x0_lo) = split_vec3(
-                            [xtop[3 * i], xtop[3 * i + 1], xtop[3 * i + 2]],
-                            self.origin,
-                        );
-                        if !x0_hi.iter().chain(&x0_lo).all(|v| v.is_finite()) {
-                            self.full.aux.key = None;
-                            return Ok(false);
-                        }
-                        let w_pos = if mode == 1 {
-                            inv_div
-                        } else {
-                            mass[i] * inv_div
-                        };
-                        let w_force = if mode == 1 { fk * mass[i] / m12 } else { fk };
-                        seq_members.push(AuxSeqMember {
-                            atom: i as u32,
-                            slot: 0,
-                            w_pos: f32_chk(w_pos),
-                            w_force: f32_chk(w_force),
-                            x0_hi,
-                            pad0: 0.0,
-                            x0_lo,
-                            pad1: 0.0,
-                        });
+                for (i, weight) in members {
+                    let (x0_hi, x0_lo) =
+                        split_vec3([xtop[3 * i], xtop[3 * i + 1], xtop[3 * i + 2]], self.origin);
+                    if !x0_hi.iter().chain(&x0_lo).all(|v| v.is_finite()) {
+                        self.full.aux.key = None;
+                        return Ok(false);
                     }
+                    // The same fraction defines the centre and its derivative.
+                    let w_pos = weight / div;
+                    seq_members.push(AuxSeqMember {
+                        atom: i as u32,
+                        slot: 0,
+                        w_pos: f32_chk(w_pos),
+                        w_force: f32_chk(fk * w_pos),
+                        x0_hi,
+                        pad0: 0.0,
+                        x0_lo,
+                        pad1: 0.0,
+                    });
                 }
                 let cnt = seq_members.len() as u32 - start;
                 if cnt > 0 {

@@ -301,12 +301,14 @@ def export(q, directory):
             bundle.extractall(directory, filter="data")
 
 
-def build(q):
+def build(q, *, extra_patch=None):
     # Rebuilt in place: the archive overwrites the (patched) sources, objects
     # are recompiled and each run rewrites its own files. Nothing is removed.
     BUILD.mkdir(parents=True, exist_ok=True)
     export(q, BUILD)
-    subprocess.run(["patch", "-p1", "-i", str(PATCH)], cwd=BUILD, check=True, capture_output=True)
+    patches = [PATCH] if extra_patch is None else [PATCH, extra_patch]
+    for patch in patches:
+        subprocess.run(["patch", "-p1", "-i", str(patch)], cwd=BUILD, check=True, capture_output=True)
     compiler = shutil.which(os.environ.get("FC", "gfortran"))
     src = BUILD / "src/q6"
     for name in SOURCES:
@@ -319,7 +321,8 @@ def build(q):
                    cwd=src, check=True, capture_output=True)
     return src / "qdyn", {
         "compiler": subprocess.check_output([compiler, "--version"], text=True).splitlines()[0],
-        "flags": FLAGS, "platform": platform.platform(), "patch_sha256": sha(PATCH)}
+        "flags": FLAGS, "platform": platform.platform(), "patch_sha256": sha(PATCH),
+        **({"extra_patch_sha256": sha(extra_patch)} if extra_patch else {})}
 
 
 def _replace_array(lines, header, values):

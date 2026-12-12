@@ -50,6 +50,41 @@ based on `perf/metal-12x` at `c85f155`.
    error ≤1e-7 kcal/mol/Å per component (f32 arithmetic and a 2⁻²⁸
    accumulation quantum). Require actual GPU execution.
 
+## Reproduce the checks
+
+Set `Q` to the Q checkout and use the Python environment described
+in the README. Generate the revised T6.2 fixtures in a private
+`reference/system`. Do not replace another build's fixture set. The
+Metal checks also need the solvated and benzene fixtures.
+
+```sh
+python3 scripts/bench/locked.py python3 scripts/reference/restraint_cases.py "$Q"
+(cd reference/system && grep '  restraints/' ../fixtures.sha256 | shasum -a 256 -c -)
+python3 scripts/bench/locked.py cargo test --locked -p rustfep --lib prestrain::tests
+python3 scripts/bench/locked.py cargo test --locked -p rustfep --features metal \
+  --test restraints_oracle --test restraint_cases_oracle -- --include-ignored --nocapture
+python3 scripts/bench/locked.py cargo test --locked -p rustfep --features metal \
+  --test metal_gate metal_c2_ -- --nocapture --test-threads=1
+```
+
+### Numerical results on the M4
+
+The independent gradient and 54-atom spring checks passed. The T6.2
+energies and gradients matched repaired Q bit for bit. The displaced
+frames gave a maximum `|FD − g|/(1 + |g|)` of 1.37e-8 (bound 1e-6).
+The trajectories and driver checks passed, as did the mode-0
+thrombin test against Q without the repair.
+
+Metal's isolated relative gradient errors were 5.63e-8 (geometric)
+and 1.96e-7 (mass), with full-gradient errors of 2.14e-6. The unit
+spring check and the C2 suite passed. These are term and short-run
+checks, not a water-leg free-energy measurement.
+
+The Born case keeps all its numerical data. Its JSON matches the
+previous hash after excluding the two patch hashes. For the case
+with centre restraints, the reference trajectory, energies and
+restart change. The Q source checkout is not modified.
+
 ## Evidence boundary
 
 The ongoing T16 run must keep its pinned module and inputs. It compares
@@ -59,3 +94,34 @@ claim about that effect, predeclare a separate replicated water-leg
 comparison with only this change, including the uncertainty of the
 difference. Do not mix results across builds or adjust the spring
 constant to recover the old trajectories.
+
+### Water-leg comparison (planned, not run)
+
+I checked the regenerated T16 stage lists and input sections, not their
+results. All 14 water legs use mode 1 with a unit spring and heavy atoms
+only at eq5 and every production window. None does so at eq1–eq4 or
+on the protein leg. The term cancels from the instantaneous work at
+fixed coordinates because it is state-independent. It still changes
+the configurations sampled. No protein rerun is needed to isolate this
+change: the shift in binding ΔΔG is minus the water-leg ΔG shift for
+fixed protein results.
+
+After T16, compare water 1a→1c (the 104-atom selection) and 6a→6e (the
+T15 discrepancy), five replicates each. This is a diagnostic, not a
+network equivalence test. Use the unchanged T16 protocol, seed list,
+inputs, Metal settings and in-memory BAR. Reuse the T16 control only
+after checking the input digests, seeds, build provenance and identical
+engine sources except for the repair. Otherwise run the control on
+`c85f155`. Use the isolated correction branch for the other arm, not a
+build including a restart or kernel change. Use a separate table per
+arm; never append to T16.
+
+Require complete finite results and GPU-resident production as in T16
+(a) and (e); report poor overlap, rollbacks and every failure. No
+outlier exclusion or replacement. For each leg report all values,
+the corrected minus original mean and the combined standard error
+`sqrt(s²_new/5 + s²_old/5)`, treating diverging trajectories as
+independent. Flag a shift above three combined standard errors in
+absolute value. A smaller difference is inconclusive, not proof that
+the change is harmless. Neither result justifies reverting to a
+nonconservative force.
