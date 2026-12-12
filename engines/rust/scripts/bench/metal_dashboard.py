@@ -151,7 +151,7 @@ CRITERIA = [
     ("1 ns run: memory and speed stable within 5 %", "not met", "first run on a loaded machine (+6 %); idle repeat inside both bounds"),
     ("SHAKE long-run constraint criterion", "not met", "my criterion was mis-specified twice; one-step parity is gated"),
     ("Periodic boundaries on the GPU path", "not built", "written assessment only"),
-    ("Sampling gates on the Q-bonded systems", "open", "running now; forces and timing were checked"),
+    ("Sampling gates on the Q-bonded systems", "met", "drift on all three; BAR and NVT ensemble on Gapsys and Beutler (BAR gates weak)"),
     ("Multi-replica runs at 1.25× the better control", "not met", "0.91–0.93× five concurrent processes; not merged"),
 ]
 
@@ -216,7 +216,7 @@ ol.dec li{margin:10px 0;max-width:900px}details{margin-top:10px}summary{cursor:p
 
 <h2>What needs your decision</h2>
 <ol class="dec">
-<li><b>Is the T16 result acceptable?</b> You set the rule that every leg must be within 3 SE of Fortran. One leg is not. The fifteen extra replicates show it was a draw of five, but they do not turn the recorded result into a pass, and I cannot waive a gate you set.</li>
+<li><b>Decided by the user, 2026-12-13:</b> T16 (b) is accepted as recorded and explained by the fifteen extra replicates; the branch goes to <code>main</code>. The questions below are kept as they were put. <b>Is the T16 result acceptable?</b> You set the rule that every leg must be within 3 SE of Fortran. One leg is not. The fifteen extra replicates show it was a draw of five, but they do not turn the recorded result into a pass, and I cannot waive a gate you set.</li>
 <li><b>Does the protein-leg difference from Fortran need resolving before this merges?</b> It is about +0.4 kcal/mol, shared by Metal and the CPU code, so it is a rustFEP-against-Fortran question and not a Metal one. On the one protein leg compared directly, rustFEP's exact mode is bit-identical to serial Fortran. Settling the rest needs more Fortran replicates, or a serial-against-MPI Fortran check, on the cluster.</li>
 <li><b>Three follow-up fixes</b> (PRs #53, #54, #52: restart continuity on CPU and Metal, faster NEQ). Each changes the exact numbers of runs this evidence rests on, so each needs its own timing and sampling checks. #53 also moves a CPU default away from Q's behaviour.</li>
 <li><b>The minimiser sometimes stalls</b> on protein inputs (issue #55): <span id="firetxt"></span>. Investigate now or later?</li>
