@@ -768,7 +768,7 @@ fn load_new(text: &str, prm: &mut PrmFile, top: &Topology) -> R<Fep> {
         &vec![true; improper_types.len()],
     )?;
 
-    // Couplings need Morse bonds in every state.
+    // A coupled bond can be absent (code 0), but not harmonic.
     let morse_bond = |k: i32| -> R<()> {
         let bond = slot(i64::from(k), bonds.len(), "coupled bond")?;
         for &c in &bonds[bond].cod {

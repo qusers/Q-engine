@@ -87,3 +87,47 @@ and the original T7.2 passed unchanged. On the M4, relative L2
 gradient errors were 3.08e-8 (isolated uncoupled), 2.56e-7 (coupled)
 and at most 2.15e-6 (full NEQ force at steps 25 and 75 of the linear
 schedule). Both isolated net gradients were zero. C2 and C3 passed.
+
+## #47: flag 1 and absent bonds
+
+On `dc8ea26`, the stretched flag-1 case at λ = 0.25 gave a CPU
+gradient of +0.228822 kcal/mol/Å on the first Morse atom's z coordinate.
+The energy derivative was −0.809424 kcal/mol/Å. Separately, a missing
+bond in state 2 gave zero flag-0 energies with fresh scratch, but
+1.704898 (angle and spring), 0.502801 (torsion) and 2.505566 (improper)
+kcal/mol after evaluating state 1. This demonstrates a history-dependent
+energy, not just a gradient error.
+
+The [T7.2 build](../reference/PROVENANCE.md#evb-oracle-t72) changes
+only the sign of the Morse contribution in `qimproper`. Both coupled
+bonds exist in both states of that fixture. The missing-bond limit is
+therefore checked separately, not inferred from agreement with Q.
+The original Q input, force-field parameters, λ schedule and test
+bounds are unchanged.
+
+The product-rule and missing-state tests passed, including compression,
+extension and a change of both coordinates and λ between calls.
+T2.2 matched original Q. The T7.2 energies and gradients were bitwise
+identical to corrected Q on every frame. Position, velocity and
+energy differences in the trajectory check were zero. All three
+driver energy files were byte-identical. The scoped checksums passed.
+Only the T7.2 JSON and energy digests change. Against the unmodified
+T7.2 files, the first differences are gradients on atoms 1 and 7 only
+(step 7 at midpoint, step 8 at each endpoint). Coordinates and all
+energies at those steps are identical.
+
+On the M4, C2 relative L2 errors for the isolated Q bonded terms
+were 7.89e-8 (flag 0), 1.00e-7 (flag 1) and 9.91e-8 (absent,
+flag 1). Net gradients were zero. Both CPU and Metal returned
+exactly zero for the inactive flag-0 case. The dissociating NEQ
+force checks at steps 25 and 75 were within 2.15e-6. The existing
+C2 and C3 checks passed without changing bounds.
+
+**Extra fast-mode check, not a pass.** With four threads,
+`cargo test --locked -p rustfep --test fast_mode_coverage
+small_cases_fast_against_exact` fails the static bound on library-charge
+benzene. Gradient component 8 differs by 7.0222e-15, above 6.5406e-15.
+The identical failure occurs on the clean pre-#46 control `74341f3`.
+Selecting only the EVB case also fails at component 8 (6.9666e-15
+versus 5.5550e-15). This is separate from the exact-mode Q oracles.
+Keep the fast-mode bounds unchanged and investigate separately.

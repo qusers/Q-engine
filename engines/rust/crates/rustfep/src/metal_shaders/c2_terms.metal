@@ -677,8 +677,8 @@ kernel void water_bonded_terms(const device Atom *atoms [[buffer(0)]],
 
 // ---------------------------------------------------------------------------
 // 5. Q-atom bonds (harmonic & Morse) across states `0..nstates` sequentially
-//    per bond so `MorseState` persistence (`morse_persist` and per-state
-//    `morse_by_state`) matches `qbonded.rs` exactly. Forces accumulate directly
+//    per bond. Write independent factors to `morse_by_state` and return
+//    the final state's scratch in `morse_persist`. Forces accumulate directly
 //    into the wide 64-bit `f_acc` buffer (avoiding `f_acc32` overflow on
 //    compressed Morse bonds and preserving 3.73e-9 LSB on stretched Morse tails).
 kernel void q_bonded_bonds(const device Atom *atoms [[buffer(0)]],
@@ -697,7 +697,7 @@ kernel void q_bonded_bonds(const device Atom *atoms [[buffer(0)]],
     float3 r = disp(atoms[b.i], atoms[b.j]);
     float r2 = dot3(r, r);
     float len = sqrt(r2);
-    float4 ms = morse_persist[ib];
+    float4 ms = float4(0.0f);
     for (uint s = 0u; s < qbu.nstates; s++) {
         GpuQBondState st = bond_states[ib * qbu.nstates + s];
         if (st.active != 0u) {
@@ -736,6 +736,9 @@ kernel void q_bonded_bonds(const device Atom *atoms [[buffer(0)]],
                 f_acc_add3(f_acc, b.i, -q_fj);
                 f_acc_add3(f_acc, b.j, q_fj);
             }
+        } else {
+            // Dissociated bond: neither factor nor gradient carries over.
+            ms = float4(0.0f);
         }
         morse_by_state[s * qbu.n_qbonds + ib] = ms;
     }
@@ -939,8 +942,9 @@ kernel void q_bonded_rest(const device Atom *atoms [[buffer(0)]],
         float3 dmi = float3(0.0f);
         if (m.couple_bond >= 0) {
             float4 ms = morse_by_state[m.state * qbu.n_qbonds + uint(m.couple_bond)];
-            gamma = (m.couple_flag == 1u) ? (1.0f - ms.x) : ms.x;
-            dmi = ms.yzw;
+            bool complement = m.couple_flag == 1u;
+            gamma = complement ? (1.0f - ms.x) : ms.x;
+            dmi = complement ? -ms.yzw : ms.yzw;
         }
         float dv = dv_raw * gamma * m.lam;
         float dv_eff = (fabs(sin_phi) < 1.0e-12f) ? (dv * (sin_phi / 1.0e-12f)) : dv;

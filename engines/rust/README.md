@@ -97,8 +97,12 @@ pool affected windows from before and after the
 
 For CHARMM Q angles with Urey–Bradley parameters, rustFEP applies
 the end-to-end spring force that Q omits. The energy at the same
-positions is unchanged. See [Q bonded derivatives](docs/q-bonded-gradients.md)
-for the CPU and Metal checks.
+positions is unchanged. For Q improper coupling flag `1`, rustFEP
+differentiates the complement of the Morse factor. A coupled bond
+with type code `0` is dissociated, so its contribution no longer
+depends on the preceding state. Regenerate the EVB fixtures with
+`scripts/reference/evb_md_cases.py` before testing. See
+[Q bonded derivatives](docs/q-bonded-gradients.md).
 
 After a steepest-descent minimisation rustFEP clears the water-polarisation
 averages, which Q `ebb00769` does not (a Q defect; deliberate deviation).
