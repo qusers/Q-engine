@@ -87,13 +87,10 @@ restart change. The Q source checkout is not modified.
 
 ## Evidence boundary
 
-The ongoing T16 run must keep its pinned module and inputs. It compares
-implementations that share the inherited formula. It cannot establish
-the effect of this repair on sampled free energies. Before making a
-claim about that effect, predeclare a separate replicated water-leg
-comparison with only this change, including the uncertainty of the
-difference. Do not mix results across builds or adjust the spring
-constant to recover the old trajectories.
+T16 compared implementations that share the inherited formula.
+It cannot establish the effect of this repair on sampled free energies.
+The separate comparison below changes only the centre gradient. It
+doesn't adjust the spring constant to recover the old trajectories.
 
 ### Water-leg comparison (predeclared at `7103da1`)
 
@@ -164,13 +161,41 @@ for rep in 1 2 3 4 5; do
 done
 ```
 
-From the integration checkout, set `FIX` to the isolated checkout path.
-The comparison reads the original T16 CSV, not a reconstruction from
-rounded numbers.
+### Water-leg results
+
+Neither shift exceeded three combined standard errors. The comparison
+is **inconclusive** about the size of the sampling effect. It doesn't
+establish equivalence and doesn't change the force decision.
+
+Values are in kcal/mol, mean ± SE for five replicas per arm. The
+difference uses unrounded values and the combined SE specified above.
+
+| Water leg | Original T16 | Corrected | Corrected − original | Difference / SE |
+|---|---:|---:|---:|---:|
+| 1a→1c | 1.082 ± 0.352 | 0.658 ± 0.266 | −0.424 ± 0.441 | −0.96 |
+| 6a→6e | −1.122 ± 0.253 | −1.576 ± 0.283 | −0.454 ± 0.380 | −1.20 |
+
+Holding the protein legs fixed gives binding shifts of +0.424 and
++0.454 kcal/mol, respectively, with the same uncertainties. These
+are two selected edges, not an estimate for the network. The repair
+doesn't explain the T16 **protein** 6e→7a discrepancy.
+
+All selected replicas in both arms yielded finite results. Every
+production window ran 5,000 of 5,000 steps in GPU batches. Neither
+equilibration nor production had rollbacks. Each replica had one or
+two poor-overlap windows. None was omitted or replaced. The corrected
+[table](results/sequence_centre_water.csv) records the inputs and
+module digest per replica. Its module came from `7103da1`, not the
+later integration candidate.
+
+To reproduce the analysis from the integration checkout, read the
+control from `2ae13a6` on the Metal branch. The command prints every
+replica, overlap count and rollback count in both arms.
 
 ```sh
 python3 -m unittest scripts.bench.test_sequence_centre_eval
-git show 2ae13a6:docs/results/thrombin_t16_metal.csv > "$FIX/build/t15/control.csv"
+mkdir -p build
+git show 2ae13a6:docs/results/thrombin_t16_metal.csv > build/centre_control.csv
 python3 scripts/bench/sequence_centre_eval.py \
-  "$FIX/build/t15/control.csv" "$FIX/build/t15/centre_water.csv"
+  build/centre_control.csv docs/results/sequence_centre_water.csv
 ```
