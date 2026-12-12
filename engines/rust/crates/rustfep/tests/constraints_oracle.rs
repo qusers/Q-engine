@@ -24,11 +24,15 @@ fn cases() -> Value {
 }
 
 /// The case's input as rustFEP runs it: Q's run.inp, with
-/// `constraint_rules dev` for the legacy-key (strict SHAKE) cases.
+/// `constraint_rules dev` for the legacy-key (strict SHAKE) cases, and
+/// `lincs_reproject_restart on` for unpatched-Q bit-identity on a LINCS
+/// continuation restart.
 fn input_text(name: &str) -> String {
     let text = std::fs::read_to_string(fixture(&format!("constraints/{name}/run.inp"))).unwrap();
     if name.starts_with("shake_strict") {
         text.replacen("[MD]\n", "[MD]\nconstraint_rules          dev\n", 1)
+    } else if name == "lincs_water_restart" {
+        text.replacen("[MD]\n", "[MD]\nlincs_reproject_restart   on\n", 1)
     } else {
         text
     }

@@ -16484,4 +16484,137 @@ impl MetalPairs {
             s.gpu_list_rebuilds,
         )
     }
+
+    /// Test-only inspection of the GPU-resident double-single (`hi + lo`) state
+    /// lost across an `f64` `.re` file round-trip (`download_*` -> `upload_*`).
+    #[cfg(test)]
+    pub(crate) fn inspect_restart_ds_loss(
+        &self,
+        cpu_tscale: (f64, f64),
+        cpu_tscale_excl: f64,
+        cpu_last_tfree: f64,
+        rwat: f64,
+        fk_wsphere: f64,
+    ) -> String {
+        let n = self.natom;
+        let origin = self.origin;
+        let atoms = &self.atoms.as_slice()[..n];
+        let mut pos_bits = 0usize;
+        let mut pos_hi = 0usize;
+        let mut pos_nz = 0usize;
+        let mut pos_max = 0.0f64;
+        let mut pos_sq = 0.0f64;
+        let mut pos_worst = (0usize, 'x', 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f64);
+        for (i, a) in atoms.iter().enumerate() {
+            for c in 0..3 {
+                let (hi, lo) = (a.hi[c], a.lo[c]);
+                let x_re = f64::from(hi) + f64::from(lo) + origin[c];
+                let rel = x_re - origin[c];
+                let hi_r = rel as f32;
+                let lo_r = (rel - f64::from(hi_r)) as f32;
+                let delta = (f64::from(hi_r) - f64::from(hi)) + (f64::from(lo_r) - f64::from(lo));
+                if hi_r.to_bits() != hi.to_bits() || lo_r.to_bits() != lo.to_bits() {
+                    pos_bits += 1;
+                }
+                if hi_r.to_bits() != hi.to_bits() {
+                    pos_hi += 1;
+                }
+                if delta != 0.0 {
+                    pos_nz += 1;
+                }
+                pos_sq += delta * delta;
+                if delta.abs() > pos_max {
+                    pos_max = delta.abs();
+                    pos_worst = (i + 1, ['x', 'y', 'z'][c], hi, lo, hi_r, lo_r, delta);
+                }
+            }
+        }
+        let pos_rms = (pos_sq / (3 * n) as f64).sqrt();
+
+        let vh_slice = &self.resident.v_hi.as_slice()[..n];
+        let vl_slice = &self.resident.v_lo.as_slice()[..n];
+        let mut vel_bits = 0usize;
+        let mut vel_hi = 0usize;
+        let mut vel_nz = 0usize;
+        let mut vel_max = 0.0f64;
+        let mut vel_sq = 0.0f64;
+        for (h, l) in vh_slice.iter().zip(vl_slice) {
+            for c in 0..3 {
+                let (vh, vl) = (h[c], l[c]);
+                let v_re = f64::from(vh) + f64::from(vl);
+                let (vh_r, vl_r) = split_hi_lo(v_re);
+                let dv = (f64::from(vh_r) - f64::from(vh)) + (f64::from(vl_r) - f64::from(vl));
+                if vh_r.to_bits() != vh.to_bits() || vl_r.to_bits() != vl.to_bits() {
+                    vel_bits += 1;
+                }
+                if vh_r.to_bits() != vh.to_bits() {
+                    vel_hi += 1;
+                }
+                if dv != 0.0 {
+                    vel_nz += 1;
+                }
+                vel_sq += dv * dv;
+                vel_max = vel_max.max(dv.abs());
+            }
+        }
+        let vel_rms = (vel_sq / (3 * n) as f64).sqrt();
+
+        let th = self.resident.thermo_state.as_slice()[0];
+        let shift = if fk_wsphere != 0.0 {
+            (f64::from(BOLTZ) * cpu_last_tfree / fk_wsphere).sqrt()
+        } else {
+            0.0
+        };
+        let th_cmp = [
+            (
+                "tscale_solute",
+                (th.tscale_solute_hi, th.tscale_solute_lo),
+                split_hi_lo(cpu_tscale.0),
+            ),
+            (
+                "tscale_solvent",
+                (th.tscale_solvent_hi, th.tscale_solvent_lo),
+                split_hi_lo(cpu_tscale.1),
+            ),
+            (
+                "tscale_excl",
+                (th.tscale_excl_hi, th.tscale_excl_lo),
+                split_hi_lo(cpu_tscale_excl),
+            ),
+            (
+                "last_tfree",
+                (th.last_tfree_hi, th.last_tfree_lo),
+                split_hi_lo(cpu_last_tfree),
+            ),
+            (
+                "r_eff",
+                (th.r_eff_hi, th.r_eff_lo),
+                split_hi_lo(rwat - shift),
+            ),
+        ];
+        let mut th_lines = Vec::new();
+        for (name, (gh, gl), (ch, cl)) in th_cmp {
+            let d = (f64::from(ch) - f64::from(gh)) + (f64::from(cl) - f64::from(gl));
+            let bits_diff = ch.to_bits() != gh.to_bits() || cl.to_bits() != gl.to_bits();
+            th_lines.push(format!(
+                "{name}: bits_diff={bits_diff}, delta={d:+.3e} (gpu=({gh:.8e},{gl:+.3e}), cpu_rst=({ch:.8e},{cl:+.3e}))"
+            ));
+        }
+
+        format!(
+            "pos (3*n={}): bits_changed={pos_bits} (hi_changed={pos_hi}, nonzero={pos_nz}), max|delta_x|={pos_max:.3e} A, rms={pos_rms:.3e} A, worst=atom {} '{}' (gpu=({:.8e},{:+.3e}) -> rst=({:.8e},{:+.3e}), delta={:+.3e} A)\n\
+             vel (3*n={}): bits_changed={vel_bits} (hi_changed={vel_hi}, nonzero={vel_nz}), max|delta_v|={vel_max:.3e}, rms={vel_rms:.3e}\n\
+             thermo: {}",
+            3 * n,
+            pos_worst.0,
+            pos_worst.1,
+            pos_worst.2,
+            pos_worst.3,
+            pos_worst.4,
+            pos_worst.5,
+            pos_worst.6,
+            3 * n,
+            th_lines.join("; "),
+        )
+    }
 }

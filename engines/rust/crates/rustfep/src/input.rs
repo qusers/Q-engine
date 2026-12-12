@@ -211,6 +211,13 @@ pub struct QdynInput {
     /// Q's defect and exists only for the bit-identity tests against
     /// unpatched Q.
     pub min_reset_wpol: bool,
+    /// rustFEP's `[MD] lincs_reproject_restart` (default **off**; a deliberate
+    /// deviation from Q `dev`, docs/metal-restart-continuity.md): re-run
+    /// `initialize_lincs_positions` (`1e-12` Gauss–Seidel projection) on a
+    /// continuation restart even when the restart coordinates already satisfy
+    /// LINCS's step tolerance (`1e-6`). `on` reproduces Q `dev`'s restart
+    /// discontinuity and exists only for bit-identity tests against unpatched Q.
+    pub lincs_reproject_restart: bool,
     pub max_min_steps: Option<i32>,
     pub min_tol: Option<f64>,
     pub min_step: Option<f64>,
@@ -459,6 +466,7 @@ pub fn parse(text: &str) -> R<QdynInput> {
     q.force_rms = flag(&mut prm, "force_rms", false, false)?;
     q.minimize = flag(&mut prm, "minimize", false, false)?;
     q.min_reset_wpol = flag(&mut prm, "minimize_reset_polarisation", true, true)?;
+    q.lincs_reproject_restart = flag(&mut prm, "lincs_reproject_restart", false, true)?;
     // The opt-in `fire_corrected` of an unmerged rustFEP branch: FIRE is now
     // always corrected, so the key is rejected rather than silently ignored
     // (docs/fire-fix.md, Part 2).
