@@ -1,12 +1,13 @@
 """Build a patched serial qdyn from pinned Q and freeze full-system references.
 
-The build exports `src/q6` from the pinned QGPU revision with `git archive`
+The build exports `src/q6` from the pinned Q main revision with `git archive`
 (the Q checkout is never modified), applies reference/q6/qdyn.patch,
 and compiles without fast-math or contraction. The patch only (1) types the
 no-op signal stub so modern gfortran accepts it and (2) adds an opt-in
 full-precision dump (BENDFEP_DUMP; historical name) of energies, coordinates, velocities, the
 total gradient, per-component gradients recomputed by Q's own routines, and
-Q's solute pair list.
+Q's solute pair list. Only the two synthetic bonded FEP cases here
+use the separate planar Q-atom build (#49).
 
 Usage:
   python3 scripts/reference/qdyn_reference.py /absolute/path/to/Q            # all but thrombin
@@ -31,6 +32,8 @@ from q_revision import DATA_REVISION, REVISION  # noqa: E402
 REFERENCE = ROOT / "reference/system"
 PATCH = ROOT / "reference/q6/qdyn.patch"
 BUILD = ROOT / "build/qdyn"
+PLANAR_BUILD = ROOT / "build/qdyn-planar"
+PLANAR_PATCH = ROOT / "reference/q6/q-planar.patch"
 SOURCES = ["sizes", "misc", "nrgy", "mpiglob", "prmfile", "index", "topo", "mask", "trj", "qatom", "md", "qdyn"]
 FLAGS = ["-O2", "-fno-fast-math", "-ffp-contract=off", "-std=legacy", "-fallow-argument-mismatch",
          "-ffree-line-length-none", "-cpp"]
@@ -144,12 +147,10 @@ def bonded_fep_text(kind, topology_text):
     the torsions involving H7 and one improper (central pair 7-1). qdyn's
     Q impropers are harmonic, so the redefined improper also changes form.
     """
-    import tempfile
     from q_topology import read as read_topology
-    with tempfile.NamedTemporaryFile("w", suffix=".top", delete=False) as handle:
-        handle.write(topology_text)
-    top = read_topology(handle.name)
-    os.unlink(handle.name)
+    topology = BUILD / f"benzene_bonded_{kind}.top"
+    topology.write_text(topology_text)
+    top = read_topology(topology)
     types = {"geometric": {"C": "1059.13 23.67 0.0 0.0 748.92 16.74", "H": "69.58 4.91 0.0 0.0 49.20 3.47"},
              "arithmetic": {"C": "1.99237 0.07 0.0 0.0 1.99237 0.035",
                             "H": "1.35823 0.03 0.0 0.0 1.35823 0.015"}}[kind]
@@ -301,16 +302,19 @@ def export(q, directory):
             bundle.extractall(directory, filter="data")
 
 
-def build(q, *, extra_patch=None):
+def build(q, *, extra_patch=None, planar_dir=None):
     # Rebuilt in place: the archive overwrites the (patched) sources, objects
     # are recompiled and each run rewrites its own files. Nothing is removed.
-    BUILD.mkdir(parents=True, exist_ok=True)
-    export(q, BUILD)
+    directory = planar_dir or BUILD
+    directory.mkdir(parents=True, exist_ok=True)
+    export(q, directory)
     patches = [PATCH] if extra_patch is None else [PATCH, extra_patch]
+    if planar_dir:
+        patches.append(PLANAR_PATCH)
     for patch in patches:
-        subprocess.run(["patch", "-p1", "-i", str(patch)], cwd=BUILD, check=True, capture_output=True)
+        subprocess.run(["patch", "-p1", "-i", str(patch)], cwd=directory, check=True, capture_output=True)
     compiler = shutil.which(os.environ.get("FC", "gfortran"))
-    src = BUILD / "src/q6"
+    src = directory / "src/q6"
     for name in SOURCES:
         subprocess.run([compiler, *FLAGS, "-c", f"{name}.f90"], cwd=src, check=True, capture_output=True)
     link = []
@@ -322,7 +326,17 @@ def build(q, *, extra_patch=None):
     return src / "qdyn", {
         "compiler": subprocess.check_output([compiler, "--version"], text=True).splitlines()[0],
         "flags": FLAGS, "platform": platform.platform(), "patch_sha256": sha(PATCH),
-        **({"extra_patch_sha256": sha(extra_patch)} if extra_patch else {})}
+        **({"extra_patch_sha256": sha(extra_patch)} if extra_patch else {}),
+        **({"q_planar_patch_sha256": sha(PLANAR_PATCH)} if planar_dir else {})}
+
+
+def planar_build(q, directory=PLANAR_BUILD, *, sign_patch=None):
+    """Keep the dump-only build and its manifest independent of #49."""
+    executable, info = build(q, extra_patch=sign_patch, planar_dir=directory)
+    hashes = {key: info[key] for key in ("patch_sha256", "q_planar_patch_sha256")}
+    if sign_patch:
+        hashes["qimproper_sign_patch_sha256"] = info["extra_patch_sha256"]
+    return executable, hashes
 
 
 def _replace_array(lines, header, values):
@@ -531,10 +545,12 @@ def parse_dump(text):
     return out
 
 
-def run_case(executable, q, name, case, run=RUN, fep=None, lambdas=None, dump=True, dump_env=None):
-    directory = BUILD / "runs" / name
+def run_case(executable, q, name, case, run=RUN, fep=None, lambdas=None, dump=True, dump_env=None,
+             *, build_dir=None):
+    root = build_dir or BUILD
+    directory = root / "runs" / name
     directory.mkdir(parents=True, exist_ok=True)
-    source = BUILD / "test/data/topology" / case["topology"]
+    source = root / "test/data/topology" / case["topology"]
     text = source.read_text()
     if case["variant"] == "arithmetic":
         text = arithmetic_variant(text)
@@ -560,7 +576,7 @@ def run_case(executable, q, name, case, run=RUN, fep=None, lambdas=None, dump=Tr
         (directory / "system.fep").write_text(fep)
         inp += "fep                       system.fep\n\n[lambdas]\n" + " ".join(f"{l:.3f}" for l in lambdas) + "\n"
     if case.get("restraints"):
-        inp += "\n" + (BUILD / "test/data/inputs" / case["restraints"]).read_text()
+        inp += "\n" + (root / "test/data/inputs" / case["restraints"]).read_text()
     (directory / "run.inp").write_text(inp)
     env = dict(os.environ, BENDFEP_DUMP="dump.txt", **(dump_env or {})) if dump else dict(os.environ)
     log = subprocess.run([str(executable), "run.inp"], cwd=directory, env=env, text=True,
@@ -1190,12 +1206,15 @@ def main():
         print(f"{name}: {len(dump['frames'])} frames, {len(dump['pairs'])} pairs")
     fep_dir = REFERENCE / "fep"
     fep_dir.mkdir(exist_ok=True)
+    planar_executable, planar_hashes = planar_build(q)
     for name, spec in FEP_CASES.items():
+        planar = spec["fep"] in ("bonded_geometric", "bonded_arithmetic")
         case = CASES[spec["base"]]
         fep = fep_for(spec, case)
         (fep_dir / f"{name}.fep").write_text(fep)
         for label, lambdas in LAMBDAS.items():
-            text, inp, dump = run_case(executable, q, f"{name}_{label}", case, RUN_FEP, fep, lambdas)
+            text, inp, dump = run_case(planar_executable if planar else executable, q, f"{name}_{label}",
+                                       case, RUN_FEP, fep, lambdas, build_dir=PLANAR_BUILD if planar else BUILD)
             for frame in dump["frames"][1:]:
                 for key in ["dnb", "dbond", "dangle", "dtorsion", "dimproper", "dqq", "dqp"]:
                     del frame[key]
@@ -1208,6 +1227,7 @@ def main():
             if len(sc) > 2000:
                 del dump["qatoms"]["sc_lookup"]
             record = {"case": f"{name}_{label}", "q_revision": REVISION, "base": spec["base"],
+                      **(planar_hashes if planar else {}),
                       "synthetic_fep": not spec["fep"].startswith("bundled"), "fep_sha256": sha(fep.encode()),
                       "topology_sha256": sha(text.encode()), "input": inp, "run": RUN_FEP,
                       "lambdas": lambdas, **dump}

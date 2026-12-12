@@ -10,10 +10,11 @@ impropers). These synthetic variants of test/data/topology/benzene-vacuum.top
   benzene_morse    FEP case (T2.2): bendFEP's two-state bonded change on
                    all-Q benzene with Q bond type 2 made a Morse bond, run at
                    the three weight vectors of qdyn_reference.LAMBDAS
+                   using the separate planar Q-atom build (#49)
 
-Each runs the reference qdyn (bendFEP patch, built by qdyn_reference.py) for
-qdyn_reference.RUN and writes reference/system/bonded/<case>.{top,json} in the
-same form as the vacuum fixtures.
+The ordinary cases use qdyn_reference.RUN and write .top and .json
+files to reference/system/bonded/. Morse uses qdyn_reference.RUN_FEP
+and writes a .fep input and one .json record per weight vector.
 
 Usage: python3 scripts/reference/bonded_cases.py /absolute/path/to/Q
 """
@@ -60,17 +61,19 @@ def main():
         (OUT / f"{name}.json").write_text(json.dumps(record, indent=1) + "\n")
         print(f"{name}: {len(dump['frames'])} frames")
     # Two-state Morse (type 2) and harmonic (type 1) Q bonds.
+    executable, hashes = qr.planar_build(q)
     case = qr.CASES["benzene_geometric"]
     fep = qr.bonded_fep_text("geometric", base).replace("2 600.0 1.12", "2 90.0 1.9 1.12")
     assert "2 90.0 1.9 1.12" in fep
     (OUT / "benzene_morse.fep").write_text(fep)
     for label, lambdas in qr.LAMBDAS.items():
-        text, inp, dump = qr.run_case(executable, q, f"benzene_morse_{label}", case, qr.RUN_FEP, fep, lambdas)
+        text, inp, dump = qr.run_case(executable, q, f"benzene_morse_{label}", case, qr.RUN_FEP, fep, lambdas,
+                                      build_dir=qr.PLANAR_BUILD)
         for frame in dump["frames"][1:]:
             for key in ["dnb", "dbond", "dangle", "dtorsion", "dimproper", "dqq", "dqp"]:
                 del frame[key]
         record = {"case": f"benzene_morse_{label}", "q_revision": qr.REVISION, "synthetic": True,
-                  "base": "benzene_geometric", "input": inp, "run": qr.RUN_FEP, "lambdas": lambdas, **dump}
+                  **hashes, "base": "benzene_geometric", "input": inp, "run": qr.RUN_FEP, "lambdas": lambdas, **dump}
         (OUT / f"benzene_morse_{label}.json").write_text(json.dumps(record, indent=1) + "\n")
         print(f"benzene_morse_{label}: {len(dump['frames'])} frames")
 

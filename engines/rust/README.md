@@ -100,9 +100,16 @@ the end-to-end spring force that Q omits. The energy at the same
 positions is unchanged. For Q improper coupling flag `1`, rustFEP
 differentiates the complement of the Morse factor. A coupled bond
 with type code `0` is dissociated, so its contribution no longer
-depends on the preceding state. Regenerate the EVB fixtures with
-`scripts/reference/evb_md_cases.py` before testing. See
+depends on the preceding state. See
 [Q bonded derivatives](docs/q-bonded-gradients.md).
+
+For Q torsions and impropers near 0° or 180°, rustFEP computes the
+signed angle and its gradient without dividing by the sine of the
+angle. Q impropers wrap by a full turn in working precision. Input
+parameter conversions are unchanged. See [planar Q dihedrals](docs/q-planar-derivatives.md).
+Before testing, regenerate the affected benzene fixtures in order:
+`qdyn_reference.py`, `bonded_cases.py`, then `evb_md_cases.py` (see
+the reference commands below).
 
 After a steepest-descent minimisation rustFEP clears the water-polarisation
 averages, which Q `ebb00769` does not (a Q defect; deliberate deviation).
