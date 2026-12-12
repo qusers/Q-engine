@@ -722,6 +722,9 @@ struct IntegratorUniforms {
     ndeg_excl: f32,
     inv_dt_hi: f32,
     inv_dt_lo: f32,
+    origin_bits_lo: [u32; 3],
+    origin_bits_hi: [u32; 3],
+    pad_origin: [u32; 2],
 }
 
 #[repr(C)]
@@ -946,7 +949,7 @@ const _: () = assert!(size_of::<WpolUniformSlot>() == 256);
 const _: () = assert!(size_of::<StepIntUniform>() == 256);
 const _: () = assert!(size_of::<AtomMeta>() == 16);
 const _: () = assert!(size_of::<GpuThermoState>() == 48);
-const _: () = assert!(size_of::<IntegratorUniforms>() == 144);
+const _: () = assert!(size_of::<IntegratorUniforms>() == 176);
 const _: () = assert!(size_of::<GpuStepTemp>() == 80);
 const _: () = assert!(size_of::<GpuObsEnergies>() == 128);
 const _: () = assert!(size_of::<SettleUniforms>() == 64);
@@ -3061,6 +3064,7 @@ struct GpuResident {
     lincs_small_pipe: Pipeline,
     settle_pipe: Pipeline,
     vel_ekin_pipe: Pipeline,
+    init_ekin_pipe: Pipeline,
     temp_update_pipe: Pipeline,
     lincs_width: usize,
     lincs_single_width: usize,
@@ -3765,6 +3769,7 @@ impl MetalPairs {
         let lincs_small_pipe = compile_pipe(&resident_lib, "resident", "lincs_small_components")?;
         let settle_pipe = compile_pipe(&resident_lib, "resident", "settle_waters")?;
         let vel_ekin_pipe = compile_pipe(&resident_lib, "resident", "vel_and_ekin")?;
+        let init_ekin_pipe = compile_pipe(&resident_lib, "resident", "init_ekin")?;
         let temp_update_pipe = compile_pipe(&resident_lib, "resident", "temp_update")?;
 
         let rebuild_lib = device
@@ -3836,6 +3841,7 @@ impl MetalPairs {
                 && combine_pipe_en.maxTotalThreadsPerThreadgroup() >= 256
                 && leap_frog_pipe.maxTotalThreadsPerThreadgroup() >= 256
                 && vel_ekin_pipe.maxTotalThreadsPerThreadgroup() >= 256
+                && init_ekin_pipe.maxTotalThreadsPerThreadgroup() >= 256
                 && pp_pipe.maxTotalThreadsPerThreadgroup() >= 256
                 && pw_pipe.maxTotalThreadsPerThreadgroup() >= 256
                 && ww_pipe.maxTotalThreadsPerThreadgroup() >= 64
@@ -4139,6 +4145,7 @@ impl MetalPairs {
             lincs_small_pipe,
             settle_pipe,
             vel_ekin_pipe,
+            init_ekin_pipe,
             temp_update_pipe,
             lincs_width,
             lincs_single_width,
@@ -4156,7 +4163,7 @@ impl MetalPairs {
             int_uniforms: Shared::new(&device, 1)?,
             int_uni: IntegratorUniforms::default(),
             step_wpol_unis: Shared::new(&device, MAX_BATCH_STEPS)?,
-            step_int_unis: Shared::new(&device, MAX_BATCH_STEPS)?,
+            step_int_unis: Shared::new(&device, MAX_BATCH_STEPS + 1)?,
             step_neq_unis: Shared::new(&device, MAX_BATCH_STEPS)?,
             ke_tg: Shared::new(&device, combine_num_tg.max(1))?,
             grms_tg: Shared::new(&device, combine_num_tg.max(1))?,
@@ -13022,6 +13029,7 @@ impl MetalPairs {
         let has_constraints =
             !lincs_comps.is_empty() || !settle_ox_u32.is_empty() || !shake_comps.is_empty();
         let (inv_dt_hi, inv_dt_lo) = split_hi_lo(1.0 / p.dt);
+        let origin_bits = self.origin.map(f64::to_bits);
         self.resident.int_uni = IntegratorUniforms {
             natom: n as u32,
             nat_solute: ns as u32,
@@ -13059,6 +13067,9 @@ impl MetalPairs {
             ndeg_excl,
             inv_dt_hi,
             inv_dt_lo,
+            origin_bits_lo: origin_bits.map(|b| b as u32),
+            origin_bits_hi: origin_bits.map(|b| (b >> 32) as u32),
+            pad_origin: [0; 2],
         };
         self.resident.int_uniforms.as_mut_slice()[0] = self.resident.int_uni;
         self.resident.active = true;
@@ -13450,6 +13461,35 @@ impl MetalPairs {
     }
 
     #[allow(unsafe_code)]
+    fn encode_init_ekin(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        encoder.setComputePipelineState(&self.resident.init_ekin_pipe);
+        for (index, buffer) in [
+            &self.atoms.buf,
+            &self.resident.v_hi.buf,
+            &self.resident.v_lo.buf,
+            &self.resident.atom_meta.buf,
+            &self.resident.ke_tg.buf,
+            &self.resident.batch_error_flag.buf,
+            &self.resident.int_uniforms.buf,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // SAFETY: bindings 0..7 of `init_ekin`, offset 0, buffers owned by
+            // `self`. Reads `atoms[0..natom]`, `v_hi/v_lo[0..natom]`, and
+            // `atom_meta[0..natom]`, and writes `ke_tg[0..combine_num_tg]`.
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        encoder
+            .dispatchThreadgroups_threadsPerThreadgroup(size(self.full.combine_num_tg), size(256));
+    }
+
+    #[allow(unsafe_code)]
     fn encode_vel_and_ekin(
         &self,
         encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
@@ -13661,16 +13701,10 @@ impl MetalPairs {
         if with_qbonds && (!xv_resident || !self.resident.morse_resident) {
             self.upload_morse_state(morse);
         }
-        if !(self.resident.state_resident
-            && self.resident.last_downloaded_thermo == Some(thermo_key))
-        {
-            self.upload_thermo_state(
-                tscale,
-                tscale_excl,
-                last_tfree,
-                restraints.rwat,
-                restraints.fk_wsphere,
-            );
+        let thermo_resident = self.resident.state_resident
+            && self.resident.last_downloaded_thermo == Some(thermo_key);
+        if !thermo_resident {
+            self.upload_thermo_state((1.0, 1.0), 1.0, 0.0, restraints.rwat, restraints.fk_wsphere);
         }
         if run_aux && self.full.aux.uni.term_mask != 3 {
             self.full.aux.uni.term_mask = 3;
@@ -13697,6 +13731,15 @@ impl MetalPairs {
                     obs_slot,
                     trj_slot,
                     want_grms: u32::from(want_grms),
+                    pad: [0; 60],
+                };
+            }
+            if !thermo_resident {
+                dst[MAX_BATCH_STEPS] = StepIntUniform {
+                    step_idx: u32::MAX,
+                    obs_slot: -1,
+                    trj_slot: -1,
+                    want_grms: 0,
                     pad: [0; 60],
                 };
             }
@@ -13761,6 +13804,13 @@ impl MetalPairs {
         let has_lincs_settle = self.resident.n_lincs_comps > 0 || self.resident.n_settle_waters > 0;
         let has_shake = self.resident.n_shake_small > 0 || self.resident.n_shake_general > 0;
         let n_steps = requests.len();
+
+        if !thermo_resident {
+            self.encode_init_ekin(&encoder);
+            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            self.encode_temp_update(&encoder, MAX_BATCH_STEPS * size_of::<StepIntUniform>());
+            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        }
 
         for (s, req) in requests.iter().enumerate() {
             let obs = req.observed;
