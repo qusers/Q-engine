@@ -1529,4 +1529,191 @@ kernel void combine_and_leap_grad(device Atom *atoms [[buffer(0)]],
     v_hi[i] = float4(vx.hi, vy.hi, vz.hi, 0.0f);
     v_lo[i] = float4(vx.lo, vy.lo, vz.lo, 0.0f);
 }
+
+struct StepSnapUniform {
+    uint step_idx;
+    int obs_slot;
+    int trj_slot;
+    uint want_grms;
+    uint pad[60];
+};
+
+// Fused Phase 3 + Phase 4 for unobserved NEQ batch steps (`!obs && !want_grms && want_snap_x`):
+// bit-identical gradient reduction and `Ds` leap-frog update to `combine_and_leap_grad`
+// and `combine_forces + leap_frog_save`, while also writing the pre-integration coordinate
+// snapshot `snap_x[obs_slot]` (eliminating `f_tot` traffic, redundant `atoms` loads, and Barrier 3).
+kernel void combine_and_leap_grad_snap(device Atom *atoms [[buffer(0)]],
+                                       const device float *part [[buffer(1)]],
+                                       device uint *f_acc [[buffer(2)]],
+                                       const device float *q_out [[buffer(3)]],
+                                       const device ushort *q_atom_reduce_idx [[buffer(4)]],
+                                       const device uint4 *q_reduce_slots [[buffer(5)]],
+                                       const device float *qp_part [[buffer(6)]],
+                                       const device float *qw_part [[buffer(7)]],
+                                       const device uint *lrf_atom_group [[buffer(8)]],
+                                       const device LrfCentre *lrf_centre [[buffer(9)]],
+                                       const device float *lrf_phi [[buffer(10)]],
+                                       const device FixAtom *fix_atoms [[buffer(11)]],
+                                       const device float4 *wpol_out [[buffer(12)]],
+                                       device atomic_uint *batch_error_flag [[buffer(13)]],
+                                       constant CombineUniforms &cu [[buffer(14)]],
+                                       const device GpuThermoState *thermo [[buffer(15)]],
+                                       device float4 *x_old_hi [[buffer(16)]],
+                                       device float4 *x_old_lo [[buffer(17)]],
+                                       device float4 *v_hi [[buffer(18)]],
+                                       device float4 *v_lo [[buffer(19)]],
+                                       const device AtomMeta *atom_meta [[buffer(20)]],
+                                       constant IntegratorUniforms &iu [[buffer(21)]],
+                                       device int *f_acc32 [[buffer(22)]],
+                                       device uint *q_f_acc [[buffer(23)]],
+                                       device float4 *snap_x_hi [[buffer(24)]],
+                                       device float4 *snap_x_lo [[buffer(25)]],
+                                       constant StepSnapUniform &su [[buffer(26)]],
+                                       uint i [[thread_position_in_grid]]) {
+    if (i >= cu.natom) {
+        return;
+    }
+    device float4 *atoms_v4 = reinterpret_cast<device float4 *>(atoms);
+    float4 ai0 = atoms_v4[2u * i];
+    float4 ai1 = atoms_v4[2u * i + 1u];
+    float3 x_hi = ai0.xyz;
+    float3 x_lo = ai1.xyz;
+    float ai_q = ai0.w;
+    float ai_typ_f = ai1.w;
+    float3 gh = float3(0.0f), gl = float3(0.0f);
+
+    if (cu.pairs_active != 0u) {
+        const device float4 *p4 = reinterpret_cast<const device float4 *>(part + 8u * i);
+        gh = p4[0].xyz;
+        gl = float3(p4[0].w, p4[1].x, p4[1].y);
+    }
+    if (cu.bonded_active != 0u && i < cu.n_bonded_atoms) {
+        consume_f_acc32(f_acc32, i, gh, gl);
+    }
+    if ((cu.bonded_active | cu.aux_active) != 0u || cu.q_active == 2u) {
+        consume_f_acc(f_acc, i, gh, gl);
+    }
+    if (cu.q_active == 1u) {
+        accum_q_inline(i, q_out, q_atom_reduce_idx, q_reduce_slots, qp_part, qw_part, gh, gl);
+    } else if (cu.q_active == 2u) {
+        uint qi = uint(q_atom_reduce_idx[i]);
+        if (qi == 0xffffu) {
+            const device float4 *q4 = reinterpret_cast<const device float4 *>(q_out + 8u * i);
+            sum3(gh, gl, q4[0].xyz);
+            sum3(gh, gl, float3(q4[0].w, q4[1].x, q4[1].y));
+        } else {
+            consume_q_f_acc(q_f_acc, qi, gh, gl);
+        }
+    }
+    if (cu.has_lrf != 0u) {
+        uint g = lrf_atom_group[i];
+        if (g != 0xffffffffu) {
+            LrfCentre lc = lrf_centre[g];
+            float3 dr = (float3(lc.hi) - x_hi) + (float3(lc.lo) - x_lo);
+            const device float4 *p4 = reinterpret_cast<const device float4 *>(lrf_phi + 20u * g);
+            float4 v0 = p4[0];
+            float4 v1 = p4[1];
+            float4 v2 = p4[2];
+            float4 v3 = p4[3];
+            float4 v4 = p4[4];
+            float r2_0 = v1.x * dr.x + v1.y * dr.y + v1.z * dr.z;
+            float r2_1 = v1.y * dr.x + v1.w * dr.y + v2.x * dr.z;
+            float r2_2 = v1.z * dr.x + v2.x * dr.y + v2.y * dr.z;
+            float dx2 = 0.5f * dr.x * dr.x;
+            float dy2 = 0.5f * dr.y * dr.y;
+            float dz2 = 0.5f * dr.z * dr.z;
+            float dxy = dr.x * dr.y;
+            float dxz = dr.x * dr.z;
+            float dyz = dr.y * dr.z;
+            float df0 = v0.y + r2_0
+                      + v2.z * dx2 + v2.w * dxy + v3.x * dxz
+                      + v3.y * dy2 + v3.z * dyz + v3.w * dz2;
+            float df1 = v0.z + r2_1
+                      + v2.w * dx2 + v3.y * dxy + v3.z * dxz
+                      + v4.x * dy2 + v4.y * dyz + v4.z * dz2;
+            float df2 = v0.w + r2_2
+                      + v3.x * dx2 + v3.z * dxy + v3.w * dxz
+                      + v4.y * dy2 + v4.z * dyz + v4.w * dz2;
+            sum3(gh, gl, -ai_q * float3(df0, df1, df2));
+        }
+    }
+    if (cu.fix_active != 0u) {
+        FixAtom fa = fix_atoms[i];
+        if ((fa.flags & 3u) != 0u) {
+            float3 dr = (x_hi - float3(fa.xtop_hi)) + (x_lo - float3(fa.xtop_lo));
+            sum3(gh, gl, fa.fk * dr);
+        }
+        if ((fa.flags & 4u) != 0u) {
+            float3 wh = float3(cu.xwcent_hi);
+            float3 wl = float3(cu.xwcent_lo);
+            Ds dx = ds_sub(Ds{x_hi.x, x_lo.x}, Ds{wh.x, wl.x});
+            Ds dy = ds_sub(Ds{x_hi.y, x_lo.y}, Ds{wh.y, wl.y});
+            Ds dz = ds_sub(Ds{x_hi.z, x_lo.z}, Ds{wh.z, wl.z});
+            Ds r2 = ds_add(ds_add(ds_sqr(dx), ds_sqr(dy)), ds_sqr(dz));
+            Ds b = ds_sqrt(r2);
+            float reff_hi = (cu.use_thermo_reff != 0u) ? thermo[0].r_eff_hi : cu.r_eff_hi;
+            float reff_lo = (cu.use_thermo_reff != 0u) ? thermo[0].r_eff_lo : cu.r_eff_lo;
+            Ds db_ds = ds_sub(b, Ds{reff_hi, reff_lo});
+            float db = db_ds.hi + db_ds.lo;
+            float3 dr = float3(dx.hi + dx.lo, dy.hi + dy.lo, dz.hi + dz.lo);
+            float dv = 0.0f;
+            if (db > 0.0f) {
+                dv = cu.fk_wsphere * db / b.hi;
+            } else if (b.hi > 0.0f) {
+                float fexp = exp(cu.awmz * db);
+                dv = -2.0f * cu.dwmz * cu.awmz * (fexp - fexp * fexp) / b.hi;
+            }
+            sum3(gh, gl, dv * dr);
+        }
+    }
+    if (cu.wpol_active != 0u && i >= cu.nat_solute) {
+        sum3(gh, gl, wpol_out[i - cu.nat_solute].xyz);
+    }
+
+    if (!(isfinite(gh.x) && isfinite(gh.y) && isfinite(gh.z)
+          && isfinite(gl.x) && isfinite(gl.y) && isfinite(gl.z))) {
+        atomic_fetch_or_explicit(batch_error_flag, 1u, memory_order_relaxed);
+    }
+
+    x_old_hi[i] = float4(x_hi, 0.0f);
+    x_old_lo[i] = float4(x_lo, 0.0f);
+    if (su.obs_slot >= 0) {
+        uint base = uint(su.obs_slot) * iu.natom + i;
+        snap_x_hi[base] = float4(x_hi, 0.0f);
+        snap_x_lo[base] = float4(x_lo, 0.0f);
+        if (!(isfinite(x_hi.x) && isfinite(x_hi.y) && isfinite(x_hi.z)
+              && isfinite(x_lo.x) && isfinite(x_lo.y) && isfinite(x_lo.z))) {
+            atomic_fetch_or_explicit(batch_error_flag, 1u, memory_order_relaxed);
+        }
+    }
+    Ds fx = two_sum(gh.x, gl.x);
+    Ds fy = two_sum(gh.y, gl.y);
+    Ds fz = two_sum(gh.z, gl.z);
+    AtomMeta m = atom_meta[i];
+    GpuThermoState th = thermo[0];
+    bool is_solvent = (m.group_flags & 1u) != 0u;
+    bool is_excl = (m.group_flags & 2u) != 0u;
+    Ds ts;
+    if (iu.split_excl != 0u && is_excl) {
+        ts = Ds{th.tscale_excl_hi, th.tscale_excl_lo};
+    } else if (is_solvent) {
+        ts = Ds{th.tscale_solvent_hi, th.tscale_solvent_lo};
+    } else {
+        ts = Ds{th.tscale_solute_hi, th.tscale_solute_lo};
+    }
+    Ds dt = Ds{iu.dt_hi, iu.dt_lo};
+    Ds w_dt = ds_mul(Ds{m.winv, 0.0f}, dt);
+    float4 vh4 = v_hi[i];
+    float4 vl4 = v_lo[i];
+    Ds vx = ds_mul(ds_sub(Ds{vh4.x, vl4.x}, ds_mul(fx, w_dt)), ts);
+    Ds vy = ds_mul(ds_sub(Ds{vh4.y, vl4.y}, ds_mul(fy, w_dt)), ts);
+    Ds vz = ds_mul(ds_sub(Ds{vh4.z, vl4.z}, ds_mul(fz, w_dt)), ts);
+    Ds nx = ds_add(Ds{x_hi.x, x_lo.x}, ds_mul(vx, dt));
+    Ds ny = ds_add(Ds{x_hi.y, x_lo.y}, ds_mul(vy, dt));
+    Ds nz = ds_add(Ds{x_hi.z, x_lo.z}, ds_mul(vz, dt));
+    atoms_v4[2u * i] = float4(nx.hi, ny.hi, nz.hi, ai_q);
+    atoms_v4[2u * i + 1u] = float4(nx.lo, ny.lo, nz.lo, ai_typ_f);
+    v_hi[i] = float4(vx.hi, vy.hi, vz.hi, 0.0f);
+    v_lo[i] = float4(vx.lo, vy.lo, vz.lo, 0.0f);
+}
 #endif

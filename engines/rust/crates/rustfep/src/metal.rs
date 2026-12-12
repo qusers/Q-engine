@@ -167,9 +167,11 @@ const SHAKE_SHADER: &str = include_str!("metal_shaders/shake.metal");
 /// reduction, `seq` mode 1/2 centre restraints, and solvent/flexible-water
 /// bonded terms (Increment 11 / C2).
 const C2_SHADER: &str = include_str!("metal_shaders/c2_terms.metal");
-/// Brief C3 (Increment 12): NEQ per-step lambda switching kernels (Gapsys and
-/// linear Q-pairs, Q-Q, Q-bonded, and state-weighted input restraints).
+/// Brief C3 (Increment 12): NEQ per-step lambda switching kernels (Q-Q,
+/// Q-bonded, and state-weighted input restraints).
 const C3_NEQ_SHADER: &str = include_str!("metal_shaders/c3_neq.metal");
+/// Single-pass wide fixed-point NEQ Q-pair kernels (Gapsys and linear).
+const Q_NEQ_1PASS_SHADER: &str = include_str!("metal_shaders/q_neq_1pass.metal");
 
 /// Element types of [`Shared`] buffers: plain `f32`/`u32` data without
 /// padding, valid for every bit pattern (implemented below only for such
@@ -1394,8 +1396,8 @@ struct QpQStateGapsysNeq {
     enabled: u32,
     q: f32,
     sigma_qi: f32,
-    pad0: u32,
-    pad1: u32,
+    max_rlj_unit: f32,
+    max_rq_unit: f32,
 }
 
 #[repr(C)]
@@ -1736,14 +1738,10 @@ struct QState {
     qw_beutler_1pass_pipe: Pipeline,
     qp_linear_1pass_pipe: Pipeline,
     qw_linear_1pass_pipe: Pipeline,
-    qp_gapsys_neq_pipe: Pipeline,
-    qp_q_gapsys_neq_pipe: Pipeline,
-    qw_gapsys_neq_pipe: Pipeline,
-    qw_q_gapsys_neq_pipe: Pipeline,
-    qp_linear_neq_pipe: Pipeline,
-    qp_q_linear_neq_pipe: Pipeline,
-    qw_linear_neq_pipe: Pipeline,
-    qw_q_linear_neq_pipe: Pipeline,
+    qp_gapsys_neq_1pass_pipe: Pipeline,
+    qw_gapsys_neq_1pass_pipe: Pipeline,
+    qp_linear_neq_1pass_pipe: Pipeline,
+    qw_linear_neq_1pass_pipe: Pipeline,
     q_out: Shared<[f32; 8]>,
     qp_qstates: Shared<QpQState>,
     qp_lj: Shared<QpLj>,
@@ -1765,6 +1763,7 @@ struct QState {
     qw_h_lj_linear: Shared<QpLjLinear>,
     qp_qstates_gapsys_neq: Shared<QpQStateGapsysNeq>,
     qp_lj_gapsys_neq: Shared<QpLjGapsysNeq>,
+    qp_lj2_gapsys_neq: Shared<[f32; 2]>,
     qw_qstates_gapsys_neq: Shared<QwQStateGapsysNeq>,
     qw_h_lj_gapsys_neq: Shared<QpLjGapsysNeq>,
     qp_qstates_linear_neq: Shared<QpQStateLinearNeq>,
@@ -2473,6 +2472,7 @@ struct FullState {
     wpol_shells_pipe: Pipeline,
     combine_pipe_grad: Pipeline,
     combine_leap_pipe: Pipeline,
+    combine_leap_snap_pipe: Pipeline,
     combine_pipe_en: Pipeline,
     /// Unified 64-bit split fixed-point force accumulator (`[x_lo, x_hi, y_lo, y_hi, z_lo, z_hi]`
     /// per atom, scale 2^28), read and cleared per atom by `combine_forces`/`combine_and_leap_grad`.
@@ -2504,6 +2504,7 @@ struct FullState {
     aux_rest_neq_width: usize,
     combine_grad_width: usize,
     combine_leap_width: usize,
+    combine_leap_snap_width: usize,
 }
 
 /// Which per-term isolation check to run in [`MetalPairs::check_full_isolated`].
@@ -2614,6 +2615,7 @@ pub struct BatchStepResult {
     pub temperatures: Temperatures,
     pub energies: Option<FullGpuEnergies>,
     pub obs_x: Option<Vec<f64>>,
+    pub obs_slot: i32,
     pub trj_x: Option<Vec<f64>>,
     pub grms: f64,
 }
@@ -2621,6 +2623,7 @@ pub struct BatchStepResult {
 /// Result of [`MetalPairs::finish_gpu_batch`].
 pub struct BatchOutcome {
     pub steps: Vec<BatchStepResult>,
+    pub snap_buf: usize,
     pub tscale: (f64, f64),
     pub tscale_excl: f64,
     pub last_tfree: f64,
@@ -2841,6 +2844,8 @@ struct PendingBatch {
     command: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     committed: Instant,
     steps: Vec<(i32, i32, bool, bool)>, // (obs_slot, trj_slot, want_grms, want_energies)
+    snap_buf: usize,
+    defer_obs_x: bool,
     with_bonded: bool,
     with_q: bool,
     with_wpol: bool,
@@ -3022,8 +3027,9 @@ struct GpuResident {
     ke_tg: Shared<[f32; 8]>,
     grms_tg: Shared<[f32; 2]>,
     step_temps: Shared<GpuStepTemp>,
-    snap_x_hi: Option<Shared<[f32; 4]>>,
-    snap_x_lo: Option<Shared<[f32; 4]>>,
+    snap_x_hi: [Option<Shared<[f32; 4]>>; 2],
+    snap_x_lo: [Option<Shared<[f32; 4]>>; 2],
+    snap_buf_idx: usize,
     dummy_f32_4: Shared<[f32; 4]>,
     dummy_f32_8: Shared<[f32; 8]>,
     snap_energies: Shared<GpuObsEnergies>,
@@ -3601,14 +3607,37 @@ impl MetalPairs {
                     e.localizedDescription()
                 )
             })?;
-        let qp_gapsys_neq_pipe = compile_pipe(&c3_neq_lib, "C3-NEQ", "qp_forces_gapsys_neq")?;
-        let qp_q_gapsys_neq_pipe = compile_pipe(&c3_neq_lib, "C3-NEQ", "qp_q_forces_gapsys_neq")?;
-        let qw_gapsys_neq_pipe = compile_pipe(&c3_neq_lib, "C3-NEQ", "qw_forces_gapsys_neq")?;
-        let qw_q_gapsys_neq_pipe = compile_pipe(&c3_neq_lib, "C3-NEQ", "qw_q_forces_gapsys_neq")?;
-        let qp_linear_neq_pipe = compile_pipe(&c3_neq_lib, "C3-NEQ", "qp_forces_linear_neq")?;
-        let qp_q_linear_neq_pipe = compile_pipe(&c3_neq_lib, "C3-NEQ", "qp_q_forces_linear_neq")?;
-        let qw_linear_neq_pipe = compile_pipe(&c3_neq_lib, "C3-NEQ", "qw_forces_linear_neq")?;
-        let qw_q_linear_neq_pipe = compile_pipe(&c3_neq_lib, "C3-NEQ", "qw_q_forces_linear_neq")?;
+        let q_neq_1pass_lib = device
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(Q_NEQ_1PASS_SHADER),
+                Some(&fast_fp_options),
+            )
+            .map_err(|e| {
+                format!(
+                    "Metal: NEQ 1-pass Q-pair shader compilation failed: {}",
+                    e.localizedDescription()
+                )
+            })?;
+        let qp_gapsys_neq_1pass_pipe = compile_pipe(
+            &q_neq_1pass_lib,
+            "Q-NEQ-1pass",
+            "qp_forces_gapsys_neq_1pass",
+        )?;
+        let qw_gapsys_neq_1pass_pipe = compile_pipe(
+            &q_neq_1pass_lib,
+            "Q-NEQ-1pass",
+            "qw_forces_gapsys_neq_1pass",
+        )?;
+        let qp_linear_neq_1pass_pipe = compile_pipe(
+            &q_neq_1pass_lib,
+            "Q-NEQ-1pass",
+            "qp_forces_linear_neq_1pass",
+        )?;
+        let qw_linear_neq_1pass_pipe = compile_pipe(
+            &q_neq_1pass_lib,
+            "Q-NEQ-1pass",
+            "qw_forces_linear_neq_1pass",
+        )?;
         let aux_qq_gapsys_neq_pipe = compile_pipe(&c3_neq_lib, "C3-NEQ", "aux_qq_gapsys_neq")?;
         let aux_qq_linear_neq_pipe = compile_pipe(&c3_neq_lib, "C3-NEQ", "aux_qq_linear_neq")?;
         let aux_qq_exp_neq_pipe = compile_pipe(&c3_neq_lib, "C3-NEQ", "aux_qq_exp_neq")?;
@@ -3672,6 +3701,8 @@ impl MetalPairs {
         let wpol_shells_pipe = compile_pipe(&full_lib_grad, "full", "watpol_shells")?;
         let combine_pipe_grad = compile_pipe(&full_lib_grad, "full", "combine_forces")?;
         let combine_leap_pipe = compile_pipe(&full_lib_grad, "full", "combine_and_leap_grad")?;
+        let combine_leap_snap_pipe =
+            compile_pipe(&full_lib_grad, "full", "combine_and_leap_grad_snap")?;
 
         let full_src_en = format!("#define LANES {LANES}u\n#define WANT_ENERGIES 1\n{FULL_SHADER}");
         let full_lib_en = device
@@ -3803,18 +3834,14 @@ impl MetalPairs {
                 && qw_beutler_1pass_pipe.threadExecutionWidth() == 32
                 && qp_linear_1pass_pipe.threadExecutionWidth() == 32
                 && qw_linear_1pass_pipe.threadExecutionWidth() == 32
-                && qp_gapsys_neq_pipe.maxTotalThreadsPerThreadgroup() >= 128
-                && qp_q_gapsys_neq_pipe.maxTotalThreadsPerThreadgroup() >= 128
-                && qw_gapsys_neq_pipe.maxTotalThreadsPerThreadgroup() >= 128
-                && qw_q_gapsys_neq_pipe.maxTotalThreadsPerThreadgroup() >= 256
-                && qp_linear_neq_pipe.maxTotalThreadsPerThreadgroup() >= 128
-                && qp_q_linear_neq_pipe.maxTotalThreadsPerThreadgroup() >= 128
-                && qw_linear_neq_pipe.maxTotalThreadsPerThreadgroup() >= 128
-                && qw_q_linear_neq_pipe.maxTotalThreadsPerThreadgroup() >= 256
-                && qp_q_gapsys_neq_pipe.threadExecutionWidth() == 32
-                && qw_q_gapsys_neq_pipe.threadExecutionWidth() == 32
-                && qp_q_linear_neq_pipe.threadExecutionWidth() == 32
-                && qw_q_linear_neq_pipe.threadExecutionWidth() == 32
+                && qp_gapsys_neq_1pass_pipe.maxTotalThreadsPerThreadgroup() >= 128
+                && qw_gapsys_neq_1pass_pipe.maxTotalThreadsPerThreadgroup() >= 128
+                && qp_linear_neq_1pass_pipe.maxTotalThreadsPerThreadgroup() >= 128
+                && qw_linear_neq_1pass_pipe.maxTotalThreadsPerThreadgroup() >= 128
+                && qp_gapsys_neq_1pass_pipe.threadExecutionWidth() == 32
+                && qw_gapsys_neq_1pass_pipe.threadExecutionWidth() == 32
+                && qp_linear_neq_1pass_pipe.threadExecutionWidth() == 32
+                && qw_linear_neq_1pass_pipe.threadExecutionWidth() == 32
                 && aux_seq_center_pipe.maxTotalThreadsPerThreadgroup() >= 256
                 && aux_seq_center_pipe.threadExecutionWidth() == 32
                 && qp_q_pipe.threadExecutionWidth() == 32
@@ -3855,6 +3882,7 @@ impl MetalPairs {
         let aux_rest_neq_width = aux_rest_neq_pipe.threadExecutionWidth().max(1);
         let combine_grad_width = combine_pipe_grad.threadExecutionWidth().max(1);
         let combine_leap_width = combine_leap_pipe.threadExecutionWidth().max(1);
+        let combine_leap_snap_width = combine_leap_snap_pipe.threadExecutionWidth().max(1);
         let lincs_width = lincs_pipe.threadExecutionWidth().max(1);
         let lincs_single_width = lincs_single_pipe.threadExecutionWidth().max(1);
         let lincs_star2_width = lincs_star2_pipe.threadExecutionWidth().max(1);
@@ -3902,14 +3930,10 @@ impl MetalPairs {
             qw_beutler_1pass_pipe,
             qp_linear_1pass_pipe,
             qw_linear_1pass_pipe,
-            qp_gapsys_neq_pipe,
-            qp_q_gapsys_neq_pipe,
-            qw_gapsys_neq_pipe,
-            qw_q_gapsys_neq_pipe,
-            qp_linear_neq_pipe,
-            qp_q_linear_neq_pipe,
-            qw_linear_neq_pipe,
-            qw_q_linear_neq_pipe,
+            qp_gapsys_neq_1pass_pipe,
+            qw_gapsys_neq_1pass_pipe,
+            qp_linear_neq_1pass_pipe,
+            qw_linear_neq_1pass_pipe,
             q_out: Shared::new(&device, natom)?,
             qp_qstates: Shared::new(&device, 1)?,
             qp_lj: Shared::new(&device, 1)?,
@@ -3931,6 +3955,7 @@ impl MetalPairs {
             qw_h_lj_linear: Shared::new(&device, 1)?,
             qp_qstates_gapsys_neq: Shared::new(&device, 1)?,
             qp_lj_gapsys_neq: Shared::new(&device, 1)?,
+            qp_lj2_gapsys_neq: Shared::new(&device, 1)?,
             qw_qstates_gapsys_neq: Shared::new(&device, 1)?,
             qw_h_lj_gapsys_neq: Shared::new(&device, 1)?,
             qp_qstates_linear_neq: Shared::new(&device, 1)?,
@@ -3975,6 +4000,7 @@ impl MetalPairs {
             wpol_shells_pipe,
             combine_pipe_grad,
             combine_leap_pipe,
+            combine_leap_snap_pipe,
             combine_pipe_en,
             f_acc: Shared::new(&device, natom)?,
             f_acc32: Shared::new(&device, natom)?,
@@ -4067,6 +4093,7 @@ impl MetalPairs {
             aux_rest_neq_width,
             combine_grad_width,
             combine_leap_width,
+            combine_leap_snap_width,
         };
         let resident = GpuResident {
             reduce_obs_pipe,
@@ -4100,8 +4127,9 @@ impl MetalPairs {
             ke_tg: Shared::new(&device, combine_num_tg.max(1))?,
             grms_tg: Shared::new(&device, combine_num_tg.max(1))?,
             step_temps: Shared::new(&device, MAX_BATCH_STEPS)?,
-            snap_x_hi: None,
-            snap_x_lo: None,
+            snap_x_hi: [None, None],
+            snap_x_lo: [None, None],
+            snap_buf_idx: 0,
             dummy_f32_4: Shared::new(&device, 1)?,
             dummy_f32_8: Shared::new(&device, 1)?,
             snap_energies: Shared::new(&device, MAX_BATCH_SNAPS)?,
@@ -5116,6 +5144,7 @@ impl MetalPairs {
         if self.q.key_neq.as_ref() == Some(&key) {
             if !self.q.neq_active || self.q.batch_kind != QKind::Gapsys {
                 self.q.q_out.as_mut_slice().fill([0.0; 8]);
+                self.q.q_f_acc.as_mut_slice().fill([0; 6]);
                 self.q.batch_kind = QKind::Gapsys;
                 self.q.neq_active = true;
             }
@@ -5168,9 +5197,13 @@ impl MetalPairs {
                 pad: 0,
             });
         }
+        // Sort by `(ctyp, atom)` so lanes in a SIMD share uniform `lj_row[ctyp]` broadcasts.
+        qp_partners.sort_unstable_by_key(|p| (p.ctyp, p.atom));
+        let max_qj_abs = qp_partners.iter().map(|p| p.qj_abs).fold(0.0f32, f32::max);
 
         let mut qp_qstates = Vec::new();
         let mut qp_lj = Vec::new();
+        let mut qp_lj2 = Vec::new();
         let mut q_slots = vec![[u32::MAX; 4]; nqat];
         for iq in 0..nqat {
             let atom = qp.iqseq[iq];
@@ -5185,17 +5218,31 @@ impl MetalPairs {
                 }
                 let lj_row = qp_qstates.len() as u32;
                 let en = nl.enabled[iq][s];
+                let mut max_rlj_unit = 0.0f32;
                 for &jt in &used_types {
                     let (c12, c6, _) = nl.qp_pair(iq, jt, s, 1);
                     let rlj_unit = if en { nl.lj_unit_table(iq, jt, s) } else { 0.0 };
+                    let c12_f = f32_chk(c12);
+                    let c6_f = f32_chk(c6);
+                    let rlj_f = f32_chk(rlj_unit);
+                    if c12_f != 0.0 || c6_f != 0.0 {
+                        max_rlj_unit = max_rlj_unit.max(rlj_f);
+                    }
                     qp_lj.push(QpLjGapsysNeq {
-                        c12: f32_chk(c12),
-                        c6: f32_chk(c6),
-                        rlj_unit: f32_chk(rlj_unit),
+                        c12: c12_f,
+                        c6: c6_f,
+                        rlj_unit: rlj_f,
                         pad: 0.0,
                     });
+                    qp_lj2.push([c12_f, c6_f]);
                 }
                 let qi_e = f64::from(qi) / nl.sqrt_cc;
+                let sigma_qi = f32_chk(sigma_q * qi_e.abs());
+                let max_rq_unit = if en && qi != 0.0 {
+                    f32_chk(1.0 + f64::from(sigma_qi) * f64::from(max_qj_abs))
+                } else {
+                    0.0
+                };
                 let slot = qp_qstates.len() as u32;
                 qp_qstates.push(QpQStateGapsysNeq {
                     atom: atom as u32,
@@ -5203,9 +5250,9 @@ impl MetalPairs {
                     state: s as u32,
                     enabled: u32::from(en),
                     q: qi,
-                    sigma_qi: f32_chk(sigma_q * qi_e.abs()),
-                    pad0: 0,
-                    pad1: 0,
+                    sigma_qi,
+                    max_rlj_unit,
+                    max_rq_unit,
                 });
                 q_slots[iq][s] = slot;
             }
@@ -5312,34 +5359,26 @@ impl MetalPairs {
             return Ok(false);
         }
 
-        let mut q_reduce_atoms = Vec::with_capacity(nqat);
-        let mut q_reduce_slots = Vec::with_capacity(nqat);
-        for (iq, slots) in q_slots.into_iter().enumerate() {
-            if slots.iter().any(|&v| v != u32::MAX) {
-                q_reduce_atoms.push(qp.iqseq[iq] as u32);
-                q_reduce_slots.push(slots);
-            }
+        if nqat >= u16::MAX as usize {
+            self.q.batch_kind = QKind::None;
+            self.q.neq_active = false;
+            return Ok(false);
         }
-
-        const QW_TG: usize = 128;
-        let (n_qw_o_sg, n_qw_sg, qw_atoms) =
-            if !self.q.host_qw_waters.is_empty() && !qw_qstates.is_empty() {
-                let nwat = self.q.host_qw_waters.len();
-                let o_sg = nwat.div_ceil(QW_TG);
-                let h_sg = (2 * nwat).div_ceil(QW_TG);
-                let mut atoms = vec![u32::MAX; (o_sg + h_sg) * QW_TG];
-                atoms[..nwat].copy_from_slice(&self.q.host_qw_waters);
-                let h_base = o_sg * QW_TG;
-                for (i, &o) in self.q.host_qw_waters.iter().enumerate() {
-                    atoms[h_base + 2 * i] = o + 1;
-                    atoms[h_base + 2 * i + 1] = o + 2;
-                }
-                (o_sg, o_sg + h_sg, atoms)
-            } else {
-                (0, 0, Vec::new())
-            };
+        let n_q_reduce = q_slots
+            .iter()
+            .filter(|slots| slots.iter().any(|&v| v != u32::MAX))
+            .count();
+        let qw_atoms = if !self.q.host_qw_waters.is_empty() && !qw_qstates.is_empty() {
+            self.q.host_qw_waters.clone()
+        } else {
+            Vec::new()
+        };
 
         self.q.q_out.as_mut_slice().fill([0.0; 8]);
+        if self.q.q_f_acc.len < nqat {
+            self.q.q_f_acc = Shared::new(&self.device, nqat.max(1))?;
+        }
+        self.q.q_f_acc.as_mut_slice().fill([0; 6]);
         if self.q.qp_qstates_gapsys_neq.len < qp_qstates.len() {
             self.q.qp_qstates_gapsys_neq = Shared::new(&self.device, qp_qstates.len().max(1))?;
         }
@@ -5347,16 +5386,14 @@ impl MetalPairs {
             .copy_from_slice(&qp_qstates);
         if self.q.qp_lj_gapsys_neq.len < qp_lj.len() {
             self.q.qp_lj_gapsys_neq = Shared::new(&self.device, qp_lj.len().max(1))?;
+            self.q.qp_lj2_gapsys_neq = Shared::new(&self.device, qp_lj2.len().max(1))?;
         }
         self.q.qp_lj_gapsys_neq.as_mut_slice()[..qp_lj.len()].copy_from_slice(&qp_lj);
+        self.q.qp_lj2_gapsys_neq.as_mut_slice()[..qp_lj2.len()].copy_from_slice(&qp_lj2);
         if self.q.qp_partners.len < qp_partners.len() {
             self.q.qp_partners = Shared::new(&self.device, qp_partners.len().max(1))?;
         }
         self.q.qp_partners.as_mut_slice()[..qp_partners.len()].copy_from_slice(&qp_partners);
-        let qp_part_len = qp_qstates.len().max(1);
-        if self.q.qp_part.len < qp_part_len {
-            self.q.qp_part = Shared::new(&self.device, qp_part_len)?;
-        }
         if self.q.qw_qstates_gapsys_neq.len < qw_qstates.len() {
             self.q.qw_qstates_gapsys_neq = Shared::new(&self.device, qw_qstates.len().max(1))?;
             self.q.qw_h_lj_gapsys_neq = Shared::new(&self.device, qw_h_lj.len().max(1))?;
@@ -5368,32 +5405,13 @@ impl MetalPairs {
             self.q.qw_atoms = Shared::new(&self.device, qw_atoms.len().max(1))?;
         }
         self.q.qw_atoms.as_mut_slice()[..qw_atoms.len()].copy_from_slice(&qw_atoms);
-        let qw_part_len = qw_qstates.len().max(1);
-        if self.q.qw_part.len < qw_part_len {
-            self.q.qw_part = Shared::new(&self.device, qw_part_len)?;
-        }
-        if q_reduce_atoms.len() >= u16::MAX as usize {
-            self.q.batch_kind = QKind::None;
-            self.q.neq_active = false;
-            return Ok(false);
-        }
-        if self.q.q_reduce_atoms.len < q_reduce_atoms.len() {
-            self.q.q_reduce_atoms = Shared::new(&self.device, q_reduce_atoms.len().max(1))?;
-            self.q.q_reduce_slots = Shared::new(&self.device, q_reduce_slots.len().max(1))?;
-        }
-        self.q.q_reduce_atoms.as_mut_slice()[..q_reduce_atoms.len()]
-            .copy_from_slice(&q_reduce_atoms);
-        self.q.q_reduce_slots.as_mut_slice()[..q_reduce_slots.len()]
-            .copy_from_slice(&q_reduce_slots);
         {
             let idx_map = self.q.q_atom_reduce_idx.as_mut_slice();
             idx_map.fill(u16::MAX);
-            for (idx, &atom) in q_reduce_atoms.iter().enumerate() {
-                idx_map[atom as usize] = idx as u16;
+            for (iq, &atom) in qp.iqseq.iter().enumerate() {
+                idx_map[atom] = iq as u16;
             }
         }
-        self.q.qp_part.as_mut_slice()[..qp_part_len].fill([0.0; 8]);
-        self.q.qw_part.as_mut_slice()[..qw_part_len].fill([0.0; 8]);
 
         let any_h_has_lj = u32::from(qw_qstates.iter().any(|s| s.h_has_lj != 0));
         let qu = QUniforms {
@@ -5403,10 +5421,10 @@ impl MetalPairs {
             n_qp_types: n_qp_types as u32,
             n_qw_q: qw_qstates.len() as u32,
             n_qw_waters: self.q.host_qw_waters.len() as u32,
-            n_qw_o_sg: n_qw_o_sg as u32,
-            n_qw_sg: n_qw_sg as u32,
-            n_q_reduce: q_reduce_atoms.len() as u32,
-            n_qw_h_base: (n_qw_o_sg * QW_TG) as u32,
+            n_qw_o_sg: 0,
+            n_qw_sg: 0,
+            n_q_reduce: n_q_reduce as u32,
+            n_qw_h_base: 0,
             any_h_has_lj,
             pad0: 0,
         };
@@ -5449,6 +5467,7 @@ impl MetalPairs {
         if self.q.key_neq.as_ref() == Some(&key) {
             if !self.q.neq_active || self.q.batch_kind != QKind::Linear {
                 self.q.q_out.as_mut_slice().fill([0.0; 8]);
+                self.q.q_f_acc.as_mut_slice().fill([0; 6]);
                 self.q.batch_kind = QKind::Linear;
                 self.q.neq_active = true;
             }
@@ -5500,6 +5519,7 @@ impl MetalPairs {
                 pad: 0,
             });
         }
+        qp_partners.sort_unstable_by_key(|p| (p.ctyp, p.atom));
 
         let mut qp_qstates = Vec::new();
         let mut qp_lj = Vec::new();
@@ -5650,34 +5670,26 @@ impl MetalPairs {
             return Ok(false);
         }
 
-        let mut q_reduce_atoms = Vec::with_capacity(nqat);
-        let mut q_reduce_slots = Vec::with_capacity(nqat);
-        for (iq, slots) in q_slots.into_iter().enumerate() {
-            if slots.iter().any(|&v| v != u32::MAX) {
-                q_reduce_atoms.push(qp.iqseq[iq] as u32);
-                q_reduce_slots.push(slots);
-            }
+        if nqat >= u16::MAX as usize {
+            self.q.batch_kind = QKind::None;
+            self.q.neq_active = false;
+            return Ok(false);
         }
-
-        const QW_TG: usize = 128;
-        let (n_qw_o_sg, n_qw_sg, qw_atoms) =
-            if !self.q.host_qw_waters.is_empty() && !qw_qstates.is_empty() {
-                let nwat = self.q.host_qw_waters.len();
-                let o_sg = nwat.div_ceil(QW_TG);
-                let h_sg = (2 * nwat).div_ceil(QW_TG);
-                let mut atoms = vec![u32::MAX; (o_sg + h_sg) * QW_TG];
-                atoms[..nwat].copy_from_slice(&self.q.host_qw_waters);
-                let h_base = o_sg * QW_TG;
-                for (i, &o) in self.q.host_qw_waters.iter().enumerate() {
-                    atoms[h_base + 2 * i] = o + 1;
-                    atoms[h_base + 2 * i + 1] = o + 2;
-                }
-                (o_sg, o_sg + h_sg, atoms)
-            } else {
-                (0, 0, Vec::new())
-            };
+        let n_q_reduce = q_slots
+            .iter()
+            .filter(|slots| slots.iter().any(|&v| v != u32::MAX))
+            .count();
+        let qw_atoms = if !self.q.host_qw_waters.is_empty() && !qw_qstates.is_empty() {
+            self.q.host_qw_waters.clone()
+        } else {
+            Vec::new()
+        };
 
         self.q.q_out.as_mut_slice().fill([0.0; 8]);
+        if self.q.q_f_acc.len < nqat {
+            self.q.q_f_acc = Shared::new(&self.device, nqat.max(1))?;
+        }
+        self.q.q_f_acc.as_mut_slice().fill([0; 6]);
         if self.q.qp_qstates_linear_neq.len < qp_qstates.len() {
             self.q.qp_qstates_linear_neq = Shared::new(&self.device, qp_qstates.len().max(1))?;
         }
@@ -5691,10 +5703,6 @@ impl MetalPairs {
             self.q.qp_partners = Shared::new(&self.device, qp_partners.len().max(1))?;
         }
         self.q.qp_partners.as_mut_slice()[..qp_partners.len()].copy_from_slice(&qp_partners);
-        let qp_part_len = qp_qstates.len().max(1);
-        if self.q.qp_part.len < qp_part_len {
-            self.q.qp_part = Shared::new(&self.device, qp_part_len)?;
-        }
         if self.q.qw_qstates_linear_neq.len < qw_qstates.len() {
             self.q.qw_qstates_linear_neq = Shared::new(&self.device, qw_qstates.len().max(1))?;
             self.q.qw_h_lj_linear = Shared::new(&self.device, qw_h_lj.len().max(1))?;
@@ -5706,32 +5714,13 @@ impl MetalPairs {
             self.q.qw_atoms = Shared::new(&self.device, qw_atoms.len().max(1))?;
         }
         self.q.qw_atoms.as_mut_slice()[..qw_atoms.len()].copy_from_slice(&qw_atoms);
-        let qw_part_len = qw_qstates.len().max(1);
-        if self.q.qw_part.len < qw_part_len {
-            self.q.qw_part = Shared::new(&self.device, qw_part_len)?;
-        }
-        if q_reduce_atoms.len() >= u16::MAX as usize {
-            self.q.batch_kind = QKind::None;
-            self.q.neq_active = false;
-            return Ok(false);
-        }
-        if self.q.q_reduce_atoms.len < q_reduce_atoms.len() {
-            self.q.q_reduce_atoms = Shared::new(&self.device, q_reduce_atoms.len().max(1))?;
-            self.q.q_reduce_slots = Shared::new(&self.device, q_reduce_slots.len().max(1))?;
-        }
-        self.q.q_reduce_atoms.as_mut_slice()[..q_reduce_atoms.len()]
-            .copy_from_slice(&q_reduce_atoms);
-        self.q.q_reduce_slots.as_mut_slice()[..q_reduce_slots.len()]
-            .copy_from_slice(&q_reduce_slots);
         {
             let idx_map = self.q.q_atom_reduce_idx.as_mut_slice();
             idx_map.fill(u16::MAX);
-            for (idx, &atom) in q_reduce_atoms.iter().enumerate() {
-                idx_map[atom as usize] = idx as u16;
+            for (iq, &atom) in qp.iqseq.iter().enumerate() {
+                idx_map[atom] = iq as u16;
             }
         }
-        self.q.qp_part.as_mut_slice()[..qp_part_len].fill([0.0; 8]);
-        self.q.qw_part.as_mut_slice()[..qw_part_len].fill([0.0; 8]);
 
         let any_h_has_lj = u32::from(qw_qstates.iter().any(|s| s.h_has_lj != 0));
         let qu = QUniforms {
@@ -5741,10 +5730,10 @@ impl MetalPairs {
             n_qp_types: n_qp_types as u32,
             n_qw_q: qw_qstates.len() as u32,
             n_qw_waters: self.q.host_qw_waters.len() as u32,
-            n_qw_o_sg: n_qw_o_sg as u32,
-            n_qw_sg: n_qw_sg as u32,
-            n_q_reduce: q_reduce_atoms.len() as u32,
-            n_qw_h_base: (n_qw_o_sg * QW_TG) as u32,
+            n_qw_o_sg: 0,
+            n_qw_sg: 0,
+            n_q_reduce: n_q_reduce as u32,
+            n_qw_h_base: 0,
             any_h_has_lj,
             pad0: 0,
         };
@@ -6095,6 +6084,7 @@ impl MetalPairs {
                 pad: 0,
             });
         }
+        qp_partners.sort_unstable_by_key(|p| (p.ctyp, p.atom));
         qp_partners.sort_unstable_by_key(|p| (p.ctyp, p.atom));
 
         let mut qp_qstates = Vec::new();
@@ -6549,167 +6539,174 @@ impl MetalPairs {
         );
     }
 
-    /// Phase 1 Q-pair dispatch for NEQ GPU-resident batches (Gapsys or linear,
-    /// reading per-step `NeqStepSlot` at `neq_offset`). Writes non-Q partner/water
-    /// forces to `q_out` and per-state Q-atom partials to `qp_part`/`qw_part`,
-    /// which `combine_forces` reduces inline via `accum_q_inline` (`q_active = 1`).
+    /// Phase 1 single-pass Q-pair dispatch for NEQ GPU-resident batches (Gapsys
+    /// or linear, reading per-step `NeqStepSlot` at `neq_offset`). Writes non-Q
+    /// partner/water forces to `q_out` and accumulates Q-atom reaction forces
+    /// directly into `q_f_acc`/`f_acc` at exact 64-bit fixed-point precision
+    /// (`q_active = 2`, no Phase 2 pass).
     #[allow(unsafe_code)]
     fn encode_q_phase1_batch_neq(
         &self,
         encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         neq_offset: usize,
     ) {
-        let is_gapsys = match self.q.batch_kind {
-            QKind::Gapsys => true,
-            QKind::Linear => false,
-            _ => return,
-        };
         let size = |width| MTLSize {
             width,
             height: 1,
             depth: 1,
         };
         let qu = self.q.uni;
-        if qu.n_qp_q > 0 && qu.n_qp_partners > 0 {
-            let (atoms_buf, qp_pipe, qp_q_pipe, qs_buf, lj_buf) = if is_gapsys {
-                (
-                    &self.atoms_f4.buf,
-                    &self.q.qp_gapsys_neq_pipe,
-                    &self.q.qp_q_gapsys_neq_pipe,
-                    &self.q.qp_qstates_gapsys_neq.buf,
-                    &self.q.qp_lj_gapsys_neq.buf,
-                )
-            } else {
-                (
-                    &self.atoms.buf,
-                    &self.q.qp_linear_neq_pipe,
-                    &self.q.qp_q_linear_neq_pipe,
-                    &self.q.qp_qstates_linear_neq.buf,
-                    &self.q.qp_lj_linear.buf,
-                )
-            };
-            encoder.setComputePipelineState(qp_pipe);
-            for (index, buffer) in [
-                atoms_buf,
-                qs_buf,
-                lj_buf,
-                &self.q.qp_partners.buf,
-                &self.q.q_out.buf,
-                &self.q.uniforms.buf,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                // SAFETY: bindings 0..6 of `qp_forces_{gapsys,linear}_neq`, offset 0, buffers owned by `self`.
-                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        match self.q.batch_kind {
+            QKind::Gapsys => {
+                if qu.n_qp_q > 0 && qu.n_qp_partners > 0 {
+                    encoder.setComputePipelineState(&self.q.qp_gapsys_neq_1pass_pipe);
+                    for (index, buffer) in [
+                        &self.atoms.buf,
+                        &self.q.qp_qstates_gapsys_neq.buf,
+                        &self.q.qp_lj2_gapsys_neq.buf,
+                        &self.q.qp_lj_gapsys_neq.buf,
+                        &self.q.qp_partners.buf,
+                        &self.q.q_out.buf,
+                        &self.full.f_acc.buf,
+                        &self.full.nonfinite_flag.buf,
+                        &self.q.uniforms.buf,
+                        &self.q.q_atom_reduce_idx.buf,
+                        &self.q.q_f_acc.buf,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        // SAFETY: bindings 0..11 of `qp_forces_gapsys_neq_1pass`, offset 0,
+                        // buffers owned by `self`. Partner indices validated `< natom` and non-Q;
+                        // writes disjoint partner slots of `q_out` and accumulates Q-atom
+                        // reaction forces into `q_f_acc`/`f_acc`.
+                        unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+                    }
+                    // SAFETY: binding 11 (`NeqStepSlot`), 256-byte aligned offset into `step_neq_unis`.
+                    unsafe {
+                        encoder.setBuffer_offset_atIndex(
+                            Some(&self.resident.step_neq_unis.buf),
+                            neq_offset,
+                            11,
+                        );
+                    }
+                    encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                        size((qu.n_qp_partners as usize).div_ceil(64)),
+                        size(128),
+                    );
+                }
+                if qu.n_qw_q > 0 && qu.n_qw_waters > 0 {
+                    encoder.setComputePipelineState(&self.q.qw_gapsys_neq_1pass_pipe);
+                    for (index, buffer) in [
+                        &self.atoms.buf,
+                        &self.q.qw_qstates_gapsys_neq.buf,
+                        &self.q.qw_h_lj_gapsys_neq.buf,
+                        &self.q.qw_atoms.buf,
+                        &self.q.q_out.buf,
+                        &self.full.f_acc.buf,
+                        &self.full.nonfinite_flag.buf,
+                        &self.q.uniforms.buf,
+                        &self.q.q_atom_reduce_idx.buf,
+                        &self.q.q_f_acc.buf,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        // SAFETY: bindings 0..10 of `qw_forces_gapsys_neq_1pass`, offset 0,
+                        // buffers owned by `self`. `qw_atoms[..n_qw_waters]` holds validated
+                        // non-Q water oxygen indices; writes disjoint water slots of `q_out`
+                        // and accumulates Q-atom reaction forces into `q_f_acc`/`f_acc`.
+                        unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+                    }
+                    // SAFETY: binding 10 (`NeqStepSlot`), 256-byte aligned offset into `step_neq_unis`.
+                    unsafe {
+                        encoder.setBuffer_offset_atIndex(
+                            Some(&self.resident.step_neq_unis.buf),
+                            neq_offset,
+                            10,
+                        );
+                    }
+                    encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                        size((qu.n_qw_waters as usize).div_ceil(32)),
+                        size(128),
+                    );
+                }
             }
-            // SAFETY: binding 6 (`NeqStepSlot`), 256-byte aligned offset into `step_neq_unis`.
-            unsafe {
-                encoder.setBuffer_offset_atIndex(
-                    Some(&self.resident.step_neq_unis.buf),
-                    neq_offset,
-                    6,
-                );
+            QKind::Linear => {
+                if qu.n_qp_q > 0 && qu.n_qp_partners > 0 {
+                    encoder.setComputePipelineState(&self.q.qp_linear_neq_1pass_pipe);
+                    for (index, buffer) in [
+                        &self.atoms_f4.buf,
+                        &self.atoms.buf,
+                        &self.q.qp_qstates_linear_neq.buf,
+                        &self.q.qp_lj_linear.buf,
+                        &self.q.qp_partners.buf,
+                        &self.q.q_out.buf,
+                        &self.full.f_acc.buf,
+                        &self.full.nonfinite_flag.buf,
+                        &self.q.uniforms.buf,
+                        &self.q.q_atom_reduce_idx.buf,
+                        &self.q.q_f_acc.buf,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        // SAFETY: bindings 0..11 of `qp_forces_linear_neq_1pass`, offset 0,
+                        // buffers owned by `self`. Writes disjoint partner slots of `q_out`
+                        // and accumulates Q-atom forces in `q_f_acc`/`f_acc`.
+                        unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+                    }
+                    // SAFETY: binding 11 (`NeqStepSlot`), 256-byte aligned offset into `step_neq_unis`.
+                    unsafe {
+                        encoder.setBuffer_offset_atIndex(
+                            Some(&self.resident.step_neq_unis.buf),
+                            neq_offset,
+                            11,
+                        );
+                    }
+                    encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                        size((qu.n_qp_partners as usize).div_ceil(64)),
+                        size(128),
+                    );
+                }
+                if qu.n_qw_q > 0 && qu.n_qw_waters > 0 {
+                    encoder.setComputePipelineState(&self.q.qw_linear_neq_1pass_pipe);
+                    for (index, buffer) in [
+                        &self.atoms_f4.buf,
+                        &self.atoms.buf,
+                        &self.q.qw_qstates_linear_neq.buf,
+                        &self.q.qw_h_lj_linear.buf,
+                        &self.q.qw_atoms.buf,
+                        &self.q.q_out.buf,
+                        &self.full.f_acc.buf,
+                        &self.full.nonfinite_flag.buf,
+                        &self.q.uniforms.buf,
+                        &self.q.q_atom_reduce_idx.buf,
+                        &self.q.q_f_acc.buf,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        // SAFETY: bindings 0..11 of `qw_forces_linear_neq_1pass`, offset 0,
+                        // buffers owned by `self`. Writes disjoint water slots of `q_out`
+                        // and accumulates Q-atom forces in `q_f_acc`/`f_acc`.
+                        unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+                    }
+                    // SAFETY: binding 11 (`NeqStepSlot`), 256-byte aligned offset into `step_neq_unis`.
+                    unsafe {
+                        encoder.setBuffer_offset_atIndex(
+                            Some(&self.resident.step_neq_unis.buf),
+                            neq_offset,
+                            11,
+                        );
+                    }
+                    encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                        size((qu.n_qw_waters as usize).div_ceil(32)),
+                        size(128),
+                    );
+                }
             }
-            encoder.dispatchThreadgroups_threadsPerThreadgroup(
-                size((qu.n_qp_partners as usize).div_ceil(128)),
-                size(128),
-            );
-
-            encoder.setComputePipelineState(qp_q_pipe);
-            for (index, buffer) in [
-                atoms_buf,
-                qs_buf,
-                lj_buf,
-                &self.q.qp_partners.buf,
-                &self.q.qp_part.buf,
-                &self.q.uniforms.buf,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                // SAFETY: bindings 0..6 of `qp_q_forces_{gapsys,linear}_neq`, offset 0, buffers owned by `self`.
-                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
-            }
-            // SAFETY: binding 6 (`NeqStepSlot`), 256-byte aligned offset into `step_neq_unis`.
-            unsafe {
-                encoder.setBuffer_offset_atIndex(
-                    Some(&self.resident.step_neq_unis.buf),
-                    neq_offset,
-                    6,
-                );
-            }
-            encoder.dispatchThreadgroups_threadsPerThreadgroup(size(qu.n_qp_q as usize), size(128));
-        }
-
-        if qu.n_qw_q > 0 && qu.n_qw_sg > 0 {
-            let (atoms_buf, qw_pipe, qw_q_pipe, qs_buf, h_lj_buf) = if is_gapsys {
-                (
-                    &self.atoms_f4.buf,
-                    &self.q.qw_gapsys_neq_pipe,
-                    &self.q.qw_q_gapsys_neq_pipe,
-                    &self.q.qw_qstates_gapsys_neq.buf,
-                    &self.q.qw_h_lj_gapsys_neq.buf,
-                )
-            } else {
-                (
-                    &self.atoms.buf,
-                    &self.q.qw_linear_neq_pipe,
-                    &self.q.qw_q_linear_neq_pipe,
-                    &self.q.qw_qstates_linear_neq.buf,
-                    &self.q.qw_h_lj_linear.buf,
-                )
-            };
-            encoder.setComputePipelineState(qw_pipe);
-            for (index, buffer) in [
-                atoms_buf,
-                qs_buf,
-                h_lj_buf,
-                &self.q.qw_atoms.buf,
-                &self.q.q_out.buf,
-                &self.q.uniforms.buf,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                // SAFETY: bindings 0..6 of `qw_forces_{gapsys,linear}_neq`, offset 0, buffers owned by `self`.
-                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
-            }
-            // SAFETY: binding 6 (`NeqStepSlot`), 256-byte aligned offset into `step_neq_unis`.
-            unsafe {
-                encoder.setBuffer_offset_atIndex(
-                    Some(&self.resident.step_neq_unis.buf),
-                    neq_offset,
-                    6,
-                );
-            }
-            encoder
-                .dispatchThreadgroups_threadsPerThreadgroup(size(qu.n_qw_sg as usize), size(128));
-
-            encoder.setComputePipelineState(qw_q_pipe);
-            for (index, buffer) in [
-                atoms_buf,
-                qs_buf,
-                h_lj_buf,
-                &self.q.qw_atoms.buf,
-                &self.q.qw_part.buf,
-                &self.q.uniforms.buf,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                // SAFETY: bindings 0..6 of `qw_q_forces_{gapsys,linear}_neq`, offset 0, buffers owned by `self`.
-                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
-            }
-            // SAFETY: binding 6 (`NeqStepSlot`), 256-byte aligned offset into `step_neq_unis`.
-            unsafe {
-                encoder.setBuffer_offset_atIndex(
-                    Some(&self.resident.step_neq_unis.buf),
-                    neq_offset,
-                    6,
-                );
-            }
-            encoder.dispatchThreadgroups_threadsPerThreadgroup(size(qu.n_qw_q as usize), size(256));
+            _ => {}
         }
     }
 
@@ -11911,6 +11908,80 @@ impl MetalPairs {
         encoder.dispatchThreads_threadsPerThreadgroup(size(self.natom), size(tg_w));
     }
 
+    #[allow(unsafe_code)]
+    fn encode_combine_and_leap_grad_snap(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        step_offset: usize,
+    ) {
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        let sb = self.resident.snap_buf_idx;
+        let (snap_hi, snap_lo) = match (&self.resident.snap_x_hi[sb], &self.resident.snap_x_lo[sb])
+        {
+            (Some(h), Some(l)) => (&h.buf, &l.buf),
+            _ => (
+                &self.resident.dummy_f32_4.buf,
+                &self.resident.dummy_f32_4.buf,
+            ),
+        };
+        encoder.setComputePipelineState(&self.full.combine_leap_snap_pipe);
+        let buffers = [
+            &self.atoms.buf,
+            &self.out_grad.buf,
+            &self.full.f_acc.buf,
+            &self.q.q_out.buf,
+            &self.q.q_atom_reduce_idx.buf,
+            &self.q.q_reduce_slots.buf,
+            &self.q.qp_part.buf,
+            &self.q.qw_part.buf,
+            &self.full.lrf.atom_group.buf,
+            &self.full.lrf.centre.buf,
+            &self.full.lrf.phi.buf,
+            &self.full.fix.fix_atoms.buf,
+            &self.full.wpol.out.buf,
+            &self.resident.batch_error_flag.buf,
+            &self.full.combine_uniforms.buf,
+            &self.resident.thermo_state.buf,
+            &self.resident.x_old_hi.buf,
+            &self.resident.x_old_lo.buf,
+            &self.resident.v_hi.buf,
+            &self.resident.v_lo.buf,
+            &self.resident.atom_meta.buf,
+            &self.resident.int_uniforms.buf,
+            &self.full.f_acc32.buf,
+            &self.q.q_f_acc.buf,
+            snap_hi,
+            snap_lo,
+        ];
+        for (index, buffer) in buffers.into_iter().enumerate() {
+            // SAFETY: bindings 0..26 of `combine_and_leap_grad_snap`, offset 0, buffers owned
+            // by `self`. Each thread `i < natom` exclusively reads/clears `f_acc32[i]`/`f_acc[i]`/
+            // `q_f_acc[qi]`, updates `atoms`/`x_old`/`v`, writes `snap_x[obs_slot * natom + i]`
+            // when `obs_slot >= 0` (`< MAX_BATCH_SNAPS`), and relaxed-ORs `batch_error_flag` on
+            // nonfinite coordinates or gradient.
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        // SAFETY: binding 26 (`StepSnapUniform`), 256-byte aligned offset into `step_int_unis`.
+        unsafe {
+            encoder.setBuffer_offset_atIndex(
+                Some(&self.resident.step_int_unis.buf),
+                step_offset,
+                26,
+            );
+        }
+        let tg_w = self.full.combine_leap_snap_width.max(128).min(
+            self.full
+                .combine_leap_snap_pipe
+                .maxTotalThreadsPerThreadgroup()
+                .max(1),
+        );
+        encoder.dispatchThreads_threadsPerThreadgroup(size(self.natom), size(tg_w));
+    }
+
     fn upload_wpol_shells_if_needed(&mut self, shells: &[Shell]) {
         if shells_match(&self.full.wpol.last_shells, shells) {
             return;
@@ -12954,11 +13025,11 @@ impl MetalPairs {
         Ok(true)
     }
 
-    fn ensure_snap_buffers(&mut self) -> Result<(), String> {
-        if self.resident.snap_x_hi.is_none() {
+    fn ensure_snap_buffers(&mut self, sb: usize) -> Result<(), String> {
+        if self.resident.snap_x_hi[sb].is_none() {
             let cap = MAX_BATCH_SNAPS * self.natom;
-            self.resident.snap_x_hi = Some(Shared::new(&self.device, cap)?);
-            self.resident.snap_x_lo = Some(Shared::new(&self.device, cap)?);
+            self.resident.snap_x_hi[sb] = Some(Shared::new(&self.device, cap)?);
+            self.resident.snap_x_lo[sb] = Some(Shared::new(&self.device, cap)?);
         }
         Ok(())
     }
@@ -13034,21 +13105,23 @@ impl MetalPairs {
         }
     }
 
-    fn download_snap_x(&self, slot: usize) -> Vec<f64> {
-        let n = self.natom;
-        let origin = self.origin;
-        let sh = self
-            .resident
-            .snap_x_hi
+    /// Read-only slices `(snap_x_hi, snap_x_lo, origin)` of snapshot ring `snap_buf`
+    /// for parallel CPU unpacking while the next GPU batch writes into `snap_buf ^ 1`.
+    pub fn snap_x_slices(&self, snap_buf: usize) -> (&[[f32; 4]], &[[f32; 4]], [f64; 3]) {
+        let sh = self.resident.snap_x_hi[snap_buf]
             .as_ref()
             .expect("snap_x_hi")
             .as_slice();
-        let sl = self
-            .resident
-            .snap_x_lo
+        let sl = self.resident.snap_x_lo[snap_buf]
             .as_ref()
             .expect("snap_x_lo")
             .as_slice();
+        (sh, sl, self.origin)
+    }
+
+    pub fn download_snap_x_from(&self, snap_buf: usize, slot: usize) -> Vec<f64> {
+        let n = self.natom;
+        let (sh, sl, origin) = self.snap_x_slices(snap_buf);
         let base = slot * n;
         let mut out = vec![0.0; 3 * n];
         for ((h, l), dst) in sh[base..base + n]
@@ -13116,7 +13189,9 @@ impl MetalPairs {
             height: 1,
             depth: 1,
         };
-        let (snap_hi, snap_lo) = match (&self.resident.snap_x_hi, &self.resident.snap_x_lo) {
+        let sb = self.resident.snap_buf_idx;
+        let (snap_hi, snap_lo) = match (&self.resident.snap_x_hi[sb], &self.resident.snap_x_lo[sb])
+        {
             (Some(h), Some(l)) => (&h.buf, &l.buf),
             _ => (
                 &self.resident.dummy_f32_4.buf,
@@ -13348,7 +13423,9 @@ impl MetalPairs {
             height: 1,
             depth: 1,
         };
-        let (snap_hi, snap_lo) = match (&self.resident.snap_x_hi, &self.resident.snap_x_lo) {
+        let sb = self.resident.snap_buf_idx;
+        let (snap_hi, snap_lo) = match (&self.resident.snap_x_hi[sb], &self.resident.snap_x_lo[sb])
+        {
             (Some(h), Some(l)) => (&h.buf, &l.buf),
             _ => (
                 &self.resident.dummy_f32_4.buf,
@@ -13509,8 +13586,9 @@ impl MetalPairs {
             next_snap <= MAX_BATCH_SNAPS,
             "Metal: batch requested {next_snap} snapshots > MAX_BATCH_SNAPS ({MAX_BATCH_SNAPS})"
         );
+        let snap_buf = self.resident.snap_buf_idx;
         if next_snap > 0 {
-            self.ensure_snap_buffers()?;
+            self.ensure_snap_buffers(snap_buf)?;
         }
         if any_neq {
             let dst = self.resident.step_neq_unis.as_mut_slice();
@@ -13604,13 +13682,7 @@ impl MetalPairs {
             n_bonded_atoms,
             pairs_active: 1,
             bonded_active: u32::from(run_bonded),
-            q_active: if !run_q {
-                0
-            } else if any_neq {
-                1
-            } else {
-                2
-            },
+            q_active: if run_q { 2 } else { 0 },
             aux_active: u32::from(any_aux),
             has_lrf: u32::from(self.full.lrf.has_lrf),
             fix_active: 1,
@@ -13719,10 +13791,15 @@ impl MetalPairs {
                 // Barrier 2: Phase 2 -> Phase 3.
                 encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
             }
-            if !obs && !req.want_grms && !req.want_snap_x {
-                // Fused Phase 3 + Phase 4: total force reduction + `Ds` leap-frog in registers
-                // (eliminates `f_tot` write/read, redundant `atoms` load, and Barrier 3).
-                self.encode_combine_and_leap_grad(&encoder);
+            if !obs && !req.want_grms {
+                if req.want_snap_x {
+                    // Fused Phase 3 + Phase 4 + pre-integration coordinate snapshot (NEQ).
+                    self.encode_combine_and_leap_grad_snap(&encoder, step_off);
+                } else {
+                    // Fused Phase 3 + Phase 4: total force reduction + `Ds` leap-frog in registers
+                    // (eliminates `f_tot` write/read, redundant `atoms` load, and Barrier 3).
+                    self.encode_combine_and_leap_grad(&encoder);
+                }
             } else {
                 // Phase 3: fused total force reduction -> `f_tot` (+ `tg_energies` if `obs`).
                 self.encode_combine(&encoder, obs);
@@ -13773,6 +13850,8 @@ impl MetalPairs {
             command,
             committed: Instant::now(),
             steps: step_slots,
+            snap_buf,
+            defer_obs_x: any_neq,
             with_bonded: run_bonded,
             with_q: run_q,
             with_wpol: run_wpol,
@@ -13824,6 +13903,8 @@ impl MetalPairs {
             command,
             committed,
             steps,
+            snap_buf,
+            defer_obs_x,
             with_bonded,
             with_q,
             with_wpol,
@@ -13923,11 +14004,16 @@ impl MetalPairs {
                 };
                 let (energies, obs_x) = if obs_slot >= 0 {
                     let slot = obs_slot as usize;
-                    let sx = self.download_snap_x(slot);
-                    if !sx.iter().all(|u| u.is_finite()) {
-                        ok = false;
-                        break;
-                    }
+                    let sx_opt = if defer_obs_x {
+                        None
+                    } else {
+                        let sx = self.download_snap_x_from(snap_buf, slot);
+                        if !sx.iter().all(|u| u.is_finite()) {
+                            ok = false;
+                            break;
+                        }
+                        Some(sx)
+                    };
                     if want_energies {
                         let ge = snap_en_slice[slot];
                         let fe = FullGpuEnergies {
@@ -13962,15 +14048,15 @@ impl MetalPairs {
                             ok = false;
                             break;
                         }
-                        (Some(fe), Some(sx))
+                        (Some(fe), sx_opt)
                     } else {
-                        (None, Some(sx))
+                        (None, sx_opt)
                     }
                 } else {
                     (None, None)
                 };
                 let trj_x = if trj_slot >= 0 {
-                    let tx = self.download_snap_x(trj_slot as usize);
+                    let tx = self.download_snap_x_from(snap_buf, trj_slot as usize);
                     if !tx.iter().all(|u| u.is_finite()) {
                         ok = false;
                         break;
@@ -13983,6 +14069,7 @@ impl MetalPairs {
                     temperatures,
                     energies,
                     obs_x,
+                    obs_slot,
                     trj_x,
                     grms,
                 });
@@ -14096,8 +14183,12 @@ impl MetalPairs {
         self.stats.gpu += gpu_s;
         self.stats.read += t_read.elapsed().as_secs_f64();
 
+        if defer_obs_x {
+            self.resident.snap_buf_idx = snap_buf ^ 1;
+        }
         BatchFinish::Ok(BatchOutcome {
             steps: step_outs,
+            snap_buf,
             tscale,
             tscale_excl,
             last_tfree,
@@ -14861,13 +14952,7 @@ impl MetalPairs {
             n_bonded_atoms,
             pairs_active: 1,
             bonded_active: u32::from(run_bonded),
-            q_active: if !run_q {
-                0
-            } else if is_neq {
-                1
-            } else {
-                2
-            },
+            q_active: if run_q { 2 } else { 0 },
             aux_active: u32::from(any_aux),
             has_lrf: u32::from(self.full.lrf.has_lrf),
             fix_active: 1,
@@ -15861,138 +15946,158 @@ impl MetalPairs {
         );
         restore(self);
         let (t_qp_p, t_qw_p) = if is_neq {
-            let is_g = self.q.batch_kind == QKind::Gapsys;
-            let qp_p = run_timed(
-                &self.queue,
-                Box::new(|enc| {
-                    let sz = |w| MTLSize {
-                        width: w,
-                        height: 1,
-                        depth: 1,
-                    };
-                    let (atoms_buf, qp_pipe, qp_q_pipe, qs_buf, lj_buf) = if is_g {
-                        (
-                            &self.atoms_f4.buf,
-                            &self.q.qp_gapsys_neq_pipe,
-                            &self.q.qp_q_gapsys_neq_pipe,
-                            &self.q.qp_qstates_gapsys_neq.buf,
-                            &self.q.qp_lj_gapsys_neq.buf,
-                        )
-                    } else {
-                        (
-                            &self.atoms.buf,
-                            &self.q.qp_linear_neq_pipe,
-                            &self.q.qp_q_linear_neq_pipe,
-                            &self.q.qp_qstates_linear_neq.buf,
-                            &self.q.qp_lj_linear.buf,
-                        )
-                    };
-                    enc.setComputePipelineState(qp_pipe);
-                    for (index, buf) in [
-                        atoms_buf,
-                        qs_buf,
-                        lj_buf,
-                        &self.q.qp_partners.buf,
-                        &self.q.q_out.buf,
-                        &self.q.uniforms.buf,
-                        &self.resident.step_neq_unis.buf,
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        // SAFETY: diagnostic timing of NEQ `qp_forces_*_neq`.
-                        unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, index) };
-                    }
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(
-                        sz((qu.n_qp_partners as usize).div_ceil(128)),
-                        sz(128),
+            match self.q.batch_kind {
+                QKind::Gapsys => {
+                    let qp_p = run_timed(
+                        &self.queue,
+                        Box::new(|enc| {
+                            let sz = |w| MTLSize {
+                                width: w,
+                                height: 1,
+                                depth: 1,
+                            };
+                            enc.setComputePipelineState(&self.q.qp_gapsys_neq_1pass_pipe);
+                            for (index, buf) in [
+                                &self.atoms.buf,
+                                &self.q.qp_qstates_gapsys_neq.buf,
+                                &self.q.qp_lj2_gapsys_neq.buf,
+                                &self.q.qp_lj_gapsys_neq.buf,
+                                &self.q.qp_partners.buf,
+                                &self.q.q_out.buf,
+                                &self.full.f_acc.buf,
+                                &self.full.nonfinite_flag.buf,
+                                &self.q.uniforms.buf,
+                                &self.q.q_atom_reduce_idx.buf,
+                                &self.q.q_f_acc.buf,
+                                &self.resident.step_neq_unis.buf,
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                // SAFETY: diagnostic timing of `qp_forces_gapsys_neq_1pass`.
+                                unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, index) };
+                            }
+                            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                                sz((qu.n_qp_partners as usize).div_ceil(64)),
+                                sz(128),
+                            );
+                        }),
                     );
-                    enc.setComputePipelineState(qp_q_pipe);
-                    for (index, buf) in [
-                        atoms_buf,
-                        qs_buf,
-                        lj_buf,
-                        &self.q.qp_partners.buf,
-                        &self.q.qp_part.buf,
-                        &self.q.uniforms.buf,
-                        &self.resident.step_neq_unis.buf,
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        // SAFETY: diagnostic timing of NEQ `qp_q_forces_*_neq`.
-                        unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, index) };
-                    }
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(sz(qu.n_qp_q as usize), sz(128));
-                }),
-            );
-            restore(self);
-            let qw_p = run_timed(
-                &self.queue,
-                Box::new(|enc| {
-                    let sz = |w| MTLSize {
-                        width: w,
-                        height: 1,
-                        depth: 1,
-                    };
-                    let (atoms_buf, qw_pipe, qw_q_pipe, qs_buf, h_lj_buf) = if is_g {
-                        (
-                            &self.atoms_f4.buf,
-                            &self.q.qw_gapsys_neq_pipe,
-                            &self.q.qw_q_gapsys_neq_pipe,
-                            &self.q.qw_qstates_gapsys_neq.buf,
-                            &self.q.qw_h_lj_gapsys_neq.buf,
-                        )
-                    } else {
-                        (
-                            &self.atoms.buf,
-                            &self.q.qw_linear_neq_pipe,
-                            &self.q.qw_q_linear_neq_pipe,
-                            &self.q.qw_qstates_linear_neq.buf,
-                            &self.q.qw_h_lj_linear.buf,
-                        )
-                    };
-                    enc.setComputePipelineState(qw_pipe);
-                    for (index, buf) in [
-                        atoms_buf,
-                        qs_buf,
-                        h_lj_buf,
-                        &self.q.qw_atoms.buf,
-                        &self.q.q_out.buf,
-                        &self.q.uniforms.buf,
-                        &self.resident.step_neq_unis.buf,
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        // SAFETY: diagnostic timing of NEQ `qw_forces_*_neq`.
-                        unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, index) };
-                    }
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(
-                        sz(qu.n_qw_sg as usize),
-                        sz(128),
+                    restore(self);
+                    let qw_p = run_timed(
+                        &self.queue,
+                        Box::new(|enc| {
+                            let sz = |w| MTLSize {
+                                width: w,
+                                height: 1,
+                                depth: 1,
+                            };
+                            enc.setComputePipelineState(&self.q.qw_gapsys_neq_1pass_pipe);
+                            for (index, buf) in [
+                                &self.atoms.buf,
+                                &self.q.qw_qstates_gapsys_neq.buf,
+                                &self.q.qw_h_lj_gapsys_neq.buf,
+                                &self.q.qw_atoms.buf,
+                                &self.q.q_out.buf,
+                                &self.full.f_acc.buf,
+                                &self.full.nonfinite_flag.buf,
+                                &self.q.uniforms.buf,
+                                &self.q.q_atom_reduce_idx.buf,
+                                &self.q.q_f_acc.buf,
+                                &self.resident.step_neq_unis.buf,
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                // SAFETY: diagnostic timing of `qw_forces_gapsys_neq_1pass`.
+                                unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, index) };
+                            }
+                            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                                sz((qu.n_qw_waters as usize).div_ceil(32)),
+                                sz(128),
+                            );
+                        }),
                     );
-                    enc.setComputePipelineState(qw_q_pipe);
-                    for (index, buf) in [
-                        atoms_buf,
-                        qs_buf,
-                        h_lj_buf,
-                        &self.q.qw_atoms.buf,
-                        &self.q.qw_part.buf,
-                        &self.q.uniforms.buf,
-                        &self.resident.step_neq_unis.buf,
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        // SAFETY: diagnostic timing of NEQ `qw_q_forces_*_neq`.
-                        unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, index) };
-                    }
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(sz(qu.n_qw_q as usize), sz(256));
-                }),
-            );
-            restore(self);
-            (qp_p, qw_p)
+                    restore(self);
+                    (qp_p, qw_p)
+                }
+                QKind::Linear => {
+                    let qp_p = run_timed(
+                        &self.queue,
+                        Box::new(|enc| {
+                            let sz = |w| MTLSize {
+                                width: w,
+                                height: 1,
+                                depth: 1,
+                            };
+                            enc.setComputePipelineState(&self.q.qp_linear_neq_1pass_pipe);
+                            for (index, buf) in [
+                                &self.atoms_f4.buf,
+                                &self.atoms.buf,
+                                &self.q.qp_qstates_linear_neq.buf,
+                                &self.q.qp_lj_linear.buf,
+                                &self.q.qp_partners.buf,
+                                &self.q.q_out.buf,
+                                &self.full.f_acc.buf,
+                                &self.full.nonfinite_flag.buf,
+                                &self.q.uniforms.buf,
+                                &self.q.q_atom_reduce_idx.buf,
+                                &self.q.q_f_acc.buf,
+                                &self.resident.step_neq_unis.buf,
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                // SAFETY: diagnostic timing of `qp_forces_linear_neq_1pass`.
+                                unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, index) };
+                            }
+                            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                                sz((qu.n_qp_partners as usize).div_ceil(64)),
+                                sz(128),
+                            );
+                        }),
+                    );
+                    restore(self);
+                    let qw_p = run_timed(
+                        &self.queue,
+                        Box::new(|enc| {
+                            let sz = |w| MTLSize {
+                                width: w,
+                                height: 1,
+                                depth: 1,
+                            };
+                            enc.setComputePipelineState(&self.q.qw_linear_neq_1pass_pipe);
+                            for (index, buf) in [
+                                &self.atoms_f4.buf,
+                                &self.atoms.buf,
+                                &self.q.qw_qstates_linear_neq.buf,
+                                &self.q.qw_h_lj_linear.buf,
+                                &self.q.qw_atoms.buf,
+                                &self.q.q_out.buf,
+                                &self.full.f_acc.buf,
+                                &self.full.nonfinite_flag.buf,
+                                &self.q.uniforms.buf,
+                                &self.q.q_atom_reduce_idx.buf,
+                                &self.q.q_f_acc.buf,
+                                &self.resident.step_neq_unis.buf,
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                // SAFETY: diagnostic timing of `qw_forces_linear_neq_1pass`.
+                                unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, index) };
+                            }
+                            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                                sz((qu.n_qw_waters as usize).div_ceil(32)),
+                                sz(128),
+                            );
+                        }),
+                    );
+                    restore(self);
+                    (qp_p, qw_p)
+                }
+                _ => (0.0, 0.0),
+            }
         } else {
             match self.q.batch_kind {
                 QKind::Gapsys => {
@@ -16286,6 +16391,10 @@ impl MetalPairs {
             cu.wpol_active = 0;
         });
 
+        if is_neq {
+            let sb = self.resident.snap_buf_idx;
+            let _ = self.ensure_snap_buffers(sb);
+        }
         // Full-step warm timing (100 real steps in 1 CB) matching `submit_gpu_batch`.
         let run_full_steps = |this: &mut Self, with_reb: bool, with_obs: bool| -> f64 {
             let encode_100 = |s_ref: &Self, enc: &ProtocolObject<dyn MTLComputeCommandEncoder>| {
@@ -16328,8 +16437,12 @@ impl MetalPairs {
                         }
                         enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
                     }
-                    if !obs && !is_neq {
-                        s_ref.encode_combine_and_leap_grad(enc);
+                    if !obs {
+                        if is_neq {
+                            s_ref.encode_combine_and_leap_grad_snap(enc, 0);
+                        } else {
+                            s_ref.encode_combine_and_leap_grad(enc);
+                        }
                     } else {
                         s_ref.encode_combine(enc, obs);
                         enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);

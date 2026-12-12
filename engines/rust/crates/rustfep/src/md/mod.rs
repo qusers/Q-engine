@@ -218,6 +218,7 @@ mod no_metal {
         pub temperatures: super::Temperatures,
         pub energies: Option<FullGpuEnergies>,
         pub obs_x: Option<Vec<f64>>,
+        pub obs_slot: i32,
         pub trj_x: Option<Vec<f64>>,
         pub grms: f64,
     }
@@ -227,6 +228,7 @@ mod no_metal {
         pub tscale: (f64, f64),
         pub tscale_excl: f64,
         pub last_tfree: f64,
+        pub snap_buf: usize,
     }
 
     impl MetalPairs {
@@ -434,6 +436,12 @@ mod no_metal {
             match *self {}
         }
         pub fn discard_pending_gpu_batch(&mut self) {
+            match *self {}
+        }
+        pub fn snap_x_slices(&self, _: usize) -> (&[[f32; 4]], &[[f32; 4]], [f64; 3]) {
+            match *self {}
+        }
+        pub fn download_snap_x_from(&self, _: usize, _: usize) -> Vec<f64> {
             match *self {}
         }
     }
