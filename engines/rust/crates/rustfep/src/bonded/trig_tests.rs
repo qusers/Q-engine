@@ -150,6 +150,44 @@ fn planar_and_clamped_dihedrals_keep_libm_bits() {
 }
 
 #[test]
+fn near_planar_periodic_impropers_keep_libm_grouping() {
+    let b = terms(2.0, PI_F32);
+    let phase = b.improper_params[0].phase;
+    // The central bond is the x axis. Normals (0,0,-1) and (0,z,-y)
+    // give a signed dihedral on either side of 0 or ±π.
+    for y in [-1.0, 1.0] {
+        for sign in [-1.0, 1.0] {
+            for (height, near) in [
+                (1.0 / 1024.0, true),
+                (1.0 / 128.0, true),
+                (1.0 / 32.0, false),
+            ] {
+                let z: f64 = sign * height;
+                let x = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, y, z];
+                let inv = (1.0 / (1.0 + z * z)).sqrt();
+                let c = y * inv;
+                let (s, sin_arg) = if near {
+                    let phi = c.acos().copysign(z);
+                    (phi.sin(), (2.0 * phi - f64::from(PI_F32)).sin())
+                } else {
+                    // Nonplanar control: keep the fast double-angle rotation.
+                    let s = ((1.0 - c) * (1.0 + c)).sqrt().copysign(z);
+                    (s, (2.0 * s * c) * phase.cos - (c * c - s * s) * phase.sin)
+                };
+                // Q improper2 specialised to atom i: di_y = -z * inv / sin φ.
+                let expected = (-1.5 * sin_arg) * ((-1.0 / s) * (z * inv));
+                let mut d = [0.0; 12];
+                b.improper_mode::<true>(0..1, &x, &mut d);
+                assert_eq!(d[2].to_bits(), expected.to_bits(), "y={y} z={z}");
+                if near {
+                    compare(&b, &x, IMPROPER, 0..1, 0.0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn qgpu_near_planar_limit_both_sides() {
     let mut b = terms(3.0, -0.37);
     b.qgpu_singularity = true;
