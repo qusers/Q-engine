@@ -488,13 +488,30 @@ pub fn run_loaded_configured(
     let top = &loaded.top;
     let mut sys = System::try_new(top, loaded.fep.as_ref(), inp)?;
     configure(&mut sys)?;
+    let is_restart = matches!(start, Start::RestartFile { .. } | Start::State(_));
     let (mut x, mut v) = apply_start(&mut sys, inp, loaded, start)?;
     // prep_sim
+    let mut rescaled_box = false;
     if let (true, true, Some(len)) = (inp.periodic, inp.control_box, inp.new_boxl) {
         sys.control_box(len)?;
+        rescaled_box = true;
     }
     // init_constraints (Q dev rules): initial LINCS projection.
-    sys.project_initial(&mut x)?;
+    // Skip on a continuation restart whose coordinates already satisfy LINCS's
+    // step tolerance (1e-6), so re-projecting to 1e-12 before step 0 does not
+    // kick constrained coordinates relative to the restart velocities
+    // (docs/metal-restart-continuity.md). `control_box` rescales coordinates,
+    // `iseed > 0` generates fresh velocities after re-projection, and
+    // `minimize` relaxes coordinates before dynamics, so those still project.
+    let skip_lincs_reproject = is_restart
+        && !rescaled_box
+        && inp.iseed <= 0
+        && !inp.minimize
+        && !inp.lincs_reproject_restart
+        && sys.constraints.lincs_satisfied(&x);
+    if !skip_lincs_reproject {
+        sys.project_initial(&mut x)?;
+    }
     let dev_rules = inp.constraint_rules == crate::input::ConstraintRules::Dev;
     if dev_rules && inp.minimize && inp.min_method == Some(crate::input::MinMethod::SteepestDescent)
     {
@@ -1148,4 +1165,413 @@ fn from_restart(
         }
     }
     Ok((r.x, r.v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reference::fixture;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    const BASE_THROMBIN_INPUT: &str = "\
+[MD]
+steps                     5001
+stepsize                  1.0
+temperature               298.0
+bath_coupling             10.0
+shake_solvent             on
+shake_hydrogens           off
+shake_solute              off
+lrf                       on
+separate_scaling          on
+
+[cut-offs]
+solute_solvent            10.0
+solute_solute             10.0
+solvent_solvent           10.0
+q_atom                    99.0
+lrf                       99.0
+
+[sphere]
+shell_force               10.0
+shell_radius              20
+
+[solvent]
+radial_force              60.0
+polarisation              on
+polarisation_force        20.0
+charge_correction         off
+
+[intervals]
+output                    1
+non_bond                  25
+energy                    0
+trajectory                0
+
+[files]
+topology                  system.top
+restart                   restart.re
+final                     final.re
+fep                       system.fep
+
+[lambdas]
+0.500 0.500
+
+[sequence_restraints]
+4806   4909   10.0 0  0
+
+[distance_restraints]
+4806 4858 0.0 0.1 1.5 0
+4807 4859 0.0 0.1 1.5 0
+4808 4860 0.0 0.1 1.5 0
+4809 4861 0.0 0.1 1.5 0
+4810 4862 0.0 0.1 1.5 0
+4811 4863 0.0 0.1 1.5 0
+4812 4864 0.0 0.1 1.5 0
+4813 4865 0.0 0.1 1.5 0
+4814 4866 0.0 0.1 1.5 0
+4815 4867 0.0 0.1 1.5 0
+4816 4868 0.0 0.1 1.5 0
+4817 4869 0.0 0.1 1.5 0
+4818 4870 0.0 0.1 1.5 0
+4819 4871 0.0 0.1 1.5 0
+4820 4872 0.0 0.1 1.5 0
+4821 4873 0.0 0.1 1.5 0
+4822 4874 0.0 0.1 1.5 0
+4823 4875 0.0 0.1 1.5 0
+4824 4876 0.0 0.1 1.5 0
+4825 4877 0.0 0.1 1.5 0
+4826 4878 0.0 0.1 1.5 0
+4827 4879 0.0 0.1 1.5 0
+4828 4880 0.0 0.1 1.5 0
+4829 4881 0.0 0.1 1.5 0
+4830 4882 0.0 0.1 1.5 0
+4831 4883 0.0 0.1 1.5 0
+";
+
+    fn nonlinear_fep_text(method: &str) -> String {
+        let text = std::fs::read_to_string(fixture("solvated/thrombin_mid.fep")).unwrap();
+        let flag = "softcore_use_max_potential on";
+        assert_eq!(text.matches(flag).count(), 1);
+        let text = text.replace(
+            flag,
+            &format!("softcore_method {method}\nsoftcore_use_max_potential off"),
+        );
+        let (head, rest) = text.split_once("[softcore]\n").unwrap();
+        let (body, tail) = rest.split_once("[change_atoms]").unwrap();
+        let mut lines = Vec::new();
+        for line in body.lines() {
+            let p: Vec<&str> = line.split_whitespace().collect();
+            if p.len() == 3 {
+                let on0 = usize::from(p[2].parse::<f64>().unwrap() != 0.0);
+                let on1 = usize::from(p[1].parse::<f64>().unwrap() != 0.0);
+                lines.push(format!("{:<12} {on0} {on1}", p[0]));
+            } else {
+                lines.push(line.to_string());
+            }
+        }
+        format!(
+            "{head}[softcore]\n{}\n[change_atoms]{tail}",
+            lines.join("\n")
+        )
+    }
+
+    fn system_input_text(kind: &str, steps: usize) -> String {
+        let mut text = BASE_THROMBIN_INPUT.to_string();
+        let mut sub = |old: &str, new: &str| {
+            assert_eq!(text.matches(old).count(), 1, "missing {old:?}");
+            text = text.replace(old, new);
+        };
+        sub(
+            "steps                     5001",
+            &format!("steps                     {steps}"),
+        );
+        sub(
+            "output                    1\n",
+            "output                    25\n",
+        );
+        sub(
+            "energy                    0",
+            "energy                    10",
+        );
+        sub(
+            "trajectory                0",
+            "trajectory                100",
+        );
+        sub(
+            "final                     final.re",
+            "final                     final.re\nenergy                    run.en\ntrajectory                run.dcd",
+        );
+        if kind != "linear" {
+            sub(
+                "stepsize                  1.0",
+                "stepsize                  2.0",
+            );
+            sub(
+                "shake_solvent             on",
+                "constrain_solvent         on",
+            );
+            sub(
+                "shake_hydrogens           off",
+                "constrain_hydrogens       on",
+            );
+            sub(
+                "shake_solute              off",
+                "constraint_algorithm      LINCS SETTLE\nconstrain_solute          off",
+            );
+            sub(
+                "[lambdas]\n0.500 0.500\n",
+                "[lambdas]\n0.500 0.500\n\n[foreign_lambdas]\n0.408\n0.500\n0.592\n",
+            );
+        }
+        text
+    }
+
+    fn max_re_diff(a: &[u8], b: &[u8], natom: usize) -> (f64, f64) {
+        let ra = Restart::read(a, natom, false).unwrap();
+        let rb = Restart::read(b, natom, false).unwrap();
+        let dx =
+            ra.x.iter()
+                .zip(&rb.x)
+                .map(|(u, w)| (u - w).abs())
+                .fold(0.0f64, f64::max);
+        let dv =
+            ra.v.iter()
+                .zip(&rb.v)
+                .map(|(u, w)| (u - w).abs())
+                .fold(0.0f64, f64::max);
+        (dx, dv)
+    }
+
+    /// RC.2 / RC.5 (docs/metal-restart-continuity.md): on G (`gapsys`), B (`beutler`),
+    /// and L (`linear`), for both CPU exact mode (`fast = false`) and CPU fast mode
+    /// (`fast = true`), `final.re` of `25 + restart + k` is byte-identical to one
+    /// uninterrupted run of `25 + k` steps at `k = 1` and `k = 25`.
+    #[test]
+    fn cpu_restart_continuity_rc2() {
+        let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+        let natom = top.nat_pro;
+        let start_path = fixture("solvated/thrombin_relaxed.re");
+        let mut failures = Vec::new();
+
+        for kind in ["gapsys", "beutler", "linear"] {
+            let fep_src = match kind {
+                "gapsys" => nonlinear_fep_text("GAPSYS"),
+                "beutler" => nonlinear_fep_text("BEUTLER"),
+                "linear" => std::fs::read_to_string(fixture("solvated/thrombin_mid.fep")).unwrap(),
+                _ => unreachable!(),
+            };
+            let loaded = Loaded {
+                fep: Some(fep::load(&fep_src, &top).unwrap()),
+                top: top.clone(),
+            };
+            let is_nonlinear = kind != "linear";
+
+            for (mode, fast) in [("exact", false), ("fast", true)] {
+                let run_segment = |tag: &str, steps: usize, restart: PathBuf| -> Vec<u8> {
+                    let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+                    let dir = std::env::temp_dir().join(format!(
+                        "rustfep_rc2_{kind}_{mode}_{tag}_{}_{id}",
+                        std::process::id()
+                    ));
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let inp = input::parse(&system_input_text(kind, steps)).unwrap();
+                    let out = Outputs {
+                        energy: (!is_nonlinear).then(|| dir.join("run.en")),
+                        trajectory: Some(dir.join("run.dcd")),
+                        restart: Some(dir.join("final.re")),
+                    };
+                    let mut log_buf = Vec::new();
+                    run_loaded_configured(
+                        &inp,
+                        &loaded,
+                        Start::RestartFile {
+                            path: restart,
+                            name: "restart.re".into(),
+                        },
+                        &out,
+                        |_| {},
+                        &mut log_buf,
+                        |sys| {
+                            sys.set_metal(false)?;
+                            sys.set_fast(fast);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                    std::fs::read(dir.join("final.re")).unwrap()
+                };
+
+                let first25 = run_segment("first25", 25, start_path.clone());
+                let first25_id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+                let first25_dir = std::env::temp_dir().join(format!(
+                    "rustfep_rc2_re_{kind}_{mode}_{}_{first25_id}",
+                    std::process::id()
+                ));
+                std::fs::create_dir_all(&first25_dir).unwrap();
+                let first25_path = first25_dir.join("first25.re");
+                std::fs::write(&first25_path, &first25).unwrap();
+
+                for k in [1usize, 25] {
+                    let whole =
+                        run_segment(&format!("whole{}", 25 + k), 25 + k, start_path.clone());
+                    let split = run_segment(&format!("second{k}"), k, first25_path.clone());
+                    let same = whole == split;
+                    let (dx, dv) = max_re_diff(&whole, &split, natom);
+                    println!(
+                        "RC.2 CPU {kind:7} {mode:5} 25+{k:<2}: byte-identical={same}, max|dx|={dx:.3e}, max|dv|={dv:.3e}"
+                    );
+                    if !same {
+                        failures.push(format!(
+                            "{kind} {mode} 25+{k}: final.re differs (max|dx|={dx:.3e}, max|dv|={dv:.3e})"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "RC.2 CPU restart continuity failed:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn lincs_reproject_restart_flag_defaults_off_and_validates() {
+        let def = input::parse(&system_input_text("gapsys", 10)).unwrap();
+        assert!(!def.lincs_reproject_restart);
+
+        let on_txt = system_input_text("gapsys", 10).replacen(
+            "[MD]\n",
+            "[MD]\nlincs_reproject_restart   on\n",
+            1,
+        );
+        assert!(input::parse(&on_txt).unwrap().lincs_reproject_restart);
+
+        let off_txt = system_input_text("gapsys", 10).replacen(
+            "[MD]\n",
+            "[MD]\nlincs_reproject_restart   off\n",
+            1,
+        );
+        assert!(!input::parse(&off_txt).unwrap().lincs_reproject_restart);
+
+        let bad_txt = system_input_text("gapsys", 10).replacen(
+            "[MD]\n",
+            "[MD]\nlincs_reproject_restart   maybe\n",
+            1,
+        );
+        let err = input::parse(&bad_txt).unwrap_err().to_string();
+        assert!(
+            err.contains("lincs_reproject_restart must be on or off"),
+            "{err}"
+        );
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn measure_metal_restart_ds_loss_at_step_25() {
+        let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+        let natom = top.nat_pro;
+        let start_path = fixture("solvated/thrombin_relaxed.re");
+        for kind in ["gapsys", "beutler", "linear"] {
+            let fep_src = match kind {
+                "gapsys" => nonlinear_fep_text("GAPSYS"),
+                "beutler" => nonlinear_fep_text("BEUTLER"),
+                "linear" => std::fs::read_to_string(fixture("solvated/thrombin_mid.fep")).unwrap(),
+                _ => unreachable!(),
+            };
+            let loaded = Loaded {
+                fep: Some(fep::load(&fep_src, &top).unwrap()),
+                top: top.clone(),
+            };
+            let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "rustfep_ds_loss_{kind}_{}_{id}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let inp = input::parse(&system_input_text(kind, 25)).unwrap();
+            let out = Outputs {
+                energy: (kind == "linear").then(|| dir.join("run.en")),
+                trajectory: Some(dir.join("run.dcd")),
+                restart: Some(dir.join("final.re")),
+            };
+            let mut log_buf = Vec::new();
+            let _ = run_loaded_configured(
+                &inp,
+                &loaded,
+                Start::RestartFile {
+                    path: start_path.clone(),
+                    name: "restart.re".into(),
+                },
+                &out,
+                |_| {},
+                &mut log_buf,
+                |sys| {
+                    sys.set_metal(true)?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let re_bytes = std::fs::read(dir.join("final.re")).unwrap();
+            let r = Restart::read(&re_bytes, natom, false).unwrap();
+
+            // Replay the identical 25-step GPU-resident batch directly without
+            // `run_loaded`'s post-loop `pot_energy` (which calls `upload_positions`
+            // for the FINAL ENERGIES summary block and overwrites `gpu.atoms`).
+            let mut sys = System::try_new(&loaded.top, loaded.fep.as_ref(), &inp).unwrap();
+            sys.set_metal(true).unwrap();
+            let (mut x, mut v) = apply_start(
+                &mut sys,
+                &inp,
+                &loaded,
+                Start::RestartFile {
+                    path: start_path.clone(),
+                    name: "restart.re".into(),
+                },
+            )
+            .unwrap();
+            if !sys.constraints.lincs_satisfied(&x) {
+                sys.project_initial(&mut x).unwrap();
+            }
+            sys.begin_md_run(&mut v);
+            let _ = sys.temperature(&mut v);
+            sys.ensure_q_lists_for_gpu(&x);
+            let gpu_rebuild = sys.can_gpu_rebuild();
+            let mut specs: Vec<crate::md::GpuBatchStepSpec> = (0..25usize)
+                .map(|s| {
+                    let log_block = qgpu_log::wants_block(s, inp.iout_cycle);
+                    let sample =
+                        inp.iene_cycle > 0 && s > 0 && s.is_multiple_of(inp.iene_cycle as usize);
+                    let foreign = sys
+                        .foreign
+                        .as_ref()
+                        .is_some_and(|fw| s > 0 && s.is_multiple_of(fw.iene_cycle));
+                    crate::md::GpuBatchStepSpec {
+                        observed: log_block || sample || foreign,
+                        foreign,
+                        want_trj: inp.itrj_cycle > 0
+                            && s > 0
+                            && s.is_multiple_of(inp.itrj_cycle as usize),
+                        want_grms: log_block && inp.force_rms,
+                        rebuild_lists: gpu_rebuild && s.is_multiple_of(sys.nb_cycle),
+                    }
+                })
+                .collect();
+            if let Some(last) = specs.last_mut() {
+                last.want_trj = false;
+            }
+            let pending = sys.begin_gpu_batch(0, specs, &x, &v).unwrap().unwrap();
+            let _ = sys.complete_gpu_batch(pending, &mut x, &mut v).unwrap();
+            assert_eq!(x, r.x, "{kind}: batch final x must match final.re bits");
+            assert_eq!(v, r.v, "{kind}: batch final v must match final.re bits");
+
+            let report = sys
+                .inspect_metal_restart_ds_loss(&r.v)
+                .expect("Metal active");
+            println!("=== Metal step-25 Ds -> .re round-trip loss ({kind}) ===\n{report}");
+        }
+    }
 }
