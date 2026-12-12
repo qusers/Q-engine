@@ -48,7 +48,7 @@ ROOT = ms.ROOT
 # (--system; own work directory and result file). Both write the energy
 # table the gates read.
 SYSTEM = os.environ.get("P6_SYSTEM", "gapsys")
-assert SYSTEM in ("gapsys", "beutler"), SYSTEM
+assert SYSTEM in ("gapsys", "beutler", "gapsys_qb", "beutler_qb"), SYSTEM
 _TAG = "" if SYSTEM == "gapsys" else f"_{SYSTEM}"
 WORK = ROOT / f"build/p6{_TAG}"
 RUSTFEP = Path(os.environ.get("P6_EXE", ROOT / "target/release/rustfep"))

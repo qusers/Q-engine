@@ -37,7 +37,7 @@ ROOT = ms.ROOT
 # (--system; own work directory and result file). Both write the energy
 # table the gates read.
 SYSTEM = os.environ.get("P6_SYSTEM", "gapsys")
-assert SYSTEM in ("gapsys", "beutler"), SYSTEM
+assert SYSTEM in ("gapsys", "beutler", "linear", "gapsys_qb", "beutler_qb", "linear_qb"), SYSTEM
 _TAG = "" if SYSTEM == "gapsys" else f"_{SYSTEM}"
 WORK = ROOT / f"build/p6_drift{_TAG}"
 RUSTFEP = Path(os.environ.get("P6_EXE", ROOT / "target/release/rustfep"))
@@ -45,7 +45,10 @@ SOURCE = os.environ.get("P6_SOURCE")
 RESULT = ROOT / f"docs/results/metal_p6_drift{_TAG}.json"
 STEPS = 5000
 DISCARD_STEPS = 1000
-DT_PS = 0.002
+# linear: 1 fs, SHAKE on the solvent (added 2026-12-12: the in-tree
+# `metal_drift` test drives the single-step API, which is not the
+# GPU-resident path; this runs the command, which is).
+DT_PS = 0.001 if SYSTEM.startswith("linear") else 0.002
 SEEDS = {"fast": list(range(4101, 4109)), "metal": [4101, 4102, 4103]}
 
 
