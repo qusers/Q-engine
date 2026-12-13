@@ -641,3 +641,33 @@ Evaluator logs: `build/p0_baseline_evaluator.log` (`s4`), `build/pl_p0_eval.log`
   below 5e-7; skip P3 unless post-P2 diagnostics show `rsqrt` dominating.
 - **Stopped here** per part 2 of the goal for the user's decision on P2
   and on keeping the current speed/accuracy trade-off.
+
+## Decision on P2, P3, and merge sequencing (user, 2026-12-13)
+
+After two independent read-only reviews (GPT-6.3 Astra `xhigh` and Gemini
+4 Carbon `high`), the user decided:
+
+- **Skip P2 (`2^-28` pair-sum scale):** both reviews independently showed
+  from `pair_tile.metal` and `resident.metal` that `2^20` tile
+  quantization (`rint`, unbiased round-to-nearest-even) is only ~4–10 %
+  of ordinary-pair variance (so P2 would cut `ww`/`pw`/`pp` relative RMS
+  by only ~2–7 %, failing PR-2's 50 % keep rule while shrinking a 32-bit
+  accumulator from ±2,048 to ±8 kcal/mol/Å). The remaining ~1.7e-6 floor
+  is set by `hi`-only `f32` coordinates and 24-bit `f32` LJ/Coulomb
+  arithmetic, which is zero-mean micro-noise with `< 1e-4 kcal/mol`
+  effect on `ΔΔG` (BAR energies and foreign works are computed in `f64`
+  on CPU).
+- **Skip P3 (`rsqrt`)** and ordinary torsions/impropers; keep CPU `f64`
+  minimisation out of `#62` (track separately with `#55`).
+- **Keep `PQ + PL + P1a` at `0.327 / 0.315 / 0.326 ms/step` (`G / B / L`,
+  ~6.8× faster than `f10`).**
+- **Sequence:** finish and merge **`#62`** (`perf/metal-precision`) onto
+  `main` (`#56–#60`) first — do not wait for `#61` — then revised
+  CPU-only **`#61`**, then **`#54`** (`fix/metal-restart-ds`).
+- **Part 3 order on `#62`:** rebase onto `origin/main` (`#60`), establish
+  post-rebase CPU (`origin/main`) and Metal (`rebased_p1a`) control
+  binaries, implement and gate **`P1b`** once on top of `#58`'s repaired
+  Q-bonded kernels, rerun Tier A and Tier B on `G`, `B`, `L` (and `_qb`),
+  then commit the fresh T16 criterion (explicitly gating 0 production
+  rollbacks) and run the 14-edge Metal T16 + 4-edge rebased CPU fast
+  comparison.
