@@ -360,3 +360,27 @@ on a subset that fits this machine (CPU is about 8 times slower: the
 Fortran and T15 CPU values, against experiment, and the T16 Metal
 values of the old kernels. Which subset, and whether the Fortran
 comparison should gate at all, is the user's call.
+
+### Correction to the PQ and PL records: rule "no other class more than 5 % worse" (2026-12-13)
+
+Found while writing `scripts/bench/metal_p0_compare.py`, which applies
+PR-2 mechanically to two diagnostic logs. I had checked that rule on
+the relative RMS of each class and on the totals, and recorded one
+miss (L's total worst component, +12 %). Applied to **both** figures
+of every class, PQ + PL against the P0 baseline also shows the worst
+single component of untouched classes up by more than 5 %: G `pp`
++16 %, G `pw` +33 %, G angles +16 %, G torsions +5.1 %, L `pp` +22 %,
+L `ww` +13 %; and B `Q pairs` +6.5 % in relative RMS (2.84e-7 →
+3.03e-7). Every relative RMS of an untouched class on G and L is
+within 1.4 %.
+
+Reading (inferred, not tested): these kernels were not edited; the
+worst component is a maximum over 66 steps and all atoms, taken on a
+trajectory that now differs, so it moves between runs by this much
+(PQ alone, before any list change, already shows G `pw` +21 % and G
+bonds +11 %). The 5 % limit is therefore too tight for worst
+components, and I wrote it without measuring their run-to-run spread.
+**The rule is not changed and the misses stand as recorded**; PQ and
+PL were kept on the user-approved gate with the accuracy targets met,
+and this is reported to the user with the timing. For P1 the script is
+used as is, and its full output is recorded.
