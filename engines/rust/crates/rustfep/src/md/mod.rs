@@ -1662,6 +1662,426 @@ impl System {
     }
 }
 
+/// P0 per-term GPU vs f64 CPU force-error diagnostic payload
+/// ([`System::metal_term_force_breakdown`], `docs/metal-precision.md`).
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[derive(Debug, Clone)]
+pub struct MetalTermForceBreakdown {
+    pub gpu_total: Vec<f64>,
+    pub cpu_total: Vec<f64>,
+    pub pp_gpu: Vec<f64>,
+    pub pp_cpu: Vec<f64>,
+    pub pw_gpu: Vec<f64>,
+    pub pw_cpu: Vec<f64>,
+    pub ww_gpu: Vec<f64>,
+    pub ww_cpu: Vec<f64>,
+    pub qp_gpu: Vec<f64>,
+    pub qp_cpu: Vec<f64>,
+    pub qw_gpu: Vec<f64>,
+    pub qw_cpu: Vec<f64>,
+    pub qq_gpu: Vec<f64>,
+    pub qq_cpu: Vec<f64>,
+    pub bonds_gpu: Vec<f64>,
+    pub bonds_cpu: Vec<f64>,
+    pub angles_gpu: Vec<f64>,
+    pub angles_cpu: Vec<f64>,
+    pub torsions_gpu: Vec<f64>,
+    pub torsions_cpu: Vec<f64>,
+    pub impropers_gpu: Vec<f64>,
+    pub impropers_cpu: Vec<f64>,
+    pub lrf_gpu: Vec<f64>,
+    pub lrf_cpu: Vec<f64>,
+    pub restraints_radial_gpu: Vec<f64>,
+    pub restraints_radial_cpu: Vec<f64>,
+    pub watpol_gpu: Vec<f64>,
+    pub watpol_cpu: Vec<f64>,
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl System {
+    /// P0 diagnostic hook: evaluates the full GPU force and each individual
+    /// term class (`pp`, `pw`, `ww`, `Q-P`, `Q-W`, `Q-Q`, `bonds`, `angles`,
+    /// `torsions`, `impropers`, `LRF`, `restraints+radial`, `watpol`) in
+    /// isolation on the production GPU kernels against the f64 CPU code at
+    /// identical positions, lists, `last_tfree`, and shell state. Restores all
+    /// `System` state and `gpu.stats` before returning.
+    pub fn metal_term_force_breakdown(
+        &mut self,
+        istep: usize,
+        x: &[f64],
+    ) -> Option<MetalTermForceBreakdown> {
+        let _ = self.gpu.as_ref()?;
+        let saved_shells = self.restraints.shells.clone();
+        let saved_morse = self.morse.clone();
+        let saved_stats = self.gpu.as_ref().unwrap().stats;
+        let n = 3 * self.natom;
+        let ns = self.lambdas.len();
+
+        let active = self.prepare_full_gpu_inner(true, false, true);
+        if !active {
+            self.restraints.shells = saved_shells;
+            self.morse = saved_morse;
+            self.gpu.as_mut().unwrap().stats = saved_stats;
+            return None;
+        }
+        assert!(
+            self.par.gpu_qw_cpu_fallback.is_empty(),
+            "P0 breakdown: unexpected Q-W CPU fallback"
+        );
+        let b_ref = &self.bonded;
+        assert!(
+            b_ref.bonds.len() == b_ref.nbonds_solute
+                && b_ref.angles.len() == b_ref.nangles_solute
+                && b_ref.torsions.len() == b_ref.ntors_solute
+                && b_ref.impropers.len() == b_ref.nimps_solute,
+            "P0 breakdown: unexpected solvent bonded terms"
+        );
+        if let Some((_, qb)) = &self.q {
+            assert!(
+                qb.bonds.is_empty()
+                    && qb.angles.is_empty()
+                    && qb.torsions.is_empty()
+                    && qb.impropers.is_empty(),
+                "P0 breakdown: unexpected Q-bonded terms"
+            );
+        }
+
+        // 1. Total GPU & f64 CPU gradients.
+        let mut gpu_total = vec![0.0; n];
+        let mut gpu_shells = saved_shells.clone();
+        let neq_step = self.neq_step_params_at(istep);
+        self.gpu
+            .as_mut()
+            .unwrap()
+            .check_c1_full_force(
+                x,
+                istep,
+                self.last_tfree,
+                &self.restraints,
+                &saved_morse,
+                true,
+                self.q.is_some(),
+                neq_step,
+                &mut gpu_total,
+                &mut gpu_shells,
+            )
+            .expect("P0 full-force check produced nonfinite");
+
+        let mut cpu_total = vec![0.0; n];
+        let mut cpu_e = Energies {
+            q: vec![QEnergies::default(); ns],
+            qw: vec![(0.0, 0.0); ns],
+            born: self.born.clone(),
+            ..Energies::default()
+        };
+        self.restraints.shells = saved_shells.clone();
+        self.morse = saved_morse.clone();
+        self.cpu_full_step_fallback(istep, x, &mut cpu_total, &mut cpu_e, true);
+
+        // 2. Ordinary pair classes: pp, pw, ww.
+        let (mut pp_gpu, mut pw_gpu, mut ww_gpu) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+        assert!(
+            self.gpu.as_mut().unwrap().check_pair_classes_isolated(
+                x,
+                &mut pp_gpu,
+                &mut pw_gpu,
+                &mut ww_gpu
+            ),
+            "P0 pair-class check produced nonfinite"
+        );
+        let (mut pp_cpu, mut pw_cpu, mut ww_cpu) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+        let _ = self.sp.energy(&self.pairs, None, x, &mut pp_cpu);
+        if self.sv.nwat > 0 {
+            let _ = self.sv.pw_energy(&self.sp, &self.pw, None, x, &mut pw_cpu);
+            let _ = self.sv.ww_energy(&self.sp, &self.ww, None, x, &mut ww_cpu);
+        }
+
+        // 3. Q-pair classes: Q-P (1-pass), Q-W (1-pass), Q-Q (+ any Q-P fallback).
+        let (mut qp_gpu, mut qw_gpu, mut qq_gpu) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+        let (mut qp_cpu, mut qw_cpu, mut qq_cpu) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+        if let Some((qp, _)) = &self.q {
+            assert!(
+                self.gpu.as_mut().unwrap().check_q_batch_part(
+                    crate::metal::QPairPart::Qp,
+                    x,
+                    &mut qp_gpu
+                ),
+                "P0 Q-P check failed or nonfinite"
+            );
+            assert!(
+                self.gpu.as_mut().unwrap().check_q_batch_part(
+                    crate::metal::QPairPart::Qw,
+                    x,
+                    &mut qw_gpu
+                ),
+                "P0 Q-W check failed or nonfinite"
+            );
+            let mut dummy_sh = saved_shells.clone();
+            let _ = self.gpu.as_mut().unwrap().check_c1_isolated(
+                crate::metal::FullTerm::Qq,
+                x,
+                istep,
+                self.last_tfree,
+                &self.restraints,
+                &mut qq_gpu,
+                &mut dummy_sh,
+            );
+
+            let nqat = qp.iqseq.len();
+            let partners = self.gpu.as_ref().unwrap().gpu_qp_partners().to_vec();
+            let waters = self.gpu.as_ref().unwrap().gpu_qw_waters().to_vec();
+            let mut eq = vec![QEnergies::default(); ns];
+            if !partners.is_empty() && nqat > 0 {
+                let mut pairs = Vec::with_capacity(partners.len() * nqat);
+                for &j in &partners {
+                    for iq in 0..nqat {
+                        pairs.push(crate::qnonbonded::QPPair {
+                            iq,
+                            j: j as usize,
+                            ljcod: 1,
+                            qljcod: 1,
+                            cgp: 0,
+                        });
+                    }
+                }
+                qp.qp_energy(
+                    &self.sp,
+                    &pairs,
+                    None,
+                    &self.lambdas,
+                    x,
+                    &mut qp_cpu,
+                    &mut eq,
+                );
+            }
+            if !waters.is_empty() && self.sv.nwat > 0 {
+                let list: Vec<usize> = waters.iter().map(|&w| w as usize).collect();
+                let _ = self
+                    .sv
+                    .qw_energy(&self.sp, qp, &list, None, &self.lambdas, x, &mut qw_cpu);
+            }
+            qp.qq_energy(&self.sp, &self.lambdas, x, &mut qq_cpu, &mut eq);
+            if !self.par.gpu_qp_cpu_fallback.is_empty() {
+                qp.qp_energy(
+                    &self.sp,
+                    &self.par.gpu_qp_cpu_fallback,
+                    None,
+                    &self.lambdas,
+                    x,
+                    &mut qq_cpu,
+                    &mut eq,
+                );
+            }
+        }
+
+        // 4. Bonded classes: bonds, angles, torsions, impropers.
+        let mut bonds_gpu = vec![0.0; n];
+        let mut angles_gpu = vec![0.0; n];
+        let mut torsions_gpu = vec![0.0; n];
+        let mut impropers_gpu = vec![0.0; n];
+        assert!(
+            self.gpu.as_mut().unwrap().check_bonded_class_isolated(
+                crate::metal::BondedClass::Bonds,
+                x,
+                &mut bonds_gpu
+            ),
+            "P0 bonds check failed"
+        );
+        assert!(
+            self.gpu.as_mut().unwrap().check_bonded_class_isolated(
+                crate::metal::BondedClass::Angles,
+                x,
+                &mut angles_gpu
+            ),
+            "P0 angles check failed"
+        );
+        assert!(
+            self.gpu.as_mut().unwrap().check_bonded_class_isolated(
+                crate::metal::BondedClass::Torsions,
+                x,
+                &mut torsions_gpu
+            ),
+            "P0 torsions check failed"
+        );
+        assert!(
+            self.gpu.as_mut().unwrap().check_bonded_class_isolated(
+                crate::metal::BondedClass::Impropers,
+                x,
+                &mut impropers_gpu
+            ),
+            "P0 impropers check failed"
+        );
+        let mut bonds_cpu = vec![0.0; n];
+        let mut angles_cpu = vec![0.0; n];
+        let mut torsions_cpu = vec![0.0; n];
+        let mut impropers_cpu = vec![0.0; n];
+        let b = &self.bonded;
+        let _ = b.bond(0..b.nbonds_solute, x, &mut bonds_cpu);
+        let ar = 0..b.nangles_solute;
+        let _ = b.angle_mode::<true>(ar.clone(), x, &mut angles_cpu);
+        if b.ff_type == crate::bonded::FF_CHARMM {
+            let _ = b.urey_bradley(ar, x, &mut angles_cpu);
+        }
+        let _ = b.torsion_mode::<true>(0..b.ntors_solute, x, &mut torsions_cpu);
+        let _ = b.improper_mode::<true>(0..b.nimps_solute, x, &mut impropers_cpu);
+
+        // 5. LRF (at the oracle's synced LRF coefficients, matching `metal_dense_oracle`).
+        let mut lrf_gpu = vec![0.0; n];
+        let mut lrf_cpu = vec![0.0; n];
+        let mut dummy_sh = saved_shells.clone();
+        let _ = self.gpu.as_mut().unwrap().check_c1_isolated(
+            crate::metal::FullTerm::Lrf,
+            x,
+            istep,
+            self.last_tfree,
+            &self.restraints,
+            &mut lrf_gpu,
+            &mut dummy_sh,
+        );
+        let _ = self
+            .lrf
+            .as_ref()
+            .map_or(0.0, |lrf| lrf.energy(&self.sp, x, &mut lrf_cpu));
+
+        // 6. Restraints + water radial boundary, and water polarisation boundary.
+        let mut restraints_radial_gpu = vec![0.0; n];
+        let mut restraints_radial_cpu = vec![0.0; n];
+        let mut dummy_sh = saved_shells.clone();
+        let _ = self.gpu.as_mut().unwrap().check_c1_isolated(
+            crate::metal::FullTerm::Restraints,
+            x,
+            istep,
+            self.last_tfree,
+            &self.restraints,
+            &mut restraints_radial_gpu,
+            &mut dummy_sh,
+        );
+        let _ = self.restraints.fix_shell(x, &mut restraints_radial_cpu);
+        let _ = self
+            .input_restraints
+            .energy(&self.lambdas, x, &mut restraints_radial_cpu);
+        if self.sv.nwat > 0 {
+            let _ = self
+                .restraints
+                .radial(self.last_tfree, x, &mut restraints_radial_cpu);
+        }
+
+        let mut watpol_gpu = vec![0.0; n];
+        let mut watpol_cpu = vec![0.0; n];
+        let mut wpol_sh_gpu = saved_shells.clone();
+        let _ = self.gpu.as_mut().unwrap().check_c1_isolated(
+            crate::metal::FullTerm::Watpol,
+            x,
+            istep,
+            self.last_tfree,
+            &self.restraints,
+            &mut watpol_gpu,
+            &mut wpol_sh_gpu,
+        );
+        self.restraints.shells = saved_shells.clone();
+        if self.sv.nwat > 0 && self.restraints.wpol_restr {
+            let _ = self.restraints.watpol(istep, x, &mut watpol_cpu);
+        }
+
+        self.restraints.shells = saved_shells;
+        self.morse = saved_morse;
+        self.gpu.as_mut().unwrap().stats = saved_stats;
+
+        Some(MetalTermForceBreakdown {
+            gpu_total,
+            cpu_total,
+            pp_gpu,
+            pp_cpu,
+            pw_gpu,
+            pw_cpu,
+            ww_gpu,
+            ww_cpu,
+            qp_gpu,
+            qp_cpu,
+            qw_gpu,
+            qw_cpu,
+            qq_gpu,
+            qq_cpu,
+            bonds_gpu,
+            bonds_cpu,
+            angles_gpu,
+            angles_cpu,
+            torsions_gpu,
+            torsions_cpu,
+            impropers_gpu,
+            impropers_cpu,
+            lrf_gpu,
+            lrf_cpu,
+            restraints_radial_gpu,
+            restraints_radial_cpu,
+            watpol_gpu,
+            watpol_cpu,
+        })
+    }
+
+    /// P0 diagnostic hook: rebuilds the GPU LRF fields at `x_epoch` using the
+    /// production `build_lrf_fields_fast` kernel so [`Self::metal_lrf_only_check`]
+    /// can measure end-to-end GPU LRF error (field build + Taylor evaluation).
+    pub fn metal_rebuild_gpu_lrf_at(&mut self, x_epoch: &[f64]) -> bool {
+        let Some(gpu) = self.gpu.as_mut() else {
+            return false;
+        };
+        let saved_stats = gpu.stats;
+        let has_lrf = self.rc_lrf.is_some();
+        gpu.sync(&self.sp, &self.sv)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let ok = gpu
+            .sync_lrf_topology(&self.sp, has_lrf)
+            .unwrap_or_else(|e| panic!("{e}"))
+            && gpu
+                .sync_list_topology(
+                    &self.sp,
+                    &self.sv,
+                    self.rcpp,
+                    self.rcpw,
+                    self.rcww,
+                    self.rc_lrf,
+                )
+                .unwrap_or_else(|e| panic!("{e}"));
+        if ok {
+            gpu.rebuild_lists_at(x_epoch)
+                .unwrap_or_else(|e| panic!("P0 GPU LRF rebuild failed: {e}"));
+        }
+        gpu.stats = saved_stats;
+        ok
+    }
+
+    /// P0 diagnostic hook: evaluates isolated GPU LRF force at `x` (using
+    /// whatever LRF fields are currently in GPU memory) against CPU `self.lrf`.
+    pub fn metal_lrf_only_check(
+        &mut self,
+        istep: usize,
+        x: &[f64],
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
+        let _ = self.gpu.as_ref()?;
+        let saved_stats = self.gpu.as_ref().unwrap().stats;
+        let n = 3 * self.natom;
+        let mut lrf_gpu = vec![0.0; n];
+        let mut lrf_cpu = vec![0.0; n];
+        let mut dummy_sh = self.restraints.shells.clone();
+        let _ = self.gpu.as_mut().unwrap().check_c1_isolated(
+            crate::metal::FullTerm::Lrf,
+            x,
+            istep,
+            self.last_tfree,
+            &self.restraints,
+            &mut lrf_gpu,
+            &mut dummy_sh,
+        );
+        let _ = self
+            .lrf
+            .as_ref()
+            .map_or(0.0, |lrf| lrf.energy(&self.sp, x, &mut lrf_cpu));
+        self.gpu.as_mut().unwrap().stats = saved_stats;
+        Some((lrf_gpu, lrf_cpu))
+    }
+}
+
 /// C1 GPU Q-pair validation report ([`System::metal_c1_q_check`]).
 #[cfg(all(feature = "metal", target_os = "macos"))]
 #[derive(Debug, Clone)]

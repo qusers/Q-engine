@@ -482,15 +482,16 @@ static inline float linear_lj_dv(float r2, float ir2, float c12, float c6, float
 }
 
 // ---------------------------------------------------------------------------
-// 1. Gapsys NEQ Q-solute and Q-water pair kernels (2 states, per-step lambda).
-static inline float3 qp_pair_force_gapsys_neq(float3 hj, float qj, float qj_abs, uint ctyp,
-                                              float3 hi, float qq_q, float lam, float lj_scale,
-                                              float qf, float sigma_qi,
+// 1. Gapsys NEQ Q-solute and Q-water pair kernels (2 states, per-step lambda;
+//    48-bit `hi+lo` displacements matching Linear NEQ).
+static inline float3 qp_pair_force_gapsys_neq(float3 hj, float3 lj, float qj, float qj_abs,
+                                              uint ctyp, float3 hi, float3 li, float qq_q,
+                                              float lam, float lj_scale, float qf, float sigma_qi,
                                               const device QpLjGapsysNeq *lj_row) {
     if (lam == 0.0f) {
         return float3(0.0f);
     }
-    float3 dx = hj - hi;
+    float3 dx = (hj - hi) + (lj - li);
     float r2 = dx.x * dx.x + dx.y * dx.y + dx.z * dx.z;
     if (!(r2 > 0.0f)) {
         return float3(NAN);
@@ -505,7 +506,7 @@ static inline float3 qp_pair_force_gapsys_neq(float3 hj, float qj, float qj_abs,
     return ((dv_lj + dv_el) * lam) * dx;
 }
 
-kernel void qp_forces_gapsys_neq(const device float4 *atoms_f4 [[buffer(0)]],
+kernel void qp_forces_gapsys_neq(const device Atom *atoms [[buffer(0)]],
                                  const device QpQStateGapsysNeq *qstates [[buffer(1)]],
                                  const device QpLjGapsysNeq *qp_lj [[buffer(2)]],
                                  const device QpPartner *partners [[buffer(3)]],
@@ -516,22 +517,24 @@ kernel void qp_forces_gapsys_neq(const device float4 *atoms_f4 [[buffer(0)]],
                                  uint ltid [[thread_index_in_threadgroup]]) {
     threadgroup QpQStateGapsysNeq sh_qs[64u];
     threadgroup float3 sh_hi[64u];
+    threadgroup float3 sh_lo[64u];
 
     uint tid = tg_id * 128u + ltid;
     bool active = tid < qu.n_qp_partners;
     uint patom = 0u;
     uint ctyp = 0u;
     float qj_abs = 0.0f;
-    float3 hj = float3(0.0f);
+    float3 hj = float3(0.0f), lj = float3(0.0f);
     float qj = 0.0f;
     if (active) {
         QpPartner pt = partners[tid];
         patom = pt.atom;
         ctyp = pt.ctyp;
         qj_abs = pt.qj_abs;
-        float4 aj0 = atoms_f4[patom];
-        hj = aj0.xyz;
-        qj = aj0.w;
+        Atom aj = atoms[patom];
+        hj = float3(aj.hi);
+        lj = float3(aj.lo);
+        qj = aj.q;
     }
     float3 gh = float3(0.0f), gl = float3(0.0f);
 
@@ -540,7 +543,9 @@ kernel void qp_forces_gapsys_neq(const device float4 *atoms_f4 [[buffer(0)]],
         if (ltid < tile_n) {
             QpQStateGapsysNeq qa = qstates[k0 + ltid];
             sh_qs[ltid] = qa;
-            sh_hi[ltid] = atoms_f4[qa.atom].xyz;
+            Atom ai = atoms[qa.atom];
+            sh_hi[ltid] = float3(ai.hi);
+            sh_lo[ltid] = float3(ai.lo);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (active) {
@@ -553,8 +558,8 @@ kernel void qp_forces_gapsys_neq(const device float4 *atoms_f4 [[buffer(0)]],
                 float lj_scale = (qa.enabled != 0u) ? neq.lj_scale[qa.state] : 0.0f;
                 float qf = (qa.enabled != 0u) ? neq.q_factor[qa.state] : 0.0f;
                 uint base = qa.lj_row * qu.n_qp_types;
-                sum3(gh, gl, qp_pair_force_gapsys_neq(hj, qj, qj_abs, ctyp,
-                                                      sh_hi[m], qa.q, lam, lj_scale,
+                sum3(gh, gl, qp_pair_force_gapsys_neq(hj, lj, qj, qj_abs, ctyp,
+                                                      sh_hi[m], sh_lo[m], qa.q, lam, lj_scale,
                                                       qf, qa.sigma_qi, qp_lj + base));
             }
         }
@@ -568,7 +573,7 @@ kernel void qp_forces_gapsys_neq(const device float4 *atoms_f4 [[buffer(0)]],
     }
 }
 
-kernel void qp_q_forces_gapsys_neq(const device float4 *atoms_f4 [[buffer(0)]],
+kernel void qp_q_forces_gapsys_neq(const device Atom *atoms [[buffer(0)]],
                                    const device QpQStateGapsysNeq *qstates [[buffer(1)]],
                                    const device QpLjGapsysNeq *qp_lj [[buffer(2)]],
                                    const device QpPartner *partners [[buffer(3)]],
@@ -598,15 +603,18 @@ kernel void qp_q_forces_gapsys_neq(const device float4 *atoms_f4 [[buffer(0)]],
     }
     float lj_scale = (qa.enabled != 0u) ? neq.lj_scale[qa.state] : 0.0f;
     float qf = (qa.enabled != 0u) ? neq.q_factor[qa.state] : 0.0f;
-    float3 hi = atoms_f4[qa.atom].xyz;
+    Atom ai = atoms[qa.atom];
+    float3 hi = float3(ai.hi);
+    float3 li = float3(ai.lo);
     const device QpLjGapsysNeq *lj_row = qp_lj + qa.lj_row * qu.n_qp_types;
     float3 gh = float3(0.0f), gl = float3(0.0f);
 
     for (uint j = ltid; j < qu.n_qp_partners; j += 128u) {
         QpPartner pt = partners[j];
-        float4 aj0 = atoms_f4[pt.atom];
-        sum3(gh, gl, -qp_pair_force_gapsys_neq(aj0.xyz, aj0.w, pt.qj_abs, pt.ctyp,
-                                               hi, qa.q, lam, lj_scale, qf, qa.sigma_qi, lj_row));
+        Atom aj = atoms[pt.atom];
+        sum3(gh, gl, -qp_pair_force_gapsys_neq(float3(aj.hi), float3(aj.lo), aj.q, pt.qj_abs,
+                                               pt.ctyp, hi, li, qa.q, lam, lj_scale, qf,
+                                               qa.sigma_qi, lj_row));
     }
     simd_reduce3_hl(gh, gl, simd_w);
     if (lane == 0u) {
@@ -627,7 +635,7 @@ kernel void qp_q_forces_gapsys_neq(const device float4 *atoms_f4 [[buffer(0)]],
     }
 }
 
-kernel void qw_forces_gapsys_neq(const device float4 *atoms_f4 [[buffer(0)]],
+kernel void qw_forces_gapsys_neq(const device Atom *atoms [[buffer(0)]],
                                  const device QwQStateGapsysNeq *qstates [[buffer(1)]],
                                  const device QpLjGapsysNeq *qw_h_lj [[buffer(2)]],
                                  const device uint *qw_atoms [[buffer(3)]],
@@ -638,12 +646,18 @@ kernel void qw_forces_gapsys_neq(const device float4 *atoms_f4 [[buffer(0)]],
                                  uint ltid [[thread_index_in_threadgroup]]) {
     threadgroup QwQStateGapsysNeq sh_qs[32u];
     threadgroup float3 sh_hi[32u];
+    threadgroup float3 sh_lo[32u];
 
     uint tid = tg_id * 128u + ltid;
     uint watom = qw_atoms[tid];
     bool active = watom != 0xffffffffu;
     bool is_o = tg_id < qu.n_qw_o_sg;
-    float3 hj = active ? atoms_f4[watom].xyz : float3(0.0f);
+    float3 hj = float3(0.0f), lj = float3(0.0f);
+    if (active) {
+        Atom aj = atoms[watom];
+        hj = float3(aj.hi);
+        lj = float3(aj.lo);
+    }
     float3 gh = float3(0.0f), gl = float3(0.0f);
 
     for (uint k0 = 0u; k0 < qu.n_qw_q; k0 += 32u) {
@@ -651,7 +665,9 @@ kernel void qw_forces_gapsys_neq(const device float4 *atoms_f4 [[buffer(0)]],
         if (ltid < tile_n) {
             QwQStateGapsysNeq qa = qstates[k0 + ltid];
             sh_qs[ltid] = qa;
-            sh_hi[ltid] = atoms_f4[qa.atom].xyz;
+            Atom ai = atoms[qa.atom];
+            sh_hi[ltid] = float3(ai.hi);
+            sh_lo[ltid] = float3(ai.lo);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (active) {
@@ -661,7 +677,7 @@ kernel void qw_forces_gapsys_neq(const device float4 *atoms_f4 [[buffer(0)]],
                 if (lam == 0.0f) {
                     continue;
                 }
-                float3 dx = hj - sh_hi[m];
+                float3 dx = (hj - sh_hi[m]) + (lj - sh_lo[m]);
                 float r2 = dx.x * dx.x + dx.y * dx.y + dx.z * dx.z;
                 if (!(r2 > 0.0f)) {
                     gh = float3(NAN);
@@ -700,7 +716,7 @@ kernel void qw_forces_gapsys_neq(const device float4 *atoms_f4 [[buffer(0)]],
     }
 }
 
-kernel void qw_q_forces_gapsys_neq(const device float4 *atoms_f4 [[buffer(0)]],
+kernel void qw_q_forces_gapsys_neq(const device Atom *atoms [[buffer(0)]],
                                    const device QwQStateGapsysNeq *qstates [[buffer(1)]],
                                    const device QpLjGapsysNeq *qw_h_lj [[buffer(2)]],
                                    const device uint *qw_atoms [[buffer(3)]],
@@ -730,7 +746,9 @@ kernel void qw_q_forces_gapsys_neq(const device float4 *atoms_f4 [[buffer(0)]],
     }
     float lj_scale = (qa.enabled != 0u) ? neq.lj_scale[qa.state] : 0.0f;
     float qf = (qa.enabled != 0u) ? neq.q_factor[qa.state] : 0.0f;
-    float3 hi = atoms_f4[qa.atom].xyz;
+    Atom ai = atoms[qa.atom];
+    float3 hi = float3(ai.hi);
+    float3 li = float3(ai.lo);
     float o_rlj = qa.o_rlj_unit * lj_scale;
     float o_rq = qa.o_rq_unit * qf;
     float h_rq = qa.h_rq_unit * qf;
@@ -740,7 +758,8 @@ kernel void qw_q_forces_gapsys_neq(const device float4 *atoms_f4 [[buffer(0)]],
 
     for (uint i = ltid; i < qu.n_qw_waters; i += 256u) {
         uint o = qw_atoms[i];
-        float3 dxo = atoms_f4[o].xyz - hi;
+        Atom ao = atoms[o];
+        float3 dxo = (float3(ao.hi) - hi) + (float3(ao.lo) - li);
         float r2o = dxo.x * dxo.x + dxo.y * dxo.y + dxo.z * dxo.z;
         if (!(r2o > 0.0f)) {
             gh = float3(NAN);
@@ -752,7 +771,8 @@ kernel void qw_q_forces_gapsys_neq(const device float4 *atoms_f4 [[buffer(0)]],
             sum3(gh, gl, -((dv_lj + dv_el) * lam) * dxo);
         }
         for (uint s = 1u; s <= 2u; s++) {
-            float3 dxh = atoms_f4[o + s].xyz - hi;
+            Atom ah = atoms[o + s];
+            float3 dxh = (float3(ah.hi) - hi) + (float3(ah.lo) - li);
             float r2h = dxh.x * dxh.x + dxh.y * dxh.y + dxh.z * dxh.z;
             if (!(r2h > 0.0f)) {
                 gh = float3(NAN);

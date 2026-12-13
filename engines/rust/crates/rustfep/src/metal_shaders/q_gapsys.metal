@@ -572,20 +572,20 @@ kernel void q_reduce_gapsys(const device uint4 *q_reduce_slots [[buffer(0)]],
 }
 
 // ---------------------------------------------------------------------------
-// S3 Stage 1: Single-Pass Fixed-Point Gapsys Q-Pair Kernels
+// Stage PQ: Single-Pass 64-bit Fixed-Point (`2^35` + `2^28` spill) Gapsys Q-Pair Kernels
 // ---------------------------------------------------------------------------
-// Computes BOTH partner/water forces (exact 2-word `hi+lo` in `q_out`) and
-// Q-atom reaction forces (accumulated via single-`int3` SIMD + TG reduction
-// into `q_f_acc` at 2^35, 1 staggered atomic burst per TG per Q-state, exact
-// `0.000e+00` net internal force; rare `|f| > 120` terms spill to 64-bit `f_acc`).
+// Matches `q_beutler.metal` / `q_linear.metal` precision: 48-bit `(hi + lo)`
+// displacements and branchless `2^13 + 2^22 = 2^35` fixed-point sums into `q_out`
+// and L1-resident `q_f_acc` (exact `0.000e+00` net internal force; rare `|f|_1 > 256`
+// terms spill to 64-bit `f_acc` at `2^28`, and `|f| > 1e9` or nonfinite/overlap
+// flags `nonfinite_flag` + `NAN` for clean CPU f64 fallback).
 
 constant float Q_ACC_SCALE = 268435456.0f;
-constant float Q_ACC_INV = 1.0f / 268435456.0f;
-constant float Q_S18_SCALE = 262144.0f;
-constant float Q_S18_INV = 1.0f / 262144.0f;
-constant float Q_S17_SCALE = 131072.0f;
-constant float Q_S17_INV = 1.0f / 131072.0f;
 constant float Q_ACC_MAX = 1.0e9f;
+constant float G_Q_HI_SCALE = 8192.0f;
+constant float G_Q_HI_INV = 1.0f / 8192.0f;
+constant float G_Q35_SCALE = 34359738368.0f;
+constant float G_Q35_INV = 1.0f / 34359738368.0f;
 
 static inline bool q_f_quant3(float3 v, thread long3 &q) {
     if (!(isfinite(v.x) && isfinite(v.y) && isfinite(v.z)
@@ -620,7 +620,7 @@ static inline void q_f_acc_add3(device atomic_uint *f_acc, uint atom, long3 q) {
     q_f_acc_add1(f_acc, base + 2u, q.z);
 }
 
-// Cold-path spillover for `|f| > Q_LIM` or nonfinite `f`: kept out-of-line so the
+// Cold-path spillover for `|f|_1 > 256` or nonfinite `f`: kept out-of-line so the
 // hot inner loop never pays register pressure for `long(float)` or `f_acc` atomics.
 __attribute__((noinline))
 static bool q_spill_pair(float3 f,
@@ -638,8 +638,8 @@ static bool q_spill_pair(float3 f,
     return false;
 }
 
-static inline void q_write_long_s18(device float *q_out, uint atom,
-                                    long3 acc18, bool had_nan) {
+static inline void q_write_acc35(device float *q_out, uint atom,
+                                 long3 acc35, bool had_nan) {
     device float *r = q_out + 8u * atom;
     if (had_nan) {
         r[0] = NAN; r[1] = NAN; r[2] = NAN;
@@ -647,18 +647,18 @@ static inline void q_write_long_s18(device float *q_out, uint atom,
         r[6] = 0.0f; r[7] = 0.0f;
         return;
     }
-    float fxf = float(acc18.x), fyf = float(acc18.y), fzf = float(acc18.z);
-    float3 gh = float3(fxf, fyf, fzf) * Q_S18_INV;
-    float3 gl = float3(float(acc18.x - long(fxf)),
-                       float(acc18.y - long(fyf)),
-                       float(acc18.z - long(fzf))) * Q_S18_INV;
+    float fxf = float(acc35.x), fyf = float(acc35.y), fzf = float(acc35.z);
+    float3 gh = float3(fxf, fyf, fzf) * G_Q35_INV;
+    float3 gl = float3(float(acc35.x - long(fxf)),
+                       float(acc35.y - long(fyf)),
+                       float(acc35.z - long(fzf))) * G_Q35_INV;
     r[0] = gh.x; r[1] = gh.y; r[2] = gh.z;
     r[3] = gl.x; r[4] = gl.y; r[5] = gl.z;
     r[6] = 0.0f; r[7] = 0.0f;
 }
 
-static inline void q_flush_long_s17(device float *q_out, uint atom,
-                                    long3 acc17, bool first_tile, bool had_nan) {
+static inline void q_flush_acc35(device float *q_out, uint atom,
+                                 long3 acc35, bool first_tile, bool had_nan) {
     device float *r = q_out + 8u * atom;
     if (had_nan) {
         r[0] = NAN; r[1] = NAN; r[2] = NAN;
@@ -666,11 +666,11 @@ static inline void q_flush_long_s17(device float *q_out, uint atom,
         r[6] = 0.0f; r[7] = 0.0f;
         return;
     }
-    float fxf = float(acc17.x), fyf = float(acc17.y), fzf = float(acc17.z);
-    float3 ah = float3(fxf, fyf, fzf) * Q_S17_INV;
-    float3 al = float3(float(acc17.x - long(fxf)),
-                       float(acc17.y - long(fyf)),
-                       float(acc17.z - long(fzf))) * Q_S17_INV;
+    float fxf = float(acc35.x), fyf = float(acc35.y), fzf = float(acc35.z);
+    float3 ah = float3(fxf, fyf, fzf) * G_Q35_INV;
+    float3 al = float3(float(acc35.x - long(fxf)),
+                       float(acc35.y - long(fyf)),
+                       float(acc35.z - long(fzf))) * G_Q35_INV;
     if (first_tile) {
         r[0] = ah.x; r[1] = ah.y; r[2] = ah.z;
         r[3] = al.x; r[4] = al.y; r[5] = al.z;
@@ -754,8 +754,9 @@ static float qw_h_lj_dv(float r2, float ir2, float ir,
 
 // 1-pass Gapsys Q-solute forces (128-thread TG = 4 SIMD groups: 2 partner halves of
 // 32 partners x 2-way split over 128-state Q tile -> 196 warps, 1 tile on thrombin,
-// same 49 atomic flushes/Q-state, post-loop staggered `q_f_acc` flush).
-kernel void qp_forces_gapsys_1pass(const device float4 *atoms_f4 [[buffer(0)]],
+// 49 staggered `q_f_acc` flushes/Q-state; 48-bit `hi+lo` `dx`, `2^13 + 2^22 = 2^35`
+// fixed-point with L1 cap `256.0` and `2^28` spillover).
+kernel void qp_forces_gapsys_1pass(const device Atom *atoms [[buffer(0)]],
                                    const device QpQState *qstates [[buffer(1)]],
                                    const device float2 *qp_lj2 [[buffer(2)]],
                                    const device float *qp_rsoft2 [[buffer(3)]],
@@ -772,18 +773,13 @@ kernel void qp_forces_gapsys_1pass(const device float4 *atoms_f4 [[buffer(0)]],
                                    uint ltid [[thread_index_in_threadgroup]],
                                    ushort lane [[thread_index_in_simdgroup]],
                                    ushort sg_id [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float4 sh_qf[128u];
-    threadgroup float sh_rs2[128u];
-    threadgroup uint sh_atom[128u];
-    threadgroup uint sh_qidx[128u];
+    threadgroup float4 sh_hi_q[128u];     // [hi.xyz, q]
+    threadgroup float4 sh_lo_rs2[128u];   // [lo.xyz, rsoft2]
     threadgroup uint sh_ljrow[128u];
-    threadgroup int sh_qx[2u * 128u];
-    threadgroup int sh_qy[2u * 128u];
-    threadgroup int sh_qz[2u * 128u];
-    threadgroup long sh_px[128u];
-    threadgroup long sh_py[128u];
-    threadgroup long sh_pz[128u];
-    threadgroup uint sh_pnan[128u];
+    threadgroup long sh_qx[2u * 128u];    // reused after tile loop for partner reduction
+    threadgroup long sh_qy[2u * 128u];
+    threadgroup long sh_qz[2u * 128u];
+    threadgroup uchar sh_pnan[128u];
 
     uint half_id = uint(sg_id) >> 1u;
     uint qsplit = uint(sg_id) & 1u;
@@ -791,15 +787,16 @@ kernel void qp_forces_gapsys_1pass(const device float4 *atoms_f4 [[buffer(0)]],
     bool active = tid < qu.n_qp_partners;
     uint patom = 0u, ctyp = 0u;
     float qj_abs = 0.0f, qj = 0.0f;
-    float3 hj = float3(0.0f);
+    float3 hj = float3(0.0f), lj = float3(0.0f);
     if (active) {
         QpPartner pt = partners[tid];
         patom = pt.atom;
         ctyp = pt.ctyp;
         qj_abs = pt.qj_abs;
-        float4 aj0 = atoms_f4[patom];
-        hj = aj0.xyz;
-        qj = aj0.w;
+        Atom aj = atoms[patom];
+        hj = float3(aj.hi);
+        lj = float3(aj.lo);
+        qj = aj.q;
     }
     long3 acc_tot = long3(0L);
     bool had_nan = false;
@@ -808,83 +805,87 @@ kernel void qp_forces_gapsys_1pass(const device float4 *atoms_f4 [[buffer(0)]],
         uint tn = min(128u, qu.n_qp_q - k0);
         if (ltid < tn) {
             QpQState qa = qstates[k0 + ltid];
-            sh_atom[ltid] = qa.atom;
-            sh_qidx[ltid] = uint(q_atom_reduce_idx[qa.atom]);
+            Atom ai = atoms[qa.atom];
             sh_ljrow[ltid] = qa.lj_row;
-            sh_qf[ltid] = float4(atoms_f4[qa.atom].xyz, qa.q);
-            sh_rs2[ltid] = qp_rsoft2[k0 + ltid];
+            sh_hi_q[ltid] = float4(float3(ai.hi), qa.q);
+            sh_lo_rs2[ltid] = float4(float3(ai.lo), qp_rsoft2[k0 + ltid]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        int3 acc_tile = int3(0);
+        int3 acc_hi = int3(0), acc_lo = int3(0);
         for (uint m = qsplit; m < tn; m += 2u) {
-            float4 qf4 = sh_qf[m];
-            int3 qv = int3(0);
+            float4 hq = sh_hi_q[m];
+            float4 lrs = sh_lo_rs2[m];
+            int3 qh = int3(0), ql = int3(0);
             if (active) {
                 uint idx = sh_ljrow[m] * qu.n_qp_types + ctyp;
                 float2 lj2 = qp_lj2[idx];
-                float3 dx = hj - qf4.xyz;
+                float3 dx = (hj - hq.xyz) + (lj - lrs.xyz);
                 float r2 = dx.x * dx.x + dx.y * dx.y + dx.z * dx.z;
                 float ir = rsqrt(r2);
                 float ir2 = ir * ir;
-                float f_mag;
                 float dv;
-                if (r2 >= sh_rs2[m]) {
+                if (r2 >= lrs.w) {
                     float ir6 = ir2 * ir2 * ir2;
-                    f_mag = (-12.0f * lj2.x * (ir6 * ir6) + 6.0f * lj2.y * ir6 - (qf4.w * qj) * ir) * ir;
-                    dv = f_mag * ir;
+                    dv = (-12.0f * lj2.x * (ir6 * ir6) + 6.0f * lj2.y * ir6 - (hq.w * qj) * ir) * ir2;
                 } else {
                     dv = qp_soft_dv(r2, ir2, ir, k0 + m, idx, qj, qj_abs, qstates, qp_lj, qp_soft);
-                    f_mag = dv * (r2 * ir);
                 }
-                if (r2 > 0.0f && isfinite(r2) && fabs(f_mag) <= 120.0f) {
-                    qv = int3(rint((dv * Q_S18_SCALE) * dx));
-                    acc_tile += qv;
+                float3 f = (r2 > 0.0f) ? (dv * dx) : float3(NAN);
+                if ((fabs(f.x) + fabs(f.y) + fabs(f.z)) <= 256.0f) {
+                    float3 fh = rint(f * G_Q_HI_SCALE);
+                    qh = int3(fh);
+                    ql = int3(rint((f - fh * G_Q_HI_INV) * G_Q35_SCALE));
+                    acc_hi += qh;
+                    acc_lo += ql;
                 } else {
-                    float3 f = (r2 > 0.0f) ? (dv * dx) : float3(NAN);
-                    had_nan |= q_spill_pair(f, patom, sh_atom[m], f_acc, nonfinite_flag);
+                    had_nan |= q_spill_pair(f, patom, qstates[k0 + m].atom, f_acc, nonfinite_flag);
                 }
             }
-            int sx = simd_sum(qv.x), sy = simd_sum(qv.y), sz = simd_sum(qv.z);
+            int shx = simd_sum(qh.x), shy = simd_sum(qh.y), shz = simd_sum(qh.z);
+            int slx = simd_sum(ql.x), sly = simd_sum(ql.y), slz = simd_sum(ql.z);
             if (lane == 0u) {
                 uint slot = half_id * 128u + m;
-                sh_qx[slot] = sx;
-                sh_qy[slot] = sy;
-                sh_qz[slot] = sz;
+                sh_qx[slot] = (long(shx) << 22) + long(slx);
+                sh_qy[slot] = (long(shy) << 22) + long(sly);
+                sh_qz[slot] = (long(shz) << 22) + long(slz);
             }
         }
-        acc_tot += long3(acc_tile);
+        acc_tot += (long3(acc_hi) << 22) + long3(acc_lo);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+
         if (ltid < tn) {
             uint m = (ltid + tg_id) % tn;
-            long3 tot = (long3(sh_qx[m], sh_qy[m], sh_qz[m])
-                       + long3(sh_qx[128u + m], sh_qy[128u + m], sh_qz[128u + m])) << 17;
-            q_f_acc_add3(q_f_acc, sh_qidx[m], -tot);
+            uint qidx = uint(q_atom_reduce_idx[qstates[k0 + m].atom]);
+            long3 tot = long3(sh_qx[m] + sh_qx[128u + m],
+                              sh_qy[m] + sh_qy[128u + m],
+                              sh_qz[m] + sh_qz[128u + m]);
+            q_f_acc_add3(q_f_acc, qidx, -tot);
         }
-        if (k0 + 128u < qu.n_qp_q) {
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    sh_px[ltid] = acc_tot.x;
-    sh_py[ltid] = acc_tot.y;
-    sh_pz[ltid] = acc_tot.z;
-    sh_pnan[ltid] = uint(had_nan);
+
+    sh_qx[ltid] = acc_tot.x;
+    sh_qy[ltid] = acc_tot.y;
+    sh_qz[ltid] = acc_tot.z;
+    sh_pnan[ltid] = uchar(had_nan);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (qsplit == 0u && active) {
         uint s0 = half_id * 64u + uint(lane);
         uint s1 = s0 + 32u;
-        long3 tot = long3(sh_px[s0] + sh_px[s1],
-                          sh_py[s0] + sh_py[s1],
-                          sh_pz[s0] + sh_pz[s1]);
+        long3 tot = long3(sh_qx[s0] + sh_qx[s1],
+                          sh_qy[s0] + sh_qy[s1],
+                          sh_qz[s0] + sh_qz[s1]);
         bool any_nan = (sh_pnan[s0] | sh_pnan[s1]) != 0u;
-        q_write_long_s18(q_out, patom, tot, any_nan);
+        q_write_acc35(q_out, patom, tot, any_nan);
     }
 }
 
 // 1-pass whole-water Gapsys Q-water forces (128-thread TG = 4 SIMD groups sharing
-// 32 waters, splitting the 128-state Q tile 4 ways -> 128 warps on thrombin instead
-// of 32; post-loop staggered `q_f_acc` flush removes 64-bit atomics from inner loop).
-kernel void qw_forces_gapsys_1pass(const device float4 *atoms_f4 [[buffer(0)]],
+// 32 waters, splitting the 128-state Q tile 4 ways -> 128 warps on thrombin;
+// 48-bit `hi+lo` `dx`, `2^13 + 2^22 = 2^35` fixed-point with L1 cap `256.0` and
+// reused `sh_qx/qy/qz[128]` for O/H1/H2 reduction keeping TG memory <= 9.4 KB).
+kernel void qw_forces_gapsys_1pass(const device Atom *atoms [[buffer(0)]],
                                    const device QwQState *qstates [[buffer(1)]],
                                    const device QpLj *qw_h_lj [[buffer(2)]],
                                    const device QpSoft *qw_h_soft [[buffer(3)]],
@@ -901,81 +902,90 @@ kernel void qw_forces_gapsys_1pass(const device float4 *atoms_f4 [[buffer(0)]],
                                    ushort sg_id [[simdgroup_index_in_threadgroup]]) {
     threadgroup float4 sh_o[128u];    // [o_c12, o_c6, o_qq, max(o_rlj2, o_rq2)]
     threadgroup float2 sh_h[128u];    // [h_qq, h_rq2]
-    threadgroup float3 sh_hi[128u];
-    threadgroup uint sh_atom[128u];
-    threadgroup uint sh_qidx[128u];
-    threadgroup int sh_qx[128u];
-    threadgroup int sh_qy[128u];
-    threadgroup int sh_qz[128u];
-    threadgroup int sh_wo[4u * 96u];
-    threadgroup int sh_wh1[4u * 96u];
-    threadgroup int sh_wh2[4u * 96u];
-    threadgroup uint sh_wnan[4u * 32u];
+    threadgroup float sh_hix[128u];
+    threadgroup float sh_hiy[128u];
+    threadgroup float sh_hiz[128u];
+    threadgroup float sh_lox[128u];
+    threadgroup float sh_loy[128u];
+    threadgroup float sh_loz[128u];
+    threadgroup long sh_qx[128u];     // Q-atom tile sums, then reused for O/H1/H2 reduction
+    threadgroup long sh_qy[128u];
+    threadgroup long sh_qz[128u];
+    threadgroup uchar sh_wnan[128u];
 
     uint w = tg_id * 32u + uint(lane);
     bool active = w < qu.n_qw_waters;
     uint o = active ? qw_atoms[w] : 0u;
-    float3 ho = active ? atoms_f4[o].xyz : float3(0.0f);
-    float3 hh1 = active ? atoms_f4[o + 1u].xyz : float3(0.0f);
-    float3 hh2 = active ? atoms_f4[o + 2u].xyz : float3(0.0f);
+    float3 ho = float3(0.0f), lo = float3(0.0f);
+    float3 hh1 = float3(0.0f), lh1 = float3(0.0f);
+    float3 hh2 = float3(0.0f), lh2 = float3(0.0f);
+    if (active) {
+        Atom a0 = atoms[o];
+        Atom a1 = atoms[o + 1u];
+        Atom a2 = atoms[o + 2u];
+        ho = float3(a0.hi); lo = float3(a0.lo);
+        hh1 = float3(a1.hi); lh1 = float3(a1.lo);
+        hh2 = float3(a2.hi); lh2 = float3(a2.lo);
+    }
     bool any_h_lj = (qu.any_h_has_lj != 0u);
 
     for (uint k0 = 0u; k0 < qu.n_qw_q; k0 += 128u) {
         uint tn = min(128u, qu.n_qw_q - k0);
         if (ltid < tn) {
             QwQState qa = qstates[k0 + ltid];
-            sh_atom[ltid] = qa.atom;
-            sh_qidx[ltid] = uint(q_atom_reduce_idx[qa.atom]);
-            sh_hi[ltid] = atoms_f4[qa.atom].xyz;
+            Atom ai = atoms[qa.atom];
+            sh_hix[ltid] = ai.hi.x; sh_hiy[ltid] = ai.hi.y; sh_hiz[ltid] = ai.hi.z;
+            sh_lox[ltid] = ai.lo.x; sh_loy[ltid] = ai.lo.y; sh_loz[ltid] = ai.lo.z;
             sh_o[ltid] = float4(qa.o_c12, qa.o_c6, qa.o_qq, max(qa.o_rlj2, qa.o_rq2));
             sh_h[ltid] = float2(qa.h_qq, qa.h_rq2);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        int3 ao = int3(0), ah1 = int3(0), ah2 = int3(0);
-        uint nan_bits = 0u;
+        int3 ao_h = int3(0), ao_l = int3(0);
+        int3 ah1_h = int3(0), ah1_l = int3(0);
+        int3 ah2_h = int3(0), ah2_l = int3(0);
+        uchar nan_bits = 0u;
+
         for (uint m = uint(sg_id); m < tn; m += 4u) {
-            float3 hi = sh_hi[m];
+            float3 hi = float3(sh_hix[m], sh_hiy[m], sh_hiz[m]);
+            float3 li = float3(sh_lox[m], sh_loy[m], sh_loz[m]);
             float4 om = sh_o[m];
             float2 hm = sh_h[m];
-            int3 qtot = int3(0);
+            int3 qht = int3(0), qlt = int3(0);
             if (active) {
                 // Oxygen site
                 {
-                    float3 dx = ho - hi;
+                    float3 dx = (ho - hi) + (lo - li);
                     float r2 = dx.x * dx.x + dx.y * dx.y + dx.z * dx.z;
                     float ir = rsqrt(r2);
                     float ir2 = ir * ir;
-                    float f_mag, dv;
+                    float dv;
                     if (r2 >= om.w) {
                         float ir6 = ir2 * ir2 * ir2;
-                        f_mag = (-12.0f * om.x * (ir6 * ir6) + 6.0f * om.y * ir6 - om.z * ir) * ir;
-                        dv = f_mag * ir;
+                        dv = (-12.0f * om.x * (ir6 * ir6) + 6.0f * om.y * ir6 - om.z * ir) * ir2;
                     } else {
                         dv = qw_soft_o_dv(r2, ir2, ir, k0 + m, qstates);
-                        f_mag = dv * (r2 * ir);
                     }
-                    if (r2 > 0.0f && isfinite(r2) && fabs(f_mag) <= 120.0f) {
-                        int3 q = int3(rint((dv * Q_S17_SCALE) * dx));
-                        ao += q;
-                        qtot = q;
-                    } else {
-                        float3 f = (r2 > 0.0f) ? (dv * dx) : float3(NAN);
-                        if (q_spill_pair(f, o, sh_atom[m], f_acc, nonfinite_flag)) {
-                            nan_bits |= 1u;
-                        }
+                    float3 f = (r2 > 0.0f) ? (dv * dx) : float3(NAN);
+                    if ((fabs(f.x) + fabs(f.y) + fabs(f.z)) <= 256.0f) {
+                        float3 fh = rint(f * G_Q_HI_SCALE);
+                        int3 qh = int3(fh);
+                        int3 ql = int3(rint((f - fh * G_Q_HI_INV) * G_Q35_SCALE));
+                        ao_h += qh; ao_l += ql;
+                        qht = qh; qlt = ql;
+                    } else if (q_spill_pair(f, o, qstates[k0 + m].atom, f_acc, nonfinite_flag)) {
+                        nan_bits |= 1u;
                     }
                 }
                 // H1 site
                 {
-                    float3 dx = hh1 - hi;
+                    float3 dx = (hh1 - hi) + (lh1 - li);
                     float r2 = dx.x * dx.x + dx.y * dx.y + dx.z * dx.z;
                     float ir = rsqrt(r2);
                     float ir2 = ir * ir;
-                    float f_mag, dv;
+                    float dv;
                     if (r2 >= hm.y && !any_h_lj) {
-                        f_mag = -(hm.x * ir) * ir;
-                        dv = f_mag * ir;
+                        dv = -(hm.x * ir) * ir2;
                     } else {
                         dv = (r2 >= hm.y)
                             ? (-(hm.x * ir) * ir2)
@@ -983,29 +993,27 @@ kernel void qw_forces_gapsys_1pass(const device float4 *atoms_f4 [[buffer(0)]],
                         if (any_h_lj) {
                             dv += qw_h_lj_dv(r2, ir2, ir, k0 + m, qstates, qw_h_lj, qw_h_soft);
                         }
-                        f_mag = dv * (r2 * ir);
                     }
-                    if (r2 > 0.0f && isfinite(r2) && fabs(f_mag) <= 120.0f) {
-                        int3 q = int3(rint((dv * Q_S17_SCALE) * dx));
-                        ah1 += q;
-                        qtot += q;
-                    } else {
-                        float3 f = (r2 > 0.0f) ? (dv * dx) : float3(NAN);
-                        if (q_spill_pair(f, o + 1u, sh_atom[m], f_acc, nonfinite_flag)) {
-                            nan_bits |= 2u;
-                        }
+                    float3 f = (r2 > 0.0f) ? (dv * dx) : float3(NAN);
+                    if ((fabs(f.x) + fabs(f.y) + fabs(f.z)) <= 256.0f) {
+                        float3 fh = rint(f * G_Q_HI_SCALE);
+                        int3 qh = int3(fh);
+                        int3 ql = int3(rint((f - fh * G_Q_HI_INV) * G_Q35_SCALE));
+                        ah1_h += qh; ah1_l += ql;
+                        qht += qh; qlt += ql;
+                    } else if (q_spill_pair(f, o + 1u, qstates[k0 + m].atom, f_acc, nonfinite_flag)) {
+                        nan_bits |= 2u;
                     }
                 }
                 // H2 site
                 {
-                    float3 dx = hh2 - hi;
+                    float3 dx = (hh2 - hi) + (lh2 - li);
                     float r2 = dx.x * dx.x + dx.y * dx.y + dx.z * dx.z;
                     float ir = rsqrt(r2);
                     float ir2 = ir * ir;
-                    float f_mag, dv;
+                    float dv;
                     if (r2 >= hm.y && !any_h_lj) {
-                        f_mag = -(hm.x * ir) * ir;
-                        dv = f_mag * ir;
+                        dv = -(hm.x * ir) * ir2;
                     } else {
                         dv = (r2 >= hm.y)
                             ? (-(hm.x * ir) * ir2)
@@ -1013,66 +1021,82 @@ kernel void qw_forces_gapsys_1pass(const device float4 *atoms_f4 [[buffer(0)]],
                         if (any_h_lj) {
                             dv += qw_h_lj_dv(r2, ir2, ir, k0 + m, qstates, qw_h_lj, qw_h_soft);
                         }
-                        f_mag = dv * (r2 * ir);
                     }
-                    if (r2 > 0.0f && isfinite(r2) && fabs(f_mag) <= 120.0f) {
-                        int3 q = int3(rint((dv * Q_S17_SCALE) * dx));
-                        ah2 += q;
-                        qtot += q;
-                    } else {
-                        float3 f = (r2 > 0.0f) ? (dv * dx) : float3(NAN);
-                        if (q_spill_pair(f, o + 2u, sh_atom[m], f_acc, nonfinite_flag)) {
-                            nan_bits |= 4u;
-                        }
+                    float3 f = (r2 > 0.0f) ? (dv * dx) : float3(NAN);
+                    if ((fabs(f.x) + fabs(f.y) + fabs(f.z)) <= 256.0f) {
+                        float3 fh = rint(f * G_Q_HI_SCALE);
+                        int3 qh = int3(fh);
+                        int3 ql = int3(rint((f - fh * G_Q_HI_INV) * G_Q35_SCALE));
+                        ah2_h += qh; ah2_l += ql;
+                        qht += qh; qlt += ql;
+                    } else if (q_spill_pair(f, o + 2u, qstates[k0 + m].atom, f_acc, nonfinite_flag)) {
+                        nan_bits |= 4u;
                     }
                 }
             }
-            int sx = simd_sum(qtot.x), sy = simd_sum(qtot.y), sz = simd_sum(qtot.z);
+            int shx = simd_sum(qht.x), shy = simd_sum(qht.y), shz = simd_sum(qht.z);
+            int slx = simd_sum(qlt.x), sly = simd_sum(qlt.y), slz = simd_sum(qlt.z);
             if (lane == 0u) {
-                sh_qx[m] = sx;
-                sh_qy[m] = sy;
-                sh_qz[m] = sz;
+                sh_qx[m] = (long(shx) << 22) + long(slx);
+                sh_qy[m] = (long(shy) << 22) + long(sly);
+                sh_qz[m] = (long(shz) << 22) + long(slz);
             }
         }
-        uint wbase = uint(sg_id) * 96u + uint(lane) * 3u;
-        sh_wo[wbase + 0u] = ao.x;  sh_wo[wbase + 1u] = ao.y;  sh_wo[wbase + 2u] = ao.z;
-        sh_wh1[wbase + 0u] = ah1.x; sh_wh1[wbase + 1u] = ah1.y; sh_wh1[wbase + 2u] = ah1.z;
-        sh_wh2[wbase + 0u] = ah2.x; sh_wh2[wbase + 1u] = ah2.y; sh_wh2[wbase + 2u] = ah2.z;
-        sh_wnan[uint(sg_id) * 32u + uint(lane)] = nan_bits;
+        sh_wnan[ltid] = nan_bits;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (ltid < tn) {
             uint m = (ltid + tg_id) % tn;
-            long3 tot = long3(sh_qx[m], sh_qy[m], sh_qz[m]) << 18;
-            q_f_acc_add3(q_f_acc, sh_qidx[m], -tot);
+            uint qidx = uint(q_atom_reduce_idx[qstates[k0 + m].atom]);
+            q_f_acc_add3(q_f_acc, qidx, -long3(sh_qx[m], sh_qy[m], sh_qz[m]));
         }
-        if (active && sg_id < 3u) {
-            bool first_tile = (k0 == 0u);
-            uint nmask = sh_wnan[uint(lane)] | sh_wnan[32u + uint(lane)]
-                       | sh_wnan[64u + uint(lane)] | sh_wnan[96u + uint(lane)];
-            uint l3 = uint(lane) * 3u;
-            if (sg_id == 0u) {
-                long3 tot = long3(sh_wo[l3], sh_wo[l3 + 1u], sh_wo[l3 + 2u])
-                          + long3(sh_wo[96u + l3], sh_wo[97u + l3], sh_wo[98u + l3])
-                          + long3(sh_wo[192u + l3], sh_wo[193u + l3], sh_wo[194u + l3])
-                          + long3(sh_wo[288u + l3], sh_wo[289u + l3], sh_wo[290u + l3]);
-                q_flush_long_s17(q_out, o, tot, first_tile, (nmask & 1u) != 0u);
-            } else if (sg_id == 1u) {
-                long3 tot = long3(sh_wh1[l3], sh_wh1[l3 + 1u], sh_wh1[l3 + 2u])
-                          + long3(sh_wh1[96u + l3], sh_wh1[97u + l3], sh_wh1[98u + l3])
-                          + long3(sh_wh1[192u + l3], sh_wh1[193u + l3], sh_wh1[194u + l3])
-                          + long3(sh_wh1[288u + l3], sh_wh1[289u + l3], sh_wh1[290u + l3]);
-                q_flush_long_s17(q_out, o + 1u, tot, first_tile, (nmask & 2u) != 0u);
-            } else {
-                long3 tot = long3(sh_wh2[l3], sh_wh2[l3 + 1u], sh_wh2[l3 + 2u])
-                          + long3(sh_wh2[96u + l3], sh_wh2[97u + l3], sh_wh2[98u + l3])
-                          + long3(sh_wh2[192u + l3], sh_wh2[193u + l3], sh_wh2[194u + l3])
-                          + long3(sh_wh2[288u + l3], sh_wh2[289u + l3], sh_wh2[290u + l3]);
-                q_flush_long_s17(q_out, o + 2u, tot, first_tile, (nmask & 4u) != 0u);
-            }
-        }
-        if (k0 + 128u < qu.n_qw_q) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        bool first_tile = (k0 == 0u);
+        uchar nmask = (sg_id == 0u)
+            ? (sh_wnan[uint(lane)] | sh_wnan[32u + uint(lane)]
+               | sh_wnan[64u + uint(lane)] | sh_wnan[96u + uint(lane)])
+            : 0u;
+        {
+            long3 v = (long3(ao_h) << 22) + long3(ao_l);
+            sh_qx[ltid] = v.x; sh_qy[ltid] = v.y; sh_qz[ltid] = v.z;
             threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg_id == 0u && active) {
+                uint l = uint(lane);
+                long3 tot = long3(sh_qx[l] + sh_qx[32u + l] + sh_qx[64u + l] + sh_qx[96u + l],
+                                  sh_qy[l] + sh_qy[32u + l] + sh_qy[64u + l] + sh_qy[96u + l],
+                                  sh_qz[l] + sh_qz[32u + l] + sh_qz[64u + l] + sh_qz[96u + l]);
+                q_flush_acc35(q_out, o, tot, first_tile, (nmask & 1u) != 0u);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        {
+            long3 v = (long3(ah1_h) << 22) + long3(ah1_l);
+            sh_qx[ltid] = v.x; sh_qy[ltid] = v.y; sh_qz[ltid] = v.z;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg_id == 0u && active) {
+                uint l = uint(lane);
+                long3 tot = long3(sh_qx[l] + sh_qx[32u + l] + sh_qx[64u + l] + sh_qx[96u + l],
+                                  sh_qy[l] + sh_qy[32u + l] + sh_qy[64u + l] + sh_qy[96u + l],
+                                  sh_qz[l] + sh_qz[32u + l] + sh_qz[64u + l] + sh_qz[96u + l]);
+                q_flush_acc35(q_out, o + 1u, tot, first_tile, (nmask & 2u) != 0u);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        {
+            long3 v = (long3(ah2_h) << 22) + long3(ah2_l);
+            sh_qx[ltid] = v.x; sh_qy[ltid] = v.y; sh_qz[ltid] = v.z;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg_id == 0u && active) {
+                uint l = uint(lane);
+                long3 tot = long3(sh_qx[l] + sh_qx[32u + l] + sh_qx[64u + l] + sh_qx[96u + l],
+                                  sh_qy[l] + sh_qy[32u + l] + sh_qy[64u + l] + sh_qy[96u + l],
+                                  sh_qz[l] + sh_qz[32u + l] + sh_qz[64u + l] + sh_qz[96u + l]);
+                q_flush_acc35(q_out, o + 2u, tot, first_tile, (nmask & 4u) != 0u);
+            }
+            if (k0 + 128u < qu.n_qw_q) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
         }
     }
 }

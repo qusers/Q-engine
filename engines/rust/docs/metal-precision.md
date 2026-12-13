@@ -285,3 +285,42 @@ with the control and the G baseline. Reported: median and range per
 configuration, the difference of each stage from the one before it,
 and beside it the P0 table of that stage. No keep rule on speed: the
 user decides (PR-4).
+
+## PQ and PL kept (2026-12-13)
+
+Evaluator's run on the combined tree (`build/pqpl_gate.log`, patch
+`build/pqpl_final.patch`; the rebuild reproduces
+`build/rustfep_pl_candidate`, sha256 `127d7c97…`): fmt clean; clippy
+clean with and without `--features metal`; **`metal_gate` 56 passed, 0
+failed, 8 ignored**. `unsafe` added in `metal.rs` only, each use with a
+`SAFETY` comment.
+
+Seed-based 500-step NVE test, `|dUtot(100..500)|` in kcal/mol (CPU fast
+seeds 1–8 are the same on both trees, CPU outputs being byte-identical):
+
+| System | CPU range | Allowed | Metal, unmodified `73cf3ce` | Metal, PQ + PL |
+|---|---|---|---|---|
+| `gapsys_qb` | 253.4–317.3 | 189.6–381.2 | 335.5, 308.5, 296.2 | 308.3, 294.3, 286.5 |
+| `beutler_qb` | 228.2–276.2 | 180.3–324.1 | 258.7, 260.6, 242.2 | 270.6, 250.7, 220.3 |
+| `linear_qb` | 174.9–192.5 | 157.3–210.1 | 187.2, 187.8, 193.1 | 185.5, 178.0, 178.8 |
+| `linear_3s` | 185.7–208.6 | 162.8–231.5 | 198.0, 195.8, 205.3 | 198.9, 196.5, 202.4 |
+
+The test passes on both trees, as required. Its power: the allowed
+interval is ±23 % to ±38 % around the middle of the CPU range on the
+nonlinear systems, laxer than the old 20 % bound; the CPU alone spans
+±10 % across seeds, which is why one trajectory against one CPU sample
+was not a usable gate. The Tier B drift gate stays the stronger check.
+
+**Kept: PQ and PL (a, b, c).** Recorded with them:
+- PL rule (iv) not met on L's worst single component (3.76e-4 →
+  4.21e-4 kcal/mol/Å, +12 %; relative RMS unchanged). Reported to the
+  user with the timing.
+- The old `metal_c2_nve_500step` is an ignored diagnostic (user
+  decision); body and bound unchanged. It reads 1.240 on `beutler_qb`.
+- Untested limit: the list cut-off squared is an f32 constant, exact
+  for the 10 Å and 99 Å used here, not for a cut-off such as 10.2 Å.
+- The P0 diagnostic hooks are public library functions, not
+  test-gated, like the earlier check hooks of this branch.
+- Speed is not measured yet (sub-agent's screens only: Q-pair phase
+  0.039 → 0.054 ms per call, list + field rebuild 0.53 → 1.59 ms).
+- Tier B has not been rerun on this binary; that is part 3 of the goal.

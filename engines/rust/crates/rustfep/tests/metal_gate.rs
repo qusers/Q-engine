@@ -9740,6 +9740,7 @@ fn metal_c2_mid_batch_rollback() {
 /// C2(e): 500-step NVE energy conservation (`|dUtot(100..500)|` within 20% of
 /// CPU fast mode) for `gapsys_qb`, `beutler_qb`, `linear_qb`, and `linear_3s`.
 #[test]
+#[ignore = "diagnostic: single trajectory, superseded by metal_c2_nve_500step_seeds (docs/metal-precision.md)"]
 fn metal_c2_nve_500step() {
     const STEPS: usize = 500;
     let nve_edit = |s: &str| {
@@ -9822,6 +9823,150 @@ fn metal_c2_nve_500step() {
              (ratio={:.3})",
             dg / df.max(1e-12)
         );
+    }
+}
+
+/// C2(e) seed-based replacement: 500-step NVE `|dUtot(100..500)|` on `gapsys_qb`,
+/// `beutler_qb`, `linear_qb`, and `linear_3s` comparing Metal (seeds 0–2, seed 0
+/// unperturbed) against the spread of CPU fast mode (seeds 1–8), perturbed with
+/// `perturb(x, seed, 1e-6)`. Every Metal value must lie in `[lo - w, hi + w]`
+/// where `[lo, hi]` is the CPU range and `w = hi - lo`, and every Metal run must
+/// stay fully GPU-resident with no rollback (`docs/metal-precision.md`).
+#[test]
+fn metal_c2_nve_500step_seeds() {
+    const STEPS: usize = 500;
+    let nve_edit = |s: &str| {
+        s.replace(
+            "bath_coupling             10.0",
+            "bath_coupling             1.0e12",
+        )
+        .replace(
+            "bath_coupling             100.0",
+            "bath_coupling             1.0e12",
+        )
+    };
+    let run_cpu = |kind: &str, seed: u64| -> f64 {
+        let (mut sf, _, mut xf, mut vf) = c2_thrombin_system(kind, STEPS, nve_edit);
+        sf.set_metal(false).unwrap();
+        sf.set_fast(true);
+        if seed > 0 {
+            perturb(&mut xf, seed, 1e-6);
+        }
+        sf.begin_md_run(&mut vf);
+        sf.temperature(&mut vf);
+        let nb = sf.nb_cycle;
+        let (mut f100, mut f500) = (0.0f64, 0.0f64);
+        for s in 0..STEPS {
+            if s.is_multiple_of(nb) {
+                sf.make_pair_lists(&xf);
+            }
+            let (e, t) = sf.step(s, &mut xf, &mut vf).unwrap();
+            if s == 100 {
+                f100 = e.totals(&sf.lambdas).potential + t.kinetic;
+            }
+            if s == 499 {
+                f500 = e.totals(&sf.lambdas).potential + t.kinetic;
+            }
+        }
+        let d = (f500 - f100).abs();
+        assert!(
+            d.is_finite(),
+            "C2(e) seeds {kind} CPU seed {seed}: nonfinite |dUtot|"
+        );
+        d
+    };
+    let run_metal = |kind: &str, seed: u64| -> f64 {
+        let (mut sg, _, mut xg, mut vg) = c2_thrombin_system(kind, STEPS, nve_edit);
+        sg.set_metal(true).unwrap();
+        if seed > 0 {
+            perturb(&mut xg, seed, 1e-6);
+        }
+        sg.begin_md_run(&mut vg);
+        sg.temperature(&mut vg);
+        let nb = sg.nb_cycle;
+        let (mut g100, mut g500) = (0.0f64, 0.0f64);
+        let mut step = 0usize;
+        let mut n_batches = 0usize;
+        while step < STEPS {
+            let chunk = (STEPS - step).min(100);
+            let specs: Vec<_> = (0..chunk)
+                .map(|k| {
+                    let s = step + k;
+                    rustfep::md::GpuBatchStepSpec {
+                        observed: s == 100 || s == 499,
+                        foreign: false,
+                        want_trj: false,
+                        want_grms: false,
+                        rebuild_lists: s.is_multiple_of(nb),
+                    }
+                })
+                .collect();
+            let outs = sg
+                .step_gpu_batch(step, &specs, &mut xg, &mut vg)
+                .unwrap()
+                .unwrap_or_else(|| {
+                    panic!("C2(e) seeds {kind} Metal seed {seed}: GPU batch did not activate")
+                });
+            for (k, o) in outs.iter().enumerate() {
+                let s = step + k;
+                if s == 100 {
+                    g100 = o.energies.as_ref().unwrap().totals(&sg.lambdas).potential
+                        + o.temperatures.kinetic;
+                }
+                if s == 499 {
+                    g500 = o.energies.as_ref().unwrap().totals(&sg.lambdas).potential
+                        + o.temperatures.kinetic;
+                }
+            }
+            step += chunk;
+            n_batches += 1;
+        }
+        let (_, rep) = sg.metal_report().unwrap();
+        assert!(
+            rep.contains("0 list rebuilds")
+                && rep.contains(&format!(
+                    "GPU resident batches: {n_batches} batches ({STEPS} steps,"
+                ))
+                && rep.contains(&format!("GPU list+LRF rebuilds: {} rebuilds", STEPS / nb))
+                && rep.contains("0 rollbacks"),
+            "C2(e) seeds {kind} Metal seed {seed}: not fully GPU-resident without rollback:\n{rep}"
+        );
+        let d = (g500 - g100).abs();
+        assert!(
+            d.is_finite(),
+            "C2(e) seeds {kind} Metal seed {seed}: nonfinite |dUtot|"
+        );
+        d
+    };
+
+    for kind in ["gapsys_qb", "beutler_qb", "linear_qb", "linear_3s"] {
+        let cpu: Vec<f64> = (1u64..=8).map(|s| run_cpu(kind, s)).collect();
+        let metal: Vec<f64> = (0u64..=2).map(|s| run_metal(kind, s)).collect();
+        let lo = cpu.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = cpu.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let w = hi - lo;
+        let allowed_lo = lo - w;
+        let allowed_hi = hi + w;
+        let fmt_vals = |vs: &[f64]| -> String {
+            vs.iter()
+                .map(|v| format!("{v:.4}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        println!(
+            "C2(e) seeds {kind} |dUtot(100..500)| (kcal/mol):\n  \
+             CPU fast (seeds 1..=8): [{}]\n  \
+             CPU range: [{lo:.4}, {hi:.4}] (width {w:.4}); allowed: [{allowed_lo:.4}, {allowed_hi:.4}]\n  \
+             Metal    (seeds 0..=2): [{}]",
+            fmt_vals(&cpu),
+            fmt_vals(&metal),
+        );
+        for (seed, &m) in metal.iter().enumerate() {
+            assert!(
+                (allowed_lo..=allowed_hi).contains(&m),
+                "C2(e) seeds {kind}: Metal seed {seed} |dUtot|={m:.4} outside allowed [{allowed_lo:.4}, {allowed_hi:.4}] (CPU range [{lo:.4}, {hi:.4}], width {w:.4})"
+            );
+        }
     }
 }
 
@@ -11688,4 +11833,725 @@ fn metal_output_interval_invariance() {
              final.re, energy rows at all common steps, and matching run.dcd byte-identical"
         );
     }
+}
+
+/// Stage P0 per-term force-error diagnostic (`docs/metal-precision.md`):
+/// evaluates each term class (`pp`, `pw`, `ww`, `Q pairs`, `bonds`, `angles`,
+/// `torsions`, `impropers`, `LRF`, `restraints+boundary`, plus sub-classes and
+/// GPU-built LRF) in isolation on the production GPU kernels against the f64
+/// CPU code at the exact 66 steps (`26..=58` and `100..=132`) of
+/// `metal_dense_oracle` on Gapsys (G), Beutler (B), and Linear (L).
+#[test]
+#[ignore = "diagnostic: P0 per-term GPU vs f64 CPU force error on G, B, L (docs/metal-precision.md)"]
+fn metal_p0_term_force_diagnostic() {
+    const STEPS: usize = 133;
+    const STRETCH_1: std::ops::RangeInclusive<usize> = 26..=58;
+    const STRETCH_2: std::ops::RangeInclusive<usize> = 100..=132;
+
+    #[derive(Default, Clone)]
+    struct ClassAccum {
+        worst_rel_rms: f64,
+        worst_rel_step: usize,
+        worst_comp: f64,
+        worst_comp_step: usize,
+        worst_comp_atom: usize,
+        worst_tot_rel: f64,
+        sum_diff_sq: f64,
+        sum_ref_sq: f64,
+        steps: usize,
+    }
+
+    impl ClassAccum {
+        fn record(&mut self, step: usize, gpu: &[f64], cpu: &[f64], cpu_tot_norm: f64) {
+            let mut diff_sq = 0.0f64;
+            let mut ref_sq = 0.0f64;
+            let mut comp_max = 0.0f64;
+            let mut comp_atom = 0usize;
+            for (idx, (&g, &c)) in gpu.iter().zip(cpu).enumerate() {
+                let d = (g - c).abs();
+                diff_sq += d * d;
+                ref_sq += c * c;
+                if d > comp_max {
+                    comp_max = d;
+                    comp_atom = idx / 3;
+                }
+            }
+            let rel = if ref_sq > 0.0 {
+                (diff_sq / ref_sq).sqrt()
+            } else {
+                0.0
+            };
+            let tot_rel = if cpu_tot_norm > 0.0 {
+                diff_sq.sqrt() / cpu_tot_norm
+            } else {
+                0.0
+            };
+            if rel > self.worst_rel_rms {
+                self.worst_rel_rms = rel;
+                self.worst_rel_step = step;
+            }
+            if comp_max > self.worst_comp {
+                self.worst_comp = comp_max;
+                self.worst_comp_step = step;
+                self.worst_comp_atom = comp_atom;
+            }
+            if tot_rel > self.worst_tot_rel {
+                self.worst_tot_rel = tot_rel;
+            }
+            self.sum_diff_sq += diff_sq;
+            self.sum_ref_sq += ref_sq;
+            self.steps += 1;
+        }
+
+        fn pooled_rel_rms(&self) -> f64 {
+            if self.sum_ref_sq > 0.0 {
+                (self.sum_diff_sq / self.sum_ref_sq).sqrt()
+            } else {
+                0.0
+            }
+        }
+
+        fn rms_force_norm(&self) -> f64 {
+            if self.steps > 0 {
+                (self.sum_ref_sq / self.steps as f64).sqrt()
+            } else {
+                0.0
+            }
+        }
+    }
+
+    let add_vecs = |slices: &[&[f64]]| -> Vec<f64> {
+        let len = slices[0].len();
+        let mut out = vec![0.0; len];
+        for s in slices {
+            for (o, &v) in out.iter_mut().zip(*s) {
+                *o += v;
+            }
+        }
+        out
+    };
+
+    const MAIN_NAMES: [&str; 11] = [
+        "pp (solute-solute)",
+        "pw (solute-water)",
+        "ww (water-water)",
+        "Q pairs (all)",
+        "bonds",
+        "angles",
+        "torsions",
+        "impropers",
+        "LRF (oracle)",
+        "restraints+boundary",
+        "TOTAL (dense oracle)",
+    ];
+    const SUB_NAMES: [&str; 6] = [
+        "  Q-P (1-pass)",
+        "  Q-W (1-pass)",
+        "  Q-Q (+1-4/fallback)",
+        "  restraints+radial",
+        "  watpol",
+        "  LRF (GPU-built)",
+    ];
+
+    for (tag, kind) in [("G", "gapsys"), ("B", "beutler"), ("L", "linear")] {
+        let (mut sys, _, mut x, mut v) = c1_thrombin_system(kind, STEPS, str::to_string);
+        let (mut oracle, _, _, _) = c1_thrombin_system(kind, STEPS, str::to_string);
+        let (mut lrf_oracle, _, _, _) = c1_thrombin_system(kind, STEPS, str::to_string);
+        sys.set_metal(true).unwrap();
+        oracle.set_metal(true).unwrap();
+        lrf_oracle.set_metal(true).unwrap();
+        sys.begin_md_run(&mut v);
+        sys.temperature(&mut v);
+
+        let nb = sys.nb_cycle;
+        let has_foreign = sys.foreign.is_some();
+        let shells_0 = sys.restraints.shells.clone();
+
+        let mut x_before: std::collections::BTreeMap<usize, Vec<f64>> =
+            std::collections::BTreeMap::new();
+        let mut tfree_before: std::collections::BTreeMap<usize, f64> =
+            std::collections::BTreeMap::new();
+
+        // Exact same two GPU batches as `metal_dense_oracle`.
+        let specs1: Vec<_> = (0usize..100)
+            .map(|s| rustfep::md::GpuBatchStepSpec {
+                observed: s.is_multiple_of(25) || (s > 0 && s.is_multiple_of(10)),
+                foreign: has_foreign && s > 0 && s.is_multiple_of(10),
+                want_trj: (24..=57).contains(&s),
+                want_grms: false,
+                rebuild_lists: s.is_multiple_of(nb),
+            })
+            .collect();
+        let outs1 = sys
+            .step_gpu_batch(0, &specs1, &mut x, &mut v)
+            .unwrap()
+            .unwrap_or_else(|| panic!("P0 {tag}: batch 1 did not activate"));
+        for (s, out) in outs1.iter().enumerate().take(58).skip(24) {
+            x_before.insert(s + 1, out.trj_x.clone().expect("batch 1 trj_x"));
+            tfree_before.insert(s + 1, out.temperatures.tfree);
+        }
+        let shells_before_100 = sys.restraints.shells.clone();
+        x_before.insert(100, x.clone());
+        tfree_before.insert(100, sys.last_tfree);
+
+        let specs2: Vec<_> = (100..STEPS)
+            .map(|s| rustfep::md::GpuBatchStepSpec {
+                observed: s.is_multiple_of(25) || (s > 0 && s.is_multiple_of(10)),
+                foreign: has_foreign && s > 0 && s.is_multiple_of(10),
+                want_trj: (100..=131).contains(&s),
+                want_grms: false,
+                rebuild_lists: s.is_multiple_of(nb),
+            })
+            .collect();
+        let outs2 = sys
+            .step_gpu_batch(100, &specs2, &mut x, &mut v)
+            .unwrap()
+            .unwrap_or_else(|| panic!("P0 {tag}: batch 2 did not activate"));
+        for (offset, out) in outs2.iter().enumerate().take(32) {
+            let s = 100 + offset;
+            x_before.insert(s + 1, out.trj_x.clone().expect("batch 2 trj_x"));
+            tfree_before.insert(s + 1, out.temperatures.tfree);
+        }
+        let shells_after_100 = sys.restraints.shells.clone();
+
+        let mut main_acc = vec![ClassAccum::default(); MAIN_NAMES.len()];
+        let mut sub_acc = vec![ClassAccum::default(); SUB_NAMES.len()];
+        let mut max_cpu_closure = 0.0f64;
+        let mut max_gpu_closure = 0.0f64;
+
+        for range in [STRETCH_1, STRETCH_2] {
+            let mut cur_epoch = usize::MAX;
+            for s in range {
+                let ep = (s / nb) * nb;
+                if ep != cur_epoch {
+                    let x_ep = x_before.get(&ep).expect("epoch start snapshot");
+                    oracle.make_pair_lists(x_ep);
+                    lrf_oracle.make_pair_lists(x_ep);
+                    assert!(
+                        lrf_oracle.metal_rebuild_gpu_lrf_at(x_ep),
+                        "P0 {tag}: GPU LRF rebuild failed at epoch {ep}"
+                    );
+                    cur_epoch = ep;
+                }
+                let x_enter = x_before.get(&s).expect("step entry snapshot");
+                let tf = *tfree_before.get(&s).expect("step entry tfree");
+                let sh = if s < 100 {
+                    shells_0.clone()
+                } else if s == 100 {
+                    shells_before_100.clone()
+                } else {
+                    shells_after_100.clone()
+                };
+                oracle.last_tfree = tf;
+                oracle.restraints.shells = sh.clone();
+                lrf_oracle.last_tfree = tf;
+                lrf_oracle.restraints.shells = sh;
+
+                let bd = oracle
+                    .metal_term_force_breakdown(s, x_enter)
+                    .unwrap_or_else(|| panic!("P0 {tag} step {s}: breakdown inactive"));
+                let (lrf_gpu_built, lrf_cpu_built) = lrf_oracle
+                    .metal_lrf_only_check(s, x_enter)
+                    .unwrap_or_else(|| panic!("P0 {tag} step {s}: GPU LRF check inactive"));
+
+                let q_all_gpu = add_vecs(&[&bd.qp_gpu, &bd.qw_gpu, &bd.qq_gpu]);
+                let q_all_cpu = add_vecs(&[&bd.qp_cpu, &bd.qw_cpu, &bd.qq_cpu]);
+                let rb_gpu = add_vecs(&[&bd.restraints_radial_gpu, &bd.watpol_gpu]);
+                let rb_cpu = add_vecs(&[&bd.restraints_radial_cpu, &bd.watpol_cpu]);
+
+                // Completeness check: sum of the 10 classes must match TOTAL on both CPU and GPU.
+                let sum_cpu = add_vecs(&[
+                    &bd.pp_cpu,
+                    &bd.pw_cpu,
+                    &bd.ww_cpu,
+                    &q_all_cpu,
+                    &bd.bonds_cpu,
+                    &bd.angles_cpu,
+                    &bd.torsions_cpu,
+                    &bd.impropers_cpu,
+                    &bd.lrf_cpu,
+                    &rb_cpu,
+                ]);
+                let sum_gpu = add_vecs(&[
+                    &bd.pp_gpu,
+                    &bd.pw_gpu,
+                    &bd.ww_gpu,
+                    &q_all_gpu,
+                    &bd.bonds_gpu,
+                    &bd.angles_gpu,
+                    &bd.torsions_gpu,
+                    &bd.impropers_gpu,
+                    &bd.lrf_gpu,
+                    &rb_gpu,
+                ]);
+                let cpu_closure = rel_rms_error(&sum_cpu, &bd.cpu_total);
+                let gpu_closure = rel_rms_error(&sum_gpu, &bd.gpu_total);
+                max_cpu_closure = max_cpu_closure.max(cpu_closure);
+                max_gpu_closure = max_gpu_closure.max(gpu_closure);
+                assert!(
+                    cpu_closure < 1e-11,
+                    "P0 {tag} step {s}: CPU sum-of-classes mismatch {cpu_closure:.3e}"
+                );
+                assert!(
+                    gpu_closure < 1e-11,
+                    "P0 {tag} step {s}: GPU sum-of-classes mismatch {gpu_closure:.3e}"
+                );
+
+                let cpu_tot_norm = norm(&bd.cpu_total);
+                let main_pairs: [(&[f64], &[f64]); 11] = [
+                    (&bd.pp_gpu, &bd.pp_cpu),
+                    (&bd.pw_gpu, &bd.pw_cpu),
+                    (&bd.ww_gpu, &bd.ww_cpu),
+                    (&q_all_gpu, &q_all_cpu),
+                    (&bd.bonds_gpu, &bd.bonds_cpu),
+                    (&bd.angles_gpu, &bd.angles_cpu),
+                    (&bd.torsions_gpu, &bd.torsions_cpu),
+                    (&bd.impropers_gpu, &bd.impropers_cpu),
+                    (&bd.lrf_gpu, &bd.lrf_cpu),
+                    (&rb_gpu, &rb_cpu),
+                    (&bd.gpu_total, &bd.cpu_total),
+                ];
+                for (acc, (g, c)) in main_acc.iter_mut().zip(main_pairs) {
+                    acc.record(s, g, c, cpu_tot_norm);
+                }
+
+                let sub_pairs: [(&[f64], &[f64]); 6] = [
+                    (&bd.qp_gpu, &bd.qp_cpu),
+                    (&bd.qw_gpu, &bd.qw_cpu),
+                    (&bd.qq_gpu, &bd.qq_cpu),
+                    (&bd.restraints_radial_gpu, &bd.restraints_radial_cpu),
+                    (&bd.watpol_gpu, &bd.watpol_cpu),
+                    (&lrf_gpu_built, &lrf_cpu_built),
+                ];
+                for (acc, (g, c)) in sub_acc.iter_mut().zip(sub_pairs) {
+                    acc.record(s, g, c, cpu_tot_norm);
+                }
+            }
+        }
+
+        let tot_err_sq = main_acc[10].sum_diff_sq;
+        println!(
+            "\n=== P0 per-term force error: {tag} ({kind}, 66 dense-oracle steps: 26..=58 & 100..=132) ==="
+        );
+        println!(
+            "closure: max ||sum(classes)-total||/||total||: CPU {max_cpu_closure:.3e}, GPU {max_gpu_closure:.3e}"
+        );
+        println!(
+            "{:<22} | {:>10} | {:>10} | {:>12} | {:>14} | {:>10} | {:>9}",
+            "class",
+            "worst_rel",
+            "pooled_rel",
+            "worst_|dFc|",
+            "worst(step,at)",
+            "rms_||F||",
+            "err_share"
+        );
+        println!("{:-<103}", "");
+        for (name, acc) in MAIN_NAMES.iter().zip(&main_acc) {
+            let share = if tot_err_sq > 0.0 {
+                (acc.sum_diff_sq / tot_err_sq).sqrt()
+            } else {
+                0.0
+            };
+            println!(
+                "{:<22} | {:>10.3e} | {:>10.3e} | {:>12.3e} | {:>14} | {:>10.2e} | {:>8.1}%",
+                name,
+                acc.worst_rel_rms,
+                acc.pooled_rel_rms(),
+                acc.worst_comp,
+                format!("({},{})", acc.worst_comp_step, acc.worst_comp_atom),
+                acc.rms_force_norm(),
+                100.0 * share,
+            );
+        }
+        println!("{:-<103}", "");
+        for (name, acc) in SUB_NAMES.iter().zip(&sub_acc) {
+            let share = if tot_err_sq > 0.0 {
+                (acc.sum_diff_sq / tot_err_sq).sqrt()
+            } else {
+                0.0
+            };
+            println!(
+                "{:<22} | {:>10.3e} | {:>10.3e} | {:>12.3e} | {:>14} | {:>10.2e} | {:>8.1}%",
+                name,
+                acc.worst_rel_rms,
+                acc.pooled_rel_rms(),
+                acc.worst_comp,
+                format!("({},{})", acc.worst_comp_step, acc.worst_comp_atom),
+                acc.rms_force_norm(),
+                100.0 * share,
+            );
+        }
+    }
+}
+
+/// Stage PQ overflow-guard test for `qp_forces_gapsys_1pass` and
+/// `qw_forces_gapsys_1pass`:
+/// 1. Forces in the spillover band (`256 < |f|_1 < 1e9` kcal/mol/Å) on both
+///    Q-P and Q-W spill cleanly into 64-bit `f_acc` (`2^28`), matching f64 CPU
+///    forces on both atoms with exact zero net force.
+/// 2. Forces exceeding `Q_ACC_MAX` (`1e9` kcal/mol/Å) or exact overlap
+///    (`r2 == 0`) flag `nonfinite_flag` and route the step cleanly to the f64
+///    CPU fallback (`full_nonfinite` incremented, matching CPU exact forces).
+#[test]
+fn metal_pq_gapsys_q_overflow_guard() {
+    // At the Gapsys endpoint (`lambdas = 1.0 0.0`), the coupled state-0 Q-atoms
+    // have `r_lj = 0` (hard LJ), so close contacts sweep cleanly through BOTH
+    // `256 < |f|_1 < 1e9` (spillover to 64-bit `f_acc`) and `|f|_1 > 1e9`
+    // (`Q_ACC_MAX` overflow -> CPU f64 fallback).
+    let make_ep = |src: &str| {
+        src.replace("0.500 0.500", "1.000 0.000")
+            .replace("0.408\n0.500\n0.592", "0.000\n0.500")
+    };
+    let (mut sys_ep, _, x_ep, _) = c1_thrombin_system("gapsys", 10, make_ep);
+    sys_ep.set_metal(true).unwrap();
+    sys_ep.make_pair_lists(&x_ep);
+
+    let chk0 = sys_ep.metal_c1_q_check(&x_ep).unwrap();
+    assert!(chk0.active, "PQ overflow test: Gapsys Q kernel inactive");
+    let iqseq = sys_ep.q.as_ref().unwrap().0.iqseq.clone();
+    let p_atom = (0..sys_ep.nat_solute)
+        .find(|&a| {
+            !iqseq.contains(&a)
+                && sys_ep.shake.winv[a] < 0.1
+                && (0..3).any(|c| chk0.cpu_grad[3 * a + c].abs() > 1.0e-6)
+        })
+        .expect("PQ overflow test: no active heavy Q-P solute partner");
+    let w_o = (sys_ep.nat_solute..sys_ep.natom)
+        .step_by(3)
+        .find(|&a| (0..3).any(|c| chk0.cpu_grad[3 * a + c].abs() > 1.0e-6))
+        .expect("PQ overflow test: no active Q-W water oxygen");
+    // Pick a coupled heavy Q-atom (nonzero force at `1.0 0.0`) that sits on the
+    // outside of the Q-region so moving a partner radially outward only approaches `q_atom`.
+    let q_center = [
+        iqseq.iter().map(|&a| x_ep[3 * a]).sum::<f64>() / iqseq.len() as f64,
+        iqseq.iter().map(|&a| x_ep[3 * a + 1]).sum::<f64>() / iqseq.len() as f64,
+        iqseq.iter().map(|&a| x_ep[3 * a + 2]).sum::<f64>() / iqseq.len() as f64,
+    ];
+    let q_atom = iqseq
+        .iter()
+        .copied()
+        .filter(|&qa| {
+            sys_ep.shake.winv[qa] < 0.1 && (0..3).any(|c| chk0.cpu_grad[3 * qa + c].abs() > 1.0e-4)
+        })
+        .max_by(|&a, &b| {
+            let r2 = |i: usize| {
+                (0..3)
+                    .map(|c| {
+                        let d = x_ep[3 * i + c] - q_center[c];
+                        d * d
+                    })
+                    .sum::<f64>()
+            };
+            r2(a).partial_cmp(&r2(b)).unwrap()
+        })
+        .expect("PQ overflow test: no coupled heavy Q-atom found");
+    let raw_out = [
+        x_ep[3 * q_atom] - q_center[0],
+        x_ep[3 * q_atom + 1] - q_center[1],
+        x_ep[3 * q_atom + 2] - q_center[2],
+    ];
+    let out_len =
+        (raw_out[0] * raw_out[0] + raw_out[1] * raw_out[1] + raw_out[2] * raw_out[2]).sqrt();
+    let out_dir = [
+        raw_out[0] / out_len,
+        raw_out[1] / out_len,
+        raw_out[2] / out_len,
+    ];
+    assert_ne!(q_atom, p_atom);
+    assert_ne!(q_atom, w_o);
+
+    // 1. Spillover test (`256 < |f|_1 < 1e9`): move a solute partner and a water
+    //    oxygen along `out_dir` from `q_atom` until `|F_target|_1` lies in `[500, 1e6]`,
+    //    tripping the `<= 256` fast-path L1 cap into 64-bit `f_acc` (`2^28`).
+    for (label, target_atom) in [("Q-P spillover", p_atom), ("Q-W spillover", w_o)] {
+        let mut x_spill = x_ep.clone();
+        let mut chosen_r = None;
+        for step in 0..24 {
+            let dr = 2.6 - 0.08 * (step as f64);
+            x_spill[3 * target_atom] = x_ep[3 * q_atom] + out_dir[0] * dr;
+            x_spill[3 * target_atom + 1] = x_ep[3 * q_atom + 1] + out_dir[1] * dr;
+            x_spill[3 * target_atom + 2] = x_ep[3 * q_atom + 2] + out_dir[2] * dr;
+            let chk = sys_ep.metal_c1_q_check(&x_spill).unwrap();
+            let l1: f64 = (0..3)
+                .map(|c| chk.cpu_grad[3 * target_atom + c].abs())
+                .sum();
+            if (500.0..1.0e6).contains(&l1) {
+                chosen_r = Some((dr, l1, chk));
+                break;
+            }
+        }
+        let (dr, l1, chk) = chosen_r.unwrap_or_else(|| {
+            panic!("PQ {label}: could not find close-contact radius producing 500..1e6 force")
+        });
+        assert!(
+            chk.gpu_grad.iter().all(|v| v.is_finite()),
+            "PQ {label} (dr={dr}): spillover produced nonfinite GPU force"
+        );
+        let rel = rel_rms_error(&chk.gpu_grad, &chk.cpu_grad);
+        let target_err: f64 = (0..3)
+            .map(|c| (chk.gpu_grad[3 * target_atom + c] - chk.cpu_grad[3 * target_atom + c]).abs())
+            .fold(0.0, f64::max);
+        let q_err: f64 = (0..3)
+            .map(|c| (chk.gpu_grad[3 * q_atom + c] - chk.cpu_grad[3 * q_atom + c]).abs())
+            .fold(0.0, f64::max);
+        let mut net = 0.0f64;
+        for c in 0..3 {
+            let s: f64 = chk.gpu_grad.iter().skip(c).step_by(3).sum();
+            net = net.max(s.abs());
+        }
+        println!(
+            "PQ {label} (dr={dr} A, |F_target|_1={l1:.1} kcal/mol/A): rel_rms={rel:.3e}, \
+             target_err={target_err:.3e}, q_err={q_err:.3e}, net={net:.3e}"
+        );
+        assert!(rel < 5e-6, "PQ {label}: rel_rms {rel:.3e} >= 5e-6");
+        assert!(
+            target_err < 1e-5 * l1 + 1e-4,
+            "PQ {label}: target atom err {target_err:.3e} too large for |F|={l1:.1}"
+        );
+        assert!(
+            q_err < 1e-5 * l1 + 1e-4,
+            "PQ {label}: Q-atom err {q_err:.3e} too large for |F|={l1:.1}"
+        );
+        assert!(
+            net < 1e-4,
+            "PQ {label}: Newton's 3rd law violated (net={net:.3e})"
+        );
+    }
+
+    // 2. Extreme close contact (`r = 0.2 A`) at endpoint on BOTH Q-P and Q-W ->
+    //    finite in f64 CPU (`|f| >> 1e9`), overflows `Q_ACC_MAX` on GPU ->
+    //    `nonfinite_flag` trips and `pot_energy` routes cleanly to f64 CPU fallback.
+    for (idx, (label, target_atom)) in [("Q-P Q_ACC_MAX", p_atom), ("Q-W Q_ACC_MAX", w_o)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut x_huge = x_ep.clone();
+        x_huge[3 * target_atom] = x_ep[3 * q_atom] + out_dir[0] * 0.2;
+        x_huge[3 * target_atom + 1] = x_ep[3 * q_atom + 1] + out_dir[1] * 0.2;
+        x_huge[3 * target_atom + 2] = x_ep[3 * q_atom + 2] + out_dir[2] * 0.2;
+        let chk_huge = sys_ep.metal_c1_q_check(&x_huge).unwrap();
+        let cpu_l1: f64 = (0..3)
+            .map(|c| chk_huge.cpu_grad[3 * target_atom + c].abs())
+            .sum();
+        assert!(
+            cpu_l1 > 1.0e9,
+            "PQ {label}: expected |F_q_cpu|_1 > 1e9, got {cpu_l1:.3e}"
+        );
+        assert!(
+            chk_huge.gpu_grad.iter().any(|v| !v.is_finite()),
+            "PQ {label}: huge force ({cpu_l1:.3e}) did not trip Q_ACC_MAX overflow guard"
+        );
+        let (mut cpu_ref, _, _, _) = c1_thrombin_system("gapsys", 10, make_ep);
+        cpu_ref.set_metal(false).unwrap();
+        cpu_ref.set_fast(true);
+        cpu_ref.make_pair_lists(&x_ep);
+        let (_, d_cpu) = cpu_ref.pot_energy(0, &x_huge);
+        let (_, d_metal) = sys_ep.pot_energy(0, &x_huge);
+        let (_, rep) = sys_ep.metal_report().unwrap();
+        let expected = idx + 1;
+        assert!(
+            rep.contains(&format!("{expected} nonfinite fallbacks"))
+                || rep.contains(&format!("CPU: {expected}")),
+            "PQ {label}: pot_energy did not record nonfinite fallback #{expected}:\n{rep}"
+        );
+        let fallback_rel = rel_rms_error(&d_metal, &d_cpu);
+        println!("PQ {label} (|F_q_cpu|_1={cpu_l1:.3e}): fallback rel_rms={fallback_rel:.3e}");
+        assert!(
+            fallback_rel < 1e-12,
+            "PQ {label}: overflow fallback did not match CPU f64 ({fallback_rel:.3e})"
+        );
+    }
+}
+
+/// Stage PL permanent gate: 30-checkpoint GPU-built LRF energy parity and
+/// 20-epoch GPU-vs-CPU list boundary-flip check on G, B, and L across 500-step
+/// multi-epoch GPU batches (`|E_gpu - E_cpu| <= 0.5 * 1e-5 * (1 + |E_cpu|)`,
+/// factor-2 margin over `assert_non_q_energies_close`, and `boundary_flips == 0`
+/// at every rebuild epoch).
+#[test]
+fn metal_pl_lrf_30_checkpoint_energy_parity() {
+    const STEPS: usize = 500;
+    const EPOCHS: [usize; 15] = [
+        0, 25, 50, 75, 100, 125, 150, 175, 225, 250, 275, 400, 425, 450, 475,
+    ];
+    let mut checkpoints = Vec::with_capacity(EPOCHS.len() * 2);
+    for &ep in &EPOCHS {
+        checkpoints.push(ep);
+        checkpoints.push(ep + 24);
+    }
+
+    let mut failures = Vec::new();
+    let mut flip_failures = Vec::new();
+    for (tag, kind) in [("G", "gapsys"), ("B", "beutler"), ("L", "linear")] {
+        let (mut sys, inp, mut x, mut v) = c1_thrombin_system(kind, STEPS, str::to_string);
+        let (mut oracle, _, _, _) = c1_thrombin_system(kind, STEPS, str::to_string);
+        let (mut cpu_fast, _, _, _) = c1_thrombin_system(kind, STEPS, str::to_string);
+        sys.set_metal(true).unwrap();
+        oracle.set_metal(true).unwrap();
+        cpu_fast.set_metal(false).unwrap();
+        cpu_fast.set_fast(true);
+
+        sys.begin_md_run(&mut v);
+        sys.temperature(&mut v);
+        let nb = sys.nb_cycle;
+        let has_foreign = sys.foreign.is_some();
+        assert_eq!(nb, 25, "PL {tag}: expected nb_cycle == 25, got {nb}");
+
+        let mut checked = Vec::with_capacity(checkpoints.len());
+        let mut passed_cp = 0usize;
+        let mut checked_epochs = 0usize;
+        let mut total_boundary_flips = 0usize;
+        let mut worst_abs = 0.0f64;
+        let mut worst_ratio = 0.0f64;
+        let mut worst_step = 0usize;
+        let mut worst_pair = (0.0f64, 0.0f64, 0.0f64);
+        let mut last_cpu_ep: Option<usize> = None;
+
+        for &(b_start, b_end) in &[(0usize, 200usize), (200, 300), (300, 500)] {
+            let x_batch_start = x.clone();
+            let mut specs = Vec::with_capacity(b_end - b_start);
+            for s in b_start..b_end {
+                let log_block = rustfep::qgpu_log::wants_block(s, inp.iout_cycle);
+                let sample =
+                    inp.iene_cycle > 0 && s > 0 && s.is_multiple_of(inp.iene_cycle as usize);
+                let is_cp = checkpoints.contains(&s);
+                let next_is_cp = s + 1 < b_end && checkpoints.contains(&(s + 1));
+                let next_is_ep = s + 1 < b_end && (s + 1).is_multiple_of(nb);
+                let want_trj = (is_cp || next_is_cp || next_is_ep) && s + 1 < b_end;
+                specs.push(rustfep::md::GpuBatchStepSpec {
+                    observed: log_block || sample || is_cp,
+                    foreign: has_foreign && sample,
+                    want_trj,
+                    want_grms: false,
+                    rebuild_lists: s.is_multiple_of(nb),
+                });
+            }
+            let outs = sys
+                .step_gpu_batch(b_start, &specs, &mut x, &mut v)
+                .unwrap()
+                .unwrap_or_else(|| panic!("PL {tag}: multi-epoch GPU batch did not activate"));
+            assert_eq!(outs.len(), b_end - b_start);
+
+            let x_snap_at = |target_s: usize| -> Vec<f64> {
+                let off = target_s - b_start;
+                if off == 0 {
+                    if target_s == 0 {
+                        x_batch_start
+                            .as_chunks::<3>()
+                            .0
+                            .iter()
+                            .flat_map(|p| {
+                                (0..3).map(move |c| {
+                                    let rel = p[c] - sys.xpcent[c];
+                                    let hi = rel as f32;
+                                    let lo = (rel - f64::from(hi)) as f32;
+                                    f64::from(hi) + f64::from(lo) + sys.xpcent[c]
+                                })
+                            })
+                            .collect()
+                    } else {
+                        x_batch_start.clone()
+                    }
+                } else {
+                    outs[off - 1]
+                        .trj_x
+                        .clone()
+                        .expect("previous step snapshot for checkpoint or epoch start")
+                }
+            };
+
+            for (offset, out) in outs.iter().enumerate() {
+                let s = b_start + offset;
+                if s.is_multiple_of(nb) {
+                    let x_ep = x_snap_at(s);
+                    let reb_chk = oracle.metal_gpu_rebuild_check(&x_ep).unwrap();
+                    let mut ep_flips = 0usize;
+                    for i in 0..sys.natom {
+                        let go = reb_chk.gpu.offsets[i].map(|v| v as usize);
+                        let co = reb_chk.cpu_offsets[i].map(|v| v as usize);
+                        let mut ga = reb_chk.gpu.neigh[go[0]..go[1]].to_vec();
+                        let mut gb = reb_chk.gpu.neigh[go[2]..go[3]].to_vec();
+                        let mut ca = reb_chk.cpu_neigh[co[0]..co[1]].to_vec();
+                        let mut cb = reb_chk.cpu_neigh[co[2]..co[3]].to_vec();
+                        ga.sort_unstable();
+                        gb.sort_unstable();
+                        ca.sort_unstable();
+                        cb.sort_unstable();
+                        if ga != ca {
+                            ep_flips += ga.len().abs_diff(ca.len()).max(1);
+                        }
+                        if gb != cb {
+                            ep_flips += gb.len().abs_diff(cb.len()).max(1);
+                        }
+                    }
+                    checked_epochs += 1;
+                    total_boundary_flips += ep_flips;
+                    if ep_flips > 0 {
+                        flip_failures
+                            .push(format!("PL {tag} epoch {s}: boundary_flips={ep_flips}"));
+                    }
+                }
+                if !checkpoints.contains(&s) {
+                    continue;
+                }
+                let ep = (s / nb) * nb;
+                if last_cpu_ep != Some(ep) {
+                    let x_ep = x_snap_at(ep);
+                    cpu_fast.make_pair_lists(&x_ep);
+                    last_cpu_ep = Some(ep);
+                }
+                let x_before = x_snap_at(s);
+                let (ef, _) = cpu_fast.pot_energy(s, &x_before);
+                let em = out.energies.as_ref().expect("checkpoint energies");
+                let diff = (em.lrf - ef.lrf).abs();
+                let bound = 0.5 * 1e-5 * (1.0 + ef.lrf.abs());
+                let ratio = diff / bound;
+                if diff > worst_abs {
+                    worst_abs = diff;
+                }
+                if ratio > worst_ratio {
+                    worst_ratio = ratio;
+                    worst_step = s;
+                    worst_pair = (em.lrf, ef.lrf, bound);
+                }
+                if diff > bound {
+                    failures.push(format!(
+                        "PL {tag} step {s}: lrf gpu {:.9} vs cpu {:.9} (|diff|={diff:.3e} > bound={bound:.3e}, ratio={ratio:.2}x)",
+                        em.lrf, ef.lrf
+                    ));
+                } else {
+                    passed_cp += 1;
+                }
+                checked.push(s);
+            }
+        }
+        assert_eq!(checked, checkpoints, "PL {tag}: checkpoint coverage");
+        assert_eq!(checked_epochs, STEPS / nb, "PL {tag}: epoch coverage");
+        let (_, rep) = sys.metal_report().unwrap();
+        assert!(
+            rep.contains("0 list rebuilds")
+                && rep.contains(&format!("GPU resident batches: 3 batches ({STEPS} steps,"))
+                && rep.contains("0 rollbacks")
+                && rep.contains("GPU list+LRF rebuilds: 20 rebuilds"),
+            "PL {tag}: report does not confirm 3 multi-epoch GPU batches, 20 GPU rebuilds, 0 CPU rebuilds:\n{rep}"
+        );
+        println!(
+            "PL LRF 30-cp {tag}: {passed_cp}/{} passed, boundary_flips {total_boundary_flips} ({checked_epochs}/{} epochs), worst |dE|={worst_abs:.3e} kcal/mol, worst ratio={worst_ratio:.3}x at step {worst_step} (gpu={:.9}, cpu={:.9}, bound={:.3e})",
+            checkpoints.len(),
+            STEPS / nb,
+            worst_pair.0,
+            worst_pair.1,
+            worst_pair.2
+        );
+    }
+
+    assert!(
+        failures.is_empty() && flip_failures.is_empty(),
+        "PL LRF 30-checkpoint / 20-epoch parity failed ({} / 90 energy, {} / 60 epoch flips):\n{}\n{}",
+        failures.len(),
+        flip_failures.len(),
+        failures.join("\n"),
+        flip_failures.join("\n"),
+    );
 }
