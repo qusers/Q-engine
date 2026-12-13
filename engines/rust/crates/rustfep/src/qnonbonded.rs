@@ -129,13 +129,13 @@ pub struct QPairs {
     qstate: Vec<AtomParams>,
     // Q–ordinary and Q–Q LJ coefficients by ordered types and code.
     qlj: Vec<[f64; 2]>,
-    qq_lj: Vec<[f64; 2]>,
+    pub(crate) qq_lj: Vec<[f64; 2]>,
     // Three solvent sites per Q atom and state. Each stores both LJ
     // factors and Q's corresponding soft-core lookup value.
     water: Vec<[[f64; 3]; 3]>,
     // Fast-mode pre-classified active Q-atom tables (skipping dummy states
     // where crg == 0 and a == b == 0, and splitting hardcore vs softcore).
-    has_q14: Vec<bool>,
+    pub(crate) has_q14: Vec<bool>,
     fast_qp_hc: Vec<FastQpGroup>,
     fast_qp_sc: Vec<FastQpGroup>,
     pub(crate) fast_qw_hc: Vec<Vec<ActiveQw>>,
@@ -506,7 +506,7 @@ impl QPairs {
     }
 
     #[inline]
-    fn q_lj(&self, qt: u32, tj: u32, code: u8) -> [f64; 2] {
+    pub(crate) fn q_lj(&self, qt: u32, tj: u32, code: u8) -> [f64; 2] {
         self.qlj[(qt as usize * self.natyps + tj as usize) * 3 + usize::from(code - 1)]
     }
 
