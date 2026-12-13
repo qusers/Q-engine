@@ -503,3 +503,17 @@ sha256 `f73d51db…`): `metal_check.py` (600 steps) and
 `beutler`, `linear`, `gapsys_neq` and `linear_neq`, ten of ten. PR-1 for
 P1a is thereby checked in full by the evaluator; at the keep these two
 rested on the sub-agent's report.
+
+### Timing run brought forward (2026-12-13, before the run)
+
+The timing of the plan above is run now, on `build/rustfep_pqpl_kept`
+and `build/rustfep_p1a_kept`, while P1b is still in work. P1b may only
+change the Q-atom bonded kernels and must leave the Metal outputs of G,
+B and L byte-identical to `rustfep_p1a_kept`, so it cannot change these
+figures (stated as an inference until P1b's identity check is run; the
+`_qb` systems are not timed here and would need their own timing if P1b
+is kept). Script `build/timing_precision.sh`: session G (control,
+`s4`, PQ+PL, P1a on G; `gapsys_neq` on `s4` and P1a) and session B/L
+(control, G `s4`, then `s4`, PQ+PL, P1a on B and on L); 7 rounds each,
+one warm-up round discarded. Sub-agent interrupted, other sessions
+asked to hold.
