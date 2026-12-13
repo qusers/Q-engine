@@ -214,3 +214,23 @@ the existing Tier B drift gate (`metal_p6_drift.py`: 8 fast and 3 Metal
 seeds, 5,000 steps, rule unchanged) on `beutler_qb`, `gapsys_qb` and
 `beutler` with the PL candidate binary for both engines. It tests the
 same property with seeds instead of one trajectory.
+
+### Seed-based drift on the PQ + PL candidate (2026-12-13)
+
+`metal_p6_drift.py`, rule unchanged, `build/rustfep_pl_candidate` for
+both engines (fast-mode slopes equal the recorded ones; CPU outputs are
+byte-identical). Copies of the result files: `build/pl_drift_*.json`
+(the tracked result files of the binary of record are left as they
+were).
+
+| System | Fast range, 8 seeds (kcal/mol/ps) | Allowed | Metal, 3 seeds | Result |
+|---|---|---|---|---|
+| `beutler_qb` | 419.0–491.3 | 346.7–563.6 | 437.4, 465.7, 439.6 | met |
+| `gapsys_qb` | 422.1–484.4 | 359.8–546.7 | 480.1, 485.9, 485.2 | met |
+| `beutler` | 413.9–490.9 | 336.9–567.9 | 458.2, 433.0, 455.3 | met |
+
+Every Metal run: 5,000 of 5,000 steps GPU-resident, no rollback. On
+`beutler_qb`, the system of the failing 500-step test, all three Metal
+slopes lie inside the fast-mode range itself. This is reported beside
+PR-1, which stays not met; whether the stages are kept is the user's
+decision.
