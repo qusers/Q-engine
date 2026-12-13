@@ -6,6 +6,9 @@
 //! expected on the small system); the trajectory criterion from Q's frame
 //! 0; the driver's `run.en` and `final.re` byte-identical.
 
+#[path = "support/q_main_shake.rs"]
+mod q_main_shake;
+
 use rustfep::md::System;
 use rustfep::reference::fixture;
 use rustfep::{fep, input, qdyn, restart, topology};
@@ -237,6 +240,9 @@ fn trajectory(case: &str) {
     let c = load(case);
     let frames = c.meta["frames"].as_array().unwrap();
     let mut sys = System::new(&c.top, Some(&c.fep), &c.inp);
+    if case == "na_water_shake_constraints" {
+        q_main_shake::replay(&mut sys, &c.top, &c.fep, &c.inp, &c.meta);
+    }
     let mut x = block(&c, 0, 0).to_vec();
     let mut v = block(&c, 0, 1).to_vec();
     sys.temperature(&mut v);
@@ -357,7 +363,32 @@ fn driver(case: &str) {
         text = q_compat(&text);
     }
     let mut log = Vec::new();
-    let summary = qdyn::run(&text, &dir, &mut log).unwrap();
+    let summary = if case == "na_water_shake_constraints" {
+        let inp = input::parse(&text).unwrap();
+        assert!(!inp.restart && inp.trj_file.is_none() && inp.iene_cycle > 0);
+        let loaded = qdyn::load(&inp, &dir).unwrap();
+        let outputs = qdyn::Outputs {
+            energy: Some(dir.join(inp.ene_file.as_ref().unwrap())),
+            trajectory: None,
+            restart: Some(dir.join(&inp.xfin_file)),
+        };
+        qdyn::run_loaded_configured(
+            &inp,
+            &loaded,
+            qdyn::Start::Topology,
+            &outputs,
+            |_| {},
+            &mut log,
+            |sys| {
+                q_main_shake::replay(sys, &loaded.top, loaded.fep.as_ref().unwrap(), &inp, &meta);
+                Ok(())
+            },
+        )
+        .unwrap()
+        .summary
+    } else {
+        qdyn::run(&text, &dir, &mut log).unwrap()
+    };
     if let Some(want) = meta["driver_work_lines"].as_array() {
         let log = String::from_utf8(log.clone()).unwrap();
         let ours: Vec<&str> = log.lines().filter(|l| l.starts_with("At step ")).collect();
@@ -624,6 +655,7 @@ fn thrombin_temperatures_bit_identical() {
     let n = 3 * top.nat_pro;
     let temps = meta["temperatures"].as_array().unwrap();
     let mut sys = System::new(top, Some(fep), inp);
+    q_main_shake::replay(&mut sys, top, fep, inp, meta);
     let (mut x, mut v) = (xv[..n].to_vec(), xv[n..2 * n].to_vec());
     sys.begin_md_run(&mut v);
     let check = |k: usize, t: &rustfep::md::Temperatures| {

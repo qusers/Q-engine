@@ -6201,14 +6201,15 @@ fn check_shake_tolerance_f64(
                 r2.is_finite(),
                 "{label}: SHAKE mol {im} constr {ic} nonfinite r2"
             );
-            if sys.shake.strict && c3.is_none() {
+            if sys.shake.strict {
                 assert!(
                     diff < bound,
                     "{label}: strict SHAKE mol {im} constr {ic} ({}-{}): |d0^2 - r^2| = {diff:.3e} >= {bound:.3e}",
                     c.i,
                     c.j
                 );
-            } else if let Some(cx3) = c3 {
+            }
+            if let Some(cx3) = c3 {
                 let cdx = [
                     cx3[c.i][0] - cx3[c.j][0],
                     cx3[c.i][1] - cx3[c.j][1],
@@ -6221,17 +6222,18 @@ fn check_shake_tolerance_f64(
                     "{label}: SHAKE mol {im} constr {ic}: |r2_gpu - r2_cpu| = {:.3e} > 1e-8",
                     (r2 - cr2).abs()
                 );
+                if sys.shake.strict {
+                    assert!(
+                        cdiff < bound,
+                        "{label}: strict CPU SHAKE mol {im} constr {ic}"
+                    );
+                }
                 if cdiff < bound {
                     assert!(
                         diff < bound,
                         "{label}: SHAKE mol {im} constr {ic}: CPU passed ({cdiff:.3e}) but GPU failed ({diff:.3e} >= {bound:.3e})"
                     );
                 }
-            } else {
-                // Q main's SHAKE rule does not recheck converged constraints after
-                // neighbours move (docs/metal-12x.md, "Increment 10, SHAKE criterion"):
-                // trajectory compliance is enforced CPU-relatively in
-                // `metal_c1_shake_deviation_equals_cpu` rather than by a fixed constant.
             }
             max_rel = max_rel.max(diff / c.dist2);
             max_ratio = max_ratio.max(diff / bound);
@@ -6535,7 +6537,7 @@ fn metal_c1_static_parity_beutler_and_linear() {
 }
 
 /// C1(a)+(b) SHAKE: single-step GPU SHAKE parity in `Ds` vs f64 CPU SHAKE for
-/// Q main (`!strict`) and Q dev strict (`strict`) rules across solvent SHAKE,
+/// both Q main and Q dev keys (strict convergence) across solvent SHAKE,
 /// solute `shake_hydrogens`, and full `shake_solute` (large backbone component).
 #[test]
 fn metal_c1_shake_parity_main_and_strict() {
@@ -6586,8 +6588,8 @@ fn metal_c1_shake_parity_main_and_strict() {
     for &(label, edit) in &cases {
         let (mut sys, _, x0, mut v0) = c1_thrombin_system("linear", 10, edit);
         assert!(
-            sys.shake.constraints() > 0,
-            "{label}: expected SHAKE constraints"
+            sys.shake.strict && sys.shake.constraints() > 0,
+            "{label}: expected strict SHAKE constraints"
         );
         sys.set_metal(true).unwrap();
         sys.make_pair_lists(&x0);
@@ -6674,22 +6676,20 @@ fn metal_c1_shake_parity_main_and_strict() {
     }
 }
 
-/// C3 Task 0 (contract amendment for Q main's SHAKE rule): in a batch-size-1
-/// run of L (500 steps) against CPU fast mode from the same start, the largest
-/// relative squared-distance deviation after each of the first 40 steps equals
-/// the CPU's within `1e-6` relative, and the largest value over 500 steps is at
-/// most `1.05` times the CPU's.
-#[test]
-#[ignore = "diagnostic: criterion not met, see docs/metal-12x.md"]
-fn metal_c1_shake_deviation_equals_cpu() {
-    const STEPS: usize = 500;
-    const MATCH_STEPS: usize = 40;
+/// Apply the same linear protocol from the relaxed restart for both
+/// the historical diagnostic and the absolute #51 convergence test.
+fn shake_deviations<const STEPS: usize>(historical: bool) -> Vec<(f64, f64)> {
     let (mut sys_gpu, _, mut xg, mut vg) = c1_thrombin_system("linear", STEPS, str::to_string);
     let (mut sys_cpu, _, mut xc, mut vc) = c1_thrombin_system("linear", STEPS, str::to_string);
     sys_gpu.set_metal(true).unwrap();
     sys_gpu.set_metal_max_batch(1);
     sys_cpu.set_fast(true);
-    assert!(!sys_gpu.shake.strict && sys_gpu.shake.constraints() > 0);
+    assert!(sys_gpu.shake.strict && sys_cpu.shake.strict && sys_gpu.shake.constraints() > 0);
+    if historical {
+        // Only the ignored diagnostic below compares Q main's ready-bit rule.
+        sys_gpu.shake.strict = false;
+        sys_cpu.shake.strict = false;
+    }
     assert!(sys_gpu.can_gpu_batch() && sys_gpu.can_gpu_rebuild());
     sys_gpu.begin_md_run(&mut vg);
     sys_gpu.temperature(&mut vg);
@@ -6697,11 +6697,7 @@ fn metal_c1_shake_deviation_equals_cpu() {
     sys_cpu.temperature(&mut vc);
 
     let nb = sys_gpu.nb_cycle;
-    let mut worst_rel_40 = 0.0f64;
-    let mut worst_step_40 = 0usize;
-    let mut first_over_1e6: Option<(usize, f64, f64, f64)> = None;
-    let mut max_gpu_500 = 0.0f64;
-    let mut max_cpu_500 = 0.0f64;
+    let mut deviations = Vec::with_capacity(STEPS);
     for s in 0..STEPS {
         let is_reb = s.is_multiple_of(nb);
         let spec = rustfep::md::GpuBatchStepSpec {
@@ -6714,17 +6710,57 @@ fn metal_c1_shake_deviation_equals_cpu() {
         let outs = sys_gpu
             .step_gpu_batch(s, &[spec], &mut xg, &mut vg)
             .unwrap()
-            .expect("Task 0: step_gpu_batch returned None");
+            .expect("SHAKE: step_gpu_batch returned None");
         assert_eq!(outs.len(), 1);
         if s == 0 {
             let _ = sys_cpu.step(s, &mut xc, &mut vc).unwrap();
         } else {
             let _ = sys_cpu.step_unobserved(s, &mut xc, &mut vc).unwrap();
         }
-        let (gpu_dev, _) =
-            check_shake_tolerance_f64(&format!("Task0 gpu s{s}"), &sys_gpu, &xg, None);
-        let (cpu_dev, _) =
-            check_shake_tolerance_f64(&format!("Task0 cpu s{s}"), &sys_cpu, &xc, None);
+        let (gpu_dev, _) = check_shake_tolerance_f64(&format!("gpu s{s}"), &sys_gpu, &xg, None);
+        let (cpu_dev, _) = check_shake_tolerance_f64(&format!("cpu s{s}"), &sys_cpu, &xc, None);
+        deviations.push((gpu_dev, cpu_dev));
+    }
+    let (_, rep) = sys_gpu.metal_report().unwrap();
+    assert!(
+        rep.contains(&format!(
+            "GPU resident batches: {STEPS} batches ({STEPS} steps,"
+        )) && rep.contains("0 list rebuilds")
+            && rep.contains(", 0 rollbacks"),
+        "SHAKE: unexpected report:\n{rep}"
+    );
+    deviations
+}
+
+#[test]
+fn metal_c1_legacy_shake_converges_every_step() {
+    let (mut gpu, mut cpu) = (0.0_f64, 0.0_f64);
+    for (g, c) in shake_deviations::<500>(false) {
+        gpu = gpu.max(g);
+        cpu = cpu.max(c);
+    }
+    println!(
+        "C1 SHAKE legacy keys, 500 steps, max relative d² error: Metal {gpu:e}, CPU fast {cpu:e}"
+    );
+    assert!(gpu < 1e-4 && cpu < 1e-4);
+}
+
+/// C3 Task 0 (contract amendment for Q main's SHAKE rule): in a batch-size-1
+/// run of L (500 steps) against CPU fast mode from the same start, the largest
+/// relative squared-distance deviation after each of the first 40 steps equals
+/// the CPU's within `1e-6` relative, and the largest value over 500 steps is at
+/// most `1.05` times the CPU's.
+#[test]
+#[ignore = "diagnostic: criterion not met, see docs/metal-12x.md"]
+fn metal_c1_shake_deviation_equals_cpu() {
+    const STEPS: usize = 500;
+    const MATCH_STEPS: usize = 40;
+    let mut worst_rel_40 = 0.0f64;
+    let mut worst_step_40 = 0usize;
+    let mut first_over_1e6: Option<(usize, f64, f64, f64)> = None;
+    let mut max_gpu_500 = 0.0f64;
+    let mut max_cpu_500 = 0.0f64;
+    for (s, (gpu_dev, cpu_dev)) in shake_deviations::<STEPS>(true).into_iter().enumerate() {
         max_gpu_500 = max_gpu_500.max(gpu_dev);
         max_cpu_500 = max_cpu_500.max(cpu_dev);
         if s < MATCH_STEPS {
@@ -6760,14 +6796,6 @@ fn metal_c1_shake_deviation_equals_cpu() {
     assert!(
         max_gpu_500 <= 1.05 * max_cpu_500,
         "Task 0 500-step max SHAKE dev: GPU {max_gpu_500:.6e} > 1.05 * CPU {max_cpu_500:.6e} (ratio={ratio:.6})"
-    );
-    let (_, rep) = sys_gpu.metal_report().unwrap();
-    assert!(
-        rep.contains(&format!(
-            "GPU resident batches: {STEPS} batches ({STEPS} steps,"
-        )) && rep.contains("0 list rebuilds")
-            && rep.contains("0 rollbacks"),
-        "Task 0: unexpected report:\n{rep}"
     );
 }
 
@@ -7328,7 +7356,7 @@ fn metal_c1_mid_batch_rollback() {
         );
     }
 
-    // 2. Forced SHAKE failure rollback on Linear (Q main) AND strict SHAKE (Q dev).
+    // 2. Forced strict SHAKE failure rollback with both Q main and Q dev keys.
     for (tag, strict_edit) in [("L_main_shake_fail", false), ("L_strict_shake_fail", true)] {
         let edit = |s: &str| {
             if strict_edit {

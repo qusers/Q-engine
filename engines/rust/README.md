@@ -42,6 +42,8 @@ fixture-free tests (`scripts/check.sh fixture-free`). Single oracles:
 
 ```sh
 cargo test --release --test dynamics_oracle -- --ignored   # solvated thrombin dynamics (~2 min)
+cargo test --release --test shake_oracle                  # Q main control and strict SHAKE at the same trials
+cargo test --release --test constraints_oracle strict_shake_matches_q_dev -- --ignored   # strict driver parity for both input dialects
 cargo test --release --test energy_file_oracle            # 35 FEP windows, energy files vs Q
 cargo test --release --test geometric_solvent_oracle -- --include-ignored  # geometric water, SPC and 3-atom
 cargo test --release --test restraint_cases_oracle -- --include-ignored   # all restraint sections, Born correction
@@ -83,7 +85,7 @@ Threads and modes (environment variables of `rustfep qdyn`):
 RUSTFEP_THREADS=4 rustfep qdyn run.inp                  # fast mode (the command's default): same result on any thread count; rounding differs from serial Q, as Q MPI's does
 RUSTFEP_THREADS=4 RUSTFEP_FAST=0 rustfep qdyn run.inp   # exact mode: serial Q summation order (the library and test default)
 cargo test --release --test fast_mode                   # fast mode vs default mode (static terms, short trajectories)
-python3 scripts/bench/fast_mode_check.py                # fast mode: thread-count invariance; default mode: identity with Q
+python3 scripts/bench/fast_mode_check.py                # historical: thread checks plus Q main identity (expected to fail after #51)
 python3 scripts/bench/thrombin_bench.py                 # speed benchmark (rustfep_tN default, rustfep_fN fast mode; run on mains power)
 python3 scripts/reference/thrombin_dg.py fast && python3 scripts/reference/thrombin_dg.py fast-report  # fast-mode ΔG replicas vs Q (~25 min)
 ```
@@ -110,6 +112,14 @@ parameter conversions are unchanged. See [planar Q dihedrals](docs/q-planar-deri
 Before testing, regenerate the affected benzene fixtures in order:
 `qdyn_reference.py`, `bonded_cases.py`, then `evb_md_cases.py` (see
 the reference commands below).
+
+Legacy `shake_*` keys still select SHAKE, as does implicit solvent
+SHAKE under Q main rules. On CPU and Metal, rustFEP now rechecks
+all coupled bonds, including those that share atoms across molecule
+boundaries. This changes trajectories relative to Q main, even in
+exact mode. No input switch restores the old convergence defect.
+For production, use `constraint_algorithm LINCS SETTLE`. See
+[SHAKE convergence and validation](docs/shake-convergence.md).
 
 After a steepest-descent minimisation rustFEP clears the water-polarisation
 averages, which Q `ebb00769` does not (a Q defect; deliberate deviation).
@@ -175,6 +185,7 @@ python3 scripts/reference/qatom_cases.py $Q               # Q-atom option fixtur
 python3 scripts/reference/evb_md_cases.py $Q              # EVB fixtures (~5 s)
 python3 scripts/reference/pbc_cases.py $Q                 # periodic-box fixtures via Q's qprep, NPT/control_box (~1 min)
 python3 scripts/reference/sphere_cases.py $Q              # sphere fixtures for T8 (~25 s)
+python3 scripts/reference/constraint_cases.py $Q          # Q dev solvers (after qdyn_cases and sphere_cases)
 python3 scripts/reference/verify_fixtures.py
 ```
 
