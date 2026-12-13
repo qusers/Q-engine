@@ -8411,6 +8411,117 @@ fn c2_check_isolated_term(
     (rel, net)
 }
 
+/// #46: the angular part is zero. The uncoupled case has no Morse
+/// records at all, so omitting the distance term would give zero.
+#[test]
+fn metal_c2_urey_bradley_distance() {
+    for coupled in [false, true] {
+        let (mut sys, _, x, _) = c2_thrombin_system("linear_qb", 10, str::to_string);
+        let (_, qb) = sys.q.as_mut().unwrap();
+        qb.charmm = true;
+        qb.angles.truncate(1);
+        qb.angles[0].cod = vec![1, 0];
+        qb.angle_types[0] = fep::QAngleType {
+            fk: 0.,
+            ang0: 1.5,
+            ureyfk: 12.,
+            ureyr0: 1.,
+        };
+        qb.torsions.clear();
+        qb.impropers.clear();
+        qb.torsion_couplings.clear();
+        qb.improper_couplings.clear();
+        if coupled {
+            qb.bonds.truncate(1);
+            qb.bond_types[0].r0 = 1.;
+        } else {
+            qb.bonds.clear();
+            qb.angle_couplings.clear();
+        }
+        sys.morse = rustfep::qbonded::MorseState::new(qb.bonds.len());
+        sys.set_metal(true).unwrap();
+        sys.make_pair_lists(&x);
+        let label = format!("C2 Urey-Bradley coupled={coupled}");
+        let (rel, net) =
+            c2_check_isolated_term(&label, &mut sys, rustfep::metal::C2Term::QBonded, &x, true);
+        println!("{label}: rel={rel:e} net={net:e}");
+    }
+}
+
+/// #47: exercise both switch polarities on a stretched bond and at
+/// the dissociated endpoint after an active state in the same pass.
+#[test]
+fn metal_c2_morse_switch_and_absent_bond() {
+    for flag in [0, 1] {
+        for absent in [false, true] {
+            let (mut sys, _, x, _) = c2_thrombin_system("linear_qb", 10, str::to_string);
+            let qb = &mut sys.q.as_mut().unwrap().1;
+            qb.bonds.truncate(1);
+            qb.angles.truncate(1);
+            qb.torsions.truncate(1);
+            qb.impropers.truncate(1);
+            qb.charmm = true;
+            qb.angle_types[1].ureyfk = 12.;
+            qb.angle_types[1].ureyr0 = 1.;
+            qb.improper_couplings[0].flag = flag;
+            qb.improper_types[0].imp0 = 0.7;
+            qb.improper_types[1].imp0 = 0.7;
+            for ty in &mut qb.bond_types[..2] {
+                ty.r0 = 1.;
+            }
+            if absent {
+                qb.bonds[0].cod[1] = 0;
+                sys.lambdas = vec![0., 1.];
+            }
+            sys.morse = rustfep::qbonded::MorseState::new(1);
+            sys.set_metal(true).unwrap();
+            sys.make_pair_lists(&x);
+            let term = rustfep::metal::C2Term::QBonded;
+            if absent && flag == 0 {
+                let (gpu, cpu) = sys.metal_c2_term_check(term, &x).unwrap();
+                assert!(cpu.iter().chain(&gpu).all(|&v| v == 0.));
+            } else {
+                let label = format!("C2 improper flag={flag} absent={absent}");
+                let (rel, net) = c2_check_isolated_term(&label, &mut sys, term, &x, true);
+                println!("{label}: rel={rel:e} net={net:e}");
+            }
+        }
+    }
+}
+
+/// The switching kernels must use the current weights for both
+/// factors of a Morse-coupled term, including flag 1.
+#[test]
+fn metal_c3_neq_urey_bradley_and_morse() {
+    for dissociating in [false, true] {
+        let (mut sys, _, _, x, mut v) = c3_neq_system("linear_neq_qb", 100, true, false, false);
+        let qb = &mut sys.q.as_mut().unwrap().1;
+        qb.charmm = true;
+        // The first angle is coupled, the second is not.
+        qb.angle_types[0].ureyfk = 12.;
+        qb.angle_types[0].ureyr0 = 1.;
+        if dissociating {
+            // Stretched in the first state, dissociated in the second.
+            qb.bond_types[0].r0 = 1.;
+            qb.bonds[0].cod[1] = 0;
+            qb.improper_couplings[0].flag = 1;
+            qb.improper_types[0].imp0 = 0.7;
+            qb.improper_types[1].imp0 = 0.7;
+        }
+        sys.set_metal(true).unwrap();
+        sys.make_pair_lists(&x);
+        sys.begin_md_run(&mut v);
+        sys.temperature(&mut v);
+        for step in [25, 75] {
+            let f = sys.metal_c1_force_check(step, &x).unwrap();
+            assert!(f.full_gpu_active);
+            let rel = rel_rms_error(&f.gpu_grad, &f.cpu_grad);
+            assert!(rel <= 1e-5, "NEQ Urey-Bradley step {step}: rel={rel:e}");
+            println!("NEQ Urey-Bradley dissociating={dissociating} step {step}: rel={rel:e}");
+        }
+    }
+}
+
 /// Independent gradient oracle for #48. A unit translation of the ligand
 /// under a unit spring adds 1/N to each heavy atom's x gradient, even if
 /// the CPU and GPU happen to share the same bug.

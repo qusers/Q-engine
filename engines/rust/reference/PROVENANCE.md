@@ -64,6 +64,16 @@ Both case records include the two patch hashes. The Born case uses no
 sequence restraints. Other builds, including the T6.1 mode-0 oracle,
 use no centre patch.
 
+## EVB oracle (T7.2)
+
+Only `scripts/reference/evb_md_cases.py` applies
+[q6/qimproper-sign.patch](q6/qimproper-sign.patch) after the dump patch,
+in `build/qdyn-evb`. For improper coupling flag 1, `qimproper` uses
+`γ = 1 − g`, so the Morse gradient term must change sign
+(see [the derivation](../docs/q-bonded-gradients.md)). The patch leaves
+the energy and the direct improper gradient unchanged at fixed coordinates.
+Each case records both patch hashes. T2.2 uses the dump patch alone.
+
 ## MC_volume oracle (T7.5c)
 
 `reference/q6/rustfep-mcvolume.patch` is rustFEP's own patch, applied after

@@ -7,6 +7,9 @@ constraints_input::dev_rejections
 constraints_input::rules_and_algorithms
 fire_fix::exact_projection_c2
 fire_fix::velocity_projection_c3
+qbonded_gradients::absent_morse_bond_is_dissociated
+qbonded_gradients::morse_product_rule
+qbonded_gradients::urey_bradley_distance_gradient
 qgpu_log_oracle::split_masks_numbers_only
 rustfep::bonded::gpu_formula_tests::gpu_bonded_f32_formulas_match_cpu_within_i4a_bound
 rustfep::bonded::trig_tests::mixed_multiplicities_and_torsion_finite_difference

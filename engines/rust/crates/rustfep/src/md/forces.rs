@@ -1205,9 +1205,9 @@ impl System {
             && qb.improper_couplings.iter().all(|c| c.bond < nb)
     }
 
-    /// True iff evaluating `qb.state(0..nstates)` from a fresh `MorseState` is
-    /// independent of prior steps (every coupled bond is written at some state
-    /// `<= s` whenever any coupled term is active at state `s`).
+    /// Keep the validated parallel snapshot scope: each coupled term has
+    /// a bond in this or an earlier state. Other layouts still run serially,
+    /// although #47 makes the coupling independent of prior states too.
     fn q_bonded_pure_morse(qb: &crate::qbonded::QBonded, nstates: usize) -> bool {
         let bond_ready = |ib: usize, s: usize| (0..=s).any(|k| qb.bonds[ib].cod[k] > 0);
         for c in &qb.angle_couplings {
@@ -2271,8 +2271,8 @@ impl System {
         let n_coords = 3 * self.natom;
         let steps = outcome.steps;
 
-        // 1. Q-bonded terms sequentially in step order to preserve persistent
-        // `MorseState` across coupled terms (`qb.state`).
+        // 1. Evaluate the Q-bonded terms in step order, reusing scratch.
+        // Each qb.state writes its own Morse factors before consuming them.
         let mut qb_all: Vec<[[f64; 4]; 2]> = vec![[[0.0; 4]; 2]; nsteps];
         if let Some((_, qb)) = &self.q {
             let qb_non_empty = !qb.bonds.is_empty()
