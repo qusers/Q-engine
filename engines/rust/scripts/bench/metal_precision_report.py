@@ -20,7 +20,7 @@ STAGES = [("s4", "binary of record", "build/p0_baseline_evaluator.log"),
           ("p1a", "+ P1a", "build/p1a_p0_eval.log")]
 SYSTEMS = [("gapsys", "G"), ("beutler", "B"), ("linear", "L")]
 CLASSES = ["pp (solute-solute)", "pw (solute-water)", "ww (water-water)", "Q pairs (all)", "bonds", "angles",
-           "torsions", "impropers", "restraints+boundary", "TOTAL (dense oracle)"]
+           "torsions", "impropers", "LRF (GPU-built)", "restraints+boundary", "TOTAL (dense oracle)"]
 HEAD = re.compile(r"^=== P0 per-term force error: (\S+) ")
 ROW = re.compile(r"^(\s*)([^|]+?)\s*\|\s*([0-9.e+-]+)\s*\|\s*([0-9.e+-]+)\s*\|\s*([0-9.e+-]+)\s*\|")
 LIMIT = 0.568
@@ -34,8 +34,10 @@ def p0(path):
             system = m.group(1)
             continue
         m = ROW.match(line)
-        if m and system and not m.group(1):
-            out[system, m.group(2).strip()] = (float(m.group(3)), float(m.group(5)))
+        if m and system:
+            cls = m.group(2).strip()
+            if not m.group(1) or cls == "LRF (GPU-built)":
+                out[system, cls] = (float(m.group(3)), float(m.group(5)))
     return out
 
 
@@ -56,12 +58,13 @@ def main():
     errors = {tag: p0(path) for tag, _, path in STAGES}
     for system, short in SYSTEMS + [("gapsys_neq", None)]:
         print(f"\n{system}")
-        prev = None
+        prev_by_src = {}
         for tag, label, _ in STAGES:
             for med, lo, hi, src in timing.get(f"{system}:m10@{tag}", []):
+                prev = prev_by_src.get(src)
                 step = "" if prev is None else f"  {100 * (med / prev - 1):+5.1f} % on the stage before"
                 print(f"  {label:18s} {med:.3f} ms/step ({lo:.3f}-{hi:.3f}){step}   [{src}]")
-                prev = med
+                prev_by_src[src] = med
         if short is None:
             continue
         print(f"  {'class':22s} " + "  ".join(f"{label:>24s}" for _, label, _ in STAGES) + "   (relative RMS / worst component)")
