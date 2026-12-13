@@ -671,3 +671,55 @@ After two independent read-only reviews (GPT-6.3 Astra `xhigh` and Gemini
   then commit the fresh T16 criterion (explicitly gating 0 production
   rollbacks) and run the 14-edge Metal T16 + 4-edge rebased CPU fast
   comparison.
+
+## Rebase onto `main` (`29b10f9`, `#56`–`#60`) and P1b kept (2026-12-13)
+
+Rebased `perf/metal-precision` onto `origin/main` at `29b10f9` (`#56`–`#60`;
+only `docs/startup-handoff.md` conflicted; all shader and Rust edits merged
+cleanly; backup ref `backup/metal-precision-pre-rebase`). Verified the
+rebased pre-P1b tree (`build/rustfep_rebased_p1a`, sha256 `60e9de91…`):
+fmt clean, CPU and Metal `clippy -D warnings` clean, `metal_gate` **63
+passed, 0 failed, 8 ignored**. Built the clean `origin/main` (`29b10f9`)
+control binary (`build/rustfep_main_29b10f9`, sha256 `fc2807d0…`) from
+`git archive 29b10f9`.
+
+**P1b implementation:** upgraded `q_bonded_bonds`, `q_bonded_rest`, and
+their NEQ twins `q_bonded_bonds_neq`, `q_bonded_rest_neq` (in
+`c2_terms.metal` and `c3_neq.metal`), directly on top of `#58`'s repaired
+Urey-Bradley and Morse logic, to 47-bit double-single (`WbDs`) for Q-atom
+bonds (harmonic + Morse via `wb_ds_exp_and_1mexp`), Q-atom angles,
+Q-Urey-Bradley, and Morse-coupling factors (`GpuMorseState` `hi+lo`,
+plus `hi+lo` Q-bond/angle/Urey-Bradley/lambda buffers in `metal.rs` and
+`NeqStepParams`/`NeqStepSlot`). No new `unsafe` code added.
+
+**P1b evaluator's run** (`build/rebased_p1a_p0_baseline.log` →
+`build/p1b_p0_eval.log`, `build/p1b_gate.log`, kept binary
+`build/rustfep_p1b_kept`, sha256 `8e4a8829…`):
+
+| System | `Q bonds` rel RMS | `Q angles` rel RMS | `Q bonded (all)` rel RMS / worst comp (kcal/mol/Å) |
+|---|---|---|---|
+| `G_qb` (`gapsys_qb`) | `6.595e-6 → 4.966e-10` (13,280×) | `7.672e-6 → 1.510e-9` (5,080×) | `7.362e-6 → 1.404e-7` / `8.77e-5 → 1.74e-6` |
+| `B_qb` (`beutler_qb`) | `7.506e-6 → 5.866e-10` (12,800×) | `6.186e-6 → 1.706e-9` (3,626×) | `6.204e-6 → 1.275e-7` / `8.35e-5 → 2.14e-6` |
+| `L_qb` (`linear_qb`) | `1.130e-5 → 8.449e-10` (13,370×) | `4.031e-6 → 8.432e-10` (4,780×) | `5.651e-6 → 6.733e-8` / `1.09e-4 → 1.65e-6` |
+
+- **P1b target (`Q bonds` and `Q angles` each ≤ 0.5× on all three `_qb`):**
+  met by 3–4 orders of magnitude. `G`, `B`, `L` P0 rows unchanged in every
+  digit; `metal_p0_compare.py` reports **`PR-2: met`**.
+- **Tier A (`PR-1`):** `cargo fmt --check`, CPU and Metal `clippy -D warnings`
+  clean; **`metal_gate` 63 passed, 0 failed, 8 ignored** (including all
+  `#57`–`#60` Metal checks).
+- **CPU fast byte-identity vs `origin/main` (`29b10f9`, 1,100 steps):**
+  5 of 5 identical (`gapsys:f4`, `beutler:f4`, `linear:f4`, `gapsys_neq:f4`,
+  `linear_neq:f4`).
+- **Metal byte-identity vs `build/rustfep_rebased_p1a` (600 steps):**
+  5 of 5 identical (`gapsys:m10`, `beutler:m10`, `linear:m10`,
+  `gapsys_neq:m10`, `linear_neq:m10`), proving P1b alters zero non-Q-bonded
+  bits and preserves the Part 2 idle timing on `G`, `B`, `L`, and
+  `gapsys_neq`.
+- **Determinism (`metal_check.py`, 600 steps):** 9 of 9 met (`gapsys`,
+  `beutler`, `linear`, `gapsys_neq`, `linear_neq`, `gapsys_qb`,
+  `beutler_qb`, `linear_qb`, `linear_3s`).
+- **Output-interval invariance (`metal_restart.py intervals`, 1,000 steps):**
+  5 of 5 met (`gapsys`, `beutler`, `linear`, `gapsys_neq`, `linear_neq`).
+- **Kept: P1b.** Next: Tier B on `G`, `B`, `L` (and `_qb`), then commit
+  the fresh T16 criterion and run the campaign.
