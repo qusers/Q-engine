@@ -550,3 +550,94 @@ taken out of the worktree's kernels. The diagnostic's Q-bonded rows
 (`build/p1b_diag_test_only.patch`) are kept for the same purpose.
 Part 2 of the goal (timing and per-term report) does not depend on
 P1b: the timed systems have no Q-atom bonded terms.
+
+## User decisions on rules and part 3 (2026-12-13)
+
+- **PR-2 side rule restated:** untouched classes and totals are gated on
+  relative RMS only — at most +10 % worse for ordinary classes and totals,
+  at most +20 % worse for Q pairs and restraints (`restraints+boundary`).
+  Worst single components continue to be logged for visibility, not gated
+  on. `scripts/bench/metal_p0_compare.py` updated to match. Under the
+  restated rule, both PQ + PL (worst untouched rel RMS shift: B `Q pairs`
+  +6.5 % ≤ 20 %, ordinary max +1.4 % ≤ 10 %) and P1a (G `pp` +5.6 % ≤
+  10 %, L `restraints+boundary` +5.6 % ≤ 20 %) pass PR-2 (`PR-2: met`).
+- **P1b deferral confirmed:** keep Q-atom bonds and angles deferred until
+  after the rebase onto `main`, then implement and validate once on top of
+  the repaired #58 kernels.
+- **Part 3 fresh T16 campaign design confirmed:** do not run or gate on
+  Fortran (HPCs are out of order for security patches and the fix stack
+  intentionally differs from the stored Fortran baseline). Run the full
+  14-edge T16 campaign on Metal, and gate it against Rust CPU fast mode of
+  the same rebased binary on a 4-edge subset (~12 h). Still report stored
+  Fortran, T15 CPU, experiment, and previous Metal comparisons for
+  reference, not as gates. (The full written criterion is committed after
+  the rebase and before the campaign starts.)
+
+## Part 2: idle-machine timing of record and per-term report (2026-12-13)
+
+Measured with `build/timing_precision.sh` (`scripts/bench/metal_bench.py`,
+7 interleaved rounds, 500 → 5,500 steps, `--pause 20`, 1 discarded warm-up
+round per session, AC power, `lowpowermode=0`, `sleep_events=[]`,
+`sleep_assertion_held=true`, no other project processes). Reproduced by
+`python3 scripts/bench/metal_precision_report.py`.
+
+### Session validity (control `gapsys:m10@inc9` ≤ 0.568 ms/step)
+
+| Session | Record | Control `gapsys:m10@inc9` | Cross-check `gapsys:m10@s4` | Validity |
+|---|---|---|---|---|
+| G + `gapsys_neq` | `docs/results/bench_prec_g_record.json` | 0.541 ms/step (0.527–0.549) | 0.249 ms/step (0.236–0.263) | valid |
+| B + L | `docs/results/bench_prec_bl_record.json` | 0.530 ms/step (0.522–0.548) | 0.250 ms/step (0.245–0.261) | valid |
+
+### Per-stage wall time (median and range of 7 rounds, `m10`)
+
+| System | `s4` (binary of record) | `+ PQ + PL` | `+ P1a` | Total vs `s4` |
+|---|---|---|---|---|
+| `gapsys` (G) | 0.249 (0.236–0.263) | 0.313 (0.307–0.320) (+25.8 %) | 0.327 (0.316–0.336) (+4.4 %) | +0.078 ms/step (+31.3 %) |
+| `beutler` (B) | 0.268 (0.254–0.273) | 0.312 (0.300–0.315) (+16.5 %) | 0.315 (0.284–0.327) (+1.0 %) | +0.047 ms/step (+17.7 %) |
+| `linear` (L) | 0.280 (0.277–0.298) | 0.326 (0.319–0.336) (+16.2 %) | 0.326 (0.322–0.359) (+0.2 %) | +0.046 ms/step (+16.4 %) |
+| `gapsys_neq` | 0.544 (0.534–0.592) | — | 0.563 (0.545–0.610) (+3.5 %) | +0.019 ms/step (+3.5 %) |
+
+### Per-term force errors across kept stages (relative RMS / worst component, kcal/mol/Å)
+
+Evaluator logs: `build/p0_baseline_evaluator.log` (`s4`), `build/pl_p0_eval.log`
+(`+ PQ + PL`), `build/p1a_p0_eval.log` (`+ P1a`).
+
+| Class | G (`s4` → `PQ+PL` → `P1a`) | B (`s4` → `PQ+PL` → `P1a`) | L (`s4` → `PQ+PL` → `P1a`) |
+|---|---|---|---|
+| `pp (solute-solute)` | 2.20e-6 → 2.23e-6 → 2.35e-6 / 3.20e-4 | 2.18e-6 → 2.21e-6 → 2.15e-6 / 2.07e-4 | 2.15e-6 → 2.17e-6 → 2.15e-6 / 2.17e-4 |
+| `pw (solute-water)` | 1.68e-6 → 1.68e-6 → 1.66e-6 / 2.17e-4 | 1.63e-6 → 1.65e-6 → 1.64e-6 / 3.01e-4 | 1.64e-6 → 1.62e-6 → 1.60e-6 / 1.85e-4 |
+| `ww (water-water)` | 1.76e-6 → 1.76e-6 → 1.75e-6 / 4.90e-4 | 1.75e-6 → 1.75e-6 → 1.79e-6 / 5.76e-4 | 1.79e-6 → 1.79e-6 → 1.79e-6 / 4.03e-4 |
+| `Q pairs (all)` | 3.70e-5 → 2.79e-7 → 2.66e-7 / 1.05e-5 | 2.84e-7 → 3.03e-7 → 2.92e-7 / 5.38e-6 | 5.52e-7 → 4.71e-7 → 4.34e-7 / 2.23e-5 |
+| `bonds` | 2.48e-6 → 2.44e-6 → 7.82e-11 / 5.41e-9 | 2.47e-6 → 2.51e-6 → 7.81e-11 / 5.52e-9 | 2.24e-6 → 2.24e-6 → 8.11e-11 / 7.24e-9 |
+| `angles` | 1.20e-6 → 1.20e-6 → 2.61e-10 / 1.98e-8 | 1.21e-6 → 1.21e-6 → 2.62e-10 / 2.09e-8 | 1.21e-6 → 1.22e-6 → 2.61e-10 / 2.00e-8 |
+| `torsions` | 3.11e-6 → 3.11e-6 → 3.10e-6 / 6.53e-5 | 3.10e-6 → 3.09e-6 → 3.10e-6 / 6.53e-5 | 3.03e-6 → 3.02e-6 → 3.06e-6 / 6.41e-5 |
+| `impropers` | 1.06e-6 → 1.07e-6 → 1.07e-6 / 2.65e-5 | 1.06e-6 → 1.06e-6 → 1.06e-6 / 2.67e-5 | 1.05e-6 → 1.04e-6 → 1.04e-6 / 3.05e-5 |
+| `LRF (GPU-built)` | 1.46e-6 → 9.51e-8 → 9.38e-8 / 1.58e-6 | 7.65e-4 → 9.25e-8 → 9.29e-8 / 1.61e-6 | 1.39e-6 → 9.35e-8 → 9.33e-8 / 2.28e-6 |
+| `restraints+boundary` | 5.94e-7 → 6.02e-7 → 5.91e-7 / 8.94e-5 | 7.74e-7 → 7.67e-7 → 5.81e-7 / 9.20e-5 | 6.48e-7 → 6.56e-7 → 6.93e-7 / 2.53e-4 |
+| **`TOTAL (dense oracle)`** | **2.26e-6 → 1.90e-6 → 9.80e-7 / 4.85e-4** | **1.89e-6 → 1.91e-6 → 9.84e-7 / 5.71e-4** | **2.17e-6 → 2.17e-6 → 9.99e-7 / 4.20e-4** |
+
+### Reading for the P2 / P3 and speed trade-off decision (PR-4)
+
+- **Speed vs PR-4 threshold:** `gapsys:m10` is **0.327 ms/step** (above
+  the 0.270 ms/step PR-4 trigger, +0.078 ms/step vs `s4`'s 0.249, still
+  ~6.8× faster than `f10`'s ~2.24 ms/step). Nearly all of the time cost
+  is **PQ + PL** (+0.064 ms/step on G; +0.044 on B; +0.045 on L — chiefly
+  the double-single LRF field build and guard-band list cut-off). **P1a**
+  added only +0.014 ms/step (+4.4 %) on G, +0.003 ms/step (+1.0 %) on B,
+  and +0.001 ms/step (+0.2 %) on L.
+- **Accuracy gained so far:** total force relative RMS is more than halved
+  on every system (`2.26e-6 → 9.80e-7` G, `1.89e-6 → 9.84e-7` B,
+  `2.17e-6 → 9.99e-7` L). `Q pairs` on G dropped 139× (`3.70e-5 → 2.66e-7`),
+  `LRF (GPU-built)` dropped 15× on G/L and 8,200× on B (`~9.3e-8` across
+  all three, 0 boundary flips at 60 rebuilds), and bonds/angles dropped by
+  4 orders of magnitude (`~8e-11` / `~2.6e-10`).
+- **What remains (why P2 is the next lever):** ordinary nonbonded pairs
+  (`ww` 1.75–1.79e-6 / 4.0–5.8e-4, `pw` 1.60–1.66e-6, `pp` 2.15–2.35e-6)
+  now dominate both the total relative RMS (~1e-6 vs 5e-7 report target)
+  and the worst single component (4.2–5.7e-4 vs 1e-4 report target).
+  Those kernels accumulate pair forces in 32-bit tiles at `2^20` (P2).
+- **P3 (`rsqrt`):** not warranted on the current data. `Q pairs`
+  (2.7e-7–4.3e-7) and `LRF (oracle)` (7.9e-8) already use `rsqrt` and are
+  below 5e-7; skip P3 unless post-P2 diagnostics show `rsqrt` dominating.
+- **Stopped here** per part 2 of the goal for the user's decision on P2
+  and on keeping the current speed/accuracy trade-off.
