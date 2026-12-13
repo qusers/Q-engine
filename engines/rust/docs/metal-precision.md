@@ -839,3 +839,49 @@ bit-identity across workers):
   deadlock inside `newComputePipelineStateWithDescriptor:`; fixed in
   `t16_metal_campaign.py` by serializing `rustfep.Engine(...)` creation
   across workers with `/tmp/rustfep_metal_init.lock`.
+
+### T16-P Metal arm result (2026-12-14)
+
+Run with `scripts/bench/t16_metal_campaign.py run --jobs 3 --threads 3` on
+the rebased `rustfep-py` Metal wheel (`b7a0c7499889`, `module_sha256`
+`bfd8b6d037d7…`, Rust source `3e9803e`). Total wall clock for all 14 edges
+(140 replicates): **8 h 37 m 19 s** (**1.62 full edges/hour**, 20% faster
+in wall clock than sequential `s4`'s 10 h 25 m). Tables:
+`docs/results/thrombin_t16_prec_metal.csv`,
+`docs/results/thrombin_t16_prec.json`.
+
+**Gated criteria (`scripts/bench/t16_prec_eval.py`):**
+- **(a_metal) Completion & provenance: met** — 140 of 140 Metal replicates
+  finished with finite `ΔG` (101 production windows each, single build
+  `b7a0c7499889` / `bfd8b6d037d7`).
+- **(e_residence_zero_rb) GPU residence & zero production rollbacks: met**
+  — 140 of 140 replicates integrated all `101 × 5,000 = 505,000`
+  production steps in GPU-resident batches (`70,700,000` production steps)
+  with **`production_rollbacks == 0`** (equilibration: 0 non-GPU steps, 9
+  `eq1` FIRE-stall rollbacks, issue `#55`).
+- **(f_vs_rebased_cpu): pending HPC CPU fast arm** — to be evaluated with
+  `t16_prec_eval.py --cpu-table <hpc_csv>` once the cluster returns online.
+
+**Reference comparisons (reported, not gated):**
+
+| Comparison (14 edges, 28 legs) | Legs > 3 SE | Edges > 3 SE | Mean `ΔΔG` shift (kcal/mol) | RMS `ΔΔG` (kcal/mol) |
+|---|---:|---:|---:|---:|
+| Metal (precision) vs stored T15 Fortran (`q_t15`) | **0 / 28** | **0 / 14** | `+0.439 ± 0.231` (`z +1.90`) | `0.953` |
+| Metal (precision) vs stored T15 CPU (`cpu_t15`) | 1 / 28 (`water/1a_5`, `z +3.31`) | **0 / 14** | **`-0.009 ± 0.235` (`z -0.04`)** | `0.886` |
+| Metal (precision) vs old T16 Metal (`s4`) | **0 / 28** | **0 / 14** | `-0.147 ± 0.232` (`z -0.63`) | `0.937` |
+
+*(Notably, `protein/6e_7a` — the leg that sat at `z +3.60` vs Fortran in
+old T16 `s4` — is now `8.86 ± 0.49` vs Fortran `8.05 ± 0.45`, `z +1.22`.)*
+
+**Against experiment (14 edges, reported, kcal/mol):**
+
+| Engine | RMSE | MUE | Kendall τ |
+|---|---:|---:|---:|
+| **Metal (precision, T16-P)** | **1.36** | **1.11** | **0.32** |
+| Old Metal (`s4`, T16) | 1.61 | 1.19 | 0.34 |
+| T15 Fortran (`q_t15`) | 1.31 | 1.00 | 0.30 |
+| T15 CPU (`cpu_t15`) | 1.28 | 0.99 | 0.36 |
+
+- Poor-overlap windows per replicate: median `2.0`, range `0–3`.
+- Wall time per replicate (3 concurrent workers): water median `10.0 min`
+  (range `7.9–10.2`), protein median `12.2 min` (range `8.7–12.5`).
