@@ -778,3 +778,64 @@ files updated in `docs/results/`: `metal_p6_drift*.json`,
 - Note on power: as in `metal-12x.md`, `beutler`, `gapsys_qb`,
   `beutler_qb`, and both NEQ BAR gates have wide bounds (1.5–4.0 kcal/mol)
   and exclude gross errors only; `linear_3s` has no Tier B.
+
+## Criterion T16-P: post-rebase thrombin network (written 2026-12-13, before any run)
+
+Fresh thrombin network campaign on the rebased `perf/metal-precision`
+source (`PQ + PL + P1a + P1b` on top of `main` `29b10f9`, `#56`–`#60`),
+evaluated by `scripts/bench/t16_prec_eval.py`.
+
+**Inputs.** T15 soft-core thrombin inputs (`setup_sc2`, 14 edges × 2 legs
+× 5 replicates = 140 replicates, 101 production windows × 5,000 steps per
+replicate, `rustfep.foreign_bar` with skip 100, stride 1, 298 K).
+
+**Why no Fortran gate.** HPC clusters are offline for maintenance and
+`#57`–`#60` intentionally repair Q defects relative to the stored T15
+Fortran baseline. The Metal arm runs locally on all 14 edges; the
+same-source rebased Rust CPU fast arm runs on HPC once available (either
+the 4-edge subset `FEP_1a_3b, FEP_6a_6e, FEP_6b_1b, FEP_6e_7a` or all 14
+edges). Stored T15 Fortran, T15 CPU, prior T16 Metal (`s4`), and
+experiment are reported for reference only, not gated.
+
+**Gated criteria (all must pass once both arms are present):**
+- **(a) Completion & provenance:** 140/140 Metal replicates with finite
+  `ΔG`, 101 production windows, single `module_sha256`; and (for the CPU
+  arm) all expected replicates of its edge set (4 or 14 edges) with finite
+  `ΔG`, 101 production windows, matching source revision and
+  `inputs_sha256` per `(leg, edge)`.
+- **(e) GPU residence & zero production rollbacks:** every production
+  window of every Metal replicate integrates 5,000 of 5,000 steps in
+  GPU-resident batches (`production_steps == production_gpu_steps ==
+  505,000`, `windows_not_resident == ""`, `windows == 101`) **and
+  `production_rollbacks == 0`** across all 140 Metal replicates.
+- **(f) Metal vs rebased Rust CPU fast mode** (4-edge subset or 14 edges):
+  - **(f1)** Per leg: `|mean_metal − mean_cpu| ≤ 3 · sqrt(se_metal² + se_cpu²)`
+    for every leg (`legs_beyond_3 == 0`).
+  - **(f2)** Per edge `ΔΔG`: same 3 combined SE rule for every edge
+    (`edges_beyond_3 == 0`).
+  - **(f3)** Mean `ΔΔG` shift across the compared edges: within 3 combined
+    SE (`|z| ≤ 3`).
+
+**Reported, not gated:** Metal vs stored T15 Fortran (`legs[].q`), Metal
+vs stored T15 CPU (`legs[].rustfep`), Metal vs prior T16 Metal (`s4`),
+all 14-edge arms against experiment (RMSE, MUE, Kendall τ), equilibration
+rollbacks and non-GPU eq steps, poor-overlap windows, wall times.
+
+**Concurrency measurement on M4 (24 GiB, 4 P + 6 E cores, 2026-12-13).**
+Steady-state production-window sweep (`FEP_1a_1c`, 6 windows × 5,000 steps
+per worker, cached `eq5.re`, checking 100% GPU residence, 0 rollbacks, and
+bit-identity across workers):
+- `2.protein`: peaked at `N=2, thr=4` (`3,382 step/s`, `0.296 ms/rep-step`,
+  +22.4% vs `N=1`'s `2,762`), `N=3, thr=3` (`3,288 step/s`, +19.0%),
+  `N=4, thr=2` (`3,164 step/s`), dropping below `N=1` at `N=5` (`2,682`),
+  `N=8` (`2,452`), `N=10` (`2,485`), `N=15` (`2,417`). RSS 213–386 MB/proc.
+- `1.water`: `N=1, thr=4` (`2,726`), `N=2, thr=4` (`2,788`), peaked at
+  `N=3, thr=3` (`2,928 step/s`, `0.342 ms/rep-step`), `N=4, thr=2`
+  (`2,922 step/s`). RSS 212–253 MB/proc.
+- Combined peak throughput: **`N=3, thr=3`** at **~2.21 production
+  edges/hour** (~1.9–2.0 full edges/hour including equilibration; ~1.1 GB
+  total RSS; ~7–8 h for all 14 edges).
+- Simultaneous `N=5` startup exposed a macOS `AGXMetal`/`MTLCompilerService`
+  deadlock inside `newComputePipelineStateWithDescriptor:`; fixed in
+  `t16_metal_campaign.py` by serializing `rustfep.Engine(...)` creation
+  across workers with `/tmp/rustfep_metal_init.lock`.

@@ -16,10 +16,12 @@ skips the rows already there. `--windows`/`--steps-scale`/`--skip` are for smoke
 tests only and require another table.
 """
 import argparse
+import concurrent.futures as cf
 import csv
 import fcntl
 import hashlib
 import json
+import multiprocessing as mp
 import os
 from pathlib import Path
 import re
@@ -65,8 +67,8 @@ def inputs_digest(inputfiles):
     return h.hexdigest()
 
 
-def replicate(rustfep, leg, edge, rep, nwin, scale, skip=100):
-    inputfiles = SETUP / leg / edge / "inputfiles"
+def replicate(rustfep, setup_dir, engine_mode, leg, edge, rep, nwin, scale, skip=100):
+    inputfiles = Path(setup_dir) / leg / edge / "inputfiles"
     names, seeds = stages(inputfiles)
     seed = seeds[rep - 1]
     if nwin:
@@ -81,7 +83,14 @@ def replicate(rustfep, leg, edge, rep, nwin, scale, skip=100):
         if scale != 1.0:
             text = re.sub(r"^(steps\s+)(\d+)", lambda m: m.group(1) + str(max(100, int(int(m.group(2)) * scale))), text, flags=re.M)
         if engine is None:
-            engine = rustfep.Engine(text, workdir=inputfiles)
+            if engine_mode == "metal":
+                # Serialize Metal pipeline creation across concurrent worker processes
+                # to avoid macOS AGX/MTLCompilerService concurrent-init deadlocks.
+                with open("/tmp/rustfep_metal_init.lock", "w") as init_lock:
+                    fcntl.flock(init_lock, fcntl.LOCK_EX)
+                    engine = rustfep.Engine(text, workdir=inputfiles)
+            else:
+                engine = rustfep.Engine(text, workdir=inputfiles)
         else:
             engine.set_state(states[key(text, "restart")])
             engine.set_input(text)
@@ -89,19 +98,26 @@ def replicate(rustfep, leg, edge, rep, nwin, scale, skip=100):
         r = engine.run()
         states[key(text, "final")] = engine.get_state()
         nsteps = int(key(text, "steps"))
-        if "Metal mode:" not in r.log:
-            raise SystemExit(f"{leg} {edge} {rep} {name}: the Metal path is not in effect")
-        m = RESIDENT.search(r.log)
-        if not m:
-            raise SystemExit(f"{leg} {edge} {rep} {name}: no GPU-residence line in the log")
-        gpu, total, rollbacks = (int(g) for g in m.groups())
-        assert total == nsteps == r.n_steps, (name, total, nsteps, r.n_steps)
+        if engine_mode == "metal":
+            if "Metal mode:" not in r.log:
+                raise SystemExit(f"{leg} {edge} {rep} {name}: the Metal path is not in effect")
+            m = RESIDENT.search(r.log)
+            if not m:
+                raise SystemExit(f"{leg} {edge} {rep} {name}: no GPU-residence line in the log")
+            gpu, total, rollbacks = (int(g) for g in m.groups())
+            assert total == nsteps == r.n_steps, (name, total, nsteps, r.n_steps)
+        else:
+            if "Metal mode:" in r.log:
+                raise SystemExit(f"{leg} {edge} {rep} {name}: Metal path unexpectedly active in fast mode")
+            gpu, total, rollbacks = 0, nsteps, 0
+            assert nsteps == r.n_steps, (name, nsteps, r.n_steps)
         if name.startswith("eq"):
             eq["steps"] += total; eq["gpu"] += gpu; eq["rollbacks"] += rollbacks
-            eq["detail"].append(f"{name}:{gpu}/{total}")
+            if engine_mode == "metal":
+                eq["detail"].append(f"{name}:{gpu}/{total}")
         else:
             prod["steps"] += total; prod["gpu"] += gpu; prod["rollbacks"] += rollbacks
-            if gpu != total:
+            if engine_mode == "metal" and gpu != total:
                 prod["bad"].append(f"{name}:{gpu}/{total}")
             if r.n_targets == 0:
                 raise SystemExit(f"{leg} {edge} {rep} {name}: no foreign work")
@@ -121,25 +137,52 @@ def replicate(rustfep, leg, edge, rep, nwin, scale, skip=100):
             "inputs_sha256": inputs_digest(inputfiles)}
 
 
+def _worker_init(engine_mode, threads):
+    os.environ["RUSTFEP_FAST"] = "1"
+    os.environ["RUSTFEP_METAL"] = "1" if engine_mode == "metal" else "0"
+    if threads is not None:
+        os.environ["RUSTFEP_THREADS"] = str(threads)
+
+
+def _worker_run(task):
+    setup_dir, engine_mode, leg, edge, rep, nwin, scale, skip = task
+    import rustfep
+    if engine_mode == "metal":
+        assert rustfep.METAL_AVAILABLE
+    return replicate(rustfep, setup_dir, engine_mode, leg, edge, rep, nwin, scale, skip)
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("command", choices=["run"])
     a.add_argument("--table", default=str(TABLE))
+    a.add_argument("--setup", default=str(SETUP))
+    a.add_argument("--engine", choices=["metal", "fast"], default="metal")
+    a.add_argument("--edges", help="comma-separated subset of edges (default: all 14)")
+    a.add_argument("--jobs", type=int, default=1)
+    a.add_argument("--threads", type=int, help="RUSTFEP_THREADS per worker (default: env or 4 for jobs=1, 1 for jobs>1)")
     a.add_argument("--only", nargs=3, metavar=("LEG", "EDGE", "REP"))
     a.add_argument("--windows", type=int, default=0)
     a.add_argument("--steps-scale", type=float, default=1.0)
     a.add_argument("--skip", type=int, default=100)
     args = a.parse_args()
     table = Path(args.table)
+    setup_dir = Path(args.setup)
     if (args.windows or args.steps_scale != 1.0 or args.skip != 100) and table == TABLE:
         raise SystemExit("a shortened run needs its own --table")
-    if os.environ.get("RUSTFEP_METAL", "0") in ("", "0"):
+    if args.engine == "metal" and os.environ.get("RUSTFEP_METAL", "0") in ("", "0"):
         raise SystemExit("set RUSTFEP_METAL=1")
+    if args.engine == "fast":
+        os.environ["RUSTFEP_METAL"] = "0"
+        os.environ["RUSTFEP_FAST"] = "1"
+    if args.threads is not None:
+        os.environ["RUSTFEP_THREADS"] = str(args.threads)
     import rustfep
-    assert rustfep.METAL_AVAILABLE
+    if args.engine == "metal":
+        assert rustfep.METAL_AVAILABLE
     module = hashlib.sha256(Path(rustfep._native.__file__).read_bytes()).hexdigest()
     git = lambda *c: subprocess.run(["git", "-C", str(ROOT), *c], capture_output=True, text=True).stdout.strip()
-    source = git("describe", "--always", "--dirty", "--abbrev=12", "--exclude", "*")
+    source = os.environ.get("T16_SOURCE") or git("describe", "--always", "--dirty", "--abbrev=12", "--exclude", "*")
     done = set()
     if table.exists():
         for row in csv.DictReader(open(table)):
@@ -147,28 +190,55 @@ def main():
                 raise SystemExit(f"{table} holds rows of another build ({row['source']})")
             done.add((row["leg"], row["edge"], int(row["replicate"])))
     else:
+        table.parent.mkdir(parents=True, exist_ok=True)
         table.write_text(",".join(COLUMNS) + "\n")
-    edges = sorted(p.name for p in (SETUP / LEGS[0]).iterdir() if p.name.startswith("FEP_"))
-    assert len(edges) == 14, edges
+    all_edges = sorted(p.name for p in (setup_dir / LEGS[0]).iterdir() if p.name.startswith("FEP_"))
+    assert len(all_edges) == 14, all_edges
+    if args.edges:
+        edges = [e.strip() for e in args.edges.split(",") if e.strip()]
+        unknown = [e for e in edges if e not in all_edges]
+        if unknown:
+            raise SystemExit(f"unknown edges: {unknown}")
+    else:
+        edges = all_edges
     todo = [(leg, edge, rep) for rep in range(1, 6) for edge in edges for leg in LEGS]
     if args.only:
         todo = [(args.only[0], args.only[1], int(args.only[2]))]
-    for leg, edge, rep in todo:
-        if (leg, edge, rep) in done:
-            continue
-        # The machine-wide lock of scripts/bench/locked.py, one replicate at a time.
-        with open("/tmp/rustfep_heavy.lock", "w") as lock:
-            if os.environ.get("RUSTFEP_HEAVY_LOCK_HELD") != "1":
-                fcntl.flock(lock, fcntl.LOCK_EX)
-            row = replicate(rustfep, leg, edge, rep, args.windows, args.steps_scale, args.skip)
+    pending = [(leg, edge, rep) for leg, edge, rep in todo if (leg, edge, rep) not in done]
+
+    def record(row, idx, total):
         row.update(source=source, module_sha256=module)
         line = ",".join(str(row[c]) for c in COLUMNS) + "\n"
         fd = os.open(table, os.O_WRONLY | os.O_APPEND)
         os.write(fd, line.encode())
         os.close(fd)
-        print(f"{leg} {edge} rep {rep}: dG {float(row['dg_kcal']):8.3f}, poor {row['poor_windows']}, "
-              f"GPU {row['production_gpu_steps']}/{row['production_steps']}, rollbacks {row['production_rollbacks']}, "
-              f"{row['seconds']} s", flush=True)
+        print(f"[{idx}/{total}] {row['leg']} {row['edge']} rep {row['replicate']}: dG {float(row['dg_kcal']):8.3f}, "
+              f"poor {row['poor_windows']}, GPU {row['production_gpu_steps']}/{row['production_steps']}, "
+              f"rollbacks {row['production_rollbacks']}, {row['seconds']} s", flush=True)
+
+    total_n = len(todo)
+    finished = len(done)
+    if args.jobs <= 1:
+        for leg, edge, rep in pending:
+            # The machine-wide lock of scripts/bench/locked.py, one replicate at a time.
+            with open("/tmp/rustfep_heavy.lock", "w") as lock:
+                if os.environ.get("RUSTFEP_HEAVY_LOCK_HELD") != "1":
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                row = replicate(rustfep, setup_dir, args.engine, leg, edge, rep, args.windows, args.steps_scale, args.skip)
+            finished += 1
+            record(row, finished, total_n)
+    else:
+        worker_threads = args.threads if args.threads is not None else 1
+        ctx = mp.get_context("spawn")
+        tasks = [(str(setup_dir), args.engine, leg, edge, rep, args.windows, args.steps_scale, args.skip)
+                 for leg, edge, rep in pending]
+        with cf.ProcessPoolExecutor(max_workers=args.jobs, mp_context=ctx,
+                                    initializer=_worker_init, initargs=(args.engine, worker_threads)) as pool:
+            futs = [pool.submit(_worker_run, t) for t in tasks]
+            for fut in cf.as_completed(futs):
+                row = fut.result()
+                finished += 1
+                record(row, finished, total_n)
 
 
 if __name__ == "__main__":
