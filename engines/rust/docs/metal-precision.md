@@ -395,3 +395,33 @@ the unperturbed run. Reported per class and system: the range of the
 relative RMS and of the worst component over the five runs, as a ratio
 to the unperturbed value. It is a measurement, not a gate, and changes
 no rule; what to do with it for PR-2 is the user's decision.
+
+### Spread of the P0 figures with no code change: result (2026-12-13)
+
+Kept tree `37b6277`, five starts (unperturbed and `perturb(x, seed,
+1e-6)`, seeds 1–4); logs `build/p0_spread/p0_seed{0..4}.log`. The
+unperturbed run reproduces `build/pl_p0_eval.log` in every figure.
+Ratio to the unperturbed run, range over the five:
+
+- **Worst component:** moves by 10–25 % in most classes with nothing
+  changed (G `pp` 0.93–1.21, L angles 1.00–1.26, L `pp` 1.00–1.24,
+  G total 0.92–1.19, B total 0.72–1.00), and by far more where one
+  event dominates (restraints + boundary 0.18–1.86; L Q pairs
+  0.60–1.00).
+- **Relative RMS:** within about 3 % for bonds, angles, torsions,
+  impropers, LRF and the totals (total 0.99–1.01 on all three);
+  up to 5 % for `pp` and `pw`; up to 10 % for Q pairs (G 0.97–1.10,
+  L 0.85–1.09); B restraints + boundary 0.75–1.00.
+
+So the misses recorded against "no other class more than 5 % worse"
+for PQ and PL (worst components +5 % to +33 %; B Q pairs +6.5 % in
+relative RMS) are inside what a 1e-6 Å perturbation of the start does
+to an unchanged binary. **Measured, and the inference of the
+correction above now rests on it.** The rule as written cannot
+separate a regression from noise on worst components, nor on the
+relative RMS of Q pairs and restraints. It is not changed here; for
+P1 the script's verdict is recorded as written, with these ranges
+beside it, and the stage's own targets (bonds and angles halved in
+relative RMS, where the spread is 3 %) are unaffected. Whether to
+restate the side rule (for example: relative RMS only, with a limit
+above the measured spread) is put to the user.
