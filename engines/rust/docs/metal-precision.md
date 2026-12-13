@@ -425,3 +425,40 @@ beside it, and the stage's own targets (bonds and angles halved in
 relative RMS, where the spread is 3 %) are unaffected. Whether to
 restate the side rule (for example: relative RMS only, with a limit
 above the measured spread) is put to the user.
+
+## P1a kept: ordinary and water bonds and angles in double-single (2026-12-13)
+
+Evaluator's run on a snapshot of the sub-agent's tree, built in a
+separate worktree (`build/p1a_snapshot.patch`, `build/p1a_p0_eval.log`,
+`build/p1a_gate.log`, full PR-2 output `build/p1a_pr2.txt`); the
+sub-agent's tree was identical to the snapshot when the run ended.
+
+| Class, relative RMS | G | B | L |
+|---|---|---|---|
+| bonds | 2.44e-6 → 7.8e-11 | 2.51e-6 → 7.8e-11 | 2.24e-6 → 8.1e-11 |
+| angles | 1.20e-6 → 2.6e-10 | 1.21e-6 → 2.6e-10 | 1.22e-6 → 2.6e-10 |
+| TOTAL | 1.896e-6 → 9.80e-7 | 1.911e-6 → 9.84e-7 | 2.166e-6 → 9.99e-7 |
+| TOTAL, worst component (kcal/mol/Å) | 3.87e-4 → 4.85e-4 | 5.23e-4 → 5.71e-4 | 4.21e-4 → 4.20e-4 |
+
+- Target (bonds and angles each at most half): met on G, B and L.
+- PR-1: fmt clean; clippy clean with and without `--features metal`;
+  `metal_gate` 56 passed, 0 failed, 8 ignored; CPU fast byte-identical
+  to `rustfep_s4_e31fbb9` on five systems (1,100 steps).
+- By reading the diff: bond and angle forces now go to the 64-bit
+  accumulator at 2^28 instead of the 32-bit one at 2^17; no removed
+  line touches torsions or impropers.
+- **Side rule (no other class more than 5 % worse): not met as
+  written.** Worst components of untouched classes up to +63 % (L
+  restraints + boundary), inside the measured spread of an unchanged
+  binary. Relative RMS: G `pp` +5.6 % (measured spread over five runs
+  up to +4.8 %, so marginally outside it) and L restraints + boundary
+  +5.6 % (spread up to +8 %). Rule unchanged; recorded.
+- The total's worst component does not improve: it is now set by the
+  ordinary pairs (water–water), the subject of P2.
+- The sub-agent's `build/rustfep_p1a_candidate` and my build of the
+  same source differ in bytes (sha256 `06290527…` against
+  `f73d51db…`); neither holds its worktree path, and the cause is not
+  known. Their outputs are byte-identical on G, B, L, `gapsys_neq`,
+  `linear_neq` under Metal and G on the CPU (600 steps). Kept binary:
+  my build, `build/rustfep_p1a_kept`.
+- Speed not measured. Q-atom bonds and angles are P1b.

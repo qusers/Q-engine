@@ -382,8 +382,10 @@ struct QUniforms {
 struct GpuBond {
     i: u32,
     j: u32,
-    fk: f32,
-    bnd0: f32,
+    fk_hi: f32,
+    fk_lo: f32,
+    bnd0_hi: f32,
+    bnd0_lo: f32,
 }
 
 #[repr(C)]
@@ -392,8 +394,11 @@ struct GpuAngle {
     i: u32,
     j: u32,
     k: u32,
-    fk: f32,
-    ang0: f32,
+    fk_hi: f32,
+    fk_lo: f32,
+    ang0_hi: f32,
+    ang0_lo: f32,
+    _pad: u32,
 }
 
 #[repr(C)]
@@ -1973,6 +1978,12 @@ impl GpuBonded {
             true
         };
 
+        let split_ds = |v: f64| -> Option<(f32, f32)> {
+            let hi = v as f32;
+            let lo = (v - f64::from(hi)) as f32;
+            (hi.is_finite() && lo.is_finite()).then_some((hi, lo))
+        };
+
         let mut bonds = Vec::with_capacity(b.nbonds_solute);
         for t in &b.bonds[..b.nbonds_solute] {
             if !touch(t.i) || !touch(t.j) || t.cod < 1 {
@@ -1981,15 +1992,18 @@ impl GpuBonded {
             let Some(&(fk64, bnd064)) = b.bond_params.get(t.cod as usize - 1) else {
                 return Ok(None);
             };
-            let (fk, bnd0) = (fk64 as f32, bnd064 as f32);
-            if !fk.is_finite() || !bnd0.is_finite() {
+            let (Some((fk_hi, fk_lo)), Some((bnd0_hi, bnd0_lo))) =
+                (split_ds(fk64), split_ds(bnd064))
+            else {
                 return Ok(None);
-            }
+            };
             bonds.push(GpuBond {
                 i: t.i as u32,
                 j: t.j as u32,
-                fk,
-                bnd0,
+                fk_hi,
+                fk_lo,
+                bnd0_hi,
+                bnd0_lo,
             });
         }
 
@@ -2002,26 +2016,30 @@ impl GpuBonded {
             let Some(&p) = b.angle_params.get(t.cod as usize - 1) else {
                 return Ok(None);
             };
-            let (fk, ang0) = (p.fk as f32, p.ang0 as f32);
-            if !fk.is_finite() || !ang0.is_finite() {
+            let (Some((fk_hi, fk_lo)), Some((ang0_hi, ang0_lo))) =
+                (split_ds(p.fk), split_ds(p.ang0))
+            else {
                 return Ok(None);
-            }
+            };
             if b.ff_type == FF_CHARMM {
                 if !p.ureyfk.is_finite() {
                     return Ok(None);
                 }
                 if p.ureyfk > 0.0 {
-                    let (fk2, ur0) = ((2.0 * p.ureyfk) as f32, p.ureyr0 as f32);
-                    if !fk2.is_finite() || !ur0.is_finite() {
+                    let (Some((fk2_hi, fk2_lo)), Some((ur0_hi, ur0_lo))) =
+                        (split_ds(2.0 * p.ureyfk), split_ds(p.ureyr0))
+                    else {
                         return Ok(None);
-                    }
+                    };
                     // CHARMM Urey-Bradley `du = 2 * ureyfk * (dik - ureyr0) / dik`
                     // is identical to a harmonic bond between `i` and `k` with `fk = 2*ureyfk`.
                     bonds.push(GpuBond {
                         i: t.i as u32,
                         j: t.k as u32,
-                        fk: fk2,
-                        bnd0: ur0,
+                        fk_hi: fk2_hi,
+                        fk_lo: fk2_lo,
+                        bnd0_hi: ur0_hi,
+                        bnd0_lo: ur0_lo,
                     });
                 }
             }
@@ -2029,8 +2047,11 @@ impl GpuBonded {
                 i: t.i as u32,
                 j: t.j as u32,
                 k: t.k as u32,
-                fk,
-                ang0,
+                fk_hi,
+                fk_lo,
+                ang0_hi,
+                ang0_lo,
+                _pad: 0,
             });
         }
 
@@ -10523,11 +10544,17 @@ impl MetalPairs {
                     self.full.aux.key = None;
                     return Ok(false);
                 };
+                let fk_hi = f32_chk(fk64);
+                let fk_lo = f32_chk(fk64 - f64::from(fk_hi));
+                let bnd0_hi = f32_chk(bnd064);
+                let bnd0_lo = f32_chk(bnd064 - f64::from(bnd0_hi));
                 wb_bonds.push(GpuBond {
                     i: t.i as u32,
                     j: t.j as u32,
-                    fk: f32_chk(fk64),
-                    bnd0: f32_chk(bnd064),
+                    fk_hi,
+                    fk_lo,
+                    bnd0_hi,
+                    bnd0_lo,
                 });
             }
             for t in &b.angles[b.nangles_solute..] {
@@ -10545,20 +10572,34 @@ impl MetalPairs {
                         return Ok(false);
                     }
                     if p.ureyfk > 0.0 {
+                        let fk2 = 2.0 * p.ureyfk;
+                        let fk2_hi = f32_chk(fk2);
+                        let fk2_lo = f32_chk(fk2 - f64::from(fk2_hi));
+                        let ur0_hi = f32_chk(p.ureyr0);
+                        let ur0_lo = f32_chk(p.ureyr0 - f64::from(ur0_hi));
                         wb_bonds.push(GpuBond {
                             i: t.i as u32,
                             j: t.k as u32,
-                            fk: f32_chk(2.0 * p.ureyfk),
-                            bnd0: f32_chk(p.ureyr0),
+                            fk_hi: fk2_hi,
+                            fk_lo: fk2_lo,
+                            bnd0_hi: ur0_hi,
+                            bnd0_lo: ur0_lo,
                         });
                     }
                 }
+                let fk_hi = f32_chk(p.fk);
+                let fk_lo = f32_chk(p.fk - f64::from(fk_hi));
+                let ang0_hi = f32_chk(p.ang0);
+                let ang0_lo = f32_chk(p.ang0 - f64::from(ang0_hi));
                 wb_angles.push(GpuAngle {
                     i: t.i as u32,
                     j: t.j as u32,
                     k: t.k as u32,
-                    fk: f32_chk(p.fk),
-                    ang0: f32_chk(p.ang0),
+                    fk_hi,
+                    fk_lo,
+                    ang0_hi,
+                    ang0_lo,
+                    _pad: 0,
                 });
             }
             for t in &b.torsions[b.ntors_solute..] {

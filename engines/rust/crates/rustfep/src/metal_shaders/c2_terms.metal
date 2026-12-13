@@ -68,16 +68,21 @@ struct AuxSeqMember {
 struct GpuBond {
     uint i;
     uint j;
-    float fk;
-    float bnd0;
+    float fk_hi;
+    float fk_lo;
+    float bnd0_hi;
+    float bnd0_lo;
 };
 
 struct GpuAngle {
     uint i;
     uint j;
     uint k;
-    float fk;
-    float ang0;
+    float fk_hi;
+    float fk_lo;
+    float ang0_hi;
+    float ang0_lo;
+    uint _pad;
 };
 
 struct GpuTorsion {
@@ -511,7 +516,200 @@ kernel void aux_seq_center(const device Atom *atoms [[buffer(0)]],
 // ---------------------------------------------------------------------------
 // 4. Solvent / flexible-water bonded terms (`nbonds_solute..`, etc.)
 //    accumulated directly into the wide 64-bit `f_acc` buffer (exact zero net
-//    internal force, order-independent, no 32-bit overflow risk).
+//    internal force, order-independent, no 32-bit overflow risk). Bonds and
+//    angles evaluate in 47-bit double-single and quantize at 2^28 via `f_quant3_ds`.
+struct WbDs {
+    float hi;
+    float lo;
+};
+
+static inline WbDs wb_two_sum(float a, float b) {
+    float s = a + b;
+    float v = s - a;
+    float e = (a - (s - v)) + (b - v);
+    return WbDs{s, e};
+}
+
+static inline WbDs wb_ds_add(WbDs a, WbDs b) {
+    WbDs s = wb_two_sum(a.hi, b.hi);
+    WbDs t = wb_two_sum(a.lo, b.lo);
+    s.lo += t.hi;
+    s = wb_two_sum(s.hi, s.lo);
+    s.lo += t.lo;
+    return wb_two_sum(s.hi, s.lo);
+}
+
+static inline WbDs wb_ds_sub(WbDs a, WbDs b) {
+    return wb_ds_add(a, WbDs{-b.hi, -b.lo});
+}
+
+static inline WbDs wb_ds_neg(WbDs a) {
+    return WbDs{-a.hi, -a.lo};
+}
+
+static inline WbDs wb_two_prod(float a, float b) {
+    float p = a * b;
+    float err = fma(a, b, -p);
+    return WbDs{p, err};
+}
+
+static inline WbDs wb_ds_mul(WbDs a, WbDs b) {
+    WbDs p = wb_two_prod(a.hi, b.hi);
+    p.lo = fma(a.hi, b.lo, p.lo);
+    p.lo = fma(a.lo, b.hi, p.lo);
+    return wb_two_sum(p.hi, p.lo);
+}
+
+static inline WbDs wb_ds_mul_f(WbDs a, float b) {
+    WbDs p = wb_two_prod(a.hi, b);
+    p.lo = fma(a.lo, b, p.lo);
+    return wb_two_sum(p.hi, p.lo);
+}
+
+static inline WbDs wb_ds_sqr(WbDs a) {
+    WbDs p = wb_two_prod(a.hi, a.hi);
+    p.lo = fma(2.0f * a.hi, a.lo, p.lo);
+    return wb_two_sum(p.hi, p.lo);
+}
+
+static inline bool wb_ds_lt(WbDs a, WbDs b) {
+    return (a.hi < b.hi) || (a.hi == b.hi && a.lo < b.lo);
+}
+
+static inline bool wb_ds_gt(WbDs a, WbDs b) {
+    return (a.hi > b.hi) || (a.hi == b.hi && a.lo > b.lo);
+}
+
+static inline WbDs wb_ds_clamp_keep_nan(WbDs v, WbDs lo, WbDs hi) {
+    if (wb_ds_gt(v, hi)) {
+        return hi;
+    } else if (wb_ds_lt(v, lo)) {
+        return lo;
+    }
+    return v;
+}
+
+static inline WbDs wb_ds_inv(WbDs a) {
+    float q1 = 1.0f / a.hi;
+    WbDs r = wb_ds_sub(WbDs{1.0f, 0.0f}, wb_ds_mul_f(a, q1));
+    float r1 = r.hi + r.lo;
+    float q2 = (q1 * r1) * (1.0f + r1);
+    return wb_two_sum(q1, q2);
+}
+
+static inline WbDs wb_ds_rsqrt(WbDs a) {
+    if (!(a.hi > 0.0f)) {
+        return WbDs{NAN, NAN};
+    }
+    float y0 = rsqrt(a.hi);
+    float y1 = y0 * fma(-0.5f * a.hi, y0 * y0, 1.5f);
+    WbDs r2_y1sq = wb_ds_mul(a, wb_two_prod(y1, y1));
+    float err = (1.0f - r2_y1sq.hi) - r2_y1sq.lo;
+    return wb_two_sum(y1, (0.5f * y1) * err);
+}
+
+static inline WbDs wb_ds_sqrt(WbDs a) {
+    if (a.hi == 0.0f && a.lo == 0.0f) {
+        return WbDs{0.0f, 0.0f};
+    }
+    if (!(a.hi > 0.0f)) {
+        return WbDs{NAN, NAN};
+    }
+    WbDs ir = wb_ds_rsqrt(a);
+    return wb_ds_mul(a, ir);
+}
+
+constant float4 WB_DS_SINCOS_TBL[17] = {
+    {1.000000000e+00f,  0.000000000e+00f,  0.000000000e+00f,  0.000000000e+00f}, // 0
+    {9.807852507e-01f,  2.973947311e-08f,  1.950903237e-01f, -1.670471539e-09f}, // 1
+    {9.238795042e-01f,  2.830748969e-08f,  3.826834261e-01f,  6.223350724e-09f}, // 2
+    {8.314695954e-01f,  1.687026341e-08f,  5.555702448e-01f, -1.176952136e-08f}, // 3
+    {7.071067691e-01f,  1.210161749e-08f,  7.071067691e-01f,  1.210161749e-08f}, // 4
+    {5.555702448e-01f, -1.176952136e-08f,  8.314695954e-01f,  1.687026341e-08f}, // 5
+    {3.826834261e-01f,  6.223350724e-09f,  9.238795042e-01f,  2.830748969e-08f}, // 6
+    {1.950903237e-01f, -1.670471428e-09f,  9.807852507e-01f,  2.973947311e-08f}, // 7
+    {0.000000000e+00f,  0.000000000e+00f,  1.000000000e+00f,  0.000000000e+00f}, // 8
+    {-1.950903237e-01f,  1.670471539e-09f,  9.807852507e-01f,  2.973947311e-08f}, // 9
+    {-3.826834261e-01f, -6.223350724e-09f,  9.238795042e-01f,  2.830748969e-08f}, // 10
+    {-5.555702448e-01f,  1.176952136e-08f,  8.314695954e-01f,  1.687026341e-08f}, // 11
+    {-7.071067691e-01f, -1.210161749e-08f,  7.071067691e-01f,  1.210161749e-08f}, // 12
+    {-8.314695954e-01f, -1.687026341e-08f,  5.555702448e-01f, -1.176952136e-08f}, // 13
+    {-9.238795042e-01f, -2.830748969e-08f,  3.826834261e-01f,  6.223351168e-09f}, // 14
+    {-9.807852507e-01f, -2.973947311e-08f,  1.950903237e-01f, -1.670471095e-09f}, // 15
+    {-1.000000000e+00f,  0.000000000e+00f,  0.000000000e+00f,  0.000000000e+00f}, // 16
+};
+
+static inline void wb_ds_sincos_f(float y, thread WbDs &cy, thread WbDs &sy) {
+    int k = int(rint(y * 5.092958178940651f));
+    if (k < 0) k = 0;
+    if (k > 16) k = 16;
+    WbDs pi16 = WbDs{1.963495463e-01f, -5.463923536e-09f};
+    WbDs r = wb_ds_sub(WbDs{y, 0.0f}, wb_ds_mul_f(pi16, float(k)));
+    WbDs r2 = wb_ds_sqr(r);
+    WbDs r4 = wb_ds_sqr(r2);
+    WbDs c4 = wb_ds_mul(r4, WbDs{4.166666791e-02f, -1.241763470e-09f});
+    float c6 = (r4.hi * r2.hi) * (-1.0f / 720.0f);
+    WbDs cr = wb_ds_add(wb_ds_sub(WbDs{1.0f, 0.0f}, wb_ds_mul_f(r2, 0.5f)),
+                        wb_ds_add(c4, WbDs{c6, 0.0f}));
+    WbDs r3 = wb_ds_mul(r, r2);
+    WbDs s3 = wb_ds_mul(r3, WbDs{1.666666716e-01f, -4.967053879e-09f});
+    float s5 = (r3.hi * r2.hi) * fma(r2.hi, -1.0f / 5040.0f, 1.0f / 120.0f);
+    WbDs sr = wb_ds_add(wb_ds_sub(r, s3), WbDs{s5, 0.0f});
+    float4 t = WB_DS_SINCOS_TBL[k];
+    WbDs ck = WbDs{t.x, t.y};
+    WbDs sk = WbDs{t.z, t.w};
+    cy = wb_ds_sub(wb_ds_mul(ck, cr), wb_ds_mul(sk, sr));
+    sy = wb_ds_add(wb_ds_mul(sk, cr), wb_ds_mul(ck, sr));
+}
+
+static inline WbDs wb_ds_acos_with_s(WbDs c, WbDs s) {
+    if (isnan(c.hi) || isnan(s.hi)) {
+        return WbDs{NAN, NAN};
+    }
+    if (fabs(c.hi) <= 0.875f) {
+        float y0 = acos(c.hi);
+        WbDs cy0, sy0;
+        wb_ds_sincos_f(y0, cy0, sy0);
+        WbDs diff = wb_ds_sub(cy0, c);
+        float t = (diff.hi + diff.lo) / sy0.hi;
+        float dy = t * fma(-0.5f * (cy0.hi / sy0.hi), t, 1.0f);
+        return wb_two_sum(y0, dy);
+    } else {
+        float y0 = asin(s.hi);
+        WbDs cy0, sy0;
+        wb_ds_sincos_f(y0, cy0, sy0);
+        WbDs diff = wb_ds_sub(s, sy0);
+        float t = (diff.hi + diff.lo) / cy0.hi;
+        float dy = t * fma(0.5f * (sy0.hi / cy0.hi), t, 1.0f);
+        WbDs y = wb_two_sum(y0, dy);
+        if (c.hi > 0.0f) {
+            return y;
+        }
+        return wb_ds_sub(WbDs{3.141592741e+00f, -8.742277657e-08f}, y);
+    }
+}
+
+static inline bool f_quant1_ds(WbDs v, thread long &q) {
+    if (!(isfinite(v.hi) && isfinite(v.lo)
+          && fabs(v.hi) <= F_ACC_MAX && fabs(v.lo) <= F_ACC_MAX)) {
+        return false;
+    }
+    float hi_s = v.hi * F_ACC_SCALE;
+    float hi_r = rint(hi_s);
+    float frac = hi_s - hi_r;
+    q = long(hi_r) + long(rint(fma(v.lo, F_ACC_SCALE, frac)));
+    return true;
+}
+
+static inline bool f_quant3_ds(WbDs vx, WbDs vy, WbDs vz, thread long3 &q) {
+    long qx, qy, qz;
+    if (!(f_quant1_ds(vx, qx) && f_quant1_ds(vy, qy) && f_quant1_ds(vz, qz))) {
+        return false;
+    }
+    q = long3(qx, qy, qz);
+    return true;
+}
+
 kernel void water_bonded_terms(const device Atom *atoms [[buffer(0)]],
                                const device GpuBond *bonds [[buffer(1)]],
                                const device GpuAngle *angles [[buffer(2)]],
@@ -523,13 +721,21 @@ kernel void water_bonded_terms(const device Atom *atoms [[buffer(0)]],
                                uint tid [[thread_position_in_grid]]) {
     if (tid < wb.nbonds) {
         GpuBond b = bonds[tid];
-        float3 r = disp(atoms[b.i], atoms[b.j]);
-        float len = sqrt(dot3(r, r));
-        float db = len - b.bnd0;
-        float dv = b.fk * db / len;
-        float3 fj = r * dv;
+        Atom ai = atoms[b.i];
+        Atom aj = atoms[b.j];
+        WbDs rx = wb_ds_sub(WbDs{aj.hi[0], aj.lo[0]}, WbDs{ai.hi[0], ai.lo[0]});
+        WbDs ry = wb_ds_sub(WbDs{aj.hi[1], aj.lo[1]}, WbDs{ai.hi[1], ai.lo[1]});
+        WbDs rz = wb_ds_sub(WbDs{aj.hi[2], aj.lo[2]}, WbDs{ai.hi[2], ai.lo[2]});
+        WbDs r2 = wb_ds_add(wb_ds_add(wb_ds_sqr(rx), wb_ds_sqr(ry)), wb_ds_sqr(rz));
+        WbDs ir = wb_ds_rsqrt(r2);
+        WbDs len = wb_ds_mul(r2, ir);
+        WbDs db = wb_ds_sub(len, WbDs{b.bnd0_hi, b.bnd0_lo});
+        WbDs dv = wb_ds_mul(wb_ds_mul(WbDs{b.fk_hi, b.fk_lo}, db), ir);
+        WbDs fjx = wb_ds_mul(rx, dv);
+        WbDs fjy = wb_ds_mul(ry, dv);
+        WbDs fjz = wb_ds_mul(rz, dv);
         long3 q_fj;
-        if (!f_quant3(fj, q_fj)) {
+        if (!f_quant3_ds(fjx, fjy, fjz, q_fj)) {
             atomic_fetch_or_explicit(nonfinite_flag, 1u, memory_order_relaxed);
         } else {
             f_acc_add3(f_acc, b.i, -q_fj);
@@ -541,45 +747,55 @@ kernel void water_bonded_terms(const device Atom *atoms [[buffer(0)]],
         Atom ai = atoms[a.i];
         Atom aj = atoms[a.j];
         Atom ak = atoms[a.k];
-        float3 rji = disp(aj, ai);
-        float3 rjk = disp(aj, ak);
-        float bji2inv = 1.0f / dot3(rji, rji);
-        float bjk2inv = 1.0f / dot3(rjk, rjk);
-        float bjiinv = sqrt(bji2inv);
-        float bjkinv = sqrt(bjk2inv);
-        float3 u = rji * bjiinv;
-        float3 v = rjk * bjkinv;
-        float scp_force = dot3(u, v);
-        float3 c = cross3(u, v);
-        float sin_ang = sqrt(dot3(c, c));
-        float angv;
-        float3 di, dk;
-        if (wb.qgpu_singularity != 0u && fabs(scp_force) > 0.999f) {
-            float scp = clamp_keep_nan(scp_force, -0.999f, 0.999f);
-            angv = acos(scp);
-            float s = sqrt((1.0f - scp) * (1.0f + scp));
-            float f1 = -1.0f / s;
-            di = f1 * (v - scp_force * u) * bjiinv;
-            dk = f1 * (u - scp_force * v) * bjkinv;
+        WbDs rji_x = wb_ds_sub(WbDs{ai.hi[0], ai.lo[0]}, WbDs{aj.hi[0], aj.lo[0]});
+        WbDs rji_y = wb_ds_sub(WbDs{ai.hi[1], ai.lo[1]}, WbDs{aj.hi[1], aj.lo[1]});
+        WbDs rji_z = wb_ds_sub(WbDs{ai.hi[2], ai.lo[2]}, WbDs{aj.hi[2], aj.lo[2]});
+        WbDs rjk_x = wb_ds_sub(WbDs{ak.hi[0], ak.lo[0]}, WbDs{aj.hi[0], aj.lo[0]});
+        WbDs rjk_y = wb_ds_sub(WbDs{ak.hi[1], ak.lo[1]}, WbDs{aj.hi[1], aj.lo[1]});
+        WbDs rjk_z = wb_ds_sub(WbDs{ak.hi[2], ak.lo[2]}, WbDs{aj.hi[2], aj.lo[2]});
+        WbDs rji2 = wb_ds_add(wb_ds_add(wb_ds_sqr(rji_x), wb_ds_sqr(rji_y)), wb_ds_sqr(rji_z));
+        WbDs rjk2 = wb_ds_add(wb_ds_add(wb_ds_sqr(rjk_x), wb_ds_sqr(rjk_y)), wb_ds_sqr(rjk_z));
+        WbDs bjiinv = wb_ds_rsqrt(rji2);
+        WbDs bjkinv = wb_ds_rsqrt(rjk2);
+        WbDs bji2inv = wb_ds_sqr(bjiinv);
+        WbDs bjk2inv = wb_ds_sqr(bjkinv);
+        WbDs inv_prod = wb_ds_mul(bjiinv, bjkinv);
+        WbDs dot_ij = wb_ds_add(wb_ds_add(wb_ds_mul(rji_x, rjk_x), wb_ds_mul(rji_y, rjk_y)),
+                                wb_ds_mul(rji_z, rjk_z));
+        WbDs scp_force = wb_ds_mul(dot_ij, inv_prod);
+        WbDs lim_hi = (wb.qgpu_singularity != 0u)
+            ? WbDs{9.990000129e-01f, -1.287460361e-08f}
+            : WbDs{1.0f, 0.0f};
+        WbDs scp = wb_ds_clamp_keep_nan(scp_force, wb_ds_neg(lim_hi), lim_hi);
+        WbDs one = WbDs{1.0f, 0.0f};
+        WbDs s2 = wb_ds_mul(wb_ds_sub(one, scp), wb_ds_add(one, scp));
+        WbDs s = wb_ds_sqrt(s2);
+        WbDs angv = wb_ds_acos_with_s(scp, s);
+        WbDs da = wb_ds_sub(angv, WbDs{a.ang0_hi, a.ang0_lo});
+        WbDs dv = wb_ds_mul(WbDs{a.fk_hi, a.fk_lo}, da);
+        WbDs f1;
+        WbDs scp_use;
+        if (wb.qgpu_singularity != 0u) {
+            f1 = wb_ds_neg(wb_ds_inv(s));
+            scp_use = scp_force;
+        } else if (fabs(s.hi) < 1.0e-12f) {
+            f1 = WbDs{-1.0e12f, 0.0f};
+            scp_use = scp;
         } else {
-            angv = atan2(sin_ang, scp_force);
-            if (wb.qgpu_singularity == 0u && sin_ang < 1.0e-12f) {
-                float scp = clamp_keep_nan(scp_force, -1.0f, 1.0f);
-                float f1 = -1.0e12f;
-                di = f1 * (v - scp * u) * bjiinv;
-                dk = f1 * (u - scp * v) * bjkinv;
-            } else {
-                float3 n_hat = c / sin_ang;
-                di = cross3(u, n_hat) * bjiinv;
-                dk = cross3(n_hat, v) * bjkinv;
-            }
+            f1 = wb_ds_neg(wb_ds_inv(s));
+            scp_use = scp;
         }
-        float da = angv - a.ang0;
-        float dv = a.fk * da;
-        float3 gi = dv * di;
-        float3 gk = dv * dk;
+        WbDs scale = wb_ds_mul(dv, f1);
+        WbDs ci = wb_ds_mul(scp_use, bji2inv);
+        WbDs ck = wb_ds_mul(scp_use, bjk2inv);
+        WbDs gix = wb_ds_mul(scale, wb_ds_sub(wb_ds_mul(rjk_x, inv_prod), wb_ds_mul(ci, rji_x)));
+        WbDs giy = wb_ds_mul(scale, wb_ds_sub(wb_ds_mul(rjk_y, inv_prod), wb_ds_mul(ci, rji_y)));
+        WbDs giz = wb_ds_mul(scale, wb_ds_sub(wb_ds_mul(rjk_z, inv_prod), wb_ds_mul(ci, rji_z)));
+        WbDs gkx = wb_ds_mul(scale, wb_ds_sub(wb_ds_mul(rji_x, inv_prod), wb_ds_mul(ck, rjk_x)));
+        WbDs gky = wb_ds_mul(scale, wb_ds_sub(wb_ds_mul(rji_y, inv_prod), wb_ds_mul(ck, rjk_y)));
+        WbDs gkz = wb_ds_mul(scale, wb_ds_sub(wb_ds_mul(rji_z, inv_prod), wb_ds_mul(ck, rjk_z)));
         long3 q_gi, q_gk;
-        if (!(f_quant3(gi, q_gi) && f_quant3(gk, q_gk))) {
+        if (!(f_quant3_ds(gix, giy, giz, q_gi) && f_quant3_ds(gkx, gky, gkz, q_gk))) {
             atomic_fetch_or_explicit(nonfinite_flag, 1u, memory_order_relaxed);
         } else {
             f_acc_add3(f_acc, a.i, q_gi);
