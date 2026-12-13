@@ -324,3 +324,17 @@ was not a usable gate. The Tier B drift gate stays the stronger check.
 - Speed is not measured yet (sub-agent's screens only: Q-pair phase
   0.039 → 0.054 ms per call, list + field rebuild 0.53 → 1.59 ms).
 - Tier B has not been rerun on this binary; that is part 3 of the goal.
+
+### Rebase outlook (checked 2026-12-13, `git merge-tree`, nothing merged)
+
+`main` is at `dbbc5dc` (#56, the Metal branch integrated); the fix
+stack #57–#61 is open (`stack/02-centre` … `stack/06-lincs-restart`).
+A trial merge of this branch at `37b6277`:
+- onto `main`: one conflict, `docs/startup-handoff.md`;
+- onto the top of the stack: that file and
+  `crates/rustfep/tests/metal_gate.rs` (both sides append tests);
+  `c3_neq.metal`, `metal.rs` and `md/mod.rs` merge without conflict.
+A clean textual merge of the shaders is not evidence that the result
+is right: every gate is rerun on the rebased tree (part 3 of the goal).
+P1b will edit `c2_terms.metal` and `c3_neq.metal`, which the stack
+also changes; this check is repeated after it.
