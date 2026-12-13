@@ -6,8 +6,8 @@
 //! every state's `EQ%restraint` (or to `E%restraint%protein` without
 //! states) at full weight; state-specific ones go to that state, and their
 //! gradient is weighted by its λ. Sequence and wall restraints always go to
-//! `E%restraint%protein`. In geometric-centre mode the gradient is scaled
-//! by `mass/12.010` (f32 literal) and is not the derivative of the energy.
+//! `E%restraint%protein`. Unlike Q, differentiate the centre displacement
+//! with respect to each selected atom (docs/sequence-centre.md).
 
 use crate::input::{DistanceAtoms, QdynInput};
 use crate::topology::{Boundary, Topology};
@@ -136,9 +136,23 @@ impl InputRestraints {
         })
     }
 
-    /// Whether every configured input restraint is covered by the Metal GPU
-    /// full-force path (sequence restraints with center-of-geometry or
-    /// center-of-mass modes 1 and 2 stay on the CPU).
+    /// Selected atoms and their unnormalised weights, shared by the CPU
+    /// energy/gradient and the Metal centre kernel's input table.
+    pub(crate) fn centre_members(
+        &self,
+        a: usize,
+        b: usize,
+        ih: bool,
+        mode: i32,
+    ) -> impl Iterator<Item = (usize, f64)> + Clone + '_ {
+        debug_assert!(matches!(mode, 1 | 2));
+        (a..=b)
+            .filter(move |&i| self.heavy[i] || ih)
+            .map(move |i| (i, if mode == 1 { 1.0 } else { self.mass[i] }))
+    }
+
+    /// The original Metal path excludes centres. The extended path
+    /// dispatches them through `aux_seq_center`.
     pub(crate) fn gpu_covered(&self) -> bool {
         !self
             .seq
@@ -215,38 +229,28 @@ impl InputRestraints {
             match mode {
                 1 | 2 => {
                     let mut dr = [0.0; 3];
-                    let (mut n, mut total) = (0i32, 0.0);
-                    for i in a..=b {
-                        if pick(i) {
+                    let members = self.centre_members(a, b, ih, mode);
+                    let mut div = 0.0;
+                    for (i, weight) in members.clone() {
+                        div += weight;
+                        for (k, component) in dr.iter_mut().enumerate() {
+                            let j = 3 * i + k;
                             if mode == 1 {
-                                n += 1;
-                                // Q: dr(:) = dr(:) + x(...) - xtop(...),
-                                // i.e. (dr + x) - xtop.
-                                for k in 0..3 {
-                                    dr[k] = dr[k] + x[3 * i + k] - self.xtop[3 * i + k];
-                                }
+                                // Retain Q's rounding order: (dr + x) - xtop.
+                                *component = *component + x[j] - self.xtop[j];
                             } else {
-                                total += self.mass[i];
-                                for k in 0..3 {
-                                    dr[k] += (x[3 * i + k] - self.xtop[3 * i + k]) * self.mass[i];
-                                }
+                                *component += (x[j] - self.xtop[j]) * weight;
                             }
                         }
                     }
-                    let div = if mode == 1 { f64::from(n) } else { total };
                     if div > 0.0 {
                         dr = dr.map(|v| v / div);
                         let r2 = dr[0] * dr[0] + dr[1] * dr[1] + dr[2] * dr[2];
                         e.protein += 0.5 * fk * r2;
-                        for i in a..=b {
-                            if pick(i) {
-                                for k in 0..3 {
-                                    d[3 * i + k] += if mode == 1 {
-                                        fk * dr[k] * self.mass[i] / f64::from(12.010f32)
-                                    } else {
-                                        fk * dr[k]
-                                    };
-                                }
+                        for (i, weight) in members {
+                            let fraction = weight / div;
+                            for k in 0..3 {
+                                d[3 * i + k] += fk * dr[k] * fraction;
                             }
                         }
                     }
@@ -376,5 +380,80 @@ impl InputRestraints {
             }
         }
         e
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InputRestraints;
+
+    fn group(mass: Vec<f64>, mode: i32, ih: bool, fk: f64) -> InputRestraints {
+        InputRestraints {
+            seq: vec![(0, mass.len() - 1, fk, ih, mode)],
+            pos: vec![],
+            dist: vec![],
+            angle: vec![],
+            wall: vec![],
+            heavy: mass.iter().map(|&m| m > 2.0).collect(),
+            xtop: vec![0.5; 3 * mass.len()],
+            mass,
+            xwcent: [0.0; 3],
+        }
+    }
+
+    #[test]
+    fn centre_gradient_matches_energy() {
+        // C, H, O displaced by +x, -2y, +3z respectively.
+        let x = [1.5, 0.5, 0.5, 0.5, -1.5, 0.5, 0.5, 0.5, 3.5];
+        for (mode, ih, delta) in [
+            (1, false, [0.5, 0.0, 1.5]),
+            (1, true, [1.0 / 3.0, -2.0 / 3.0, 1.0]),
+            (2, false, [12.0 / 28.0, 0.0, 48.0 / 28.0]),
+            (2, true, [12.0 / 29.0, -2.0 / 29.0, 48.0 / 29.0]),
+        ] {
+            let r = group(vec![12.0, 1.0, 16.0], mode, ih, 2.0);
+            let mut d = [0.0; 9];
+            let e = r.energy(&[0.25, 0.75], &x, &mut d);
+            assert_eq!(e.states, [0.0, 0.0]);
+            assert!((e.protein - delta.iter().map(|v| v * v).sum::<f64>()).abs() < 1e-12);
+            if !ih {
+                assert_eq!(&d[3..6], &[0.0; 3]);
+            }
+            for k in 0..3 {
+                assert!((d[k] + d[k + 3] + d[k + 6] - 2.0 * delta[k]).abs() < 1e-12);
+            }
+            for i in 0..x.len() {
+                let at = |step: f64| {
+                    let mut y = x;
+                    y[i] += step;
+                    r.energy(&[], &y, &mut [0.0; 9]).protein
+                };
+                let h = 1e-5;
+                let fd = (at(h) - at(-h)) / (2.0 * h);
+                assert!(
+                    (fd - d[i]).abs() < 1e-8,
+                    "mode {mode}, ih={ih}, {i}: {fd} vs {}",
+                    d[i]
+                );
+            }
+        }
+        for mode in [1, 2] {
+            let r = group(vec![1.0], mode, false, 2.0);
+            let mut d = [1.0; 3];
+            assert_eq!(r.energy(&[], &x[..3], &mut d).protein, 0.0);
+            assert_eq!(d, [1.0; 3]);
+        }
+    }
+
+    #[test]
+    fn geometric_centre_shares_one_spring() {
+        // Recreate the water-leg audit (#48): unit spring, 54 heavy atoms.
+        let r = group([14.0, 12.0, 79.9].repeat(18), 1, false, 1.0);
+        let x = [1.5, 0.5, 0.5].repeat(54);
+        let mut d = vec![0.0; x.len()];
+        assert_eq!(r.energy(&[], &x, &mut d).protein, 0.5);
+        for g in d.as_chunks::<3>().0 {
+            assert_eq!(g, &[1.0 / 54.0, 0.0, 0.0]);
+        }
     }
 }
