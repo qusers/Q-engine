@@ -25,6 +25,7 @@ from reversible; the test compares two engines on one protocol and says
 nothing about the free energy itself.
 """
 import argparse
+import concurrent.futures as cf
 import hashlib
 import json
 import math
@@ -130,11 +131,19 @@ def main():
     a.add_argument("command", choices=["run", "report"])
     a.add_argument("--engine", choices=["fast", "metal"])
     a.add_argument("--system", default="gapsys_neq", choices=["gapsys_neq", "linear_neq"])
+    a.add_argument("--jobs", type=int, default=1)
     args = a.parse_args()
     root = ROOT / "build/neq_bar" / args.system
     if args.command == "run":
-        for direction in ("fwd", "rev"):
-            for k in range(1, N + 1):
+        tasks = [(direction, k) for direction in ("fwd", "rev") for k in range(1, N + 1)]
+        if args.jobs > 1:
+            os.environ["RUSTFEP_HEAVY_LOCK_HELD"] = "1"
+            with cf.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+                futs = [pool.submit(one, root, args.system, args.engine, d, k) for d, k in tasks]
+                for f in futs:
+                    f.result()
+        else:
+            for direction, k in tasks:
                 one(root, args.system, args.engine, direction, k)
         return
     out, producers = {}, {}
