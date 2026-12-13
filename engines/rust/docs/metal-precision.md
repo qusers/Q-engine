@@ -723,3 +723,58 @@ plus `hi+lo` Q-bond/angle/Urey-Bradley/lambda buffers in `metal.rs` and
   5 of 5 met (`gapsys`, `beutler`, `linear`, `gapsys_neq`, `linear_neq`).
 - **Kept: P1b.** Next: Tier B on `G`, `B`, `L` (and `_qb`), then commit
   the fresh T16 criterion and run the campaign.
+
+## Tier B on the rebased kept binary (`3e9803e`, 2026-12-13)
+
+All Tier B gates run on `build/rustfep_p1b_kept` (`3e9803e`, sha256
+`8e4a8829…`) for **both** Metal and CPU fast arms (same-build comparison
+required because `#57`–`#60` changed CPU physics, notably strict SHAKE
+convergence on `linear` and repaired Q-bonded terms on `*_qb`). Result
+files updated in `docs/results/`: `metal_p6_drift*.json`,
+`metal_p6_dg*.json`, `thrombin_dg_metal_vs_fast.json`,
+`thrombin_dg_metal.json`, `metal_nvt_ensemble_*.json`, and
+`metal_neq_bar_*.json`.
+
+### Energy drift (`metal_p6_drift.py`, 8 fast + 3 Metal seeds, 5,000 steps)
+
+| System | Fast range (kcal/mol/ps) | Allowed | Metal (3 seeds) | Residence | Result |
+|---|---|---|---|---|---|
+| `gapsys` | 418.6–474.9 | 362.2–531.3 | 442.8, 424.6, 452.8 | 3/3 (5000/5000, 0 rb) | **met** |
+| `beutler` | 435.4–485.6 | 385.2–535.8 | 434.4, 465.8, 427.7 | 3/3 (5000/5000, 0 rb) | **met** |
+| `linear` | 456.1–559.7 | 352.5–663.3 | 517.6, 505.3, 486.8 | 3/3 (5000/5000, 0 rb) | **met** |
+| `gapsys_qb` | 424.1–474.8 | 373.5–525.4 | 458.8, 453.5, 439.1 | 3/3 (5000/5000, 0 rb) | **met** |
+| `beutler_qb` | 438.1–491.8 | 384.4–545.4 | 456.7, 479.8, 475.1 | 3/3 (5000/5000, 0 rb) | **met** |
+| `linear_qb` | 440.4–552.4 | 328.5–664.3 | 440.8, 471.9, 470.7 | 3/3 (5000/5000, 0 rb) | **met** |
+
+### 12-seed BAR and NVT ensemble (5 windows × 5,000 steps)
+
+| System | BAR Metal (kcal/mol) | BAR Fast (kcal/mol) | `\|diff\| ≤ 3 SE` | SD ratio | NVT ensemble (run means) | Result |
+|---|---|---|---|---|---|---|
+| `gapsys` | `-1.149 ± 0.690` | `-0.858 ± 0.651` | `0.291 ≤ 0.822` | `1.06` | 8/8 met (max `\|z\| 1.48`) | **met** |
+| `beutler` | `+1.319 ± 2.402` | `+0.809 ± 2.630` | `0.510 ≤ 3.085` | `0.91` | 8/8 met (max `\|z\| 1.29`) | **met** |
+| `gapsys_qb` | `+9.683 ± 1.077` | `+9.656 ± 1.446` | `0.027 ≤ 1.561` | `0.74` | 8/8 met (max `\|z\| 1.71`) | **met** |
+| `beutler_qb` | `+12.548 ± 2.808` | `+12.129 ± 3.619` | `0.419 ≤ 3.967` | `0.78` | 8/8 met (max `\|z\| 1.76`) | **met** |
+| `linear` (same-build) | `-0.288 ± 0.833` | `-0.341 ± 0.649` | `0.053 ≤ 0.914` | `1.28` | 6/6 met (max `\|z\| 1.46`) | **met** |
+
+- `linear` Zwanzig (same-build): Metal `-0.317 ± 1.041` vs fast `-0.443 ± 0.641`
+  (`|diff| 0.126 ≤ 1.059`, SD ratio `1.62`, **met**). Historical `T10 (f)`
+  comparison against stored Q and `804ec5a` fast_12 (informational only)
+  also passed (`BAR vs Q |diff| 0.052 ≤ 1.420`, SD ratio `0.65`).
+- GPU residence across all 5 BAR systems: **300 of 300** Metal windows
+  logged `5000 of 5000; rollbacks: 0`.
+- Per-window NVT excursions (reported, not gated): 0 of 40 beyond 3 SE on
+  `gapsys`, `beutler`, `gapsys_qb`, `beutler_qb`; 1 of 30 on `linear`
+  (`w0:Upolx`, `z = -3.01`).
+
+### NEQ BAR (`metal_neq_bar.py`, 20 fwd + 20 rev switches, 2,000 eq + 2,000 switch steps)
+
+| System | Metal `ΔG` (kcal/mol) | Fast `ΔG` (kcal/mol) | `ΔG_M − ΔG_F` | Bound (`3 SE`) | Residence | Result |
+|---|---|---|---|---|---|---|
+| `gapsys_neq` | `-0.820 ± 0.401` | `-0.355 ± 0.286` | `-0.465` | `1.478` | 80/80 (2000/2000, 0 rb) | **met** |
+| `linear_neq` | `-0.110 ± 0.417` | `-0.501 ± 0.249` | `+0.391` | `1.459` | 80/80 (2000/2000, 0 rb) | **met** |
+
+- **All Tier B gates met** (`18/18` drift + `300/300` BAR + `160/160` NEQ =
+  **478/478** Metal runs 100% GPU-resident with **0 rollbacks**).
+- Note on power: as in `metal-12x.md`, `beutler`, `gapsys_qb`,
+  `beutler_qb`, and both NEQ BAR gates have wide bounds (1.5–4.0 kcal/mol)
+  and exclude gross errors only; `linear_3s` has no Tier B.
