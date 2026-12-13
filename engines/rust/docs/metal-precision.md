@@ -151,3 +151,30 @@ New stage, before P1:
   than 5 % worse.
 - PQ and PL are then judged together: PQ is kept if PR-1 holds on the
   combined tree.
+
+### PL: scope note (2026-12-13, written before PL is evaluated)
+
+My rule (ii) asks for all 30 checkpoints on B, while (iii) says B's
+cut-off pair is "reported only". The two do not fit: by the sub-agent's
+attribution (not yet checked by me), B cannot meet (ii) through the
+field build alone. It reports three separate contributions and has
+changed three places:
+- **PL-a**, the field build (`lrf_fast.metal`), as specified;
+- **PL-b**, the list builder's cut-off decision inside its guard band
+  (`rebuild.metal`), now in double-single, so that a pair within
+  rounding of the cut-off is classified as the CPU does. This changes
+  which list such a pair is in, hence the bits of Metal runs on every
+  system, not only an energy;
+- **PL-c**, the LRF *energy* evaluation on observed steps
+  (`full.metal`, energy path only; forces and unobserved steps
+  untouched, as reported).
+PL-b and PL-c are outside "the field build and what feeds it" as I
+wrote it. They are accepted into the stage on these terms, with no
+bound changed: each is reported with its own before/after measurement
+(the 30-checkpoint counts per system and the P0 rows with a, then a+b,
+then a+b+c); PL-b additionally needs the GPU-against-CPU list
+comparison (`boundary_flips`) at every epoch of the 500-step tests to
+be zero on G, B and L, and the determinism checks; PL-c must leave
+`final.re` and the trajectory of a run byte-identical to the a+b
+binary (energies only). The user is told that the stage is wider than
+"narrow".
