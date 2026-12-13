@@ -384,3 +384,14 @@ components, and I wrote it without measuring their run-to-run spread.
 PL were kept on the user-approved gate with the accuracy targets met,
 and this is reported to the user with the timing. For P1 the script is
 used as is, and its full output is recorded.
+
+### Measurement planned: run-to-run spread of the P0 figures (2026-12-13, before running)
+
+To know what the "5 % worse" rule can mean for worst components, the P0
+diagnostic is run on the kept tree `37b6277` (scratch worktree
+`.worktrees/metal-p0spread`, no kernel change) from four starts
+perturbed with the gate's `perturb(x, seed, 1e-6)`, seeds 1–4, beside
+the unperturbed run. Reported per class and system: the range of the
+relative RMS and of the worst component over the five runs, as a ratio
+to the unperturbed value. It is a measurement, not a gate, and changes
+no rule; what to do with it for PR-2 is the user's decision.
