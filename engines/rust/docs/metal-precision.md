@@ -529,3 +529,24 @@ evaluator: the diagnostic test with the sub-agent's added rows only
 on the kept tree, in the scratch worktree, after the timing run. The
 sub-agent's partial shader edits are saved as
 `build/p1b_partial_shader_wip.patch` and stay in its worktree.
+
+### P1b deferred until after the rebase (2026-12-13, evaluator's decision on order)
+
+Trial merges (`git merge-tree`, nothing merged) against `main`, which
+now holds #57, #58 and #59 (`75de5cf`):
+- the kept branch conflicts only in `docs/startup-handoff.md`;
+- the sub-agent's partial P1b edits (`build/p1b_partial_shader_wip.patch`)
+  conflict in `c2_terms.metal`, inside `q_bonded_bonds` and the
+  Urey-Bradley branch of `q_bonded_rest`: exactly the lines #58
+  rewrote (signed coupling index, `gamma`, the distance force that Q
+  never applied).
+P1b on this branch would therefore put double-single arithmetic on
+kernel logic that `main` has already replaced, be validated against
+this branch's unrepaired CPU code, and then be redone by hand at the
+rebase. It is deferred: after the rebase, P1b is done once on the
+repaired kernels and judged by its committed rule there. The partial
+edits are kept as the patch, as a reference for that work, and are
+taken out of the worktree's kernels. The diagnostic's Q-bonded rows
+(`build/p1b_diag_test_only.patch`) are kept for the same purpose.
+Part 2 of the goal (timing and per-term report) does not depend on
+P1b: the timed systems have no Q-atom bonded terms.
