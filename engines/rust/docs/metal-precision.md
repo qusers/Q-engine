@@ -266,3 +266,22 @@ that trajectory; PL-b stays.
   PL rule (iv) stays recorded as not met on L's worst component
   (+12 %); that is reported to the user with the timing, not waived
   here.
+
+## Timing plan for the report to the user (written 2026-12-13, before any timing)
+
+Run once PQ, PL and P1 are settled. Idle machine, AC, both other
+sessions and the sub-agent stopped, `metal_bench.py`, 7 interleaved
+rounds, 500 → 5,500 steps, `--pause 20`, one discarded warm-up round.
+The session counts only under the validity rule of `metal-12x.md`
+(control `gapsys:m10` on `rustfep_inc9_33cc9e3` at most 0.568 ms/step).
+Configurations, all `m10`, each binary built with
+`cargo build --release -p rustfep-cli --features rustfep/metal`:
+- control `gapsys@inc9`; baseline `rustfep_s4_e31fbb9` on G, B, L;
+- every kept stage's binary on G, B, L (PQ changes G only, so B and L
+  are timed for PL and P1 only);
+- `gapsys_neq` on the baseline and the final binary.
+At most 8 configurations per session; more sessions if needed, each
+with the control and the G baseline. Reported: median and range per
+configuration, the difference of each stage from the one before it,
+and beside it the P0 table of that stage. No keep rule on speed: the
+user decides (PR-4).
