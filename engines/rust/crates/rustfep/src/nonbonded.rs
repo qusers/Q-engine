@@ -691,6 +691,29 @@ impl SolutePairs {
         (dx, vel, va, vb, dv)
     }
 
+    /// Largest ordinary solute LJ repulsive term (kcal/mol) on a fresh
+    /// list. Use the same exclusions, special pairs and group images as
+    /// the force kernel, without touching the dynamics lists or forces.
+    pub(crate) fn peak_repulsion(&self, x: &[f64], rcpp: f64, pbc: Option<&PbcBox>) -> f64 {
+        let (pairs, refs) = self.list_pbc(x, rcpp, pbc);
+        let shifts = pbc.map(|b| b.group_shifts(x, &refs));
+        let mut peak = 0.0_f64;
+        for p in &pairs {
+            let va = match (self.geometric, &shifts) {
+                (false, None) => self.pair_at::<false, false>(p, x, &[]).2,
+                (true, None) => self.pair_at::<true, false>(p, x, &[]).2,
+                (false, Some(s)) => self.pair_at::<false, true>(p, x, s).2,
+                (true, Some(s)) => self.pair_at::<true, true>(p, x, s).2,
+            };
+            // A coincident pair (including 0 * infinity) is not a safe start.
+            if !va.is_finite() {
+                return f64::INFINITY;
+            }
+            peak = peak.max(va);
+        }
+        peak
+    }
+
     /// Per gradient component: the sum of absolute pair contributions and
     /// their number (for error bounds such as policy A).
     pub fn gradient_magnitudes(&self, pairs: &[Pair], x: &[f64]) -> (Vec<f64>, Vec<usize>) {
