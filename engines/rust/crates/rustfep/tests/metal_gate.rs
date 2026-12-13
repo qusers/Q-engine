@@ -12183,6 +12183,165 @@ fn metal_p0_term_force_diagnostic() {
             );
         }
     }
+
+    // Q-bonded per-class diagnostic on gapsys_qb, beutler_qb, and linear_qb
+    // (G, B, L have no Q-atom bonded terms). Isolates `Q bonds`, `Q angles`
+    // (including Morse angle-coupling and any CHARMM Urey-Bradley), and
+    // `Q tors+imps` on the production `q_bonded_bonds` / `q_bonded_rest` GPU
+    // kernels against the f64 CPU code at the same 66 dense-oracle steps.
+    const QB_NAMES: [&str; 4] = ["Q bonds", "Q angles", "Q tors+imps", "Q bonded (all)"];
+    let sub_vecs =
+        |a: &[f64], b: &[f64]| -> Vec<f64> { a.iter().zip(b).map(|(&x, &y)| x - y).collect() };
+    for (tag, kind) in [
+        ("G_qb", "gapsys_qb"),
+        ("B_qb", "beutler_qb"),
+        ("L_qb", "linear_qb"),
+    ] {
+        let (mut sys, _, mut x, mut v) = c2_thrombin_system(kind, STEPS, str::to_string);
+        let (mut sys_bonds, _, x0, _) = c2_thrombin_system(kind, STEPS, str::to_string);
+        let (mut sys_ba, _, _, _) = c2_thrombin_system(kind, STEPS, str::to_string);
+        let (mut sys_all, _, _, _) = c2_thrombin_system(kind, STEPS, str::to_string);
+        if let Some((_, qb)) = sys_bonds.q.as_mut() {
+            qb.angles.clear();
+            qb.torsions.clear();
+            qb.impropers.clear();
+            qb.angle_couplings.clear();
+            qb.torsion_couplings.clear();
+            qb.improper_couplings.clear();
+        }
+        if let Some((_, qb)) = sys_ba.q.as_mut() {
+            qb.torsions.clear();
+            qb.impropers.clear();
+            qb.torsion_couplings.clear();
+            qb.improper_couplings.clear();
+        }
+        sys.set_metal(true).unwrap();
+        sys_bonds.set_metal(true).unwrap();
+        sys_ba.set_metal(true).unwrap();
+        sys_all.set_metal(true).unwrap();
+        sys_bonds.make_pair_lists(&x0);
+        sys_ba.make_pair_lists(&x0);
+        sys_all.make_pair_lists(&x0);
+        sys.begin_md_run(&mut v);
+        sys.temperature(&mut v);
+
+        let nb = sys.nb_cycle;
+        let has_foreign = sys.foreign.is_some();
+        let mut x_before: std::collections::BTreeMap<usize, Vec<f64>> =
+            std::collections::BTreeMap::new();
+
+        let specs1: Vec<_> = (0usize..100)
+            .map(|s| rustfep::md::GpuBatchStepSpec {
+                observed: s.is_multiple_of(25) || (s > 0 && s.is_multiple_of(10)),
+                foreign: has_foreign && s > 0 && s.is_multiple_of(10),
+                want_trj: (24..=57).contains(&s),
+                want_grms: false,
+                rebuild_lists: s.is_multiple_of(nb),
+            })
+            .collect();
+        let outs1 = sys
+            .step_gpu_batch(0, &specs1, &mut x, &mut v)
+            .unwrap()
+            .unwrap_or_else(|| panic!("P0 {tag}: batch 1 did not activate"));
+        for (s, out) in outs1.iter().enumerate().take(58).skip(24) {
+            x_before.insert(s + 1, out.trj_x.clone().expect("batch 1 trj_x"));
+        }
+        x_before.insert(100, x.clone());
+
+        let specs2: Vec<_> = (100..STEPS)
+            .map(|s| rustfep::md::GpuBatchStepSpec {
+                observed: s.is_multiple_of(25) || (s > 0 && s.is_multiple_of(10)),
+                foreign: has_foreign && s > 0 && s.is_multiple_of(10),
+                want_trj: (100..=131).contains(&s),
+                want_grms: false,
+                rebuild_lists: s.is_multiple_of(nb),
+            })
+            .collect();
+        let outs2 = sys
+            .step_gpu_batch(100, &specs2, &mut x, &mut v)
+            .unwrap()
+            .unwrap_or_else(|| panic!("P0 {tag}: batch 2 did not activate"));
+        for (offset, out) in outs2.iter().enumerate().take(32) {
+            let s = 100 + offset;
+            x_before.insert(s + 1, out.trj_x.clone().expect("batch 2 trj_x"));
+        }
+
+        let mut qb_acc = vec![ClassAccum::default(); QB_NAMES.len()];
+        let mut max_cpu_closure = 0.0f64;
+        let mut max_gpu_closure = 0.0f64;
+
+        for range in [STRETCH_1, STRETCH_2] {
+            for s in range {
+                let x_enter = x_before.get(&s).expect("step entry snapshot");
+                let (bonds_gpu, bonds_cpu) = sys_bonds
+                    .metal_c2_term_check(rustfep::metal::C2Term::QBonded, x_enter)
+                    .unwrap_or_else(|| panic!("P0 {tag} step {s}: Q bonds check inactive"));
+                let (ba_gpu, ba_cpu) = sys_ba
+                    .metal_c2_term_check(rustfep::metal::C2Term::QBonded, x_enter)
+                    .unwrap_or_else(|| panic!("P0 {tag} step {s}: Q bonds+angles check inactive"));
+                let (all_gpu, all_cpu) = sys_all
+                    .metal_c2_term_check(rustfep::metal::C2Term::QBonded, x_enter)
+                    .unwrap_or_else(|| panic!("P0 {tag} step {s}: Q bonded check inactive"));
+
+                let angles_gpu = sub_vecs(&ba_gpu, &bonds_gpu);
+                let angles_cpu = sub_vecs(&ba_cpu, &bonds_cpu);
+                let rest_gpu = sub_vecs(&all_gpu, &ba_gpu);
+                let rest_cpu = sub_vecs(&all_cpu, &ba_cpu);
+
+                let sum_cpu = add_vecs(&[&bonds_cpu, &angles_cpu, &rest_cpu]);
+                let sum_gpu = add_vecs(&[&bonds_gpu, &angles_gpu, &rest_gpu]);
+                max_cpu_closure = max_cpu_closure.max(rel_rms_error(&sum_cpu, &all_cpu));
+                max_gpu_closure = max_gpu_closure.max(rel_rms_error(&sum_gpu, &all_gpu));
+
+                let tot_norm = norm(&all_cpu);
+                let pairs: [(&[f64], &[f64]); 4] = [
+                    (&bonds_gpu, &bonds_cpu),
+                    (&angles_gpu, &angles_cpu),
+                    (&rest_gpu, &rest_cpu),
+                    (&all_gpu, &all_cpu),
+                ];
+                for (acc, (g, c)) in qb_acc.iter_mut().zip(pairs) {
+                    acc.record(s, g, c, tot_norm);
+                }
+            }
+        }
+
+        let tot_err_sq = qb_acc[3].sum_diff_sq;
+        println!(
+            "\n=== P0 Q-bonded per-term force error: {tag} ({kind}, 66 dense-oracle steps: 26..=58 & 100..=132) ==="
+        );
+        println!(
+            "closure: max ||sum(classes)-total||/||total||: CPU {max_cpu_closure:.3e}, GPU {max_gpu_closure:.3e}"
+        );
+        println!(
+            "{:<22} | {:>10} | {:>10} | {:>12} | {:>14} | {:>10} | {:>9}",
+            "class",
+            "worst_rel",
+            "pooled_rel",
+            "worst_|dFc|",
+            "worst(step,at)",
+            "rms_||F||",
+            "err_share"
+        );
+        println!("{:-<103}", "");
+        for (name, acc) in QB_NAMES.iter().zip(&qb_acc) {
+            let share = if tot_err_sq > 0.0 {
+                (acc.sum_diff_sq / tot_err_sq).sqrt()
+            } else {
+                0.0
+            };
+            println!(
+                "{:<22} | {:>10.3e} | {:>10.3e} | {:>12.3e} | {:>14} | {:>10.2e} | {:>8.1}%",
+                name,
+                acc.worst_rel_rms,
+                acc.pooled_rel_rms(),
+                acc.worst_comp,
+                format!("({},{})", acc.worst_comp_step, acc.worst_comp_atom),
+                acc.rms_force_norm(),
+                100.0 * share,
+            );
+        }
+    }
 }
 
 /// Stage PQ overflow-guard test for `qp_forces_gapsys_1pass` and

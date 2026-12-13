@@ -1230,7 +1230,7 @@ struct GpuQBond {
     pad1: u32,
 }
 
-/// Per-(bond, state) record for `q_bonded_bonds` (32 bytes).
+/// Per-(bond, state) record for `q_bonded_bonds` (48 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 struct GpuQBondState {
@@ -1238,13 +1238,17 @@ struct GpuQBondState {
     slot_i: u32,
     slot_j: u32,
     pad: u32,
-    dmz: f32,
-    amz: f32,
-    r0: f32,
-    fk: f32,
+    dmz_hi: f32,
+    dmz_lo: f32,
+    amz_hi: f32,
+    amz_lo: f32,
+    r0_hi: f32,
+    r0_lo: f32,
+    fk_hi: f32,
+    fk_lo: f32,
 }
 
-/// Active (angle, state) record for `q_bonded_rest` (64 bytes).
+/// Active (angle, state) record for `q_bonded_rest` (80 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 struct GpuQAngle {
@@ -1260,13 +1264,17 @@ struct GpuQAngle {
     bi: u32,
     bj: u32,
     pad: u32,
-    fk: f32,
-    ang0: f32,
-    lam: f32,
+    fk_hi: f32,
+    fk_lo: f32,
+    ang0_hi: f32,
+    ang0_lo: f32,
+    lam_hi: f32,
+    lam_lo: f32,
     pad2: f32,
+    pad3: f32,
 }
 
-/// CHARMM Urey-Bradley record for `q_bonded_rest` (32 bytes).
+/// CHARMM Urey-Bradley record for `q_bonded_rest` (48 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 struct GpuQUrey {
@@ -1276,8 +1284,12 @@ struct GpuQUrey {
     couple_bond: i32,
     bi: u32,
     bj: u32,
-    ureyfk: f32,
-    ureyr0: f32,
+    pad0: u32,
+    pad1: u32,
+    ureyfk_hi: f32,
+    ureyfk_lo: f32,
+    ureyr0_hi: f32,
+    ureyr0_lo: f32,
 }
 
 /// Active (torsion, state) record for `q_bonded_rest` (80 bytes).
@@ -1328,7 +1340,7 @@ struct GpuQImproper {
     pad2: f32,
 }
 
-/// Uniforms for `q_bonded_bonds` and `q_bonded_rest` (112 bytes).
+/// Uniforms for `q_bonded_bonds` and `q_bonded_rest` (176 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 struct QBondedUniforms {
@@ -1345,7 +1357,13 @@ struct QBondedUniforms {
     qgpu_singularity: u32,
     two_pi: f32,
     lambdas: [f32; 16],
+    lambdas_lo: [f32; 16],
 }
+
+const _: () = assert!(size_of::<GpuQBondState>() == 48);
+const _: () = assert!(size_of::<GpuQAngle>() == 80);
+const _: () = assert!(size_of::<GpuQUrey>() == 48);
+const _: () = assert!(size_of::<QBondedUniforms>() == 176);
 
 const _: () = assert!(size_of::<QpQStateBeutler>() == 32);
 const _: () = assert!(size_of::<QpLjBeutler>() == 16);
@@ -1366,6 +1384,7 @@ const _: () = assert!(size_of::<ShakeUniforms>() == 32);
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NeqStepParams {
     pub lam: [f32; 2],
+    pub lam_lo: [f32; 2],
     pub lj_scale: [f32; 2],
     pub q_factor: [f32; 2],
 }
@@ -1376,7 +1395,8 @@ struct NeqStepSlot {
     lam: [f32; 2],
     lj_scale: [f32; 2],
     q_factor: [f32; 2],
-    pad: [u32; 58],
+    lam_lo: [f32; 2],
+    pad: [u32; 56],
 }
 
 impl Default for NeqStepSlot {
@@ -1385,7 +1405,8 @@ impl Default for NeqStepSlot {
             lam: [0.0; 2],
             lj_scale: [0.0; 2],
             q_factor: [0.0; 2],
-            pad: [0; 58],
+            lam_lo: [0.0; 2],
+            pad: [0; 56],
         }
     }
 }
@@ -2447,8 +2468,8 @@ struct AuxState {
     qb_ureys: Shared<GpuQUrey>,
     qb_torsions: Shared<GpuQTorsion>,
     qb_impropers: Shared<GpuQImproper>,
-    qb_morse_persist: Shared<[f32; 4]>,
-    qb_morse_by_state: Shared<[f32; 4]>,
+    qb_morse_persist: Shared<[f32; 8]>,
+    qb_morse_by_state: Shared<[f32; 8]>,
     qb_uniforms: Shared<QBondedUniforms>,
     qb_uni: QBondedUniforms,
     poses: Shared<AuxPos>,
@@ -10695,6 +10716,7 @@ impl MetalPairs {
         let mut qb_impropers: Vec<GpuQImproper> = Vec::new();
         let mut qb_qgpu_sing = 0u32;
         let mut qb_lambdas = [0.0f32; 16];
+        let mut qb_lambdas_lo = [0.0f32; 16];
         let mut qb_nstates = 0usize;
         if has_q_bonded && let Some(qb) = qb {
             let ns = lambdas.len();
@@ -10705,7 +10727,9 @@ impl MetalPairs {
             qb_nstates = ns;
             qb_qgpu_sing = u32::from(qb.qgpu_singularity);
             for (s, &lam) in lambdas.iter().enumerate() {
-                qb_lambdas[s] = f32_chk(lam);
+                let hi = f32_chk(lam);
+                qb_lambdas[s] = hi;
+                qb_lambdas_lo[s] = f32_chk(lam - f64::from(hi));
             }
             let find_coupling = |list: &[crate::qbonded::Coupling],
                                  idx: usize,
@@ -10740,15 +10764,27 @@ impl MetalPairs {
                             self.full.aux.key = None;
                             return Ok(false);
                         };
+                        let dmz_hi = f32_chk(p.dmz);
+                        let dmz_lo = f32_chk(p.dmz - f64::from(dmz_hi));
+                        let amz_hi = f32_chk(p.amz);
+                        let amz_lo = f32_chk(p.amz - f64::from(amz_hi));
+                        let r0_hi = f32_chk(p.r0);
+                        let r0_lo = f32_chk(p.r0 - f64::from(r0_hi));
+                        let fk_hi = f32_chk(p.fk);
+                        let fk_lo = f32_chk(p.fk - f64::from(fk_hi));
                         qb_bond_states.push(GpuQBondState {
                             active: 1,
                             slot_i: 0,
                             slot_j: 0,
                             pad: 0,
-                            dmz: f32_chk(p.dmz),
-                            amz: f32_chk(p.amz),
-                            r0: f32_chk(p.r0),
-                            fk: f32_chk(p.fk),
+                            dmz_hi,
+                            dmz_lo,
+                            amz_hi,
+                            amz_lo,
+                            r0_hi,
+                            r0_lo,
+                            fk_hi,
+                            fk_lo,
                         });
                     } else {
                         qb_bond_states.push(GpuQBondState::default());
@@ -10788,6 +10824,12 @@ impl MetalPairs {
                         self.full.aux.key = None;
                         return Ok(false);
                     };
+                    let fk_hi = f32_chk(p.fk);
+                    let fk_lo = f32_chk(p.fk - f64::from(fk_hi));
+                    let ang0_hi = f32_chk(p.ang0);
+                    let ang0_lo = f32_chk(p.ang0 - f64::from(ang0_hi));
+                    let lam_hi = f32_chk(lambdas[s]);
+                    let lam_lo = f32_chk(lambdas[s] - f64::from(lam_hi));
                     qb_angles.push(GpuQAngle {
                         i: t.atoms[0] as u32,
                         j: t.atoms[1] as u32,
@@ -10801,12 +10843,20 @@ impl MetalPairs {
                         bi: coup_first.map_or(0, |c| qb_bonds[c.bond].i),
                         bj: coup_first.map_or(0, |c| qb_bonds[c.bond].j),
                         pad: 0,
-                        fk: f32_chk(p.fk),
-                        ang0: f32_chk(p.ang0),
-                        lam: f32_chk(lambdas[s]),
+                        fk_hi,
+                        fk_lo,
+                        ang0_hi,
+                        ang0_lo,
+                        lam_hi,
+                        lam_lo,
                         pad2: 0.0,
+                        pad3: 0.0,
                     });
                     if qb.charmm && p.ureyfk != 0.0 {
+                        let ureyfk_hi = f32_chk(p.ureyfk);
+                        let ureyfk_lo = f32_chk(p.ureyfk - f64::from(ureyfk_hi));
+                        let ureyr0_hi = f32_chk(p.ureyr0);
+                        let ureyr0_lo = f32_chk(p.ureyr0 - f64::from(ureyr0_hi));
                         qb_ureys.push(GpuQUrey {
                             i: t.atoms[0] as u32,
                             k: t.atoms[2] as u32,
@@ -10814,8 +10864,12 @@ impl MetalPairs {
                             couple_bond: coup_last.map_or(-1, |c| c.bond as i32),
                             bi: coup_last.map_or(0, |c| qb_bonds[c.bond].i),
                             bj: coup_last.map_or(0, |c| qb_bonds[c.bond].j),
-                            ureyfk: f32_chk(p.ureyfk),
-                            ureyr0: f32_chk(p.ureyr0),
+                            pad0: 0,
+                            pad1: 0,
+                            ureyfk_hi,
+                            ureyfk_lo,
+                            ureyr0_hi,
+                            ureyr0_lo,
                         });
                     }
                 }
@@ -11101,6 +11155,7 @@ impl MetalPairs {
             qgpu_singularity: qb_qgpu_sing,
             two_pi: 2.0 * PI_F32,
             lambdas: qb_lambdas,
+            lambdas_lo: qb_lambdas_lo,
         };
         self.full.aux.qb_uni = qb_uni;
         self.full.aux.qb_uniforms.as_mut_slice()[0] = qb_uni;
@@ -11501,9 +11556,22 @@ impl MetalPairs {
         }
         let dst = self.full.aux.qb_morse_persist.as_mut_slice();
         for ib in 0..n_qb {
-            let e = morse.e_morse_d.get(ib).copied().unwrap_or(0.0) as f32;
+            let e = morse.e_morse_d.get(ib).copied().unwrap_or(0.0);
             let dm = morse.d_morse_i.get(ib).copied().unwrap_or([0.0; 3]);
-            dst[ib] = [e, dm[0] as f32, dm[1] as f32, dm[2] as f32];
+            let e_hi = e as f32;
+            let dm0_hi = dm[0] as f32;
+            let dm1_hi = dm[1] as f32;
+            let dm2_hi = dm[2] as f32;
+            dst[ib] = [
+                e_hi,
+                dm0_hi,
+                dm1_hi,
+                dm2_hi,
+                (e - f64::from(e_hi)) as f32,
+                (dm[0] - f64::from(dm0_hi)) as f32,
+                (dm[1] - f64::from(dm1_hi)) as f32,
+                (dm[2] - f64::from(dm2_hi)) as f32,
+            ];
         }
     }
 
@@ -11520,8 +11588,12 @@ impl MetalPairs {
         }
         for ib in 0..n_qb {
             let v = src[ib];
-            morse.e_morse_d[ib] = f64::from(v[0]);
-            let dmi = [f64::from(v[1]), f64::from(v[2]), f64::from(v[3])];
+            morse.e_morse_d[ib] = f64::from(v[0]) + f64::from(v[4]);
+            let dmi = [
+                f64::from(v[1]) + f64::from(v[5]),
+                f64::from(v[2]) + f64::from(v[6]),
+                f64::from(v[3]) + f64::from(v[7]),
+            ];
             morse.d_morse_i[ib] = dmi;
             morse.d_morse_j[ib] = [-dmi[0], -dmi[1], -dmi[2]];
         }
@@ -13560,7 +13632,8 @@ impl MetalPairs {
                     lam: p.lam,
                     lj_scale: p.lj_scale,
                     q_factor: p.q_factor,
-                    pad: [0; 58],
+                    lam_lo: p.lam_lo,
+                    pad: [0; 56],
                 };
             }
         }
@@ -14929,7 +15002,8 @@ impl MetalPairs {
                 lam: p.lam,
                 lj_scale: p.lj_scale,
                 q_factor: p.q_factor,
-                pad: [0; 58],
+                lam_lo: p.lam_lo,
+                pad: [0; 56],
             };
         }
         let command = self

@@ -192,6 +192,7 @@ mod no_metal {
     #[derive(Debug, Clone, Copy, Default)]
     pub struct NeqStepParams {
         pub lam: [f32; 2],
+        pub lam_lo: [f32; 2],
         pub lj_scale: [f32; 2],
         pub q_factor: [f32; 2],
     }

@@ -143,10 +143,14 @@ struct GpuQBondState {
     uint slot_i;
     uint slot_j;
     uint pad;
-    float dmz;
-    float amz;
-    float r0;
-    float fk;
+    float dmz_hi;
+    float dmz_lo;
+    float amz_hi;
+    float amz_lo;
+    float r0_hi;
+    float r0_lo;
+    float fk_hi;
+    float fk_lo;
 };
 
 struct GpuQAngle {
@@ -162,10 +166,14 @@ struct GpuQAngle {
     uint bi;
     uint bj;
     uint pad;
-    float fk;
-    float ang0;
-    float lam;
+    float fk_hi;
+    float fk_lo;
+    float ang0_hi;
+    float ang0_lo;
+    float lam_hi;
+    float lam_lo;
     float pad2;
+    float pad3;
 };
 
 struct GpuQUrey {
@@ -175,8 +183,17 @@ struct GpuQUrey {
     int couple_bond;
     uint bi;
     uint bj;
-    float ureyfk;
-    float ureyr0;
+    uint pad0;
+    uint pad1;
+    float ureyfk_hi;
+    float ureyfk_lo;
+    float ureyr0_hi;
+    float ureyr0_lo;
+};
+
+struct GpuMorseState {
+    float4 hi;
+    float4 lo;
 };
 
 struct GpuQTorsion {
@@ -235,6 +252,7 @@ struct QBondedUniforms {
     uint qgpu_singularity;
     float two_pi;
     float lambdas[16];
+    float lambdas_lo[16];
 };
 
 static inline void sum3(thread float3 &h, thread float3 &l, float3 t) {
@@ -710,6 +728,48 @@ static inline bool f_quant3_ds(WbDs vx, WbDs vy, WbDs vz, thread long3 &q) {
     return true;
 }
 
+static inline void wb_ds_exp_and_1mexp(WbDs x, thread WbDs &fexp, thread WbDs &one_minus_fexp) {
+    WbDs u = wb_ds_neg(x);
+    if (!(isfinite(u.hi) && isfinite(u.lo))) {
+        fexp = WbDs{NAN, NAN};
+        one_minus_fexp = WbDs{NAN, NAN};
+        return;
+    }
+    if (u.hi > 88.0f) {
+        fexp = WbDs{NAN, NAN};
+        one_minus_fexp = WbDs{NAN, NAN};
+        return;
+    }
+    if (u.hi < -86.6f) {
+        fexp = WbDs{0.0f, 0.0f};
+        one_minus_fexp = WbDs{1.0f, 0.0f};
+        return;
+    }
+    int k = int(rint(u.hi * 1.4426950408889634f));
+    WbDs ln2 = WbDs{6.931471825e-01f, -1.904654212e-09f};
+    WbDs t = wb_ds_sub(u, wb_ds_mul_f(ln2, float(k)));
+    float th = t.hi;
+    float tail = fma(th, 2.505210794e-08f, 2.755731998e-07f);
+    tail = fma(th, tail, 2.755731884e-06f);
+    tail = fma(th, tail, 2.480158764e-05f);
+    tail = fma(th, tail, 1.984127011e-04f);
+    tail = fma(th, tail, 1.388888923e-03f);
+    WbDs p = WbDs{tail, 0.0f};
+    p = wb_ds_add(WbDs{8.333333768e-03f, -4.346172033e-10f}, wb_ds_mul(t, p));
+    p = wb_ds_add(WbDs{4.166666791e-02f, -1.241763470e-09f}, wb_ds_mul(t, p));
+    p = wb_ds_add(WbDs{1.666666716e-01f, -4.967053879e-09f}, wb_ds_mul(t, p));
+    p = wb_ds_add(WbDs{5.000000000e-01f, 0.000000000e+00f}, wb_ds_mul(t, p));
+    WbDs em1 = wb_ds_mul(t, wb_ds_add(WbDs{1.0f, 0.0f}, wb_ds_mul(t, p)));
+    WbDs ex = wb_ds_add(WbDs{1.0f, 0.0f}, em1);
+    if (k == 0) {
+        fexp = ex;
+        one_minus_fexp = wb_ds_neg(em1);
+    } else {
+        fexp = WbDs{ldexp(ex.hi, k), ldexp(ex.lo, k)};
+        one_minus_fexp = wb_ds_sub(WbDs{1.0f, 0.0f}, fexp);
+    }
+}
+
 kernel void water_bonded_terms(const device Atom *atoms [[buffer(0)]],
                                const device GpuBond *bonds [[buffer(1)]],
                                const device GpuAngle *angles [[buffer(2)]],
@@ -900,8 +960,8 @@ kernel void water_bonded_terms(const device Atom *atoms [[buffer(0)]],
 kernel void q_bonded_bonds(const device Atom *atoms [[buffer(0)]],
                            const device GpuQBond *bonds [[buffer(1)]],
                            const device GpuQBondState *bond_states [[buffer(2)]],
-                           device float4 *morse_persist [[buffer(3)]],
-                           device float4 *morse_by_state [[buffer(4)]],
+                           device GpuMorseState *morse_persist [[buffer(3)]],
+                           device GpuMorseState *morse_by_state [[buffer(4)]],
                            device atomic_uint *f_acc [[buffer(5)]],
                            device atomic_uint *nonfinite_flag [[buffer(6)]],
                            constant QBondedUniforms &qbu [[buffer(7)]],
@@ -910,43 +970,54 @@ kernel void q_bonded_bonds(const device Atom *atoms [[buffer(0)]],
         return;
     }
     GpuQBond b = bonds[ib];
-    float3 r = disp(atoms[b.i], atoms[b.j]);
-    float r2 = dot3(r, r);
-    float len = sqrt(r2);
-    float4 ms = float4(0.0f);
+    Atom ai = atoms[b.i];
+    Atom aj = atoms[b.j];
+    WbDs rx = wb_ds_sub(WbDs{aj.hi[0], aj.lo[0]}, WbDs{ai.hi[0], ai.lo[0]});
+    WbDs ry = wb_ds_sub(WbDs{aj.hi[1], aj.lo[1]}, WbDs{ai.hi[1], ai.lo[1]});
+    WbDs rz = wb_ds_sub(WbDs{aj.hi[2], aj.lo[2]}, WbDs{ai.hi[2], ai.lo[2]});
+    WbDs r2 = wb_ds_add(wb_ds_add(wb_ds_sqr(rx), wb_ds_sqr(ry)), wb_ds_sqr(rz));
+    WbDs ir = wb_ds_rsqrt(r2);
+    WbDs len = wb_ds_mul(r2, ir);
+    GpuMorseState ms = {float4(0.0f), float4(0.0f)};
     for (uint s = 0u; s < qbu.nstates; s++) {
         GpuQBondState st = bond_states[ib * qbu.nstates + s];
         if (st.active != 0u) {
-            if (!(len > 0.0f)) {
+            if (!(len.hi > 0.0f)) {
                 atomic_fetch_or_explicit(nonfinite_flag, 1u, memory_order_relaxed);
-                ms = float4(NAN);
+                ms = {float4(NAN), float4(NAN)};
                 morse_by_state[s * qbu.n_qbonds + ib] = ms;
                 continue;
             }
-            float db = len - st.r0;
-            float lam = qbu.lambdas[s];
-            float x = st.amz * db;
-            float fexp = exp(-x);
-            // Cancellation-free `1 - exp(-x)` for small `|x|` and `1 - (1 - fexp)^2 = fexp * (2 - fexp)`
-            // for large positive `x` (Morse far from equilibrium).
-            float one_minus_fexp;
-            if (fabs(x) < 1.0e-3f) {
-                one_minus_fexp = x * (1.0f - x * (0.5f - x * (0.16666667f - x * 0.041666668f)));
+            WbDs db = wb_ds_sub(len, WbDs{st.r0_hi, st.r0_lo});
+            WbDs lam = WbDs{qbu.lambdas[s], qbu.lambdas_lo[s]};
+            WbDs dmz = WbDs{st.dmz_hi, st.dmz_lo};
+            WbDs amz = WbDs{st.amz_hi, st.amz_lo};
+            WbDs fk = WbDs{st.fk_hi, st.fk_lo};
+            WbDs x = wb_ds_mul(amz, db);
+            WbDs fexp, one_minus_fexp;
+            wb_ds_exp_and_1mexp(x, fexp, one_minus_fexp);
+            WbDs fexp_diff = wb_ds_mul(fexp, one_minus_fexp);
+            WbDs morse_dv = wb_ds_mul(wb_ds_mul(wb_ds_mul_f(dmz, 2.0f), amz), fexp_diff);
+            WbDs harm_dv = wb_ds_mul(fk, db);
+            WbDs dv = wb_ds_mul(wb_ds_mul(wb_ds_add(morse_dv, harm_dv), lam), ir);
+            WbDs fjx = wb_ds_mul(rx, dv);
+            WbDs fjy = wb_ds_mul(ry, dv);
+            WbDs fjz = wb_ds_mul(rz, dv);
+            if (db.hi > 0.0f || (db.hi == 0.0f && db.lo > 0.0f)) {
+                WbDs e_m = wb_ds_mul(fexp, wb_ds_sub(WbDs{2.0f, 0.0f}, fexp));
+                WbDs f = wb_ds_mul(wb_ds_mul(wb_ds_mul(wb_ds_mul_f(amz, 2.0f), fexp_diff), lam), ir);
+                WbDs fx = wb_ds_mul(f, rx);
+                WbDs fy = wb_ds_mul(f, ry);
+                WbDs fz = wb_ds_mul(f, rz);
+                ms.hi = float4(e_m.hi, fx.hi, fy.hi, fz.hi);
+                ms.lo = float4(e_m.lo, fx.lo, fy.lo, fz.lo);
             } else {
-                one_minus_fexp = 1.0f - fexp;
-            }
-            float fexp_diff = fexp * one_minus_fexp;
-            float dv = (2.0f * st.dmz * st.amz * fexp_diff + st.fk * db) * lam / len;
-            float3 fj = dv * r;
-            if (db > 0.0f) {
-                float e_m = fexp * (2.0f - fexp);
-                float f = 2.0f * st.amz * fexp_diff * lam / len;
-                ms = float4(e_m, f * r.x, f * r.y, f * r.z);
-            } else {
-                ms = float4(1.0f, 0.0f, 0.0f, 0.0f);
+                ms = {float4(1.0f, 0.0f, 0.0f, 0.0f), float4(0.0f)};
             }
             long3 q_fj;
-            if (!(f_quant3(fj, q_fj) && isfinite(ms.x) && finite3(ms.yzw))) {
+            if (!(f_quant3_ds(fjx, fjy, fjz, q_fj)
+                  && isfinite(ms.hi.x) && isfinite(ms.lo.x)
+                  && finite3(ms.hi.yzw) && finite3(ms.lo.yzw))) {
                 atomic_fetch_or_explicit(nonfinite_flag, 1u, memory_order_relaxed);
             } else {
                 f_acc_add3(f_acc, b.i, -q_fj);
@@ -954,7 +1025,7 @@ kernel void q_bonded_bonds(const device Atom *atoms [[buffer(0)]],
             }
         } else {
             // Dissociated bond: neither factor nor gradient carries over.
-            ms = float4(0.0f);
+            ms = {float4(0.0f), float4(0.0f)};
         }
         morse_by_state[s * qbu.n_qbonds + ib] = ms;
     }
@@ -970,7 +1041,7 @@ kernel void q_bonded_rest(const device Atom *atoms [[buffer(0)]],
                           const device GpuQUrey *ureys [[buffer(2)]],
                           const device GpuQTorsion *torsions [[buffer(3)]],
                           const device GpuQImproper *impropers [[buffer(4)]],
-                          const device float4 *morse_by_state [[buffer(5)]],
+                          const device GpuMorseState *morse_by_state [[buffer(5)]],
                           device atomic_uint *f_acc [[buffer(6)]],
                           device atomic_uint *nonfinite_flag [[buffer(7)]],
                           constant QBondedUniforms &qbu [[buffer(8)]],
@@ -980,62 +1051,107 @@ kernel void q_bonded_rest(const device Atom *atoms [[buffer(0)]],
         Atom ai = atoms[a.i];
         Atom aj = atoms[a.j];
         Atom ak = atoms[a.k];
-        float3 rji = disp(aj, ai);
-        float3 rjk = disp(aj, ak);
-        float bji2inv = 1.0f / dot3(rji, rji);
-        float bjk2inv = 1.0f / dot3(rjk, rjk);
-        float bjiinv = sqrt(bji2inv);
-        float bjkinv = sqrt(bjk2inv);
-        float3 u = rji * bjiinv;
-        float3 v = rjk * bjkinv;
-        float scp_force = dot3(u, v);
-        float3 c = cross3(u, v);
-        float sin_ang = sqrt(dot3(c, c));
-        float angv;
-        float3 di, dk;
-        if (qbu.qgpu_singularity != 0u && fabs(scp_force) > 0.999f) {
-            float scp = clamp_keep_nan(scp_force, -0.999f, 0.999f);
-            angv = acos(scp);
-            float s = sqrt((1.0f - scp) * (1.0f + scp));
-            float f1 = -1.0f / s;
-            di = f1 * (v - scp_force * u) * bjiinv;
-            dk = f1 * (u - scp_force * v) * bjkinv;
+        WbDs rji_x = wb_ds_sub(WbDs{ai.hi[0], ai.lo[0]}, WbDs{aj.hi[0], aj.lo[0]});
+        WbDs rji_y = wb_ds_sub(WbDs{ai.hi[1], ai.lo[1]}, WbDs{aj.hi[1], aj.lo[1]});
+        WbDs rji_z = wb_ds_sub(WbDs{ai.hi[2], ai.lo[2]}, WbDs{aj.hi[2], aj.lo[2]});
+        WbDs rjk_x = wb_ds_sub(WbDs{ak.hi[0], ak.lo[0]}, WbDs{aj.hi[0], aj.lo[0]});
+        WbDs rjk_y = wb_ds_sub(WbDs{ak.hi[1], ak.lo[1]}, WbDs{aj.hi[1], aj.lo[1]});
+        WbDs rjk_z = wb_ds_sub(WbDs{ak.hi[2], ak.lo[2]}, WbDs{aj.hi[2], aj.lo[2]});
+        WbDs rji2 = wb_ds_add(wb_ds_add(wb_ds_sqr(rji_x), wb_ds_sqr(rji_y)), wb_ds_sqr(rji_z));
+        WbDs rjk2 = wb_ds_add(wb_ds_add(wb_ds_sqr(rjk_x), wb_ds_sqr(rjk_y)), wb_ds_sqr(rjk_z));
+        WbDs bjiinv = wb_ds_rsqrt(rji2);
+        WbDs bjkinv = wb_ds_rsqrt(rjk2);
+        WbDs ux = wb_ds_mul(rji_x, bjiinv);
+        WbDs uy = wb_ds_mul(rji_y, bjiinv);
+        WbDs uz = wb_ds_mul(rji_z, bjiinv);
+        WbDs vx = wb_ds_mul(rjk_x, bjkinv);
+        WbDs vy = wb_ds_mul(rjk_y, bjkinv);
+        WbDs vz = wb_ds_mul(rjk_z, bjkinv);
+        WbDs scp_force = wb_ds_add(wb_ds_add(wb_ds_mul(ux, vx), wb_ds_mul(uy, vy)), wb_ds_mul(uz, vz));
+        WbDs cx = wb_ds_sub(wb_ds_mul(uy, vz), wb_ds_mul(uz, vy));
+        WbDs cy = wb_ds_sub(wb_ds_mul(uz, vx), wb_ds_mul(ux, vz));
+        WbDs cz = wb_ds_sub(wb_ds_mul(ux, vy), wb_ds_mul(uy, vx));
+        WbDs sin_ang = wb_ds_sqrt(wb_ds_add(wb_ds_add(wb_ds_sqr(cx), wb_ds_sqr(cy)), wb_ds_sqr(cz)));
+        WbDs lim_hi = WbDs{9.990000129e-01f, -1.287460361e-08f};
+        WbDs angv;
+        WbDs dix, diy, diz, dkx, dky, dkz;
+        if (qbu.qgpu_singularity != 0u
+            && (wb_ds_gt(scp_force, lim_hi) || wb_ds_lt(scp_force, wb_ds_neg(lim_hi)))) {
+            WbDs scp = wb_ds_clamp_keep_nan(scp_force, wb_ds_neg(lim_hi), lim_hi);
+            WbDs one = WbDs{1.0f, 0.0f};
+            WbDs s = wb_ds_sqrt(wb_ds_mul(wb_ds_sub(one, scp), wb_ds_add(one, scp)));
+            angv = wb_ds_acos_with_s(scp, s);
+            WbDs f1 = wb_ds_neg(wb_ds_inv(s));
+            WbDs fi_s = wb_ds_mul(f1, bjiinv);
+            WbDs fk_s = wb_ds_mul(f1, bjkinv);
+            dix = wb_ds_mul(fi_s, wb_ds_sub(vx, wb_ds_mul(scp_force, ux)));
+            diy = wb_ds_mul(fi_s, wb_ds_sub(vy, wb_ds_mul(scp_force, uy)));
+            diz = wb_ds_mul(fi_s, wb_ds_sub(vz, wb_ds_mul(scp_force, uz)));
+            dkx = wb_ds_mul(fk_s, wb_ds_sub(ux, wb_ds_mul(scp_force, vx)));
+            dky = wb_ds_mul(fk_s, wb_ds_sub(uy, wb_ds_mul(scp_force, vy)));
+            dkz = wb_ds_mul(fk_s, wb_ds_sub(uz, wb_ds_mul(scp_force, vz)));
         } else {
-            angv = atan2(sin_ang, scp_force);
-            if (qbu.qgpu_singularity == 0u && sin_ang < 1.0e-12f) {
-                float scp = clamp_keep_nan(scp_force, -1.0f, 1.0f);
-                float f1 = -1.0e12f;
-                di = f1 * (v - scp * u) * bjiinv;
-                dk = f1 * (u - scp * v) * bjkinv;
+            WbDs scp = wb_ds_clamp_keep_nan(scp_force, WbDs{-1.0f, 0.0f}, WbDs{1.0f, 0.0f});
+            angv = wb_ds_acos_with_s(scp, sin_ang);
+            if (qbu.qgpu_singularity == 0u && sin_ang.hi < 1.0e-12f) {
+                WbDs f1 = WbDs{-1.0e12f, 0.0f};
+                WbDs fi_s = wb_ds_mul(f1, bjiinv);
+                WbDs fk_s = wb_ds_mul(f1, bjkinv);
+                dix = wb_ds_mul(fi_s, wb_ds_sub(vx, wb_ds_mul(scp, ux)));
+                diy = wb_ds_mul(fi_s, wb_ds_sub(vy, wb_ds_mul(scp, uy)));
+                diz = wb_ds_mul(fi_s, wb_ds_sub(vz, wb_ds_mul(scp, uz)));
+                dkx = wb_ds_mul(fk_s, wb_ds_sub(ux, wb_ds_mul(scp, vx)));
+                dky = wb_ds_mul(fk_s, wb_ds_sub(uy, wb_ds_mul(scp, vy)));
+                dkz = wb_ds_mul(fk_s, wb_ds_sub(uz, wb_ds_mul(scp, vz)));
             } else {
-                float3 n_hat = c / sin_ang;
-                di = cross3(u, n_hat) * bjiinv;
-                dk = cross3(n_hat, v) * bjkinv;
+                WbDs inv_s = wb_ds_inv(sin_ang);
+                WbDs nx = wb_ds_mul(cx, inv_s);
+                WbDs ny = wb_ds_mul(cy, inv_s);
+                WbDs nz = wb_ds_mul(cz, inv_s);
+                dix = wb_ds_mul(wb_ds_sub(wb_ds_mul(uy, nz), wb_ds_mul(uz, ny)), bjiinv);
+                diy = wb_ds_mul(wb_ds_sub(wb_ds_mul(uz, nx), wb_ds_mul(ux, nz)), bjiinv);
+                diz = wb_ds_mul(wb_ds_sub(wb_ds_mul(ux, ny), wb_ds_mul(uy, nx)), bjiinv);
+                dkx = wb_ds_mul(wb_ds_sub(wb_ds_mul(ny, vz), wb_ds_mul(nz, vy)), bjkinv);
+                dky = wb_ds_mul(wb_ds_sub(wb_ds_mul(nz, vx), wb_ds_mul(nx, vz)), bjkinv);
+                dkz = wb_ds_mul(wb_ds_sub(wb_ds_mul(nx, vy), wb_ds_mul(ny, vx)), bjkinv);
             }
         }
-        float da = angv - a.ang0;
-        float ae = 0.5f * a.fk * (da * da);
-        float gamma = 1.0f;
-        float3 dmi = float3(0.0f);
+        WbDs fk = WbDs{a.fk_hi, a.fk_lo};
+        WbDs ang0 = WbDs{a.ang0_hi, a.ang0_lo};
+        WbDs lam = WbDs{a.lam_hi, a.lam_lo};
+        WbDs da = wb_ds_sub(angv, ang0);
+        WbDs ae = wb_ds_mul(wb_ds_mul_f(fk, 0.5f), wb_ds_sqr(da));
+        WbDs gamma = WbDs{1.0f, 0.0f};
+        WbDs dmix = WbDs{0.0f, 0.0f};
+        WbDs dmiy = WbDs{0.0f, 0.0f};
+        WbDs dmiz = WbDs{0.0f, 0.0f};
         if (a.couple_bond >= 0) {
-            float4 ms = morse_by_state[a.state * qbu.n_qbonds + uint(a.couple_bond)];
-            gamma = ms.x;
-            dmi = ms.yzw;
+            GpuMorseState ms = morse_by_state[a.state * qbu.n_qbonds + uint(a.couple_bond)];
+            gamma = WbDs{ms.hi.x, ms.lo.x};
+            dmix = WbDs{ms.hi.y, ms.lo.y};
+            dmiy = WbDs{ms.hi.z, ms.lo.z};
+            dmiz = WbDs{ms.hi.w, ms.lo.w};
         }
-        float dv = gamma * a.fk * da * a.lam;
-        float3 gi = dv * di;
-        float3 gk = dv * dk;
+        WbDs dv = wb_ds_mul(wb_ds_mul(wb_ds_mul(gamma, fk), da), lam);
+        WbDs gix = wb_ds_mul(dv, dix);
+        WbDs giy = wb_ds_mul(dv, diy);
+        WbDs giz = wb_ds_mul(dv, diz);
+        WbDs gkx = wb_ds_mul(dv, dkx);
+        WbDs gky = wb_ds_mul(dv, dky);
+        WbDs gkz = wb_ds_mul(dv, dkz);
         long3 q_gi, q_gk;
-        bool ok = f_quant3(gi, q_gi) && f_quant3(gk, q_gk);
+        bool ok = f_quant3_ds(gix, giy, giz, q_gi) && f_quant3_ds(gkx, gky, gkz, q_gk);
         if (ok) {
             f_acc_add3(f_acc, a.i, q_gi);
             f_acc_add3(f_acc, a.j, -(q_gi + q_gk));
             f_acc_add3(f_acc, a.k, q_gk);
         }
         if (a.couple_bond >= 0) {
-            float3 mb = dmi * ae;
+            WbDs mbx = wb_ds_mul(dmix, ae);
+            WbDs mby = wb_ds_mul(dmiy, ae);
+            WbDs mbz = wb_ds_mul(dmiz, ae);
             long3 q_mb;
-            if (f_quant3(mb, q_mb)) {
+            if (f_quant3_ds(mbx, mby, mbz, q_mb)) {
                 f_acc_add3(f_acc, a.bi, q_mb);
                 f_acc_add3(f_acc, a.bj, -q_mb);
             } else {
@@ -1048,27 +1164,43 @@ kernel void q_bonded_rest(const device Atom *atoms [[buffer(0)]],
     } else if (tid >= qbu.urey_tid0 && tid < qbu.urey_tid0 + qbu.n_qurey) {
         uint idx = tid - qbu.urey_tid0;
         GpuQUrey u = ureys[idx];
-        float3 r = disp(atoms[u.i], atoms[u.k]);
-        float dik = sqrt(dot3(r, r));
-        float ru = dik - u.ureyr0;
-        float gamma = 1.0f;
+        Atom ui = atoms[u.i];
+        Atom uk = atoms[u.k];
+        WbDs rx = wb_ds_sub(WbDs{uk.hi[0], uk.lo[0]}, WbDs{ui.hi[0], ui.lo[0]});
+        WbDs ry = wb_ds_sub(WbDs{uk.hi[1], uk.lo[1]}, WbDs{ui.hi[1], ui.lo[1]});
+        WbDs rz = wb_ds_sub(WbDs{uk.hi[2], uk.lo[2]}, WbDs{ui.hi[2], ui.lo[2]});
+        WbDs r2 = wb_ds_add(wb_ds_add(wb_ds_sqr(rx), wb_ds_sqr(ry)), wb_ds_sqr(rz));
+        WbDs dik = wb_ds_sqrt(r2);
+        WbDs ureyfk = WbDs{u.ureyfk_hi, u.ureyfk_lo};
+        WbDs ureyr0 = WbDs{u.ureyr0_hi, u.ureyr0_lo};
+        WbDs ru = wb_ds_sub(dik, ureyr0);
+        WbDs eurey = wb_ds_mul(ureyfk, wb_ds_sqr(ru));
+        WbDs gamma = WbDs{1.0f, 0.0f};
         if (u.couple_bond >= 0) {
-            float4 ms = morse_by_state[u.state * qbu.n_qbonds + uint(u.couple_bond)];
-            gamma = ms.x;
+            GpuMorseState ms = morse_by_state[u.state * qbu.n_qbonds + uint(u.couple_bond)];
+            gamma = WbDs{ms.hi.x, ms.lo.x};
+            WbDs mbx = wb_ds_mul(WbDs{ms.hi.y, ms.lo.y}, eurey);
+            WbDs mby = wb_ds_mul(WbDs{ms.hi.z, ms.lo.z}, eurey);
+            WbDs mbz = wb_ds_mul(WbDs{ms.hi.w, ms.lo.w}, eurey);
             long3 q_mb;
-            if (f_quant3(ms.yzw * (u.ureyfk * (ru * ru)), q_mb)) {
+            if (f_quant3_ds(mbx, mby, mbz, q_mb)) {
                 f_acc_add3(f_acc, u.bi, q_mb);
                 f_acc_add3(f_acc, u.bj, -q_mb);
             } else {
                 atomic_fetch_or_explicit(nonfinite_flag, 1u, memory_order_relaxed);
             }
         }
-        float lam = qbu.lambdas[u.state];
-        if (lam != 0.0f && gamma != 0.0f) {
-            float du = 2.0f * u.ureyfk * gamma * lam;
-            float scale = u.ureyr0 == 0.0f ? du : du * ru / dik;
+        WbDs lam = WbDs{qbu.lambdas[u.state], qbu.lambdas_lo[u.state]};
+        if ((lam.hi != 0.0f || lam.lo != 0.0f) && (gamma.hi != 0.0f || gamma.lo != 0.0f)) {
+            WbDs du = wb_ds_mul(wb_ds_mul(wb_ds_mul_f(ureyfk, 2.0f), gamma), lam);
+            WbDs scale = (u.ureyr0_hi == 0.0f && u.ureyr0_lo == 0.0f)
+                             ? du
+                             : wb_ds_mul(wb_ds_mul(du, ru), wb_ds_inv(dik));
+            WbDs gkx = wb_ds_mul(scale, rx);
+            WbDs gky = wb_ds_mul(scale, ry);
+            WbDs gkz = wb_ds_mul(scale, rz);
             long3 q_gk;
-            if (f_quant3(scale * r, q_gk)) {
+            if (f_quant3_ds(gkx, gky, gkz, q_gk)) {
                 f_acc_add3(f_acc, u.i, -q_gk);
                 f_acc_add3(f_acc, u.k, q_gk);
             } else {
@@ -1108,9 +1240,9 @@ kernel void q_bonded_rest(const device Atom *atoms [[buffer(0)]],
         float gamma = 1.0f;
         float3 dmi = float3(0.0f);
         if (t.couple_bond >= 0) {
-            float4 ms = morse_by_state[t.state * qbu.n_qbonds + uint(t.couple_bond)];
-            gamma = ms.x;
-            dmi = ms.yzw;
+            GpuMorseState ms = morse_by_state[t.state * qbu.n_qbonds + uint(t.couple_bond)];
+            gamma = ms.hi.x;
+            dmi = ms.hi.yzw;
         }
         float dv = -(t.rmult * t.fk * sin_arg * gamma * t.lam);
         // The Cartesian factors use the normals directly. Even at a
@@ -1148,10 +1280,10 @@ kernel void q_bonded_rest(const device Atom *atoms [[buffer(0)]],
         float gamma = 1.0f;
         float3 dmi = float3(0.0f);
         if (m.couple_bond >= 0) {
-            float4 ms = morse_by_state[m.state * qbu.n_qbonds + uint(m.couple_bond)];
+            GpuMorseState ms = morse_by_state[m.state * qbu.n_qbonds + uint(m.couple_bond)];
             bool complement = m.couple_flag == 1u;
-            gamma = complement ? (1.0f - ms.x) : ms.x;
-            dmi = complement ? -ms.yzw : ms.yzw;
+            gamma = complement ? (1.0f - ms.hi.x) : ms.hi.x;
+            dmi = complement ? -ms.hi.yzw : ms.hi.yzw;
         }
         float dv = dv_raw * gamma * m.lam;
         bool ok = dihedral_acc_wide(dv, rji, rjk, rkl, rnj, rnk, bj2inv, bk2inv,
