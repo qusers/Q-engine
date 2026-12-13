@@ -494,3 +494,12 @@ versions as a read-only reference (`build/main_ref/`) and is told to
 keep P1b's edits clear of #58's hunks or to give the equivalent edit
 for main's lines. P1b is still evaluated here against this branch's
 (unrepaired) CPU code; the combined kernels are gated after the rebase.
+
+### P1a: determinism and output-interval checks, evaluator's run (2026-12-13)
+
+Run after the keep, on the kept binary (`build/rustfep_p1a_kept`,
+sha256 `f73d51db…`): `metal_check.py` (600 steps) and
+`metal_restart.py intervals` (1,000 steps) are met on `gapsys`,
+`beutler`, `linear`, `gapsys_neq` and `linear_neq`, ten of ten. PR-1 for
+P1a is thereby checked in full by the evaluator; at the keep these two
+rested on the sub-agent's report.
