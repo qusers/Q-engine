@@ -462,3 +462,21 @@ sub-agent's tree was identical to the snapshot when the run ended.
   `linear_neq` under Metal and G on the CPU (600 steps). Kept binary:
   my build, `build/rustfep_p1a_kept`.
 - Speed not measured. Q-atom bonds and angles are P1b.
+
+## P1b criterion (2026-12-13, before any P1b code is evaluated)
+
+Q-atom bonds and angles (with Urey-Bradley and Morse forms) in
+`q_bonded_bonds` / `q_bonded_rest` and their `_neq` twins, as small
+local edits. The systems of the P0 diagnostic (G, B, L) have no Q-atom
+bonded terms, so PR-2 as written cannot see this stage. The sub-agent
+adds to the ignored diagnostic a per-class report for Q bonds and Q
+angles on `gapsys_qb`, `beutler_qb` and `linear_qb`, run before and
+after the change. Keep rule: PR-1 (whole gate, fmt, clippy, CPU byte
+identity); Q bonds and Q angles each at most half their "before"
+relative RMS on the three `_qb` systems, in the evaluator's run; the
+G, B, L diagnostic is recorded with the side rule as written. Metal
+outputs of G, B and L must be byte-identical to `build/rustfep_p1a_kept`
+(those systems have no Q-bonded terms), which is a stronger check than
+the side rule for them. If the "before" error of a Q-bonded class is
+already below 1e-9 relative, the stage is not needed for that class and
+that is recorded.
