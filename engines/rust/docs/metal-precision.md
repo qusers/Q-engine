@@ -517,3 +517,15 @@ is kept). Script `build/timing_precision.sh`: session G (control,
 (control, G `s4`, then `s4`, PQ+PL, P1a on B and on L); 7 rounds each,
 one warm-up round discarded. Sub-agent interrupted, other sessions
 asked to hold.
+
+### P1b: who measures the "before" figures (2026-12-13)
+
+The sub-agent was interrupted for the timing run after it had added
+the Q-bonded rows to the diagnostic and had begun editing
+`c2_terms.metal`; whether it captured its baseline first is not known.
+The "before" figures of the P1b rule are therefore measured by the
+evaluator: the diagnostic test with the sub-agent's added rows only
+(`build/p1b_diag_test_only.patch`, no removed lines, no shader change)
+on the kept tree, in the scratch worktree, after the timing run. The
+sub-agent's partial shader edits are saved as
+`build/p1b_partial_shader_wip.patch` and stay in its worktree.
