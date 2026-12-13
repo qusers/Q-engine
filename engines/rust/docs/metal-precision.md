@@ -234,3 +234,35 @@ Every Metal run: 5,000 of 5,000 steps GPU-resident, no rollback. On
 slopes lie inside the fast-mode range itself. This is reported beside
 PR-1, which stays not met; whether the stages are kept is the user's
 decision.
+
+## Seed-based replacement of the 500-step NVE test (user decision 2026-12-13; written before any code or run)
+
+The user approved replacing `metal_c2_nve_500step` (one trajectory per
+engine, bound 1.2 × CPU; 1.186 on the unmodified branch, 1.240 on the
+candidate) with a seed-based test. Correction to my earlier text: the
+sub-agent's ablation has the old test failing identically with PL-a
+alone, so the field build, not the list cut-off change (PL-b), moved
+that trajectory; PL-b stays.
+
+- **New gate test `metal_c2_nve_500step_seeds`.** Systems as the old
+  test (`gapsys_qb`, `beutler_qb`, `linear_qb`, `linear_3s`). Quantity
+  as the old test: `|dUtot(100..500)|` of a 500-step run without
+  thermostat. Starts perturbed with the gate's `perturb(x, seed, 1e-6)`:
+  CPU fast seeds 1–8, Metal seeds 0–2 (seed 0 unperturbed), as
+  `metal_drift` does. Rule, that of `metal_drift` and the Tier B drift
+  gate: with `[lo, hi]` the range of the 8 CPU values and `w = hi − lo`,
+  every Metal value lies in `[lo − w, hi + w]`. Every Metal run must be
+  fully GPU-resident with no rollback, as the old test requires.
+- **The old test** keeps its body and bound and becomes
+  `#[ignore = "diagnostic: single trajectory, superseded by
+  metal_c2_nve_500step_seeds (docs/metal-precision.md)"]`. This is the
+  one edit of an existing test in this branch, by the user's decision.
+- **Checks of the new test itself:** it must pass on the unmodified
+  branch (`73cf3ce`, scratch worktree) as well as on the candidate, and
+  the printed values are recorded for both. Its power is stated with
+  the result: it is laxer than a 20 % bound whenever the CPU range is
+  wide; the Tier B drift gate remains the stronger check.
+- PQ and PL are kept if the whole gate then passes on the candidate.
+  PL rule (iv) stays recorded as not met on L's worst component
+  (+12 %); that is reported to the user with the timing, not waived
+  here.
