@@ -480,3 +480,17 @@ outputs of G, B and L must be byte-identical to `build/rustfep_p1a_kept`
 the side rule for them. If the "before" error of a Q-bonded class is
 already below 1e-9 relative, the stage is not needed for that class and
 that is recorded.
+
+### `main` moved under P1b (2026-12-13)
+
+`main` is at `f8a22ed`: #57 (sequence-centre force) and #58 (Q-atom
+Urey-Bradley and Morse-coupled forces) are merged; #59–#61 are open. #58
+changes the functions P1b edits (`q_bonded_bonds`, `q_bonded_rest`, the
+`_neq` twins, `GpuQUrey`) and one hunk in `water_bonded_terms`, which
+P1a edited. A trial merge of this branch at `426e25a` onto `main` still
+conflicts only in `docs/startup-handoff.md`; that the shaders merge
+textually says nothing about the result. The sub-agent has main's
+versions as a read-only reference (`build/main_ref/`) and is told to
+keep P1b's edits clear of #58's hunks or to give the equivalent edit
+for main's lines. P1b is still evaluated here against this branch's
+(unrepaired) CPU code; the combined kernels are gated after the rebase.
