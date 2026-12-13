@@ -178,3 +178,39 @@ be zero on G, B and L, and the determinism checks; PL-c must leave
 `final.re` and the trajectory of a run byte-identical to the a+b
 binary (energies only). The user is told that the stage is wider than
 "narrow".
+
+## PQ + PL evaluated: accuracy rules met, PR-1 not met (2026-12-13)
+
+Evaluator's run on the combined tree (`build/pl_p0_eval.log`,
+`build/pl_gate.log`, patch `build/pl_candidate.patch`; my build
+reproduces `build/rustfep_pl_candidate` byte for byte).
+
+- PL rule (ii): the new 30-checkpoint test passes 90 of 90 (worst
+  ratio to its bound 0.064 G, 0.161 B, 0.031 L); GPU and CPU lists
+  agree at all 60 rebuilds. (iii): `LRF (GPU-built)` 1.39e-6 → 9.5e-8
+  (G), 1.39e-6 → 9.3e-8 (L), 7.7e-4 → 9.2e-8 (B). (iv): totals G
+  1.896e-6 / 3.87e-4, B 1.911e-6 / 5.23e-4, L 2.166e-6 / 4.21e-4; B's
+  total relative RMS is +1.1 % and L's worst component +12 % against
+  P0 (3.76e-4 → 4.21e-4, a water–water pair on another atom and step:
+  the trajectory differs after the list change). **(iv) is therefore
+  not met on L's worst component as written** (5 %).
+- PL-c leaves `final.re` and the trajectory byte-identical to the a+b
+  binary on G, B, L (my run). CPU fast byte-identical to
+  `rustfep_s4_e31fbb9` on five systems. The two tests that failed
+  after PQ pass.
+- **PR-1 not met:** `metal_c2_nve_500step` fails on `beutler_qb`: GPU
+  `|dUtot(100..500)|` 270.59 against 1.2 × CPU's 218.14 (ratio 1.240).
+  Measured on the unmodified branch `73cf3ce`
+  (`build/c2nve_base_73cf3ce.log`): the same test passes at 1.186 on
+  `beutler_qb` and 1.164 on `gapsys_qb`. It is one 500-step trajectory
+  per engine with jumps of about 160 kcal/mol at list rebuilds; on G the
+  four equivalent Metal paths of the gate read 258, 279, 291 and 291
+  against the CPU's 258. The test was within 1.4 % of failing before
+  this work and any change of trajectory can move it across.
+
+Neither rule is changed and nothing is kept on this evidence. Run
+before the user decides, reported beside PR-1 and not in its place:
+the existing Tier B drift gate (`metal_p6_drift.py`: 8 fast and 3 Metal
+seeds, 5,000 steps, rule unchanged) on `beutler_qb`, `gapsys_qb` and
+`beutler` with the PL candidate binary for both engines. It tests the
+same property with seeds instead of one trajectory.
