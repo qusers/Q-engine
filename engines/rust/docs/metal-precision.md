@@ -338,3 +338,25 @@ A clean textual merge of the shaders is not evidence that the result
 is right: every gate is rerun on the rebased tree (part 3 of the goal).
 P1b will edit `c2_terms.metal` and `c3_neq.metal`, which the stack
 also changes; this check is repeated after it.
+
+### Part 3, the fresh T16 run: open design question (2026-12-13, nothing run)
+
+The rerun cannot simply reuse T16's rule against the stored Fortran
+values. After the fix stack, the engine differs from that Fortran build
+by design: #57 changes the sequence-centre force used in every water
+production window (the other session measured −0.42 ± 0.44 and
+−0.45 ± 0.38 kcal/mol on two water legs, inconclusive), and #59–#61
+change bonded terms, SHAKE and restart behaviour. A leg outside 3 SE
+of the old Fortran values would then not separate "precision work
+broke something" from "a repaired defect moved the result".
+
+Draft, to be confirmed by the user before it is committed as the
+criterion: (a) 140 of 140 complete; (e) every production window fully
+GPU-resident with no rollback, counted from logs with 0 rollbacks;
+(f) **gated against rustFEP CPU fast mode of the same rebased source**
+on a subset that fits this machine (CPU is about 8 times slower: the
+14 protein legs × 5 replicates cost about 40 h; a 4-edge subset about
+12 h), rule (b)/(c) of T16; reported, not gated: against the stored
+Fortran and T15 CPU values, against experiment, and the T16 Metal
+values of the old kernels. Which subset, and whether the Fortran
+comparison should gate at all, is the user's call.
