@@ -64,15 +64,48 @@ Both case records include the two patch hashes. The Born case uses no
 sequence restraints. Other builds, including the T6.1 mode-0 oracle,
 use no centre patch.
 
+## Planar Q-atom oracle acceptance (#49)
+
+For the derivative checks in `d702c9e`, isolate the corrected Fortran
+builds from the dump-only build. Change only `qtorsion` and `qimproper`:
+use a signed `atan2` angle and direct Cartesian gradients when
+`1 − |scp| ≤ 1e-8`, and wrap all improper displacements with binary64
+2π (choose −π at an exact tie). Keep Q's parameter conversions, both
+revision pins, and the T7.2-only Morse sign repair.
+
+Accept a new hash only for the `a`, `b`, and `mid` JSON records of
+`fep/benzene_bonded_{geometric,arithmetic}_synthetic`,
+`bonded/benzene_morse`, and `evb/benzene_evb`, and the corresponding EVB
+energy files. Record the patch hashes in each corrected JSON file.
+Regenerate twice and compare SHA-256 digests. Check every other output
+of `qdyn_reference.py` (vacuum, FEP, and windows), `bonded_cases.py`,
+and `evb_md_cases.py` against the frozen manifest, including the inputs.
+Report any compiler or platform metadata mismatch without rebaselining it.
+
+`qdyn_reference.py` and `bonded_cases.py` apply
+[q6/q-planar.patch](q6/q-planar.patch) after the dump patch in
+`build/qdyn-planar` for the T2.2 cases listed above. Other cases,
+including ordinary GROMOS and CHARMM impropers, still use `build/qdyn`.
+The JSON field `q_planar_patch_sha256` identifies the repair. The dump
+patch and the shared `manifest.json` format are unchanged.
+
+The corrected fixtures use the same flags with GNU Fortran 15.1.0 on
+macOS 15.6.1 (arm64). The dump-only control reproduced the frozen
+vacuum, FEP, and window data. Only the `manifest.json` compiler and OS
+fields and the `windows/*.qfep.out` compiler banners differed. Replacing
+just those fields in memory with the recorded build metadata reproduced
+the frozen hashes. Keep the original digests for these files.
+
 ## EVB oracle (T7.2)
 
 Only `scripts/reference/evb_md_cases.py` applies
-[q6/qimproper-sign.patch](q6/qimproper-sign.patch) after the dump patch,
-in `build/qdyn-evb`. For improper coupling flag 1, `qimproper` uses
+[q6/qimproper-sign.patch](q6/qimproper-sign.patch) after the dump patch
+and before the planar patch, in `build/qdyn-evb-planar`. For improper
+coupling flag 1, `qimproper` uses
 `γ = 1 − g`, so the Morse gradient term must change sign
 (see [the derivation](../docs/q-bonded-gradients.md)). The patch leaves
 the energy and the direct improper gradient unchanged at fixed coordinates.
-Each case records both patch hashes. T2.2 uses the dump patch alone.
+Each EVB case records all three patch hashes. T2.2 omits the sign patch.
 
 ## MC_volume oracle (T7.5c)
 
@@ -106,8 +139,10 @@ fixture hashes, and a regeneration must match them
 Regeneration on 2026-11-17 (macOS 26.7, arm64) matched all 170 original fixture files.
 Notes:
 
-- `manifest.json` records the compiler string and `platform.platform()`; a
-  compiler or OS update changes its hash without changing any data.
+- `manifest.json` records the compiler string and `platform.platform()`.
+  The `windows/*.qfep.out` banners also include the compiler version and
+  flags. A compiler or OS update can change those hashes even when the
+  numerical results match.
 - `solvated/thrombin_relaxed.json` records `reproduced_frozen_file`, which is
   `false` on a fresh tree because no restart file exists yet. Run the
   `relaxed` case a second time: it then checks that the relaxation

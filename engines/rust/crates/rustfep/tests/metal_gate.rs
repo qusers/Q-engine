@@ -8411,6 +8411,111 @@ fn c2_check_isolated_term(
     (rel, net)
 }
 
+/// #49: a single shifted Q term in state 1, using the planar first
+/// four carbons of the arithmetic benzene fixture for switching.
+fn planar_q_term(torsion: bool, phase: f64, nonlinear: bool, neq: bool) -> (System, Vec<f64>) {
+    let top = topology::read(&fixture("benzene_arithmetic_synthetic.top")).unwrap();
+    let read = |tail: &str| {
+        std::fs::read_to_string(fixture(&format!(
+            "fep/benzene_bonded_arithmetic_synthetic{tail}"
+        )))
+        .unwrap()
+    };
+    let fep = fep::load(&read(".fep"), &top).unwrap();
+    let meta: Value = serde_json::from_str(&read("_mid.json")).unwrap();
+    let text = meta["input"].as_str().unwrap();
+    let inp = if neq {
+        input::parse(&text.replace(
+            "0.500 0.500",
+            "1.000 0.000\n\n[lambda_scaling]\nscaling_parameter linear",
+        ))
+        .unwrap()
+    } else {
+        input::parse(text).unwrap()
+    };
+    let mut sys = System::new(&top, Some(&fep), &inp);
+    assert_eq!(sys.neq.is_some(), neq);
+    let qb = &mut sys.q.as_mut().unwrap().1;
+    qb.qgpu_singularity = nonlinear;
+    qb.bonds.clear();
+    qb.angles.clear();
+    qb.torsions.clear();
+    qb.impropers.clear();
+    let t = rustfep::qbonded::Term {
+        atoms: vec![0, 1, 2, 3],
+        cod: vec![1, 0],
+    };
+    if torsion {
+        qb.torsions.push(t);
+        qb.torsion_types[0] = fep::QTorsionType {
+            fk: 6.,
+            rmult: -2.,
+            deltor: phase,
+        };
+    } else {
+        qb.impropers.push(t);
+        qb.improper_types[0] = fep::QImproperType {
+            fk: 6.,
+            imp0: phase,
+        };
+    }
+    sys.morse = rustfep::qbonded::MorseState::new(0);
+    sys.set_metal(true).unwrap();
+    let x = top.xtop;
+    sys.make_pair_lists(&x);
+    (sys, x)
+}
+
+#[test]
+fn metal_c2_planar_q_dihedrals() {
+    for nonlinear in [false, true] {
+        for (torsion, phase) in [(true, 0.4), (false, 0.4), (false, 0.)] {
+            let (mut sys, mut x) = planar_q_term(torsion, phase, nonlinear, false);
+            let mut worst = 0.0f64;
+            for side in [-1., 1.] {
+                for z in [0., -1e-8, 1e-8, -1e-13, 1e-13] {
+                    if phase == 0. && side > 0. {
+                        continue; // avoid testing a zero norm as a relative error
+                    }
+                    x[..12].copy_from_slice(&[0., 1., 0., 0., 0., 0., 1., 0., 0., 1., side, z]);
+                    let label = format!(
+                        "C2 planar torsion={torsion} nonlinear={nonlinear} phase={phase} side={side} z={z:e}"
+                    );
+                    let (rel, _) = c2_check_isolated_term(
+                        &label,
+                        &mut sys,
+                        rustfep::metal::C2Term::QBonded,
+                        &x,
+                        true,
+                    );
+                    worst = worst.max(rel);
+                }
+            }
+            println!(
+                "C2 planar torsion={torsion} nonlinear={nonlinear} phase={phase}: worst rel={worst:e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn metal_c3_neq_planar_q_dihedrals() {
+    for torsion in [true, false] {
+        let (mut sys, x) = planar_q_term(torsion, 0.4, true, true);
+        assert!(x[..12].iter().skip(2).step_by(3).all(|&z| z == 0.));
+        for step in [25, 75] {
+            let f = sys.metal_c1_force_check(step, &x).unwrap();
+            assert!(f.full_gpu_active);
+            let rel = rel_rms_error(&f.gpu_grad, &f.cpu_grad);
+            println!("C3 planar torsion={torsion} step {step}: rel={rel:e}");
+            assert!(
+                rel <= 1e-5,
+                "NEQ planar torsion={torsion} step {step}: rel={rel:e}"
+            );
+        }
+    }
+}
+
 /// #46: the angular part is zero. The uncoupled case has no Morse
 /// records at all, so omitting the distance term would give zero.
 #[test]
@@ -8784,19 +8889,8 @@ fn metal_c2_static_parity_all_terms() {
                 ),
             ];
             for (cname, pts) in cases {
-                // Note: at `torsion_180_1e-8`, CPU `qbonded.rs` `Dihedral::new` rounds
-                // `cos(pi - 1e-8)` to `-1.0` in f64 (`acos(-1.0) = pi`), causing a
-                // spurious 4.5e4 kcal/mol/A blowup on a harmonic improper with `imp0 = 0`
-                // (`1/clamp_sin(1.2e-16) * 1e-8 = 1e4`) whereas GPU Blondel-Karplus
-                // computes the true finite gradient. Use `imp0 = pi` on that case to
-                // isolate the near-singular torsion branch without triggering that CPU bug.
-                if let Some((_, qb)) = sys.q.as_mut() {
-                    qb.improper_types[0].imp0 = if cname == "torsion_180_1e-8" {
-                        std::f64::consts::PI
-                    } else {
-                        0.0
-                    };
-                }
+                // #49: keep imp0 = 0 even at torsion_180_1e-8. Both paths
+                // must resolve the one-sided gradient of the harmonic cusp.
                 let mut x = top.xtop.clone();
                 for (a, p) in pts.iter().enumerate() {
                     x[3 * a] = p[0];

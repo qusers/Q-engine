@@ -1,5 +1,5 @@
-//! T7.2: EVB in qdyn against Q ebb00769 with only the flag-1 Morse
-//! gradient repaired (scripts/reference/evb_md_cases.py). Check coupled
+//! T7.2: EVB against Q ebb00769 with the flag-1 Morse and Q-dihedral
+//! corrections (scripts/reference/evb_md_cases.py). Check coupled
 //! angles, torsions, an improper and the off-diagonal energy records.
 
 use rustfep::md::System;
