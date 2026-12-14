@@ -2,6 +2,9 @@
 //! Q's own frame 0 track Q's trajectory (positions/velocities within 1e-9,
 //! energies within 1e-9·(1+|E|)) at every dumped step.
 
+#[path = "support/q_main_shake.rs"]
+mod q_main_shake;
+
 use rustfep::md::System;
 use rustfep::reference::fixture;
 use rustfep::{fep, input, topology};
@@ -165,6 +168,9 @@ fn thrombin_trajectories_track_q() {
         let gated = data["gated_steps"].as_u64().unwrap() as usize;
         let frames = data["frames"].as_array().unwrap();
         let mut sys = System::new(&top, Some(&f), &inp);
+        if data["shake"].is_object() {
+            q_main_shake::replay(&mut sys, &top, &f, &inp, &data);
+        }
         let mut x = all[..n].to_vec();
         let mut v = all[n..2 * n].to_vec();
         sys.temperature(&mut v);
@@ -293,6 +299,9 @@ fn thrombin_startup_matches_q() {
             .collect();
         let n = 3 * top.nat_pro;
         let mut sys = System::new(&top, Some(&f), &inp);
+        if data["shake"].is_object() {
+            q_main_shake::replay(&mut sys, &top, &f, &inp, &data);
+        }
         let mut x = top.xtop.clone();
         let (v, iters) = sys.startup(&mut x, inp.iseed, inp.tmaxw).unwrap();
         let wx = (0..n).map(|k| (x[k] - all[k]).abs()).fold(0.0, f64::max);

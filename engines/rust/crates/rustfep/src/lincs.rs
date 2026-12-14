@@ -81,6 +81,8 @@ pub struct Lincs {
     pub rotations: usize,
     pub max_rotations: usize,
     pub tolerance: f64,
+    /// HMR diagnostics only. Otherwise preserve Q dev's exact failure text.
+    pub(crate) report_failure_atoms: bool,
     /// 0-based atoms of each constraint.
     pub atom_i: Vec<usize>,
     pub atom_j: Vec<usize>,
@@ -328,6 +330,7 @@ impl Lincs {
             rotations,
             max_rotations,
             tolerance,
+            report_failure_atoms: false,
             atom_i: atom_i.to_vec(),
             atom_j: atom_j.to_vec(),
             target: target.to_vec(),
@@ -391,6 +394,51 @@ impl Lincs {
             self.triples.len(),
             self.complex_rows.len(),
         )
+    }
+
+    /// Formats Q's LINCS failure, adding the 1-based atom pair for HMR.
+    pub fn failure_message(&self, failure: LincsFailure) -> String {
+        let c = failure.constraint;
+        match (self.failure_atoms(c), failure.error) {
+            (Some((i, j)), Some(e)) => format!(
+                "LINCS failed for constraint {c} (atoms {i} {j}); maximum relative error = {}",
+                es12_4(e)
+            ),
+            (Some((i, j)), None) => format!("LINCS failed for constraint {c} (atoms {i} {j})"),
+            (None, _) => failure.message(),
+        }
+    }
+
+    pub(crate) fn failure_atoms(&self, c: usize) -> Option<(usize, usize)> {
+        self.constraint_atoms(c)
+            .filter(|_| self.report_failure_atoms)
+    }
+
+    /// 1-based atom numbers of the 1-based constraint `c` (`None` when out
+    /// of range).
+    pub fn constraint_atoms(&self, c: usize) -> Option<(usize, usize)> {
+        let k = c.checked_sub(1)?;
+        Some((self.atom_i.get(k)? + 1, self.atom_j.get(k)? + 1))
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn scale(&self) -> &[f64] {
+        &self.scale
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn coupled_start(&self) -> &[usize] {
+        &self.coupled_start
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn coupled_index(&self) -> &[usize] {
+        &self.coupled_index
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn coupled_prefactor(&self) -> &[f64] {
+        &self.coupled_prefactor
     }
 
     fn par(&self) -> bool {
@@ -533,7 +581,7 @@ impl Lincs {
     /// The connected components of the constraint graph (constraints that
     /// share an atom), as lists of constraints in increasing order, ordered
     /// by their first constraint.
-    fn connected(&self) -> Vec<Vec<usize>> {
+    pub(crate) fn connected(&self) -> Vec<Vec<usize>> {
         let n = self.len();
         let mut parent: Vec<usize> = (0..n).collect();
         fn find(p: &mut [usize], mut k: usize) -> usize {

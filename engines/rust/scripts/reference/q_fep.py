@@ -61,7 +61,7 @@ def read(path):
             sections[current].append(line.split())
     nstates = next(int(w[1]) for w in sections.get("fep", []) if w[0].lower() == "states")
     # Q reads only the exact key softcore_use_max_potential; its misspelling is
-    # ignored by Q and accepted here for the same reason (see docs/softcore.md).
+    # ignored by Q and accepted here for the same reason.
     other = [w for w in sections.get("fep", []) if w[0].lower() != "states"
              and w[0] not in ("softcore_use_max_potential", "use_softcore_max_potential")]
     if nstates != 2 or other:

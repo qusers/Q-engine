@@ -199,6 +199,11 @@ impl NativeEngine {
                  states are fixed for an engine; create a new Engine to change them",
             ));
         }
+        if inp.hmr && !inp.periodic && rustfep::par::metal() {
+            return Err(invalid("the Metal path does not support HMR; use the CPU"));
+        }
+        rustfep::hmr::atom_masses(&self.loaded.top, self.loaded.fep.as_ref(), &inp)
+            .map_err(invalid)?;
         self.inp = inp;
         Ok(())
     }
@@ -404,6 +409,116 @@ impl NativeEngine {
         let frame = Table::new(istep, 0.0, &lambdas, &e, &eq, &t);
         d.set_item("frame", Frames::new(vec![frame], self.nstates))?;
         d.set_item("gradient", PyBytes::new(py, &le_bytes(&grad)))?;
+        Ok(d)
+    }
+
+    /// Read-only inspection of the system the next run would build: masses
+    /// (raw and active), HMR report, atom/residue metadata, Q-atom metadata,
+    /// solute bonds, and active LINCS/SETTLE/SHAKE constraints.
+    fn inspect_system<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let sys = py
+            .detach(|| qdyn::system_at(&self.inp, &self.loaded, &self.state))
+            .map_err(runtime)?;
+        let top = &self.loaded.top;
+        let raw = rustfep::hmr::raw_masses(top);
+        let d = PyDict::new(py);
+        d.set_item("n_atoms", top.nat_pro)?;
+        d.set_item("n_solute", top.nat_solute)?;
+        d.set_item("raw_masses", PyBytes::new(py, &le_bytes(&raw)))?;
+        d.set_item("masses", PyBytes::new(py, &le_bytes(&sys.mass)))?;
+        d.set_item("heavy", top.heavy.clone())?;
+        d.set_item("excluded", sys.sp.excl.clone())?;
+        d.set_item("shell", sys.restraints.shell.clone())?;
+        d.set_item("atom_type_codes", top.iac.clone())?;
+        let atom_types: Vec<(String, String, f64)> = top
+            .atom_types
+            .iter()
+            .map(|t| {
+                let name = t.name.trim().to_string();
+                let sybyl = t.sybyl.trim().to_string();
+                (name, sybyl, t.mass)
+            })
+            .collect();
+        d.set_item("atom_types", atom_types)?;
+        let residues: Vec<(i32, String)> = top
+            .residues
+            .iter()
+            .map(|r| (r.start, r.name.trim().to_string()))
+            .collect();
+        d.set_item("residues", residues)?;
+        let nsol = top.nat_solute as i32;
+        let solute_bonds: Vec<(i32, i32, i32)> = top
+            .bonds
+            .iter()
+            .filter(|b| b.i <= nsol && b.j <= nsol)
+            .map(|b| (b.i, b.j, b.cod))
+            .collect();
+        d.set_item("solute_bonds", solute_bonds)?;
+
+        if let Some(f) = &self.loaded.fep {
+            d.set_item("q_atoms", f.iqseq.clone())?;
+            d.set_item("q_softcore", f.alpha_max.clone())?;
+            let q_state_types: Vec<Vec<String>> = f
+                .qiac
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|&code| {
+                            usize::try_from(code - 1)
+                                .ok()
+                                .and_then(|idx| f.atom_types.get(idx))
+                                .map_or_else(String::new, |t| t.name.trim().to_string())
+                        })
+                        .collect()
+                })
+                .collect();
+            d.set_item("q_state_types", q_state_types)?;
+            let fep_bonds: Vec<(i32, i32, Vec<i32>)> = f
+                .bonds
+                .iter()
+                .filter(|b| b.atoms.len() == 2)
+                .map(|b| (b.atoms[0], b.atoms[1], b.cod.clone()))
+                .collect();
+            d.set_item("fep_bonds", fep_bonds)?;
+        } else {
+            d.set_item("q_atoms", Vec::<i32>::new())?;
+            d.set_item("q_softcore", Option::<Vec<Vec<f64>>>::None)?;
+            d.set_item("q_state_types", Vec::<Vec<String>>::new())?;
+            d.set_item("fep_bonds", Vec::<(i32, i32, Vec<i32>)>::new())?;
+        }
+
+        let hmr_report = if let Some(hmr) = sys.hmr_report() {
+            let h = PyDict::new(py);
+            h.set_item("target_mass", hmr.target_mass)?;
+            h.set_item("repartitioned_hydrogens", hmr.repartitioned_hydrogens)?;
+            let kept: Vec<(usize, f64, f64)> = hmr
+                .kept_heavier
+                .iter()
+                .map(|k| (k.atom, k.mass, k.naive_mass))
+                .collect();
+            h.set_item("kept_heavier", kept)?;
+            Some(h)
+        } else {
+            None
+        };
+        d.set_item("hmr_report", hmr_report)?;
+
+        let mut lincs_constraints = Vec::new();
+        if let Some(l) = &sys.constraints.lincs {
+            for ((&i, &j), &t) in l.atom_i.iter().zip(&l.atom_j).zip(&l.target) {
+                lincs_constraints.push((i + 1, j + 1, t));
+            }
+        }
+        d.set_item("lincs_constraints", lincs_constraints)?;
+        let shake_constraints: Vec<(usize, usize, f64)> = sys
+            .shake
+            .molecules
+            .iter()
+            .flatten()
+            .map(|c| (c.i + 1, c.j + 1, c.dist2.sqrt()))
+            .collect();
+        d.set_item("shake_constraints", shake_constraints)?;
+        d.set_item("settle_constraints", sys.constraints.settle_constraints)?;
         Ok(d)
     }
 }

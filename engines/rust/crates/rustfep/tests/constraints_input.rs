@@ -128,7 +128,17 @@ fn settle_needs_hoh() {
     top.residues[last].name = "WAT".into();
     let e = System::try_new(&top, None, &inp).err().unwrap();
     assert!(e.contains("HOH"), "{e}");
-    // Q main's rules do not care about the solvent's name.
-    let inp = parse("").unwrap();
-    assert!(System::try_new(&top, None, &inp).is_ok());
+    // Q main's rules do not care about the solvent's name. Neither
+    // implicit solvent SHAKE nor explicit main rules restore ready bits.
+    for keys in [
+        "",
+        "constraint_rules main\n",
+        "shake_solvent on\n",
+        "constraint_rules dev\nshake_solvent on\n",
+    ] {
+        let inp = parse(keys).unwrap();
+        let sys = System::try_new(&top, None, &inp).unwrap();
+        assert!(sys.shake.strict && sys.shake.constraints() > 0, "{keys}");
+        assert_eq!(sys.shake.constraints(), sys.constraint_count(), "{keys}");
+    }
 }

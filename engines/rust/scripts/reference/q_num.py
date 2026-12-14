@@ -1,7 +1,6 @@
 """Small binary64/f32 helpers shared by the reference oracles.
 
-Copied from bendFEP fad2408 (scripts/bonded_support.py, scripts/split_inputs.py)
-so the imported readers and oracles need no Bend tooling.
+Originally copied from bendFEP fad2408 (see reference/PROVENANCE.md).
 """
 import math
 import struct

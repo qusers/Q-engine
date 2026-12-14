@@ -1,6 +1,6 @@
 //! Criterion T6.2 (docs/overnight-plan.md): every input restraint section
 //! and the Born-corrected water polarisation against Q main
-//! (scripts/reference/restraint_cases.py).
+//! with the centre gradients repaired (docs/sequence-centre.md).
 
 use rustfep::md::System;
 use rustfep::prestrain::InputRestraints;
@@ -110,21 +110,20 @@ fn restraint_terms_match_q() {
 }
 
 /// Five-point FD of the restraint energy (protein + Σλ·EQ%restraint) on
-/// two displaced frames, without the centre modes of sequence restraints
-/// (Q's geometric-centre gradient is scaled by mass/12.010 and its
-/// mass-centre gradient applies fk·dr to every atom: neither is the
-/// derivative; both are checked against Q above).
+/// two displaced frames, including both sequence centre modes.
 #[test]
 fn restraint_gradient_matches_finite_differences() {
     let c = load("na_water_restraints");
-    let text = c.meta["input"]
-        .as_str()
-        .unwrap()
-        .replace("1 6 5.0 0 1\n", "")
-        .replace("1 12 2.0 1 2\n", "");
-    let inp = input::parse(&text).unwrap();
-    let r = InputRestraints::new(&c.top, &inp).unwrap();
-    let lambdas = inp.lambdas.clone();
+    for mode in [1, 2] {
+        assert!(
+            c.inp
+                .sequence_restraints
+                .iter()
+                .any(|r| r.to_center == mode)
+        );
+    }
+    let r = InputRestraints::new(&c.top, &c.inp).unwrap();
+    let lambdas = c.inp.lambdas.clone();
     let energy = |x: &[f64]| {
         let mut d = vec![0.0; x.len()];
         let e = r.energy(&lambdas, x, &mut d);

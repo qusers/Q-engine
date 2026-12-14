@@ -466,12 +466,28 @@ pub fn run_loaded(
     loaded: &Loaded,
     start: Start,
     outputs: &Outputs,
+    on_frame: impl FnMut(Frame<'_>),
+    log: &mut impl Write,
+) -> Result<Finished, String> {
+    run_loaded_configured(inp, loaded, start, outputs, on_frame, log, |_| Ok(()))
+}
+
+/// [`run_loaded`] with a hook run on the freshly constructed [`System`] before
+/// startup and logging (used by validation tests to configure Metal batch sizes).
+#[doc(hidden)]
+pub fn run_loaded_configured(
+    inp: &QdynInput,
+    loaded: &Loaded,
+    start: Start,
+    outputs: &Outputs,
     mut on_frame: impl FnMut(Frame<'_>),
     log: &mut impl Write,
+    configure: impl FnOnce(&mut System) -> Result<(), String>,
 ) -> Result<Finished, String> {
     let logerr = |e: std::io::Error| err("log", e);
     let top = &loaded.top;
     let mut sys = System::try_new(top, loaded.fep.as_ref(), inp)?;
+    configure(&mut sys)?;
     let (mut x, mut v) = apply_start(&mut sys, inp, loaded, start)?;
     // prep_sim
     if let (true, true, Some(len)) = (inp.periodic, inp.control_box, inp.new_boxl) {
@@ -660,7 +676,238 @@ pub fn run_loaded(
         }
     }
     let start = std::time::Instant::now();
-    for istep in 0..nsteps {
+    let mut istep = 0usize;
+    // Steps integrated inside GPU-resident batches (reported in the log).
+    let mut gpu_resident_steps = 0usize;
+    while istep < nsteps {
+        if sys.can_gpu_batch() && !sys.volume_step(istep) {
+            let gpu_rebuild = sys.can_gpu_rebuild();
+            if gpu_rebuild {
+                sys.ensure_q_lists_for_gpu(&x);
+            } else if istep.is_multiple_of(sys.nb_cycle) || sys.gpu_lists_dirty {
+                let t_nb = std::time::Instant::now();
+                sys.make_pair_lists(&x);
+                crate::par::profile::add(0, t_nb);
+            }
+            let has_trj = trj.is_some();
+            let has_xfin = xfin.is_some();
+            let build_specs = |start: usize,
+                               sys_ref: &System|
+             -> Vec<crate::md::GpuBatchStepSpec> {
+                let mut cap = nsteps.min(start + crate::md::MAX_GPU_BATCH_STEPS);
+                if !gpu_rebuild {
+                    let next_rebuild = ((start / sys_ref.nb_cycle) + 1) * sys_ref.nb_cycle;
+                    cap = cap.min(next_rebuild);
+                }
+                if sys_ref.metal_max_batch > 0 {
+                    cap = cap.min(start + sys_ref.metal_max_batch);
+                }
+                let direct_foreign = sys_ref
+                    .foreign
+                    .as_ref()
+                    .is_some_and(|f| f.mode != crate::input::ForeignMode::Correction);
+                let is_neq = sys_ref.neq.is_some();
+                let mut specs = Vec::with_capacity(cap - start);
+                let mut snaps_used = 0usize;
+                let mut s = start;
+                while s < cap {
+                    if s > start
+                        && (sys_ref.volume_step(s) || (direct_foreign && s.is_multiple_of(100)))
+                    {
+                        break;
+                    }
+                    let log_block = qgpu_log::wants_block(s, inp.iout_cycle);
+                    let sample =
+                        inp.iene_cycle > 0 && s > 0 && s.is_multiple_of(inp.iene_cycle as usize);
+                    let foreign = sys_ref
+                        .foreign
+                        .as_ref()
+                        .is_some_and(|fw| s > 0 && s.is_multiple_of(fw.iene_cycle));
+                    let observed = log_block || sample || foreign;
+                    let is_trj = has_trj
+                        && inp.itrj_cycle > 0
+                        && s > 0
+                        && s.is_multiple_of(inp.itrj_cycle as usize);
+                    let is_backup = has_xfin && s.is_multiple_of(1000);
+                    let step_snaps = usize::from(observed || is_neq) + usize::from(is_trj);
+                    if s > start && snaps_used + step_snaps > crate::md::MAX_GPU_BATCH_SNAPS {
+                        break;
+                    }
+                    specs.push(crate::md::GpuBatchStepSpec {
+                        observed,
+                        foreign,
+                        want_trj: is_trj,
+                        want_grms: log_block && inp.force_rms,
+                        rebuild_lists: gpu_rebuild && s.is_multiple_of(sys_ref.nb_cycle),
+                    });
+                    snaps_used += step_snaps;
+                    s += 1;
+                    if is_backup {
+                        break;
+                    }
+                }
+                if let Some(last) = specs.last_mut() {
+                    last.want_trj = false;
+                }
+                specs
+            };
+
+            let specs = build_specs(istep, &sys);
+            if let Some(mut pending) = sys
+                .begin_gpu_batch(istep, specs, &x, &v)
+                .map_err(|e| at_step(istep, &sys, e))?
+            {
+                let can_pipeline = gpu_rebuild && (sys.q.is_none() || sys.rcq > sys.rexcl_o);
+                loop {
+                    let completed = sys
+                        .complete_gpu_batch(pending, &mut x, &mut v)
+                        .map_err(|e| at_step(istep, &sys, e))?;
+                    let (batch_start, outs, next_pending) = match completed {
+                        crate::md::CompletedGpuBatch::Replayed(outs) => (istep, outs, None),
+                        crate::md::CompletedGpuBatch::Raw {
+                            start_step,
+                            specs,
+                            outcome,
+                            pre_last_tfree,
+                        } => {
+                            let next_step = start_step + specs.len();
+                            // Overlap Batch k+1 on the Metal GPU with Batch k's CPU
+                            // observed-snapshot evaluation and output writing. `x`, `v`,
+                            // and `restraints.shells` are untouched until Batch k+1
+                            // completes on the next iteration.
+                            let mut next_pending = if can_pipeline
+                                && next_step < nsteps
+                                && !sys.volume_step(next_step)
+                                && sys.can_gpu_batch()
+                            {
+                                let next_specs = build_specs(next_step, &sys);
+                                sys.begin_gpu_batch(next_step, next_specs, &x, &v)
+                                    .map_err(|e| at_step(next_step, &sys, e))?
+                            } else {
+                                None
+                            };
+                            let outs = match sys.eval_gpu_batch_snapshots(
+                                start_step,
+                                &specs,
+                                outcome,
+                                pre_last_tfree,
+                            ) {
+                                Ok(o) => o,
+                                Err(e) => {
+                                    if let Some(p) = next_pending {
+                                        sys.discard_pending_gpu_batch(p);
+                                    }
+                                    return Err(at_step(start_step, &sys, e));
+                                }
+                            };
+                            if let Some(p) = next_pending.as_mut() {
+                                sys.sync_pending_post_eval(p);
+                            }
+                            (start_step, outs, next_pending)
+                        }
+                    };
+                    let batch_len = outs.len();
+                    let emit_res: Result<(), String> = (|| {
+                        for (offset, out) in outs.into_iter().enumerate() {
+                            let s = batch_start + offset;
+                            let log_block = qgpu_log::wants_block(s, inp.iout_cycle);
+                            let sample = inp.iene_cycle > 0
+                                && s > 0
+                                && s.is_multiple_of(inp.iene_cycle as usize);
+                            t = out.temperatures;
+                            sys.hot_atoms = out.hot_atoms;
+                            if let Some(ns) = out.neq_state {
+                                sys.work = ns.work;
+                                sys.dwork = ns.dwork;
+                                sys.du_dlambda = ns.du_dlambda;
+                                sys.du_dlambda_linear = ns.du_dlambda_linear;
+                                sys.dlambda = ns.dlambda;
+                            }
+                            qgpu_log::temperature(log, &sys, &v, &t).map_err(logerr)?;
+                            let frame = if let Some(e) = out.energies {
+                                let eq = q_state_energies(&e, &sys.lambdas);
+                                if log_block {
+                                    let block = if s == 0 {
+                                        Block::Initial
+                                    } else {
+                                        Block::Step(s)
+                                    };
+                                    qgpu_log::energies(log, block, &e, &eq, &sys.lambdas, &sys, &t)
+                                        .map_err(logerr)?;
+                                    work_line(log, s, &sys).map_err(logerr)?;
+                                    if inp.force_rms {
+                                        sum_line(log, &e, &sys, &t, out.grms).map_err(logerr)?;
+                                    }
+                                }
+                                Some((e, eq))
+                            } else {
+                                None
+                            };
+                            if let Some(trj) = &mut trj
+                                && s.is_multiple_of(inp.itrj_cycle as usize)
+                                && s > 0
+                            {
+                                let coords = out.trj_x.as_deref().unwrap_or(&x);
+                                trj.write(coords).map_err(|e| err("trajectory", e))?;
+                                summary.trajectory_frames += 1;
+                            }
+                            if sample {
+                                let (e, eq) = frame.as_ref().expect("energy sampling requested");
+                                if let Some(out_ene) = &mut ene {
+                                    put_ene(out_ene, eq, &e.offd)
+                                        .map_err(|e| err("energy file", e))?;
+                                }
+                                summary.energy_frames += 1;
+                                on_frame(Frame {
+                                    istep: s,
+                                    energies: e,
+                                    q: eq,
+                                    temperatures: &t,
+                                    system: &sys,
+                                });
+                            }
+                            if let Some(m) = frame
+                                .as_ref()
+                                .and_then(|(e, _)| e.foreign.as_ref()?.max_difference)
+                                && inp.iene_cycle > 0
+                            {
+                                writeln!(
+                                    log,
+                                    "Foreign correction/direct max abs work difference: {}",
+                                    fortran::es_edit(12, 4, m)
+                                )
+                                .map_err(logerr)?;
+                            }
+                            if let Some(xfin) = xfin
+                                && s.is_multiple_of(1000)
+                            {
+                                write_restart(xfin, &sys, &x, &v)?;
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = emit_res {
+                        if let Some(p) = next_pending {
+                            sys.discard_pending_gpu_batch(p);
+                        }
+                        return Err(e);
+                    }
+                    istep = batch_start + batch_len;
+                    gpu_resident_steps += batch_len;
+                    if let Some(p) = next_pending {
+                        pending = p;
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if gpu_rebuild && !istep.is_multiple_of(sys.nb_cycle) && sys.gpu_lists_dirty {
+                let t_nb = std::time::Instant::now();
+                sys.make_pair_lists(&x);
+                crate::par::profile::add(0, t_nb);
+            }
+        }
         let log_block = qgpu_log::wants_block(istep, inp.iout_cycle);
         let sample =
             inp.iene_cycle > 0 && istep > 0 && istep.is_multiple_of(inp.iene_cycle as usize);
@@ -742,6 +989,7 @@ pub fn run_loaded(
         {
             write_restart(xfin, &sys, &x, &v)?;
         }
+        istep += 1;
     }
     if let Some(trj) = &mut trj
         && nsteps.is_multiple_of(inp.itrj_cycle as usize)
@@ -760,6 +1008,24 @@ pub fn run_loaded(
         if let Some((_, report)) = sys.metal_report() {
             eprint!("{report}");
         }
+    }
+    if let Some((_, report)) = sys.metal_report() {
+        // Which steps ran where, so that a campaign can show that no window
+        // fell back to the CPU kernels. Rollbacks are batches replayed on
+        // the CPU after a detected problem. Nothing here may depend on the
+        // batch size or on timing: the log is compared across batch sizes.
+        let rollbacks = report
+            .lines()
+            .find(|l| l.contains("GPU resident batches:"))
+            .and_then(|l| l.rsplit(", ").next())
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        writeln!(
+            log,
+            "Metal GPU-resident steps: {gpu_resident_steps} of {nsteps}; rollbacks: {rollbacks}"
+        )
+        .map_err(logerr)?;
     }
     qgpu_log::md_loop(log, start.elapsed().as_secs_f64() * 1000.0, nsteps).map_err(logerr)?;
     sys.make_pair_lists(&x);

@@ -77,7 +77,7 @@ not reload a file it last opened.
 
 The criterion is in [overnight-plan.md](overnight-plan.md) (T1.2), written
 before evaluation. The oracle is `reference/q6/rustfep-input.patch`, applied
-after bendFEP's unchanged patch. It fills every variable `initialize` may set
+after the unchanged base `qdyn.patch`. It fills every variable `initialize` may set
 with a sentinel, runs `initialize` unchanged, then dumps the state and stops.
 `scripts/reference/input_corpus.py` builds the corpus:
 - all 1,209 tracked `*.inp` files;

@@ -64,6 +64,17 @@ pub(crate) struct AtomParams {
     pub typ: u32,
 }
 
+/// Solute-atom exclusion and 1-4 lookup tables packed for GPU pair-list rebuilds.
+#[cfg_attr(not(all(feature = "metal", target_os = "macos")), allow(dead_code))]
+pub(crate) struct GpuPairMasks {
+    pub excl_near: Vec<[u32; 2]>,
+    pub excl_long_offsets: Vec<u32>,
+    pub excl_long_partners: Vec<u32>,
+    pub p14_near: Vec<[u32; 2]>,
+    pub p14_long_offsets: Vec<u32>,
+    pub p14_long_partners: Vec<u32>,
+}
+
 /// The mixed LJ factors `[a, b]` (`V_a = a·r⁻¹²`, `V_b = b·r⁻⁶`) as Q's
 /// kernels form them. Geometric: `[A_i·A_j, B_i·B_j]`. Arithmetic: Q's
 /// `b*a*a*r6*r6` is `((b·a)·a)·r6·r6` and `2*b*a*r6` is `((2·b)·a)·r6`,
@@ -109,6 +120,11 @@ pub struct SolutePairs {
     pub(crate) atoms: Vec<AtomParams>,
     /// Per (type, type, LJ code): the pair's mixed LJ factors (both rules).
     mixed: Vec<[f64; 2]>,
+    /// Identifies the derived tables `atoms` and `mixed`: a new number at
+    /// every construction (a clone carries equal tables and the same
+    /// number). Nothing changes those tables afterwards, so an equal
+    /// number means equal tables (the Metal path's parameter check).
+    tables_id: u64,
     /// Geometric rule only: the four per-atom factors (see [`Self::factors`]).
     factors: Vec<[f64; 4]>,
     list14: Vec<[bool; MAX_NBR_RANGE]>,
@@ -156,6 +172,13 @@ impl LongPairs {
     }
 }
 
+/// A number no other set of derived tables carries
+/// ([`SolutePairs::tables_id`]).
+fn next_tables_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl SolutePairs {
     /// `q_atoms` are 0-based topology atoms of the FEP file (empty without
     /// one).
@@ -180,6 +203,7 @@ impl SolutePairs {
         let mut sp = SolutePairs {
             atoms: Vec::new(),
             mixed: Vec::new(),
+            tables_id: next_tables_id(),
             factors: Vec::new(),
             crg: top
                 .crg
@@ -252,6 +276,12 @@ impl SolutePairs {
         sp
     }
 
+    /// See the field: equal numbers mean equal `atoms` and `mixed` tables.
+    #[cfg_attr(not(all(feature = "metal", target_os = "macos")), allow(dead_code))]
+    pub(crate) fn tables_id(&self) -> u64 {
+        self.tables_id
+    }
+
     #[inline(always)]
     fn lj_index(&self, ti: u32, tj: u32, code: u8) -> usize {
         (ti as usize * self.avdw.len() + tj as usize) * 3 + usize::from(code - 1)
@@ -307,6 +337,9 @@ impl SolutePairs {
                 self.listexlong.insert(i, j);
             }
         }
+        if !fep.excluded_pairs.is_empty() {
+            self.tables_id = next_tables_id();
+        }
         Ok(())
     }
 
@@ -326,12 +359,84 @@ impl SolutePairs {
         }
     }
 
-    fn excluded(&self, i: usize, j: usize) -> bool {
+    pub(crate) fn excluded(&self, i: usize, j: usize) -> bool {
         self.neighbour(&self.listex, &self.listexlong, i, j)
     }
 
-    fn one_four(&self, i: usize, j: usize) -> bool {
+    pub(crate) fn one_four(&self, i: usize, j: usize) -> bool {
         self.neighbour(&self.list14, &self.list14long, i, j)
+    }
+
+    /// Packs solute-atom exclusions and 1-4 partners into O(1) +/-32 bitmasks
+    /// (`[lo_mask, hi_mask]`) plus sorted CSR arrays for `|j - i| > 32`, for
+    /// GPU pair-list construction (`metal.rs`).
+    #[cfg_attr(not(all(feature = "metal", target_os = "macos")), allow(dead_code))]
+    pub(crate) fn gpu_excl_and_14(&self) -> GpuPairMasks {
+        let pack = |bits: &[[bool; MAX_NBR_RANGE]],
+                    long: &LongPairs|
+         -> (Vec<[u32; 2]>, Vec<u32>, Vec<u32>) {
+            let ns = self.nat_solute;
+            let mut near = vec![[0u32; 2]; ns];
+            let mut long_adj: Vec<Vec<u32>> = vec![Vec::new(); ns];
+            let mut add = |a: usize, b: usize| {
+                if a >= ns || b >= ns || a == b {
+                    return;
+                }
+                if b > a {
+                    let d = b - a;
+                    if d <= 32 {
+                        near[a][1] |= 1u32 << (d - 1);
+                    } else {
+                        long_adj[a].push(b as u32);
+                    }
+                } else {
+                    let d = a - b;
+                    if d <= 32 {
+                        near[a][0] |= 1u32 << (d - 1);
+                    } else {
+                        long_adj[a].push(b as u32);
+                    }
+                }
+            };
+            for (lo, row) in bits.iter().enumerate().take(ns) {
+                for (off, &flag) in row.iter().enumerate() {
+                    if flag {
+                        let hi = lo + off + 1;
+                        if hi < ns {
+                            add(lo, hi);
+                            add(hi, lo);
+                        }
+                    }
+                }
+            }
+            for &(lo, hi) in &long.pairs {
+                if lo < ns && hi < ns && lo != hi {
+                    add(lo, hi);
+                    add(hi, lo);
+                }
+            }
+            let mut offsets = Vec::with_capacity(ns + 1);
+            let mut partners = Vec::new();
+            offsets.push(0u32);
+            for adj in &mut long_adj {
+                adj.sort_unstable();
+                adj.dedup();
+                partners.extend_from_slice(adj);
+                offsets.push(partners.len() as u32);
+            }
+            (near, offsets, partners)
+        };
+        let (excl_near, excl_long_offsets, excl_long_partners) =
+            pack(&self.listex, &self.listexlong);
+        let (p14_near, p14_long_offsets, p14_long_partners) = pack(&self.list14, &self.list14long);
+        GpuPairMasks {
+            excl_near,
+            excl_long_offsets,
+            excl_long_partners,
+            p14_near,
+            p14_long_offsets,
+            p14_long_partners,
+        }
     }
 
     /// Q main's `compute_cgp_bounds` (used without switching atoms): per
@@ -584,6 +689,29 @@ impl SolutePairs {
         };
         let dv = r2 * (-vel - 12.0 * va + 6.0 * vb);
         (dx, vel, va, vb, dv)
+    }
+
+    /// Largest ordinary solute LJ repulsive term (kcal/mol) on a fresh
+    /// list. Use the same exclusions, special pairs and group images as
+    /// the force kernel, without touching the dynamics lists or forces.
+    pub(crate) fn peak_repulsion(&self, x: &[f64], rcpp: f64, pbc: Option<&PbcBox>) -> f64 {
+        let (pairs, refs) = self.list_pbc(x, rcpp, pbc);
+        let shifts = pbc.map(|b| b.group_shifts(x, &refs));
+        let mut peak = 0.0_f64;
+        for p in &pairs {
+            let va = match (self.geometric, &shifts) {
+                (false, None) => self.pair_at::<false, false>(p, x, &[]).2,
+                (true, None) => self.pair_at::<true, false>(p, x, &[]).2,
+                (false, Some(s)) => self.pair_at::<false, true>(p, x, s).2,
+                (true, Some(s)) => self.pair_at::<true, true>(p, x, s).2,
+            };
+            // A coincident pair (including 0 * infinity) is not a safe start.
+            if !va.is_finite() {
+                return f64::INFINITY;
+            }
+            peak = peak.max(va);
+        }
+        peak
     }
 
     /// Per gradient component: the sum of absolute pair contributions and
@@ -1469,6 +1597,7 @@ pub(crate) mod fast_pp_lanes {
             is_q: vec![false; X.len()],
             atoms,
             mixed,
+            tables_id: next_tables_id(),
             factors,
             list14: vec![],
             listex: vec![],

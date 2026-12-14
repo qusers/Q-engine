@@ -42,6 +42,8 @@ _SETTINGS = {
     "shake_solvent": ("MD", "shake_solvent", _inp.onoff),
     "shake_solute": ("MD", "shake_solute", _inp.onoff),
     "shake_hydrogens": ("MD", "shake_hydrogens", _inp.onoff),
+    "hmr": ("MD", "hmr", _inp.onoff),
+    "hmr_target_mass": ("MD", "hmr_target_mass", _inp.real),
     "output": ("intervals", "output", lambda v: str(int(v))),
     "non_bond": ("intervals", "non_bond", lambda v: str(int(v))),
     "energy": ("intervals", "energy", lambda v: str(int(v))),
@@ -128,10 +130,11 @@ class Engine:
         """Change settings for the next run(); those not passed keep their value.
 
         Settings: steps, stepsize, temperature, bath_coupling, seed, initial_temperature,
-        shake_solvent, shake_solute, shake_hydrogens, output, non_bond, energy, trajectory
-        (qdyn's [MD] and [intervals] keys), lambdas, and the output files energy_file,
-        trajectory_file, final_file ("" or None: not written; energies are kept in memory
-        whenever energy > 0). seed=None / initial_temperature=None remove the key.
+        shake_solvent, shake_solute, shake_hydrogens, hmr, hmr_target_mass, output,
+        non_bond, energy, trajectory (qdyn's [MD] and [intervals] keys), lambdas, and the
+        output files energy_file, trajectory_file, final_file ("" or None: not written;
+        energies are kept in memory whenever energy > 0). seed=None /
+        initial_temperature=None / hmr=None / hmr_target_mass=None remove the key.
         Everything is checked (the input is parsed) before the engine changes.
         For any other qdyn setting use set_input().
         """
@@ -143,6 +146,8 @@ class Engine:
         write = dict(self._write)
         for name, value in settings.items():
             section, key, fmt = _SETTINGS[name]
+            if name == "hmr_target_mass":
+                text = _inp.set_key(text, section, "hmr-target-mass", None)
             text = _inp.set_key(text, section, key, None if value is None else fmt(value))
         if lambdas is not _KEEP:
             values = [float(x) for x in lambdas]
@@ -220,6 +225,31 @@ class Engine:
         """Energies and forces of the current coordinates (Q's pot_energy at step istep),
         on the system the next run() would build. The state does not change."""
         return FrameEnergies._from_native(self._native.compute(istep), self.n_atoms)
+
+    def inspect_system(self):
+        """Read-only inspection of masses, HMR report, atoms and active constraints."""
+        d = self._native.inspect_system()
+        return {
+            "n_atoms": d["n_atoms"],
+            "n_solute": d["n_solute"],
+            "raw_masses": np.frombuffer(d["raw_masses"], "<f8").astype(np.float64),
+            "masses": np.frombuffer(d["masses"], "<f8").astype(np.float64),
+            "heavy": list(d["heavy"]),
+            "excluded": list(d["excluded"]),
+            "shell": list(d["shell"]),
+            "atom_type_codes": list(d["atom_type_codes"]),
+            "atom_types": list(d["atom_types"]),
+            "residues": list(d["residues"]),
+            "solute_bonds": list(d["solute_bonds"]),
+            "q_atoms": list(d["q_atoms"]),
+            "q_softcore": d["q_softcore"],
+            "q_state_types": list(d["q_state_types"]),
+            "fep_bonds": list(d["fep_bonds"]),
+            "hmr_report": d["hmr_report"],
+            "lincs_constraints": list(d["lincs_constraints"]),
+            "shake_constraints": list(d["shake_constraints"]),
+            "settle_constraints": d["settle_constraints"],
+        }
 
     # ---- state
 

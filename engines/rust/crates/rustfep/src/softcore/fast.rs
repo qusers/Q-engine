@@ -79,6 +79,9 @@ pub(super) struct QpState {
     /// The same, four Q atoms per entry, lanes contiguous (quartets of
     /// `atoms`, without the tail), indexed `jt * (n / 4) + c`.
     lj4: Vec<Lj4>,
+    max_rlj: f64,
+    max_qf: f64,
+    max_qi_abs: f64,
 }
 
 /// `[c12, c6, r_lj, aux]` of four Q atoms, one array per field.
@@ -125,7 +128,7 @@ impl FastQp {
                     })
             };
             let active: Vec<usize> = (0..nqat).filter(|&iq| !dummy(iq)).collect();
-            let atoms = active
+            let atoms: Vec<QpAtom> = active
                 .iter()
                 .map(|&iq| QpAtom {
                     i: qp.iqseq[iq],
@@ -138,6 +141,13 @@ impl FastQp {
                     },
                 })
                 .collect();
+            let mut max_qf = 0.0f64;
+            let mut max_qi_abs = 0.0f64;
+            for a in &atoms {
+                max_qf = max_qf.max(a.qf);
+                max_qi_abs = max_qi_abs.max(a.qi_abs);
+            }
+            let mut max_rlj = 0.0f64;
             let mut lj = Vec::with_capacity(natyps * active.len());
             for jt in 0..natyps {
                 for &iq in &active {
@@ -147,6 +157,7 @@ impl FastQp {
                     } else {
                         0.0
                     };
+                    max_rlj = max_rlj.max(rlj);
                     let aux = if beutler { pow6(rlj) } else { rlj * rlj };
                     lj.push([c12, c6, rlj, aux]);
                 }
@@ -163,6 +174,9 @@ impl FastQp {
                 active,
                 lj,
                 lj4,
+                max_rlj,
+                max_qf,
+                max_qi_abs,
             });
         }
         let type_ok = (0..natyps)
@@ -182,16 +196,23 @@ impl FastQp {
         let natyps = nl.natyps;
         for (s, st) in self.states.iter_mut().enumerate() {
             let n = st.atoms.len();
+            let mut max_qf = 0.0f64;
+            let mut max_rlj = 0.0f64;
             for (p, &iq) in st.active.iter().enumerate() {
                 let on = nl.enabled[iq][s];
-                st.atoms[p].qf = if on { nl.q_factor(iq, s) } else { 0.0 };
+                let qf = if on { nl.q_factor(iq, s) } else { 0.0 };
+                st.atoms[p].qf = qf;
+                max_qf = max_qf.max(qf);
                 for jt in 0..natyps {
                     let rlj = if on { nl.rsc_table(iq, jt, s) } else { 0.0 };
+                    max_rlj = max_rlj.max(rlj);
                     let e = &mut st.lj[jt * n + p];
                     e[2] = rlj;
                     e[3] = if beutler { pow6(rlj) } else { rlj * rlj };
                 }
             }
+            st.max_qf = max_qf;
+            st.max_rlj = max_rlj;
             let nc = n / 4;
             for jt in 0..natyps {
                 for (c, tile) in st.lj[jt * n..(jt + 1) * n]
@@ -254,14 +275,217 @@ impl Nonlinear {
         eq: &mut [QEnergies],
     ) {
         if self.method.beutler() {
-            self.qp_fast_impl::<true>(qp, sp, list, has_q14, lambdas, x, d, eq);
+            self.qp_fast_impl::<true, true>(qp, sp, list, has_q14, lambdas, x, d, eq);
         } else {
-            self.qp_fast_impl::<false>(qp, sp, list, has_q14, lambdas, x, d, eq);
+            self.qp_fast_impl::<false, true>(qp, sp, list, has_q14, lambdas, x, d, eq);
+        }
+    }
+
+    /// Energy-only fast-mode `nonbon2_qp_nonlinear`: skips all gradient
+    /// calculation and writes while keeping the exact energy summation order
+    /// (bit-identical to [`Self::qp_energy_fast`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qp_energies_only_fast(
+        &self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        list: &[QPPair],
+        has_q14: &[bool],
+        lambdas: &[f64],
+        x: &[f64],
+        eq: &mut [QEnergies],
+    ) {
+        let mut empty = [];
+        if self.method.beutler() {
+            self.qp_fast_impl::<true, false>(qp, sp, list, has_q14, lambdas, x, &mut empty, eq);
+        } else {
+            self.qp_fast_impl::<false, false>(qp, sp, list, has_q14, lambdas, x, &mut empty, eq);
+        }
+    }
+
+    /// Energy-only fast-mode `nonbon2_qp_nonlinear` across all `nb` parallel
+    /// blocks, hoisting Q-atom AoSoA packing and per-state AABB bounds once per
+    /// step while preserving the exact per-block summation order (bit-identical
+    /// to calling [`Self::qp_energies_only_fast`] on each block `0..nb`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qp_energies_only_fast_blocks(
+        &self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        full_list: &[QPPair],
+        nb: usize,
+        has_q14: &[bool],
+        lambdas: &[f64],
+        x: &[f64],
+        eq: &mut [QEnergies],
+    ) {
+        if self.method.beutler() {
+            for k in 0..nb {
+                let mut o_q = [QEnergies::default(); 2];
+                let range = crate::par::block_range(full_list.len(), k);
+                self.qp_energies_only_fast(
+                    qp,
+                    sp,
+                    &full_list[range],
+                    has_q14,
+                    lambdas,
+                    x,
+                    &mut o_q[..self.nstates],
+                );
+                for st in 0..self.nstates {
+                    eq[st].qp_el += o_q[st].qp_el;
+                    eq[st].qp_vdw += o_q[st].qp_vdw;
+                }
+            }
+            return;
+        }
+        let nqat = qp.iqseq.len();
+        if nqat == 0 || full_list.is_empty() {
+            return;
+        }
+        let ns = self.nstates;
+        let sigma_q = match self.method {
+            crate::fep::SoftcoreMethod::Gapsys { sigma_q, .. } => sigma_q,
+            _ => 0.0,
+        };
+        let fq = &self.fast_qp;
+        let xc = x.as_chunks::<3>().0;
+        let packed: Vec<Vec<Q4>> = fq
+            .states
+            .iter()
+            .map(|st| {
+                st.atoms
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|q| Q4::new(q, xc))
+                    .collect()
+            })
+            .collect();
+        let aabbs: Vec<([f64; 3], [f64; 3])> = fq
+            .states
+            .iter()
+            .map(|st| {
+                let mut lo = [f64::INFINITY; 3];
+                let mut hi = [f64::NEG_INFINITY; 3];
+                for a in &st.atoms {
+                    let p = xc[a.i];
+                    for c in 0..3 {
+                        lo[c] = lo[c].min(p[c]);
+                        hi[c] = hi[c].max(p[c]);
+                    }
+                }
+                (lo, hi)
+            })
+            .collect();
+        let mut fallback_d = Vec::new();
+        let mut empty_dq: Vec<Vec<[[f64; 4]; 3]>> = vec![Vec::new(); ns];
+        let mut dq_tail = vec![[[0.0f64; 3]; 3]; ns];
+        for k in 0..nb {
+            let list = &full_list[crate::par::block_range(full_list.len(), k)];
+            if list.is_empty() {
+                continue;
+            }
+            let mut o_q = [QEnergies::default(); 2];
+            let mut el4 = vec![[0.0f64; 4]; ns];
+            let mut vdw4 = vec![[0.0f64; 4]; ns];
+            let mut idx = 0;
+            while idx < list.len() {
+                let j = list[idx].j;
+                let jt = sp.iac[j];
+                let full = idx + nqat <= list.len()
+                    && list[idx].iq == 0
+                    && list[idx + nqat - 1].j == j
+                    && list[idx + nqat - 1].iq == nqat - 1
+                    && !has_q14[j]
+                    && fq.type_ok[jt];
+                if !full {
+                    let mut end = idx + 1;
+                    while end < list.len() && list[end].j == j {
+                        end += 1;
+                    }
+                    if fallback_d.len() < x.len() {
+                        fallback_d.resize(x.len(), 0.0);
+                    }
+                    self.qp_energy(
+                        qp,
+                        sp,
+                        &list[idx..end],
+                        lambdas,
+                        x,
+                        &mut fallback_d,
+                        &mut o_q[..ns],
+                    );
+                    idx = end;
+                    continue;
+                }
+                let xj = xc[j];
+                let cj = sp.atoms[j].crg;
+                let qj_abs = (f64::from(cj) / self.sqrt_cc).abs();
+                let partner = Partner {
+                    xj,
+                    cj,
+                    qj_abs,
+                    sigma_q,
+                };
+                let mut dj = [[0.0f64; 4]; 3];
+                for s in 0..ns {
+                    let st = &fq.states[s];
+                    let nc = packed[s].len();
+                    let rows = &st.lj4[jt * nc..(jt + 1) * nc];
+                    let start = 4 * nc;
+                    let n = st.atoms.len();
+                    let (lo, hi) = aabbs[s];
+                    let dx = (lo[0] - xj[0]).max(0.0).max(xj[0] - hi[0]);
+                    let dy = (lo[1] - xj[1]).max(0.0).max(xj[1] - hi[1]);
+                    let dz = (lo[2] - xj[2]).max(0.0).max(xj[2] - hi[2]);
+                    let d2_box = dx * dx + dy * dy + dz * dz;
+                    let max_rq = st.max_qf * (1.0 + sigma_q * (st.max_qi_abs * qj_abs));
+                    let bound = st.max_rlj.max(max_rq);
+                    let safe_bound2 = (bound * bound) * (1.0 + 1.0e-6);
+                    if d2_box > 1.0e-12 && d2_box >= safe_bound2 {
+                        qp_row_gapsys_plain_energy(
+                            &packed[s],
+                            rows,
+                            &st.atoms[start..],
+                            &st.lj[jt * n + start..(jt + 1) * n],
+                            xc,
+                            xj,
+                            cj,
+                            &mut el4[s],
+                            &mut vdw4[s],
+                        );
+                    } else {
+                        qp_row::<false, false>(
+                            &self.method,
+                            &packed[s],
+                            rows,
+                            &mut empty_dq[s],
+                            &st.atoms[start..],
+                            &st.lj[jt * n + start..(jt + 1) * n],
+                            xc,
+                            &mut dq_tail[s],
+                            partner,
+                            lambdas[s],
+                            &mut el4[s],
+                            &mut vdw4[s],
+                            &mut dj,
+                        );
+                    }
+                }
+                idx += nqat;
+            }
+            for s in 0..ns {
+                o_q[s].qp_el += el4[s].iter().sum::<f64>();
+                o_q[s].qp_vdw += vdw4[s].iter().sum::<f64>();
+                eq[s].qp_el += o_q[s].qp_el;
+                eq[s].qp_vdw += o_q[s].qp_vdw;
+            }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn qp_fast_impl<const BEUTLER: bool>(
+    fn qp_fast_impl<const BEUTLER: bool, const GRAD: bool>(
         &self,
         qp: &QPairs,
         sp: &SolutePairs,
@@ -295,13 +519,18 @@ impl Nonlinear {
                     .collect()
             })
             .collect();
-        let mut dq: Vec<Vec<[[f64; 4]; 3]>> = packed
-            .iter()
-            .map(|p| vec![[[0.0; 4]; 3]; p.len()])
-            .collect();
+        let mut dq: Vec<Vec<[[f64; 4]; 3]>> = if GRAD {
+            packed
+                .iter()
+                .map(|p| vec![[[0.0; 4]; 3]; p.len()])
+                .collect()
+        } else {
+            vec![Vec::new(); ns]
+        };
         let mut dq_tail = vec![[[0.0f64; 3]; 3]; ns];
         let mut el4 = vec![[0.0f64; 4]; ns];
         let mut vdw4 = vec![[0.0f64; 4]; ns];
+        let mut fallback_d = Vec::new();
         let mut idx = 0;
         while idx < list.len() {
             let j = list[idx].j;
@@ -317,7 +546,14 @@ impl Nonlinear {
                 while end < list.len() && list[end].j == j {
                     end += 1;
                 }
-                self.qp_energy(qp, sp, &list[idx..end], lambdas, x, d, eq);
+                if GRAD {
+                    self.qp_energy(qp, sp, &list[idx..end], lambdas, x, d, eq);
+                } else {
+                    if fallback_d.len() < x.len() {
+                        fallback_d.resize(x.len(), 0.0);
+                    }
+                    self.qp_energy(qp, sp, &list[idx..end], lambdas, x, &mut fallback_d, eq);
+                }
                 idx = end;
                 continue;
             }
@@ -338,7 +574,7 @@ impl Nonlinear {
                 let rows = &st.lj4[jt * nc..(jt + 1) * nc];
                 let start = 4 * nc;
                 let n = st.atoms.len();
-                qp_row::<BEUTLER>(
+                qp_row::<BEUTLER, GRAD>(
                     &self.method,
                     &packed[s],
                     rows,
@@ -354,24 +590,28 @@ impl Nonlinear {
                     &mut dj,
                 );
             }
-            let dc = d.as_chunks_mut::<3>().0;
-            for k in 0..3 {
-                dc[j][k] += dj[k].iter().sum::<f64>();
+            if GRAD {
+                let dc = d.as_chunks_mut::<3>().0;
+                for k in 0..3 {
+                    dc[j][k] += dj[k].iter().sum::<f64>();
+                }
             }
             idx += nqat;
         }
-        let dc = d.as_chunks_mut::<3>().0;
         for (s, st) in fq.states.iter().enumerate() {
-            for (tile, g) in st.atoms.as_chunks::<4>().0.iter().zip(&dq[s]) {
-                for (m, a) in tile.iter().enumerate() {
-                    for (dst, v) in dc[a.i].iter_mut().zip(g) {
-                        *dst += v[m];
+            if GRAD {
+                let dc = d.as_chunks_mut::<3>().0;
+                for (tile, g) in st.atoms.as_chunks::<4>().0.iter().zip(&dq[s]) {
+                    for (m, a) in tile.iter().enumerate() {
+                        for (dst, v) in dc[a.i].iter_mut().zip(g) {
+                            *dst += v[m];
+                        }
                     }
                 }
-            }
-            for (m, a) in st.atoms.as_chunks::<4>().1.iter().enumerate() {
-                for (dst, v) in dc[a.i].iter_mut().zip(dq_tail[s][m]) {
-                    *dst += v;
+                for (m, a) in st.atoms.as_chunks::<4>().1.iter().enumerate() {
+                    for (dst, v) in dc[a.i].iter_mut().zip(dq_tail[s][m]) {
+                        *dst += v;
+                    }
                 }
             }
             eq[s].qp_el += el4[s].iter().sum::<f64>();
@@ -380,8 +620,56 @@ impl Nonlinear {
     }
 }
 
+/// Branchless plain energy-only Gapsys Q–ordinary row for a solute partner
+/// provably outside every Q atom's LJ and Coulomb soft-core radius in state `s`
+/// (verified via Q-region AABB). Preserves exact bit-identical arithmetic and
+/// 4-lane summation order with `qp_row::<false, false>`.
 #[allow(clippy::too_many_arguments)]
-fn qp_row<const BEUTLER: bool>(
+fn qp_row_gapsys_plain_energy(
+    packed: &[Q4],
+    rows: &[Lj4],
+    tail: &[QpAtom],
+    tail_lj: &[[f64; 4]],
+    xc: &[[f64; 3]],
+    xj: [f64; 3],
+    cj: f32,
+    els: &mut [f64; 4],
+    vdws: &mut [f64; 4],
+) {
+    for (q, l) in packed.iter().zip(rows) {
+        for m in 0..4 {
+            let dx0 = xj[0] - q.x[0][m];
+            let dx1 = xj[1] - q.x[1][m];
+            let dx2 = xj[2] - q.x[2][m];
+            let rr = dx0 * dx0 + dx1 * dx1 + dx2 * dx2;
+            let r2 = 1.0 / rr;
+            let r = r2.sqrt();
+            let vel = f64::from(q.crg[m] * cj) * r;
+            let r6 = r2 * r2 * r2;
+            let va = l.c12[m] * r6 * r6;
+            let vb = l.c6[m] * r6;
+            els[m] += vel;
+            vdws[m] += va - vb;
+        }
+    }
+    for (a, l) in tail.iter().zip(tail_lj) {
+        let dx0 = xj[0] - xc[a.i][0];
+        let dx1 = xj[1] - xc[a.i][1];
+        let dx2 = xj[2] - xc[a.i][2];
+        let rr = dx0 * dx0 + dx1 * dx1 + dx2 * dx2;
+        let r2 = 1.0 / rr;
+        let r = r2.sqrt();
+        let vel = f64::from(a.crg * cj) * r;
+        let r6 = r2 * r2 * r2;
+        let va = l[0] * r6 * r6;
+        let vb = l[1] * r6;
+        els[0] += vel;
+        vdws[0] += va - vb;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn qp_row<const BEUTLER: bool, const GRAD: bool>(
     method: &SoftcoreMethod,
     packed: &[Q4],
     rows: &[Lj4],
@@ -397,7 +685,7 @@ fn qp_row<const BEUTLER: bool>(
     dj: &mut [[f64; 4]; 3],
 ) {
     if !packed.is_empty() {
-        qp_tiles::<BEUTLER>(method, packed, rows, dq, partner, lam, els, vdws, dj);
+        qp_tiles::<BEUTLER, GRAD>(method, packed, rows, dq, partner, lam, els, vdws, dj);
     }
     let Partner {
         xj,
@@ -418,16 +706,18 @@ fn qp_row<const BEUTLER: bool>(
         let (vel, vlj, dv) = scalar_site::<BEUTLER>(method, &site, rr, lam);
         els[0] += vel;
         vdws[0] += vlj;
-        for k in 0..3 {
-            let f = dv * dx[k];
-            g[k] -= f;
-            dj[k][0] += f;
+        if GRAD {
+            for k in 0..3 {
+                let f = dv * dx[k];
+                g[k] -= f;
+                dj[k][0] += f;
+            }
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn qp_tiles<const BEUTLER: bool>(
+fn qp_tiles<const BEUTLER: bool, const GRAD: bool>(
     method: &SoftcoreMethod,
     packed: &[Q4],
     rows: &[Lj4],
@@ -439,7 +729,7 @@ fn qp_tiles<const BEUTLER: bool>(
     dj: &mut [[f64; 4]; 3],
 ) {
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx") {
+    if GRAD && std::arch::is_x86_feature_detected!("avx") {
         // SAFETY: CPU and OS support AVX, including the stores in qp_tiles_avx4.
         #[allow(unsafe_code)]
         return unsafe {
@@ -452,7 +742,7 @@ fn qp_tiles<const BEUTLER: bool>(
         qj_abs,
         sigma_q,
     } = partner;
-    for ((q, l), g) in packed.iter().zip(rows).zip(dq) {
+    for (ti, (q, l)) in packed.iter().zip(rows).enumerate() {
         for m in 0..4 {
             let dx: [_; 3] = std::array::from_fn(|k| xj[k] - q.x[k][m]);
             let rr = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
@@ -466,10 +756,13 @@ fn qp_tiles<const BEUTLER: bool>(
             let (vel, vlj, dv) = scalar_site::<BEUTLER>(method, &site, rr, lam);
             els[m] += vel;
             vdws[m] += vlj;
-            for k in 0..3 {
-                let f = dv * dx[k];
-                g[k][m] -= f;
-                dj[k][m] += f;
+            if GRAD {
+                let g = &mut dq[ti];
+                for k in 0..3 {
+                    let f = dv * dx[k];
+                    g[k][m] -= f;
+                    dj[k][m] += f;
+                }
             }
         }
     }
@@ -963,6 +1256,25 @@ impl QwTables {
 }
 
 impl Nonlinear {
+    /// NEQ: builds the fast Q–water tables for `lambdas` once, before the
+    /// force blocks run ([`Nonlinear::set_lambdas`] drops them every step, and
+    /// every block that finds them missing builds its own copy). The same
+    /// tables `qw_energy_fast` would build.
+    pub(crate) fn prepare_fast_qw(
+        &mut self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        sv: &crate::solvent::Solvent,
+        lambdas: &[f64],
+    ) {
+        if sv.nwat == 0 || self.fast_qw.get().is_some_and(|t| t.lambdas == lambdas) {
+            return;
+        }
+        crate::par::profile::count(2);
+        let built = QwTables::new(self, qp, &self.water_params(qp, sp, sv, lambdas), lambdas);
+        self.fast_qw = std::sync::OnceLock::from(built);
+    }
+
     /// Fast-mode `nonbon2_qw_softcore` for the ordinary force call
     /// (`general == false`; the caller checks): per-state `(el, vdw)`.
     #[allow(clippy::too_many_arguments)]
@@ -980,6 +1292,7 @@ impl Nonlinear {
         let tables = match self.fast_qw.get() {
             Some(t) if t.lambdas == lambdas => t,
             _ => {
+                crate::par::profile::count(2);
                 built = QwTables::new(self, qp, &self.water_params(qp, sp, sv, lambdas), lambdas);
                 // The first λ seen is cached (the run's); others are built
                 // per call (validation helpers).
@@ -994,14 +1307,328 @@ impl Nonlinear {
             return unsafe { qw_avx::nonlinear(self, tables, list, lambdas, x, d) };
         }
         match (self.method.beutler(), tables.h_lj) {
-            (true, true) => self.qw_fast_impl::<true, true>(tables, list, lambdas, x, d),
-            (true, false) => self.qw_fast_impl::<true, false>(tables, list, lambdas, x, d),
-            (false, true) => self.qw_fast_impl::<false, true>(tables, list, lambdas, x, d),
-            (false, false) => self.qw_fast_impl::<false, false>(tables, list, lambdas, x, d),
+            (true, true) => self.qw_fast_impl::<true, true, true>(tables, list, lambdas, x, d),
+            (true, false) => self.qw_fast_impl::<true, false, true>(tables, list, lambdas, x, d),
+            (false, true) => self.qw_fast_impl::<false, true, true>(tables, list, lambdas, x, d),
+            (false, false) => self.qw_fast_impl::<false, false, true>(tables, list, lambdas, x, d),
         }
     }
 
-    fn qw_fast_impl<const BEUTLER: bool, const H_LJ: bool>(
+    /// Energy-only fast-mode `nonbon2_qw_softcore`: skips all gradient writes
+    /// while keeping the exact energy summation order (bit-identical to
+    /// [`Self::qw_energy_fast`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qw_energies_only_fast(
+        &self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        sv: &crate::solvent::Solvent,
+        list: &[usize],
+        lambdas: &[f64],
+        x: &[f64],
+    ) -> Vec<(f64, f64)> {
+        let built;
+        let tables = match self.fast_qw.get() {
+            Some(t) if t.lambdas == lambdas => t,
+            _ => {
+                built = QwTables::new(self, qp, &self.water_params(qp, sp, sv, lambdas), lambdas);
+                let _ = self.fast_qw.set(built.clone());
+                &built
+            }
+        };
+        let mut empty = [];
+        match (self.method.beutler(), tables.h_lj) {
+            (true, true) => {
+                self.qw_fast_impl::<true, true, false>(tables, list, lambdas, x, &mut empty)
+            }
+            (true, false) => {
+                self.qw_fast_impl::<true, false, false>(tables, list, lambdas, x, &mut empty)
+            }
+            (false, true) => {
+                self.qw_fast_impl::<false, true, false>(tables, list, lambdas, x, &mut empty)
+            }
+            (false, false) => {
+                self.qw_fast_impl::<false, false, false>(tables, list, lambdas, x, &mut empty)
+            }
+        }
+    }
+
+    /// Energy-only fast-mode `nonbon2_qw_softcore` across all `nb` parallel
+    /// blocks, hoisting `QwTables`, 2-wide Q-atom packing, and AABB bounds once
+    /// per step while preserving the exact per-block summation order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qw_energies_only_fast_blocks(
+        &self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        sv: &crate::solvent::Solvent,
+        full_list: &[usize],
+        nb: usize,
+        lambdas: &[f64],
+        x: &[f64],
+    ) -> Vec<(f64, f64)> {
+        let ns = self.nstates;
+        let mut tot = vec![(0.0, 0.0); ns];
+        if full_list.is_empty() {
+            return tot;
+        }
+        let built;
+        let tables = match self.fast_qw.get() {
+            Some(t) if t.lambdas == lambdas => t,
+            _ => {
+                built = QwTables::new(self, qp, &self.water_params(qp, sp, sv, lambdas), lambdas);
+                let _ = self.fast_qw.set(built.clone());
+                &built
+            }
+        };
+        if self.method.beutler() || tables.h_lj {
+            let mut empty = [];
+            for k in 0..nb {
+                let list = &full_list[crate::par::block_range(full_list.len(), k)];
+                let o_qw = match (self.method.beutler(), tables.h_lj) {
+                    (true, true) => {
+                        self.qw_fast_impl::<true, true, false>(tables, list, lambdas, x, &mut empty)
+                    }
+                    (true, false) => self
+                        .qw_fast_impl::<true, false, false>(tables, list, lambdas, x, &mut empty),
+                    (false, true) => self
+                        .qw_fast_impl::<false, true, false>(tables, list, lambdas, x, &mut empty),
+                    (false, false) => unreachable!(),
+                };
+                for s in 0..ns {
+                    tot[s].0 += o_qw[s].0;
+                    tot[s].1 += o_qw[s].1;
+                }
+            }
+            return tot;
+        }
+
+        // Gapsys, `!H_LJ` (TIP3P/SPC): pack Q positions and per-state AABB + max
+        // soft radii once per step, then run block-by-block with branchless plain
+        // energy-only 2-lane path for waters provably outside all soft radii.
+        let xc = x.as_chunks::<3>().0;
+        let total_pairs: usize = tables.states.iter().map(|st| st.pair_atoms.len()).sum();
+        let mut pos2: Vec<[[f64; 2]; 3]> = Vec::with_capacity(total_pairs);
+        let mut offsets = [0usize; 3];
+        let mut aabbs = [([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]); 2];
+        let mut max_o_aux = [0.0f64; 2];
+        let mut max_h_aux = [0.0f64; 2];
+        debug_assert!(ns <= 2);
+        for (s, st) in tables.states.iter().enumerate() {
+            offsets[s] = pos2.len();
+            let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+            let (mut mo, mut mh) = (0.0f64, 0.0f64);
+            for (&[ia, ib], (wo, wh)) in st.pair_atoms.iter().zip(&st.sites2) {
+                let (xa, xb) = (xc[ia], xc[ib]);
+                pos2.push([[xa[0], xb[0]], [xa[1], xb[1]], [xa[2], xb[2]]]);
+                for c in 0..3 {
+                    lo[c] = lo[c].min(xa[c]).min(xb[c]);
+                    hi[c] = hi[c].max(xa[c]).max(xb[c]);
+                }
+                mo = mo.max(wo.aux[0]).max(wo.aux[1]);
+                mh = mh.max(wh.aux[0]).max(wh.aux[1]);
+            }
+            if let Some((i, ref wo, ref wh)) = st.tail {
+                let xt = xc[i];
+                for c in 0..3 {
+                    lo[c] = lo[c].min(xt[c]);
+                    hi[c] = hi[c].max(xt[c]);
+                }
+                mo = mo.max(wo.aux);
+                mh = mh.max(wh.aux);
+            }
+            aabbs[s] = (lo, hi);
+            max_o_aux[s] = mo * (1.0 + 1.0e-6);
+            max_h_aux[s] = mh * (1.0 + 1.0e-6);
+        }
+        offsets[ns] = pos2.len();
+        let tail_pos: [[f64; 3]; 2] = [
+            tables
+                .states
+                .first()
+                .and_then(|st| st.tail.map(|(i, _, _)| xc[i]))
+                .unwrap_or([0.0; 3]),
+            tables
+                .states
+                .get(1)
+                .and_then(|st| st.tail.map(|(i, _, _)| xc[i]))
+                .unwrap_or([0.0; 3]),
+        ];
+        let aabb_d2 = |lo: [f64; 3], hi: [f64; 3], p: [f64; 3]| -> f64 {
+            let dx = (lo[0] - p[0]).max(0.0).max(p[0] - hi[0]);
+            let dy = (lo[1] - p[1]).max(0.0).max(p[1] - hi[1]);
+            let dz = (lo[2] - p[2]).max(0.0).max(p[2] - hi[2]);
+            dx * dx + dy * dy + dz * dz
+        };
+
+        for k in 0..nb {
+            let list = &full_list[crate::par::block_range(full_list.len(), k)];
+            if list.is_empty() {
+                continue;
+            }
+            let mut el2 = [[0.0f64; 2]; 2];
+            let mut vdw2 = [[0.0f64; 2]; 2];
+            for &j in list {
+                let xw0 = xc[j];
+                let xw1 = xc[j + 1];
+                let xw2 = xc[j + 2];
+                for s in 0..ns {
+                    let lam = lambdas[s];
+                    let st = &tables.states[s];
+                    let range = offsets[s]..offsets[s + 1];
+                    let mut els = el2[s];
+                    let mut vdws = vdw2[s];
+                    let (lo, hi) = aabbs[s];
+                    let d2_o = aabb_d2(lo, hi, xw0);
+                    let d2_h1 = aabb_d2(lo, hi, xw1);
+                    let d2_h2 = aabb_d2(lo, hi, xw2);
+                    let all_plain = d2_o > 1.0e-12
+                        && d2_o >= max_o_aux[s]
+                        && d2_h1 > 1.0e-12
+                        && d2_h1 >= max_h_aux[s]
+                        && d2_h2 > 1.0e-12
+                        && d2_h2 >= max_h_aux[s];
+                    if all_plain {
+                        for (p, (wo, wh)) in pos2[range.clone()].iter().zip(&st.sites2) {
+                            for m in 0..2 {
+                                let dx = xw0[0] - p[0][m];
+                                let dy = xw0[1] - p[1][m];
+                                let dz = xw0[2] - p[2][m];
+                                let r2 = 1.0 / (dx * dx + dy * dy + dz * dz);
+                                let r = r2.sqrt();
+                                let r6 = r2 * r2 * r2;
+                                els[m] += wo.qq[m] * r;
+                                vdws[m] += wo.c12[m] * r6 * r6 - wo.c6[m] * r6;
+                            }
+                            for m in 0..2 {
+                                let dx = xw1[0] - p[0][m];
+                                let dy = xw1[1] - p[1][m];
+                                let dz = xw1[2] - p[2][m];
+                                let r2 = 1.0 / (dx * dx + dy * dy + dz * dz);
+                                els[m] += wh.qq[m] * r2.sqrt();
+                            }
+                            for m in 0..2 {
+                                let dx = xw2[0] - p[0][m];
+                                let dy = xw2[1] - p[1][m];
+                                let dz = xw2[2] - p[2][m];
+                                let r2 = 1.0 / (dx * dx + dy * dy + dz * dz);
+                                els[m] += wh.qq[m] * r2.sqrt();
+                            }
+                        }
+                        if let Some((_, ref wo, ref wh)) = st.tail {
+                            let p = tail_pos[s];
+                            let dx = xw0[0] - p[0];
+                            let dy = xw0[1] - p[1];
+                            let dz = xw0[2] - p[2];
+                            let r2 = 1.0 / (dx * dx + dy * dy + dz * dz);
+                            let r = r2.sqrt();
+                            let r6 = r2 * r2 * r2;
+                            els[0] += wo.qq * r;
+                            vdws[0] += wo.c12 * r6 * r6 - wo.c6 * r6;
+
+                            let dx = xw1[0] - p[0];
+                            let dy = xw1[1] - p[1];
+                            let dz = xw1[2] - p[2];
+                            let r2 = 1.0 / (dx * dx + dy * dy + dz * dz);
+                            els[0] += wh.qq * r2.sqrt();
+
+                            let dx = xw2[0] - p[0];
+                            let dy = xw2[1] - p[1];
+                            let dz = xw2[2] - p[2];
+                            let r2 = 1.0 / (dx * dx + dy * dy + dz * dz);
+                            els[0] += wh.qq * r2.sqrt();
+                        }
+                    } else {
+                        for (p, (wo, wh)) in pos2[range.clone()].iter().zip(&st.sites2) {
+                            let mut rr = [0.0; 2];
+                            for m in 0..2 {
+                                let dx = xw0[0] - p[0][m];
+                                let dy = xw0[1] - p[1][m];
+                                let dz = xw0[2] - p[2][m];
+                                rr[m] = dx * dx + dy * dy + dz * dz;
+                            }
+                            let (vel, vlj, _) =
+                                water_lanes_2::<false, true>(self, wo, rr, lam, true);
+                            for m in 0..2 {
+                                els[m] += vel[m];
+                                vdws[m] += vlj[m];
+                            }
+                            for m in 0..2 {
+                                let dx = xw1[0] - p[0][m];
+                                let dy = xw1[1] - p[1][m];
+                                let dz = xw1[2] - p[2][m];
+                                rr[m] = dx * dx + dy * dy + dz * dz;
+                            }
+                            let (vel, _, _) =
+                                water_lanes_2::<false, false>(self, wh, rr, lam, false);
+                            for m in 0..2 {
+                                els[m] += vel[m];
+                            }
+                            for m in 0..2 {
+                                let dx = xw2[0] - p[0][m];
+                                let dy = xw2[1] - p[1][m];
+                                let dz = xw2[2] - p[2][m];
+                                rr[m] = dx * dx + dy * dy + dz * dz;
+                            }
+                            let (vel, _, _) =
+                                water_lanes_2::<false, false>(self, wh, rr, lam, false);
+                            for m in 0..2 {
+                                els[m] += vel[m];
+                            }
+                        }
+                        if let Some((_, ref wo, ref wh)) = st.tail {
+                            let p = tail_pos[s];
+                            let dx = xw0[0] - p[0];
+                            let dy = xw0[1] - p[1];
+                            let dz = xw0[2] - p[2];
+                            let (vel, vlj, _) = water_tail_site::<false, true>(
+                                self,
+                                wo,
+                                dx * dx + dy * dy + dz * dz,
+                                lam,
+                                true,
+                            );
+                            els[0] += vel;
+                            vdws[0] += vlj;
+
+                            let dx = xw1[0] - p[0];
+                            let dy = xw1[1] - p[1];
+                            let dz = xw1[2] - p[2];
+                            let (vel, _, _) = water_tail_site::<false, false>(
+                                self,
+                                wh,
+                                dx * dx + dy * dy + dz * dz,
+                                lam,
+                                false,
+                            );
+                            els[0] += vel;
+
+                            let dx = xw2[0] - p[0];
+                            let dy = xw2[1] - p[1];
+                            let dz = xw2[2] - p[2];
+                            let (vel, _, _) = water_tail_site::<false, false>(
+                                self,
+                                wh,
+                                dx * dx + dy * dy + dz * dz,
+                                lam,
+                                false,
+                            );
+                            els[0] += vel;
+                        }
+                    }
+                    el2[s] = els;
+                    vdw2[s] = vdws;
+                }
+            }
+            for s in 0..ns {
+                tot[s].0 += el2[s][0] + el2[s][1];
+                tot[s].1 += vdw2[s][0] + vdw2[s][1];
+            }
+        }
+        tot
+    }
+
+    fn qw_fast_impl<const BEUTLER: bool, const H_LJ: bool, const GRAD: bool>(
         &self,
         tables: &QwTables,
         list: &[usize],
@@ -1030,7 +1657,11 @@ impl Nonlinear {
         }
         offsets[ns] = pos2.len();
 
-        let mut dq2 = vec![[[0.0f64; 2]; 3]; total_pairs];
+        let mut dq2 = if GRAD {
+            vec![[[0.0f64; 2]; 3]; total_pairs]
+        } else {
+            Vec::new()
+        };
         let mut dq_tail = [[0.0f64; 3]; 2];
         let mut el2 = [[0.0f64; 2]; 2];
         let mut vdw2 = [[0.0f64; 2]; 2];
@@ -1047,7 +1678,6 @@ impl Nonlinear {
                 .unwrap_or([0.0; 3]),
         ];
 
-        let dc = d.as_chunks_mut::<3>().0;
         for &j in list {
             let xw0 = xc[j];
             let xw1 = xc[j + 1];
@@ -1069,11 +1699,7 @@ impl Nonlinear {
                 let mut els = el2[s];
                 let mut vdws = vdw2[s];
 
-                for ((p, (wo, wh)), g) in pos2[range.clone()]
-                    .iter()
-                    .zip(&st.sites2)
-                    .zip(dq2[range].iter_mut())
-                {
+                for (pi, (p, (wo, wh))) in pos2[range.clone()].iter().zip(&st.sites2).enumerate() {
                     // Oxygen (LJ + Coulomb)
                     let mut dx = [0.0; 2];
                     let mut dy = [0.0; 2];
@@ -1092,15 +1718,17 @@ impl Nonlinear {
                     for m in 0..2 {
                         els[m] += vel[m];
                         vdws[m] += vlj[m];
-                        let fx = dv[m] * dx[m];
-                        let fy = dv[m] * dy[m];
-                        let fz = dv[m] * dz[m];
-                        fx_sum[m] = fx;
-                        fy_sum[m] = fy;
-                        fz_sum[m] = fz;
-                        dj0x[m] += fx;
-                        dj0y[m] += fy;
-                        dj0z[m] += fz;
+                        if GRAD {
+                            let fx = dv[m] * dx[m];
+                            let fy = dv[m] * dy[m];
+                            let fz = dv[m] * dz[m];
+                            fx_sum[m] = fx;
+                            fy_sum[m] = fy;
+                            fz_sum[m] = fz;
+                            dj0x[m] += fx;
+                            dj0y[m] += fy;
+                            dj0z[m] += fz;
+                        }
                     }
 
                     // Hydrogen 1 (Coulomb only when !H_LJ)
@@ -1116,15 +1744,17 @@ impl Nonlinear {
                         if H_LJ {
                             vdws[m] += vlj[m];
                         }
-                        let fx = dv[m] * dx[m];
-                        let fy = dv[m] * dy[m];
-                        let fz = dv[m] * dz[m];
-                        fx_sum[m] += fx;
-                        fy_sum[m] += fy;
-                        fz_sum[m] += fz;
-                        dj1x[m] += fx;
-                        dj1y[m] += fy;
-                        dj1z[m] += fz;
+                        if GRAD {
+                            let fx = dv[m] * dx[m];
+                            let fy = dv[m] * dy[m];
+                            let fz = dv[m] * dz[m];
+                            fx_sum[m] += fx;
+                            fy_sum[m] += fy;
+                            fz_sum[m] += fz;
+                            dj1x[m] += fx;
+                            dj1y[m] += fy;
+                            dj1z[m] += fz;
+                        }
                     }
 
                     // Hydrogen 2 (Coulomb only when !H_LJ)
@@ -1140,15 +1770,18 @@ impl Nonlinear {
                         if H_LJ {
                             vdws[m] += vlj[m];
                         }
-                        let fx = dv[m] * dx[m];
-                        let fy = dv[m] * dy[m];
-                        let fz = dv[m] * dz[m];
-                        g[0][m] -= fx_sum[m] + fx;
-                        g[1][m] -= fy_sum[m] + fy;
-                        g[2][m] -= fz_sum[m] + fz;
-                        dj2x[m] += fx;
-                        dj2y[m] += fy;
-                        dj2z[m] += fz;
+                        if GRAD {
+                            let fx = dv[m] * dx[m];
+                            let fy = dv[m] * dy[m];
+                            let fz = dv[m] * dz[m];
+                            let g = &mut dq2[range.start + pi];
+                            g[0][m] -= fx_sum[m] + fx;
+                            g[1][m] -= fy_sum[m] + fy;
+                            g[2][m] -= fz_sum[m] + fz;
+                            dj2x[m] += fx;
+                            dj2y[m] += fy;
+                            dj2z[m] += fz;
+                        }
                     }
                 }
 
@@ -1162,12 +1795,14 @@ impl Nonlinear {
                     let (vel, vlj, dv) = water_tail_site::<BEUTLER, true>(self, wo, rr, lam, true);
                     els[0] += vel;
                     vdws[0] += vlj;
-                    let mut fx_sum = dv * dx;
-                    let mut fy_sum = dv * dy;
-                    let mut fz_sum = dv * dz;
-                    dj0x[0] += fx_sum;
-                    dj0y[0] += fy_sum;
-                    dj0z[0] += fz_sum;
+                    let mut fx_sum = if GRAD { dv * dx } else { 0.0 };
+                    let mut fy_sum = if GRAD { dv * dy } else { 0.0 };
+                    let mut fz_sum = if GRAD { dv * dz } else { 0.0 };
+                    if GRAD {
+                        dj0x[0] += fx_sum;
+                        dj0y[0] += fy_sum;
+                        dj0z[0] += fz_sum;
+                    }
 
                     // H1
                     let dx = xw1[0] - p[0];
@@ -1179,15 +1814,17 @@ impl Nonlinear {
                     if H_LJ {
                         vdws[0] += vlj;
                     }
-                    let fx = dv * dx;
-                    let fy = dv * dy;
-                    let fz = dv * dz;
-                    fx_sum += fx;
-                    fy_sum += fy;
-                    fz_sum += fz;
-                    dj1x[0] += fx;
-                    dj1y[0] += fy;
-                    dj1z[0] += fz;
+                    if GRAD {
+                        let fx = dv * dx;
+                        let fy = dv * dy;
+                        let fz = dv * dz;
+                        fx_sum += fx;
+                        fy_sum += fy;
+                        fz_sum += fz;
+                        dj1x[0] += fx;
+                        dj1y[0] += fy;
+                        dj1z[0] += fz;
+                    }
 
                     // H2
                     let dx = xw2[0] - p[0];
@@ -1199,43 +1836,51 @@ impl Nonlinear {
                     if H_LJ {
                         vdws[0] += vlj;
                     }
-                    let fx = dv * dx;
-                    let fy = dv * dy;
-                    let fz = dv * dz;
-                    dq_tail[s][0] -= fx_sum + fx;
-                    dq_tail[s][1] -= fy_sum + fy;
-                    dq_tail[s][2] -= fz_sum + fz;
-                    dj2x[0] += fx;
-                    dj2y[0] += fy;
-                    dj2z[0] += fz;
+                    if GRAD {
+                        let fx = dv * dx;
+                        let fy = dv * dy;
+                        let fz = dv * dz;
+                        dq_tail[s][0] -= fx_sum + fx;
+                        dq_tail[s][1] -= fy_sum + fy;
+                        dq_tail[s][2] -= fz_sum + fz;
+                        dj2x[0] += fx;
+                        dj2y[0] += fy;
+                        dj2z[0] += fz;
+                    }
                 }
 
                 el2[s] = els;
                 vdw2[s] = vdws;
             }
 
-            dc[j][0] += dj0x[0] + dj0x[1];
-            dc[j][1] += dj0y[0] + dj0y[1];
-            dc[j][2] += dj0z[0] + dj0z[1];
-            dc[j + 1][0] += dj1x[0] + dj1x[1];
-            dc[j + 1][1] += dj1y[0] + dj1y[1];
-            dc[j + 1][2] += dj1z[0] + dj1z[1];
-            dc[j + 2][0] += dj2x[0] + dj2x[1];
-            dc[j + 2][1] += dj2y[0] + dj2y[1];
-            dc[j + 2][2] += dj2z[0] + dj2z[1];
+            if GRAD {
+                let dc = d.as_chunks_mut::<3>().0;
+                dc[j][0] += dj0x[0] + dj0x[1];
+                dc[j][1] += dj0y[0] + dj0y[1];
+                dc[j][2] += dj0z[0] + dj0z[1];
+                dc[j + 1][0] += dj1x[0] + dj1x[1];
+                dc[j + 1][1] += dj1y[0] + dj1y[1];
+                dc[j + 1][2] += dj1z[0] + dj1z[1];
+                dc[j + 2][0] += dj2x[0] + dj2x[1];
+                dc[j + 2][1] += dj2y[0] + dj2y[1];
+                dc[j + 2][2] += dj2z[0] + dj2z[1];
+            }
         }
 
         for (s, st) in tables.states.iter().enumerate() {
-            let range = offsets[s]..offsets[s + 1];
-            for (&[ia, ib], g) in st.pair_atoms.iter().zip(&dq2[range]) {
-                for k in 0..3 {
-                    dc[ia][k] += g[k][0];
-                    dc[ib][k] += g[k][1];
+            if GRAD {
+                let dc = d.as_chunks_mut::<3>().0;
+                let range = offsets[s]..offsets[s + 1];
+                for (&[ia, ib], g) in st.pair_atoms.iter().zip(&dq2[range]) {
+                    for k in 0..3 {
+                        dc[ia][k] += g[k][0];
+                        dc[ib][k] += g[k][1];
+                    }
                 }
-            }
-            if let Some((i, _, _)) = st.tail {
-                for k in 0..3 {
-                    dc[i][k] += dq_tail[s][k];
+                if let Some((i, _, _)) = st.tail {
+                    for k in 0..3 {
+                        dc[i][k] += dq_tail[s][k];
+                    }
                 }
             }
             eq[s] = (el2[s][0] + el2[s][1], vdw2[s][0] + vdw2[s][1]);
