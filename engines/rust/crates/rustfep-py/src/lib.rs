@@ -199,6 +199,9 @@ impl NativeEngine {
                  states are fixed for an engine; create a new Engine to change them",
             ));
         }
+        if inp.hmr && !inp.periodic && rustfep::par::metal() {
+            return Err(invalid("the Metal path does not support HMR; use the CPU"));
+        }
         rustfep::hmr::atom_masses(&self.loaded.top, self.loaded.fep.as_ref(), &inp)
             .map_err(invalid)?;
         self.inp = inp;
@@ -484,7 +487,7 @@ impl NativeEngine {
             d.set_item("fep_bonds", Vec::<(i32, i32, Vec<i32>)>::new())?;
         }
 
-        let hmr_report = if let Some(hmr) = &sys.hmr_report {
+        let hmr_report = if let Some(hmr) = sys.hmr_report() {
             let h = PyDict::new(py);
             h.set_item("target_mass", hmr.target_mass)?;
             h.set_item("repartitioned_hydrogens", hmr.repartitioned_hydrogens)?;

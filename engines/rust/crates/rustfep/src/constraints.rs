@@ -245,7 +245,9 @@ impl Constraints {
         }
         if !atom_i.is_empty() {
             let inverse_mass: Vec<f64> = winv.iter().map(|&w| f64::from(w)).collect();
-            self.lincs = Some(Lincs::qdyn(&atom_i, &atom_j, &target, &inverse_mass)?);
+            let mut lincs = Lincs::qdyn(&atom_i, &atom_j, &target, &inverse_mass)?;
+            lincs.report_failure_atoms = inp.hmr;
+            self.lincs = Some(lincs);
         }
         Ok(excluded)
     }
@@ -357,7 +359,7 @@ impl Constraints {
         {
             let c = f.constraint;
             let err = es12_4(f.error.unwrap_or(0.0));
-            let msg = match l.constraint_atoms(c) {
+            let msg = match l.failure_atoms(c) {
                 Some((i, j)) => format!(
                     "Initial LINCS projection failed at constraint {c} (atoms {i} {j}); \
                      maximum relative error = {err}"

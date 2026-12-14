@@ -498,4 +498,21 @@ fn lincs_failure_reports_atoms() {
     });
     assert!(with_err.starts_with("LINCS failed for constraint 2 (atoms 1 3);"));
     assert!(with_err.contains("maximum relative error ="));
+
+    // Q dev's oracle compares the complete error. Don't decorate failures
+    // on runs that didn't ask for HMR.
+    let mut plain = inp;
+    plain.hmr = false;
+    let mut sys = System::try_new(&top, None, &plain).unwrap();
+    let mut x_bad = x_old.clone();
+    x_bad[9] += 3.0;
+    x_bad[10] += 3.0;
+    let err = sys.apply_constraints(&x_old, &mut x_bad).unwrap_err();
+    assert_eq!(err, "LINCS failed for constraint 3");
+    let lincs = sys.constraints.lincs.as_ref().unwrap();
+    let failure = rustfep::lincs::LincsFailure {
+        constraint: 2,
+        error: Some(1.25e-3),
+    };
+    assert_eq!(lincs.failure_message(failure), failure.message());
 }

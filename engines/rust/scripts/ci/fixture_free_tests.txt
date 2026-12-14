@@ -47,6 +47,7 @@ rustfep::fortran::tests::list_reads_span_records_and_discard_the_rest
 rustfep::fortran::tests::separators_repeats_and_terminator
 rustfep::hmr::tests::hybrid_ch3_to_cn_and_one_state_methyl
 rustfep::hmr::tests::hydrogen_bonded_to_two_heavy_atoms_is_error
+rustfep::hmr::tests::invalid_programmatic_indices_are_rejected
 rustfep::hmr::tests::methane_non_fep_and_water_untouched
 rustfep::hmr::tests::non_positive_heavy_atom_mass_is_error
 rustfep::hmr::tests::total_mass_conservation_without_fep_and_symmetric_fep

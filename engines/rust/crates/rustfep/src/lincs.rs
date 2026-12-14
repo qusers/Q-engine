@@ -81,6 +81,8 @@ pub struct Lincs {
     pub rotations: usize,
     pub max_rotations: usize,
     pub tolerance: f64,
+    /// HMR diagnostics only. Otherwise preserve Q dev's exact failure text.
+    pub(crate) report_failure_atoms: bool,
     /// 0-based atoms of each constraint.
     pub atom_i: Vec<usize>,
     pub atom_j: Vec<usize>,
@@ -328,6 +330,7 @@ impl Lincs {
             rotations,
             max_rotations,
             tolerance,
+            report_failure_atoms: false,
             atom_i: atom_i.to_vec(),
             atom_j: atom_j.to_vec(),
             target: target.to_vec(),
@@ -393,11 +396,10 @@ impl Lincs {
         )
     }
 
-    /// Formats a LINCS failure with the 1-based atom numbers of the failing
-    /// constraint (`(atoms i j)`), keeping Q's leading wording.
+    /// Formats Q's LINCS failure, adding the 1-based atom pair for HMR.
     pub fn failure_message(&self, failure: LincsFailure) -> String {
         let c = failure.constraint;
-        match (self.constraint_atoms(c), failure.error) {
+        match (self.failure_atoms(c), failure.error) {
             (Some((i, j)), Some(e)) => format!(
                 "LINCS failed for constraint {c} (atoms {i} {j}); maximum relative error = {}",
                 es12_4(e)
@@ -405,6 +407,10 @@ impl Lincs {
             (Some((i, j)), None) => format!("LINCS failed for constraint {c} (atoms {i} {j})"),
             (None, _) => failure.message(),
         }
+    }
+
+    pub(crate) fn failure_atoms(&self, c: usize) -> Option<(usize, usize)> {
+        self.constraint_atoms(c).filter(|_| self.report_failure_atoms)
     }
 
     /// 1-based atom numbers of the 1-based constraint `c` (`None` when out

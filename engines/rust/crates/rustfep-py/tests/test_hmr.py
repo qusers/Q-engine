@@ -7,6 +7,8 @@ Self-contained (in-memory CH4 + 1 TIP3P water topology written to tmp_path):
 - N0: hmr=False equals an input without hmr bit for bit and logs nothing about HMR.
 """
 
+import os
+
 import numpy as np
 import pytest
 
@@ -176,6 +178,26 @@ def test_hmr_invalid_target_leaves_engine_unchanged(tmp_path):
     with pytest.raises(ValueError, match="must be finite and > 0"):
         eng.update_config(hmr=True, hmr_target_mass=-1.0)
     assert eng.input_text == before
+
+
+def test_hmr_selected_backend(tmp_path):
+    """Also run this case alone with the Metal extension and RUSTFEP_METAL=1."""
+    inp = _write_case(tmp_path, "hmr                       off\n")
+    eng = rustfep.Engine(inp)
+    before = eng.input_text, eng.restart_bytes()
+    text = eng.input_text.replace("hmr                       off", "hmr                       on")
+    assert text != before[0]
+    changes = (lambda: eng.update_config(hmr=True), lambda: eng.set_input(text))
+    for change in changes:
+        if os.environ.get("RUSTFEP_METAL", "0") not in ("", "0"):
+            with pytest.raises(ValueError, match="Metal.*HMR"):
+                change()
+            assert before == (eng.input_text, eng.restart_bytes())
+        else:
+            change()
+            assert eng.get_setting("MD", "hmr") == "on"
+            assert eng.restart_bytes() == before[1]
+            eng.update_config(hmr=False)
 
 
 def test_hmr_off_n0_matches_no_hmr_key(tmp_path):

@@ -594,7 +594,7 @@ pub struct System {
     pub lambdas: Vec<f64>,
     pub mass: Vec<f64>,
     /// HMR summary when `[MD] hmr on` (`None` when off, so N0 logs stay unchanged).
-    pub hmr_report: Option<crate::hmr::HmrReport>,
+    hmr_report: Option<crate::hmr::HmrReport>,
     pub rcpp: f64,
     pub rcpw: f64,
     pub rcww: f64,
@@ -2340,6 +2340,12 @@ impl ExcludedThermostat {
 }
 
 impl System {
+    /// Repartitioning selected when building the system. The same setting
+    /// controls whether enabling Metal is allowed.
+    pub fn hmr_report(&self) -> Option<&crate::hmr::HmrReport> {
+        self.hmr_report.as_ref()
+    }
+
     /// [`Self::try_new`], panicking if the requested Metal path cannot be
     /// set up.
     pub fn new(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> System {
@@ -2361,6 +2367,8 @@ impl System {
     }
 
     fn new_cpu(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> Result<System, String> {
+        // HMR checks one-based bond and FEP indices before constructing pair lists.
+        let (mass, hmr_report) = crate::hmr::atom_masses(top, fep, inp)?;
         let q_atoms: Vec<usize> = fep.map_or(Vec::new(), |f| {
             f.iqseq.iter().map(|&a| a as usize - 1).collect()
         });
@@ -2368,8 +2376,6 @@ impl System {
         if let Some(f) = fep {
             sp.apply_special_exclusions(f).expect("special exclusions");
         }
-        // Single source of truth for atomic masses (raw or HMR-repartitioned).
-        let (mass, hmr_report) = crate::hmr::atom_masses(top, fep, inp)?;
         // init_shake (Q main) or init_constraints (Q dev rules).
         let built = Constraints::build(top, fep, inp, &sp.excl, &mass)?;
         let (shake, constraints, detail_temps) =

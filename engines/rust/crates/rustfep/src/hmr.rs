@@ -80,27 +80,31 @@ pub fn repartition_masses(
     let natom = top.nat_pro;
     let nsol = top.nat_solute;
     let mut atom_masses = raw_masses(top);
+    let atom = |index: i32, kind: &str| {
+        usize::try_from(index)
+            .ok()
+            .filter(|&n| (1..=natom).contains(&n))
+            .map(|n| n - 1)
+            .ok_or_else(|| format!("HMR {kind} atom {index} outside 1..={natom}"))
+    };
 
     // Bit 0 = real in state 1, bit 1 = real in state 2.
     // A hybrid topology marks a one-state atom with a [softcore] flag in its
     // real state only; every other atom is real in both states.
     let mut real_in = vec![3u8; natom];
-    if let Some(f) = fep
-        && f.nstates == 2
-        && let Some(alpha) = &f.alpha_max
-        && alpha.len() == f.iqseq.len()
-    {
-        for (q, row) in alpha.iter().enumerate() {
-            if row.len() != 2 {
+    if let Some(f) = fep {
+        let hybrid = f.alpha_max.as_ref().filter(|alpha| {
+            f.nstates == 2 && alpha.len() == f.iqseq.len()
+        });
+        for (q, &i) in f.iqseq.iter().enumerate() {
+            let index = atom(i, "FEP")?;
+            let Some(row) = hybrid.map(|alpha| &alpha[q]).filter(|row| row.len() == 2) else {
                 continue;
-            }
+            };
             let flag1 = row[0].abs() > 1.0e-6;
             let flag2 = row[1].abs() > 1.0e-6;
             if flag1 != flag2 {
-                let atom = f.iqseq[q] as usize - 1;
-                if atom < natom {
-                    real_in[atom] = if flag1 { 1 } else { 2 };
-                }
+                real_in[index] = if flag1 { 1 } else { 2 };
             }
         }
     }
@@ -111,18 +115,8 @@ pub fn repartition_masses(
     let mut repartitioned_hydrogens = 0usize;
 
     for bond in &top.bonds {
-        let (Ok(i), Ok(j)) = (usize::try_from(bond.i - 1), usize::try_from(bond.j - 1)) else {
-            return Err(format!(
-                "HMR encountered invalid bond atom indices ({}, {})",
-                bond.i, bond.j
-            ));
-        };
-        if i >= natom || j >= natom {
-            return Err(format!(
-                "HMR encountered out-of-range bond atom indices ({}, {}) for {natom} atoms",
-                bond.i, bond.j
-            ));
-        }
+        let i = atom(bond.i, "bond")?;
+        let j = atom(bond.j, "bond")?;
         // Solute-only HMR: ignore solvent bonds.
         if i >= nsol || j >= nsol {
             continue;
@@ -536,6 +530,24 @@ mod tests {
             2.016,
             "Group C state 1 PR #153 excess",
         );
+    }
+
+    #[test]
+    fn invalid_programmatic_indices_are_rejected() {
+        let top = make_top(&[12.011, 1.008], &[1, 2], 2, &[(1, 2)], None);
+        for bad in [0, -1, i32::MIN, 3] {
+            let mut f = make_fep(vec![bad], vec![[1.0, 0.0]]);
+            for _ in 0..2 {
+                let err = repartition_masses(&top, Some(&f), DEFAULT_TARGET_MASS).unwrap_err();
+                assert!(err.contains("HMR FEP atom"), "{err}");
+                f.alpha_max = None;
+            }
+            for pair in [(bad, 2), (1, bad)] {
+                let t = make_top(&[12.011, 1.008], &[1, 2], 2, &[pair], None);
+                let err = repartition_masses(&t, None, DEFAULT_TARGET_MASS).unwrap_err();
+                assert!(err.contains("HMR bond atom"), "{err}");
+            }
+        }
     }
 
     /// H1: A solute hydrogen bonded to two heavy atoms is rejected with an error.

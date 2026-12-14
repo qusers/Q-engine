@@ -49,7 +49,7 @@ fn f(x: f64) -> String {
 /// Startup lines: HMR summary (only when HMR is on) and water-sphere set-up
 /// lines (`build_water_sphere`, `build_wshells`).
 pub fn startup(out: &mut impl Write, sys: &System) -> io::Result<()> {
-    if let Some(hmr) = &sys.hmr_report {
+    if let Some(hmr) = sys.hmr_report() {
         for k in &hmr.kept_heavier {
             writeln!(
                 out,
