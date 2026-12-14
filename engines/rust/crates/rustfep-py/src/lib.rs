@@ -292,6 +292,7 @@ impl NativeEngine {
             v,
             periodic_box,
             theta_corr,
+            is_restart: true,
         };
         Ok(())
     }
@@ -317,6 +318,7 @@ impl NativeEngine {
                 } else {
                     None
                 },
+                is_restart: true,
             }),
         )
         .map_err(invalid)?;

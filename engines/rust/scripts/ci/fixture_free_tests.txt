@@ -74,6 +74,9 @@ rustfep::prestrain::tests::geometric_centre_shares_one_spring
 rustfep::prmfile::tests::comments_follow_q
 rustfep::prmfile::tests::keys_are_case_sensitive_and_stop_at_valueless_lines
 rustfep::prmfile::tests::text_before_a_section_fails
+rustfep::qdyn::tests::initial_state_topology_provenance_projects_lincs
+rustfep::qdyn::tests::lincs_reproject_restart_flag_defaults_off_and_validates
+rustfep::qdyn::tests::lincs_restart_changed_lambda_and_targets_iv4
 rustfep::qfep::tests::tab_then_skip_follows_gfortran
 rustfep::qfep::tests::tridiagonal_eigenvalues
 rustfep::qgpu_log::tests::c_formatting
