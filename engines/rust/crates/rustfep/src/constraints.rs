@@ -13,7 +13,7 @@
 
 use crate::fep::Fep;
 use crate::input::{ConstraintAlgorithm, ConstraintRules, QdynInput};
-use crate::lincs::{Lincs, LincsFailure, es12_4};
+use crate::lincs::{Lincs, es12_4};
 use crate::settle::Settle;
 use crate::shake::{Shake, ShakeFlags, ShakeOwners, fep_bond_codes};
 use crate::topology::Topology;
@@ -73,12 +73,15 @@ impl Constraints {
     }
 
     /// `init_constraints` (Q `dev`) or `init_shake` (Q main), from the
-    /// input's rules. `winv` is Q's default-`REAL` inverse mass per atom.
+    /// input's rules, with the run's per-atom `masses` (raw or HMR; see
+    /// [`crate::hmr::atom_masses`]). `winv` is Q's default-`REAL` inverse
+    /// mass per atom.
     pub fn build(
         top: &Topology,
         fep: Option<&Fep>,
         inp: &QdynInput,
         excl: &[bool],
+        masses: &[f64],
     ) -> Result<Built, String> {
         let flags = ShakeFlags {
             solvent: inp.shake_solvent,
@@ -86,7 +89,15 @@ impl Constraints {
             hydrogens: inp.shake_hydrogens,
         };
         if inp.constraint_rules == ConstraintRules::Main {
-            let shake = Shake::new(top, fep, &inp.lambdas, flags, excl);
+            let shake = Shake::with_owners(
+                top,
+                fep,
+                &inp.lambdas,
+                flags,
+                excl,
+                ShakeOwners::main(),
+                masses,
+            );
             let detail_temps = shake.ndegfree_solvent * shake.ndegfree_solute != 0;
             return Ok(Built {
                 constraints: Constraints::none(),
@@ -97,11 +108,7 @@ impl Constraints {
         let (solute_alg, solvent_alg) = (inp.solute_constraint, inp.solvent_constraint);
         let ns = top.nat_solute;
         let nwat = (top.nat_pro - ns) / 3;
-        let winv: Vec<f32> = top
-            .iac
-            .iter()
-            .map(|&t| (1.0 / top.atom_types[t as usize - 1].mass) as f32)
-            .collect();
+        let winv: Vec<f32> = masses.iter().map(|&m| (1.0 / m) as f32).collect();
         let nqshake = fep.map_or(0, |f| f.shake.len());
         let mut cod = fep_bond_codes(top, fep);
         let mut c = Constraints::none();
@@ -135,6 +142,7 @@ impl Constraints {
                 claimed: &claimed,
                 strict: true,
             },
+            masses,
         );
         let detail_temps = shake.ndegfree_solvent * shake.ndegfree_solute != 0;
         let (lincs, settle) = (c.lincs_constraints() as i64, c.settle_constraints as i64);
@@ -344,14 +352,22 @@ impl Constraints {
     /// The initial LINCS projection of the starting coordinates
     /// (`init_constraints`), when LINCS is active.
     pub fn project_initial(&mut self, x: &mut [f64]) -> Result<(), String> {
-        if let Some(l) = &mut self.lincs {
-            l.initialize_positions(x).map_err(|f| {
-                format!(
-                    "Initial LINCS projection failed at constraint {}; maximum relative error = {}",
-                    f.constraint,
-                    es12_4(f.error.unwrap_or(0.0))
-                )
-            })?;
+        if let Some(l) = &mut self.lincs
+            && let Err(f) = l.initialize_positions(x)
+        {
+            let c = f.constraint;
+            let err = es12_4(f.error.unwrap_or(0.0));
+            let msg = match l.constraint_atoms(c) {
+                Some((i, j)) => format!(
+                    "Initial LINCS projection failed at constraint {c} (atoms {i} {j}); \
+                     maximum relative error = {err}"
+                ),
+                None => format!(
+                    "Initial LINCS projection failed at constraint {c}; \
+                     maximum relative error = {err}"
+                ),
+            };
+            return Err(msg);
         }
         Ok(())
     }
@@ -360,9 +376,10 @@ impl Constraints {
     /// caller).
     pub fn apply(&mut self, x_reference: &[f64], x: &mut [f64]) -> Result<(), String> {
         if let Some(l) = &mut self.lincs {
-            let error = l
-                .positions(x_reference, x)
-                .map_err(|f: LincsFailure| f.message())?;
+            let error = match l.positions(x_reference, x) {
+                Ok(e) => e,
+                Err(f) => return Err(l.failure_message(f)),
+            };
             if error > crate::lincs::FATAL_ERROR {
                 return Err(format!(
                     "LINCS maximum relative constraint error = {}",

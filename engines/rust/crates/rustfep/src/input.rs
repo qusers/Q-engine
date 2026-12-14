@@ -166,6 +166,10 @@ pub struct QdynInput {
     pub solvent_constraint: ConstraintAlgorithm,
     pub use_lrf: bool,
     pub force_rms: bool,
+    /// QGPU `[MD] hmr` (default `false`): solute hydrogen mass repartitioning.
+    pub hmr: bool,
+    /// QGPU `[MD] hmr_target_mass` / `hmr-target-mass` (amu; default 3.024).
+    pub hmr_target_mass: f64,
     pub rcpp: f64,
     pub rcww: f64,
     pub rcpw: f64,
@@ -457,6 +461,8 @@ pub fn parse(text: &str) -> R<QdynInput> {
     }
     q.use_lrf = flag(&mut prm, "lrf", false, false)?;
     q.force_rms = flag(&mut prm, "force_rms", false, false)?;
+    q.hmr = hmr_flag(&mut prm)?;
+    q.hmr_target_mass = hmr_target_mass(&mut prm)?;
     q.minimize = flag(&mut prm, "minimize", false, false)?;
     q.min_reset_wpol = flag(&mut prm, "minimize_reset_polarisation", true, true)?;
     // The opt-in `fire_corrected` of an unmerged rustFEP branch: FIRE is now
@@ -870,6 +876,47 @@ fn dev_constraints(prm: &mut PrmFile, q: &mut QdynInput) -> R<()> {
         s => return err(format!("unsupported solvent constraint algorithm: {s}")),
     };
     Ok(())
+}
+
+/// `[MD] hmr`: accepts Q (`on`/`off`/`1`/`0`) and QGPU (`true`/`false`/`yes`/`no`)
+/// values (case-insensitive); defaults to `false`.
+fn hmr_flag(prm: &mut PrmFile) -> R<bool> {
+    let Some(v) = line_by_key(prm, "hmr") else {
+        return Ok(false);
+    };
+    let word = v
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match word.as_str() {
+        "on" | "1" | "true" | "yes" => Ok(true),
+        "off" | "0" | "false" | "no" => Ok(false),
+        _ => err("hmr must be on or off"),
+    }
+}
+
+/// `[MD] hmr_target_mass` or `hmr-target-mass` (default 3.024 amu).
+fn hmr_target_mass(prm: &mut PrmFile) -> R<f64> {
+    let has_under = line_by_key(prm, "hmr_target_mass").is_some();
+    let has_dash = line_by_key(prm, "hmr-target-mass").is_some();
+    if has_under && has_dash {
+        return err("specify only hmr_target_mass, not also hmr-target-mass");
+    }
+    let key = if has_under {
+        "hmr_target_mass"
+    } else if has_dash {
+        "hmr-target-mass"
+    } else {
+        return Ok(crate::hmr::DEFAULT_TARGET_MASS);
+    };
+    let v = prm
+        .real8_by_key(key)
+        .ok_or_else(|| InputError(format!("invalid {key}")))?;
+    if !v.is_finite() || v <= 0.0 {
+        return err(format!("{key} must be finite and > 0"));
+    }
+    Ok(v)
 }
 
 /// `prm_get_line_by_key` (case-sensitive key; value up to `!`, `#`, `*`).

@@ -93,6 +93,17 @@ pub struct SphereSettings {
 
 impl SphereRestraints {
     pub fn new(top: &Topology, sp: &SolutePairs, s: &SphereSettings) -> SphereRestraints {
+        let masses = crate::hmr::raw_masses(top);
+        Self::with_masses(top, sp, s, &masses)
+    }
+
+    /// [`Self::new`] with explicit per-atom `masses` (raw or HMR).
+    pub fn with_masses(
+        top: &Topology,
+        sp: &SolutePairs,
+        s: &SphereSettings,
+        masses: &[f64],
+    ) -> SphereRestraints {
         let Boundary::Sphere {
             rexcl_o,
             rwat,
@@ -105,11 +116,7 @@ impl SphereRestraints {
         };
         let ns = top.nat_solute;
         let nwat = (top.nat_pro - ns) / 3;
-        let mass: Vec<f64> = top
-            .iac
-            .iter()
-            .map(|&t| top.atom_types[t as usize - 1].mass)
-            .collect();
+        let mass = masses.to_vec();
         // prep_coord: a fraction <= 1 of the exclusion radius.
         let mut rexcl_i = s.rexcl_i;
         if (0.0..=1.0).contains(&rexcl_i) {

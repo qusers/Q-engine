@@ -61,7 +61,18 @@ fn resolve(top: &Topology, text: &str) -> Result<usize, String> {
 }
 
 impl InputRestraints {
+    /// With the topology's unmodified masses; runs use [`Self::with_masses`]
+    /// with `System`'s (possibly HMR) masses.
     pub fn new(top: &Topology, inp: &QdynInput) -> Result<InputRestraints, String> {
+        Self::with_masses(top, inp, &crate::hmr::raw_masses(top))
+    }
+
+    /// [`Self::new`] with explicit per-atom `masses` (raw or HMR).
+    pub fn with_masses(
+        top: &Topology,
+        inp: &QdynInput,
+        masses: &[f64],
+    ) -> Result<InputRestraints, String> {
         let state = |p: i32| p.max(0) as usize;
         let mut dist = Vec::new();
         for r in &inp.distance_restraints {
@@ -126,11 +137,7 @@ impl InputRestraints {
                 })
                 .collect(),
             heavy: top.heavy.clone(),
-            mass: top
-                .iac
-                .iter()
-                .map(|&t| top.atom_types[t as usize - 1].mass)
-                .collect(),
+            mass: masses.to_vec(),
             xtop: top.xtop.clone(),
             xwcent,
         })

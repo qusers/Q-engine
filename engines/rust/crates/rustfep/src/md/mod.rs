@@ -248,6 +248,8 @@ pub struct System {
     pub constraints: Constraints,
     pub lambdas: Vec<f64>,
     pub mass: Vec<f64>,
+    /// HMR summary when `[MD] hmr on` (`None` when off, so N0 logs stay unchanged).
+    pub hmr_report: Option<crate::hmr::HmrReport>,
     pub rcpp: f64,
     pub rcpw: f64,
     pub rcww: f64,
@@ -515,8 +517,10 @@ impl System {
         if let Some(f) = fep {
             sp.apply_special_exclusions(f).expect("special exclusions");
         }
+        // Single source of truth for atomic masses (raw or HMR-repartitioned).
+        let (mass, hmr_report) = crate::hmr::atom_masses(top, fep, inp)?;
         // init_shake (Q main) or init_constraints (Q dev rules).
-        let built = Constraints::build(top, fep, inp, &sp.excl)?;
+        let built = Constraints::build(top, fep, inp, &sp.excl, &mass)?;
         let (shake, constraints, detail_temps) =
             (built.shake, built.constraints, built.detail_temps);
         let removed: Vec<usize> = shake
@@ -575,13 +579,8 @@ impl System {
         let restraints = if matches!(top.boundary, Boundary::Periodic { .. }) {
             SphereRestraints::periodic(top)
         } else {
-            SphereRestraints::new(top, &sp, &settings)
+            SphereRestraints::with_masses(top, &sp, &settings, &mass)
         };
-        let mass: Vec<f64> = top
-            .iac
-            .iter()
-            .map(|&t| top.atom_types[t as usize - 1].mass)
-            .collect();
         let (rexcl_o, xpcent, pbc) = match &top.boundary {
             Boundary::Sphere {
                 rexcl_o, xpcent, ..
@@ -613,12 +612,12 @@ impl System {
             let mut istart_mol: Vec<usize> =
                 top.istart_mol.iter().map(|&m| m as usize - 1).collect();
             istart_mol.push(natom);
-            let mass: Vec<f64> = shake.winv.iter().map(|&w| f64::from(1.0f32 / w)).collect();
+            let pbc_mass: Vec<f64> = shake.winv.iter().map(|&w| f64::from(1.0f32 / w)).collect();
             let mol_mass = (0..istart_mol.len() - 1)
                 .map(|m| {
                     let mut t = 0.0;
                     for j in istart_mol[m]..istart_mol[m + 1] {
-                        t += top.atom_types[top.iac[j] as usize - 1].mass;
+                        t += mass[j];
                     }
                     1.0 / t
                 })
@@ -628,7 +627,7 @@ impl System {
                 rigid_box_center: inp.rigid_box_center,
                 put_solute: inp.put_solute_back_in_box,
                 put_solvent: inp.put_solvent_back_in_box,
-                mass,
+                mass: pbc_mass,
                 mol_mass,
                 istart_mol,
             }
@@ -689,9 +688,10 @@ impl System {
             q,
             morse: MorseState::new(nqb),
             restraints,
-            input_restraints: InputRestraints::new(top, inp).expect("input restraints"),
+            input_restraints: InputRestraints::with_masses(top, inp, &mass)?,
             lambdas: inp.lambdas.clone(),
             mass,
+            hmr_report,
             rcpp: inp.rcpp,
             rcpw: inp.rcpw,
             rcww: inp.rcww,
@@ -1136,7 +1136,7 @@ impl System {
         crate::par::profile::add(8, t_upd);
         let error = match rl {
             Ok(e) => e,
-            Err(f) => return Some(Err(f.message())),
+            Err(f) => return Some(Err(lincs.failure_message(f))),
         };
         if error > crate::lincs::FATAL_ERROR {
             return Some(Err(format!(

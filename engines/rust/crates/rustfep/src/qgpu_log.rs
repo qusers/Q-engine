@@ -46,8 +46,27 @@ fn f(x: f64) -> String {
     c_fixed(x, 6)
 }
 
-/// Water-sphere set-up lines (`build_water_sphere`, `build_wshells`).
+/// Startup lines: HMR summary (only when HMR is on) and water-sphere set-up
+/// lines (`build_water_sphere`, `build_wshells`).
 pub fn startup(out: &mut impl Write, sys: &System) -> io::Result<()> {
+    if let Some(hmr) = &sys.hmr_report {
+        for k in &hmr.kept_heavier {
+            writeln!(
+                out,
+                "HMR: atom {} carries hydrogens of one FEP state only; mass {} instead of {}",
+                k.atom,
+                c_fixed(k.mass, 3),
+                c_fixed(k.naive_mass, 3)
+            )?;
+        }
+        writeln!(
+            out,
+            "HMR enabled! Target hydrogen mass: {} amu. Repartitioned solute hydrogens: {}. Heavy atoms kept heavier: {}",
+            c_fixed(hmr.target_mass, 3),
+            hmr.repartitioned_hydrogens,
+            hmr.kept_heavier.len()
+        )?;
+    }
     if sys.sv.nwat == 0 || sys.pbc.is_some() {
         return Ok(());
     }

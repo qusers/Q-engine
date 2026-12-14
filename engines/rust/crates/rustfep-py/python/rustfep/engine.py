@@ -50,6 +50,8 @@ _SETTINGS = {
     "constrain_hydrogens": ("MD", "constrain_hydrogens", _inp.onoff),
     "separate_scaling": ("MD", "separate_scaling", _inp.onoff),
     "shell_force": ("sphere", "shell_force", _inp.real),
+    "hmr": ("MD", "hmr", _inp.onoff),
+    "hmr_target_mass": ("MD", "hmr_target_mass", _inp.real),
     "output": ("intervals", "output", lambda v: str(int(v))),
     "non_bond": ("intervals", "non_bond", lambda v: str(int(v))),
     "energy": ("intervals", "energy", lambda v: str(int(v))),
@@ -186,12 +188,12 @@ class Engine:
 
         Settings: steps, stepsize, temperature, bath_coupling, seed, initial_temperature,
         shake_solvent, shake_solute, shake_hydrogens, constrain_solvent, constrain_solute,
-        constrain_hydrogens, separate_scaling, shell_force, output, non_bond, energy,
+        constrain_hydrogens, separate_scaling, shell_force, hmr, hmr_target_mass, output, non_bond, energy,
         trajectory, lambdas, foreign_lambdas, trajectory_atoms, seq_restraints,
         dist_restraints, ang_restraints, wall_restraints, pos_restraints, and the output
         files energy_file, trajectory_file, final_file ("" or None: not written; energies
         are kept in memory whenever energy > 0). seed=None / initial_temperature=None
-        remove the key. Everything is checked (the input is parsed) before the engine
+        / hmr=None / hmr_target_mass=None remove the key. Everything is checked (the input is parsed) before the engine
         changes. For any other qdyn setting use set_input().
         """
         unknown = set(settings) - set(_SETTINGS)
@@ -214,6 +216,8 @@ class Engine:
                 text = _inp.set_key(text, "MD", f"shake_{name.split('_', 1)[1]}", None)
             elif name.startswith("shake_"):
                 text = _inp.set_key(text, "MD", f"constrain_{name.split('_', 1)[1]}", None)
+            elif name == "hmr_target_mass":
+                text = _inp.set_key(text, section, "hmr-target-mass", None)
             text = _inp.set_key(text, section, key, None if value is None else fmt(value))
         if lambdas is not _KEEP:
             values = [float(x) for x in lambdas]
@@ -354,6 +358,31 @@ class Engine:
         except RuntimeError as e:
             raise _wrap_runtime(e) from None
         return FrameEnergies._from_native(d, self.n_atoms)
+
+    def inspect_system(self):
+        """Read-only inspection of masses, HMR report, atoms and active constraints."""
+        d = self._native.inspect_system()
+        return {
+            "n_atoms": d["n_atoms"],
+            "n_solute": d["n_solute"],
+            "raw_masses": np.frombuffer(d["raw_masses"], "<f8").astype(np.float64),
+            "masses": np.frombuffer(d["masses"], "<f8").astype(np.float64),
+            "heavy": list(d["heavy"]),
+            "excluded": list(d["excluded"]),
+            "shell": list(d["shell"]),
+            "atom_type_codes": list(d["atom_type_codes"]),
+            "atom_types": list(d["atom_types"]),
+            "residues": list(d["residues"]),
+            "solute_bonds": list(d["solute_bonds"]),
+            "q_atoms": list(d["q_atoms"]),
+            "q_softcore": d["q_softcore"],
+            "q_state_types": list(d["q_state_types"]),
+            "fep_bonds": list(d["fep_bonds"]),
+            "hmr_report": d["hmr_report"],
+            "lincs_constraints": list(d["lincs_constraints"]),
+            "shake_constraints": list(d["shake_constraints"]),
+            "settle_constraints": d["settle_constraints"],
+        }
 
     # ---- state
 
