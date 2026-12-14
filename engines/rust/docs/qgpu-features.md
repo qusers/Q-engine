@@ -526,6 +526,18 @@ G1 amendment 2; it should be reported upstream).
 
 (Recorded per item as it is evaluated: job IDs, commits and numbers.)
 
+- **G7 I3 on `land/43` (`79db57f`, post-#61/#54/#68/#69 merge from `origin/main`
+  `ffd16e6`; local macOS M4, Q `ebb00769`, QGPU `cd32f09f`):** **PASS.**
+  `scripts/qgpu/run_qgpu_hrex_t15.py` on `1.water/FEP_6e_1b` (16 λ + REST2
+  `(0.8, 0.64)` = 20 windows, 20 settle + 100 production cycles × 500 steps,
+  replicate 1 seed 2924, 8 threads, `--fast`, Berendsen, 47.7 min / 2865 s):
+  acceptance `mean 0.302`, `min 0.160` (> `0.100`, all 19 pairs pass);
+  round trips `0`; BAR ΔG = `13.6706 ± 0.2272 kcal/mol` (first half
+  `13.4001`, second half `13.9402`; 5-block dGs `13.417, 13.565, 13.022,
+  14.308, 14.032`) against T15 equilibrium reference `13.4773 ± 0.2377 kcal/mol`
+  (combined SE `0.3289`, `z = +0.59`, `|z| ≤ 3.0` met). Pre-run sanity check
+  on `FEP_6e_1b` confirmed `exact` vs `fast8` `|d_upot| ≤ 3.7e-10`,
+  `max|d_work| ≤ 2.3e-13`, and `max|corr - direct| ≤ 3.0e-7 kcal/mol`.
 - **G7 N0 and I3 on `land/43` (`a2043ac`, pre-#61/#68 merge; local macOS M4,
   Q `ebb00769`, QGPU `cd32f09f`):**
   - **N0** (`scripts/qgpu/n0.py origin/main HEAD`, `7a489d8` vs `a2043ac`,
