@@ -81,6 +81,9 @@ struct IntegratorUniforms {
     float ndeg_excl;
     float inv_dt_hi;
     float inv_dt_lo;
+    uint origin_bits_lo[3];
+    uint origin_bits_hi[3];
+    uint pad_origin[2];
 };
 
 struct StepIntUniform {
@@ -1752,6 +1755,389 @@ kernel void settle_waters(device Atom *atoms [[buffer(0)]],
 // post-integration trajectory snapshot, updates `v = (x - x_old) / dt` when
 // constraints exist, checks hot atoms (`k > ekinmax`), and reduces 4 kinetic
 // energy channels per threadgroup in double-single precision.
+// Exact software IEEE-754 binary64 (`ulong`) round-trip helpers so GPU-resident
+// `Ds` positions (relative to `origin`) and velocities are canonicalized at the
+// end of each step to fixed points of `final.re` write + restart upload
+// (`download_positions_from_atoms` -> `upload_positions` and
+// `download_velocities` -> `upload_velocities`; docs/metal-restart-continuity.md).
+static inline ulong sw_f32_to_f64(float f) {
+    uint u = as_type<uint>(f);
+    ulong sign = ulong(u & 0x80000000u) << 32ul;
+    uint exp = (u >> 23u) & 0xffu;
+    uint frac = u & 0x7fffffu;
+    if (exp == 0xffu) {
+        return sign | (0x7fful << 52ul) | (ulong(frac) << 29ul);
+    }
+    if (exp == 0u) {
+        if (frac == 0u) {
+            return sign;
+        }
+        uint sh = clz(frac) - 8u;
+        uint m = (frac << sh) & 0x7fffffu;
+        return sign | (ulong(897u - sh) << 52ul) | (ulong(m) << 29ul);
+    }
+    return sign | ((ulong(exp) + 896ul) << 52ul) | (ulong(frac) << 29ul);
+}
+
+static inline float sw_f64_to_f32(ulong d) {
+    uint sign = uint(d >> 63ul) << 31u;
+    uint exp = uint((d >> 52ul) & 0x7fful);
+    ulong frac = d & 0xffffffffffffful;
+    if (exp == 0x7ffu) {
+        return as_type<float>(sign | ((frac == 0ul) ? 0x7f800000u : 0x7fc00000u));
+    }
+    if (exp == 0u) {
+        return as_type<float>(sign);
+    }
+    int e32 = int(exp) - 896;
+    ulong sig = (1ul << 52ul) | frac;
+    if (e32 >= 255) {
+        return as_type<float>(sign | 0x7f800000u);
+    }
+    if (e32 >= 1) {
+        uint q = uint(sig >> 29ul);
+        ulong rem = sig & ((1ul << 29ul) - 1ul);
+        ulong half_ulp = 1ul << 28ul;
+        if (rem > half_ulp || (rem == half_ulp && (q & 1u) != 0u)) {
+            q += 1u;
+        }
+        if (q == 0x1000000u) {
+            q = 0x800000u;
+            e32 += 1;
+            if (e32 >= 255) {
+                return as_type<float>(sign | 0x7f800000u);
+            }
+        }
+        return as_type<float>(sign | (uint(e32) << 23u) | (q & 0x7fffffu));
+    }
+    int shift = 30 - e32;
+    if (shift > 54) {
+        return as_type<float>(sign);
+    }
+    uint q = (shift >= 53) ? 0u : uint(sig >> ulong(shift));
+    ulong half_ulp = 1ul << ulong(shift - 1);
+    ulong rem = sig & ((half_ulp << 1ul) - 1ul);
+    if (rem > half_ulp || (rem == half_ulp && (q & 1u) != 0u)) {
+        q += 1u;
+    }
+    return as_type<float>(sign | q);
+}
+
+static inline ulong sw_f64_add(ulong a, ulong b) {
+    uint sa = uint(a >> 63ul);
+    uint sb = uint(b >> 63ul);
+    uint ea = uint((a >> 52ul) & 0x7fful);
+    uint eb = uint((b >> 52ul) & 0x7fful);
+    ulong fa = a & 0xffffffffffffful;
+    ulong fb = b & 0xffffffffffffful;
+    if (ea == 0x7ffu || eb == 0x7ffu) {
+        if ((ea == 0x7ffu && fa != 0ul) || (eb == 0x7ffu && fb != 0ul)) {
+            return 0x7ff8000000000000ul;
+        }
+        if (ea == 0x7ffu && eb == 0x7ffu) {
+            return (sa == sb) ? a : 0x7ff8000000000000ul;
+        }
+        return (ea == 0x7ffu) ? a : b;
+    }
+    if (ea == 0u && fa == 0ul && eb == 0u && fb == 0ul) {
+        return ((sa & sb) != 0u) ? 0x8000000000000000ul : 0ul;
+    }
+    if (ea == 0u && fa == 0ul) {
+        return b;
+    }
+    if (eb == 0u && fb == 0ul) {
+        return a;
+    }
+    ulong ma_mag = a & 0x7ffffffffffffffful;
+    ulong mb_mag = b & 0x7ffffffffffffffful;
+    if (ma_mag == mb_mag && sa != sb) {
+        return 0ul;
+    }
+    if (ma_mag < mb_mag) {
+        uint ts = sa; sa = sb; sb = ts;
+        uint te = ea; ea = eb; eb = te;
+        ulong tf = fa; fa = fb; fb = tf;
+    }
+    int exp_a = (ea == 0u) ? 1 : int(ea);
+    ulong sig_a = ((ea == 0u) ? fa : ((1ul << 52ul) | fa)) << 3ul;
+    int exp_b = (eb == 0u) ? 1 : int(eb);
+    ulong sig_b = ((eb == 0u) ? fb : ((1ul << 52ul) | fb)) << 3ul;
+    uint diff = uint(exp_a - exp_b);
+    if (diff >= 60u) {
+        sig_b = (sig_b != 0ul) ? 1ul : 0ul;
+    } else if (diff > 0u) {
+        ulong lost = sig_b & ((1ul << ulong(diff)) - 1ul);
+        sig_b = (sig_b >> ulong(diff)) | ((lost != 0ul) ? 1ul : 0ul);
+    }
+    ulong sig = (sa == sb) ? (sig_a + sig_b) : (sig_a - sig_b);
+    int exp_r = exp_a;
+    if ((sig & (1ul << 56ul)) != 0ul) {
+        ulong sticky = sig & 1ul;
+        sig = (sig >> 1ul) | sticky;
+        exp_r += 1;
+    } else if ((sig & (1ul << 55ul)) == 0ul) {
+        int need = int(clz(sig)) - 8;
+        int max_sh = exp_r - 1;
+        int sh = (need < max_sh) ? need : max_sh;
+        if (sh > 0) {
+            sig <<= ulong(sh);
+            exp_r -= sh;
+        }
+    }
+    ulong mant53 = sig >> 3ul;
+    ulong grs = sig & 7ul;
+    if (grs > 4ul || (grs == 4ul && (mant53 & 1ul) != 0ul)) {
+        mant53 += 1ul;
+    }
+    if ((mant53 & (1ul << 53ul)) != 0ul) {
+        mant53 >>= 1ul;
+        exp_r += 1;
+    }
+    if ((mant53 & (1ul << 52ul)) == 0ul) {
+        return (ulong(sa) << 63ul) | mant53;
+    }
+    if (exp_r >= 0x7ff) {
+        return (ulong(sa) << 63ul) | (0x7fful << 52ul);
+    }
+    return (ulong(sa) << 63ul) | (ulong(uint(exp_r)) << 52ul) | (mant53 & 0xffffffffffffful);
+}
+
+static inline ulong sw_f64_sub(ulong a, ulong b) {
+    return sw_f64_add(a, b ^ 0x8000000000000000ul);
+}
+
+// Reference (slow) form: one download (`hi + lo + origin` in binary64) and
+// upload (`x - origin` split into f32 hi and lo) round trip.
+static inline Ds canon_pos_ds_once_slow(Ds p, ulong origin_bits) {
+    ulong s = sw_f64_add(sw_f32_to_f64(p.hi), sw_f32_to_f64(p.lo));
+    ulong x = sw_f64_add(s, origin_bits);
+    ulong rel = sw_f64_sub(x, origin_bits);
+    float hi = sw_f64_to_f32(rel);
+    float lo = sw_f64_to_f32(sw_f64_sub(rel, sw_f32_to_f64(hi)));
+    return Ds{hi, lo};
+}
+
+static inline Ds canon_vel_ds_slow(Ds v) {
+    ulong d = sw_f64_add(sw_f32_to_f64(v.hi), sw_f32_to_f64(v.lo));
+    float hi = sw_f64_to_f32(d);
+    float lo = sw_f64_to_f32(sw_f64_sub(d, sw_f32_to_f64(hi)));
+    return Ds{hi, lo};
+}
+
+// Fast exact paths for the restart canonicalisation. Each returns false when
+// its preconditions do not hold; the caller then runs the software binary64
+// path (`*_slow`), so the result is bit-identical by construction there.
+static inline float exp2_int(int k) {
+    // 2^k for k in [-126, 127] (callers guarantee the range).
+    return as_type<float>(uint(k + 127) << 23u);
+}
+
+// v * 2^sh for sh >= 0; for sh < 0, the magnitude shifted right with every
+// lost bit jammed into bit 0 (sticky), sign restored afterwards.
+static inline long canon_jam_shift(long v, int sh) {
+    if (sh >= 0) {
+        return v << ulong(sh);
+    }
+    ulong a = ulong(v < 0l ? -v : v);
+    uint r = uint(-sh);
+    ulong t = (r >= 63u) ? 0ul : (a >> ulong(r));
+    ulong lost = (r >= 63u) ? a : (a & ((1ul << ulong(r)) - 1ul));
+    t |= (lost != 0ul) ? 1ul : 0ul;
+    return (v < 0l) ? -long(t) : long(t);
+}
+
+// Rounds the magnitude `a` to `keep` significant bits, ties to even.
+static inline ulong canon_rne(ulong a, uint keep) {
+    uint b = 64u - uint(clz(a));
+    if (b <= keep) {
+        return a;
+    }
+    uint sh = b - keep;
+    ulong q = a >> ulong(sh);
+    ulong rem = a & ((1ul << ulong(sh)) - 1ul);
+    ulong half_ulp = 1ul << ulong(sh - 1u);
+    if (rem > half_ulp || (rem == half_ulp && (q & 1ul) != 0ul)) {
+        q += 1ul;
+    }
+    return q << ulong(sh);
+}
+
+// `r * 2^f` as f32 for a magnitude `r` with at most 24 significant bits.
+static inline float canon_mag_to_f32(ulong r, int f) {
+    if (r == 0ul) {
+        return 0.0f;
+    }
+    uint tz = uint(ctz(r));
+    return float(uint(r >> ulong(tz))) * exp2_int(int(tz) + f);
+}
+
+// The restart round trip in exact 64-bit fixed point, on the signed integer
+// `sf` (s = rn64(hi + lo)) and origin `of` in units of 2^f. Download:
+// x = rn64(s + origin).
+static inline long canon_download(long sf, long of) {
+    long t = sf + of;
+    ulong xa = canon_rne(ulong(t < 0l ? -t : t), 53u);
+    return (t < 0l) ? -long(xa) : long(xa);
+}
+
+// Upload: rel = rn64(x - origin), hi = rn32(rel), lo = rn32(rel - hi), and
+// hi + lo in units of 2^f. Returns false when rel is zero.
+static inline bool canon_upload(long x, long of, int f, thread Ds &out, thread long &s_next) {
+    long r = x - of;
+    bool rneg = r < 0l;
+    ulong ra = canon_rne(ulong(rneg ? -r : r), 53u);
+    if (ra == 0ul) {
+        return false;
+    }
+    // rn32 of an integer below 2^63 is the hardware long -> float
+    // conversion (round to nearest even); scaling by 2^f is exact.
+    long rr = rneg ? -long(ra) : long(ra);
+    float hi = float(rr);
+    long hi_i = long(hi);
+    long d = rr - hi_i;
+    float lo = float(d);
+    float scale = exp2_int(f);
+    out.hi = hi * scale;
+    out.lo = lo * scale;
+    // hi + lo exactly, in the same units (both are multiples of 2^f).
+    s_next = hi_i + long(lo);
+    return true;
+}
+
+// `canon_pos_ds` (two round trips) in exact 64-bit fixed point. With E the
+// larger of the binary exponents of s and origin, every value is an integer
+// multiple of 2^(E - 60): s = rn64(hi + lo) (|S| < 2^53 in units of
+// 2^(e_hi - 52)) and the origin are shifted 8 bits above that unit when they
+// are the larger operand, so the smaller one is either exact or (when its
+// exponent is more than 8 below E) jammed into bit 0 while every later
+// rounding grid is at least 2^5 units: the round-to-nearest-even decisions
+// are the ones binary64 makes on the exact values. The second round trip
+// starts from hi + lo of the first, which is exact in the same units.
+static inline bool canon_pos_fast(Ds p, ulong ob, thread Ds &out) {
+    uint hb = as_type<uint>(p.hi);
+    uint lb = as_type<uint>(p.lo);
+    int eh_b = int((hb >> 23u) & 0xffu);
+    int el_b = int((lb >> 23u) & 0xffu);
+    if (eh_b == 0 || eh_b == 255) {
+        return false;
+    }
+    bool lzero = (lb & 0x7fffffffu) == 0u;
+    if (!lzero && (el_b == 0 || el_b > eh_b)) {
+        return false;
+    }
+    int eh = eh_b - 127;
+    // s = rn64(hi + lo). For a gap of at most 29 binades hi + lo is exact in
+    // 53 bits (checked below via |S| < 2^53); otherwise lo lies far below the
+    // f64 grid q = 2^(eh - 52) of s (s stays in hi's binade unless hi is a
+    // power of two and lo has the opposite sign, which goes slow), hi / q is
+    // even, so rn64 rounds lo / q to the nearest integer, ties to even: rint.
+    bool opp = ((hb ^ lb) >> 31u) != 0u;
+    if (!lzero && (eh_b - el_b) > 29 && (hb & 0x7fffffu) == 0u && opp) {
+        return false;
+    }
+    if (eh < -30 || eh > 40) {
+        return false;
+    }
+    long hm = long((hb & 0x7fffffu) | 0x800000u) << 29ul;
+    hm = ((hb >> 31u) != 0u) ? -hm : hm;
+    long S = hm + long(rint(p.lo * exp2_int(52 - eh)));
+    if (S == 0l || S >= (1l << 53ul) || S <= -(1l << 53ul)) {
+        return false;
+    }
+    uint ob_exp = uint((ob >> 52ul) & 0x7fful);
+    bool ozero = (ob & 0x7ffffffffffffffful) == 0ul;
+    if (ob_exp == 0x7ffu || (!ozero && ob_exp == 0u)) {
+        return false;
+    }
+    int eo = ozero ? -4000 : int(ob_exp) - 1023;
+    long O = ozero ? 0l : long((ob & 0xffffffffffffful) | (1ul << 52ul));
+    O = ((ob >> 63ul) != 0ul) ? -O : O;
+    // Binary exponent of s itself (hi + lo may cancel when lo is not
+    // normalised).
+    long sabs = (S < 0l) ? -S : S;
+    int es = eh - 52 + (63 - int(clz(ulong(sabs))));
+    int e_big = max(es, eo);
+    if (e_big > 40) {
+        return false;
+    }
+    int f = e_big - 60;
+    long of = canon_jam_shift(O, eo - 52 - f);
+    long s2;
+    long x1 = canon_download(canon_jam_shift(S, eh - 52 - f), of);
+    if (!canon_upload(x1, of, f, out, s2)) {
+        return false;
+    }
+    // Second round trip: when it downloads to the same x, the upload repeats
+    // the first one bit for bit.
+    long x2 = canon_download(s2, of);
+    if (x2 == x1) {
+        return true;
+    }
+    long s3;
+    return canon_upload(x2, of, f, out, s3);
+}
+
+// `canon_vel_ds` for the common cases. With hi normal and lo normalised
+// (fl32(hi + lo) == hi): a binade gap of at most 29 makes hi + lo exact in
+// f64, so the round trip returns (hi, lo); a larger gap rounds lo to the f64
+// grid of hi + lo, 2^(e_hi - 52), ties to even (rint, as for positions), and
+// hi is unchanged. Zero lo becomes +0 as in binary64 (d - hi = +0).
+static inline bool canon_vel_fast(Ds v, thread Ds &out) {
+    uint hb = as_type<uint>(v.hi);
+    uint lb = as_type<uint>(v.lo);
+    int eh_b = int((hb >> 23u) & 0xffu);
+    int el_b = int((lb >> 23u) & 0xffu);
+    bool lzero = (lb & 0x7fffffffu) == 0u;
+    if (eh_b == 0 || eh_b == 255) {
+        if ((hb & 0x7fffffffu) == 0u && lzero) {
+            out = Ds{as_type<float>(hb & lb & 0x80000000u), 0.0f};
+            return true;
+        }
+        return false;
+    }
+    if (lzero) {
+        out = Ds{v.hi, 0.0f};
+        return true;
+    }
+    if (el_b == 0 || v.hi + v.lo != v.hi) {
+        return false;
+    }
+    int gap = eh_b - el_b;
+    if (gap <= 29) {
+        out = v;
+        return true;
+    }
+    int eh = eh_b - 127;
+    if (((hb & 0x7fffffu) == 0u && ((hb ^ lb) >> 31u) != 0u) || eh < -74) {
+        return false;
+    }
+    float k = rint(v.lo * exp2_int(52 - eh));
+    out = Ds{v.hi, (k == 0.0f) ? 0.0f : k * exp2_int(eh - 52)};
+    return true;
+}
+
+static inline Ds canon_pos_ds(Ds p, ulong origin_bits) {
+    if (!ds_isfinite(p)) {
+        return p;
+    }
+    Ds out;
+    if (!canon_pos_fast(p, origin_bits, out)) {
+        out = canon_pos_ds_once_slow(canon_pos_ds_once_slow(p, origin_bits), origin_bits);
+    }
+    return out;
+}
+
+static inline Ds canon_vel_ds(Ds v) {
+    if (!ds_isfinite(v)) {
+        return v;
+    }
+    Ds out;
+    if (!canon_vel_fast(v, out)) {
+        out = canon_vel_ds_slow(v);
+    }
+    return out;
+}
+
 kernel void vel_and_ekin(device Atom *atoms [[buffer(0)]],
                          const device float4 *x_old_hi [[buffer(1)]],
                          const device float4 *x_old_lo [[buffer(2)]],
@@ -1780,10 +2166,30 @@ kernel void vel_and_ekin(device Atom *atoms [[buffer(0)]],
     if (i < iu.natom) {
         Atom a = atoms[i];
         float3 xh = float3(a.hi);
+        float3 xl = float3(a.lo);
+        Ds3 x_new = Ds3{Ds{xh.x, xl.x}, Ds{xh.y, xl.y}, Ds{xh.z, xl.z}};
+        Ds3 v_new;
+        if (iu.has_constraints != 0u) {
+            Ds3 x_old = load_f4_ds3(x_old_hi, x_old_lo, i);
+            Ds inv_dt = Ds{iu.inv_dt_hi, iu.inv_dt_lo};
+            v_new = ds3_scale(ds3_sub(x_new, x_old), inv_dt);
+        } else {
+            v_new = load_f4_ds3(v_hi, v_lo, i);
+        }
+        ulong ox = (ulong(iu.origin_bits_hi[0]) << 32ul) | ulong(iu.origin_bits_lo[0]);
+        ulong oy = (ulong(iu.origin_bits_hi[1]) << 32ul) | ulong(iu.origin_bits_lo[1]);
+        ulong oz = (ulong(iu.origin_bits_hi[2]) << 32ul) | ulong(iu.origin_bits_lo[2]);
+        x_new.x = canon_pos_ds(x_new.x, ox);
+        x_new.y = canon_pos_ds(x_new.y, oy);
+        x_new.z = canon_pos_ds(x_new.z, oz);
+        xh = float3(x_new.x.hi, x_new.y.hi, x_new.z.hi);
+        xl = float3(x_new.x.lo, x_new.y.lo, x_new.z.lo);
+        atoms[i].hi = packed_float3(xh);
+        atoms[i].lo = packed_float3(xl);
         atoms_f4[i] = float4(xh, a.q);
         if (i >= iu.nat_solute) {
-            atoms[iu.natom + i].hi = a.hi;
-            atoms[iu.natom + i].lo = a.lo;
+            atoms[iu.natom + i].hi = packed_float3(xh);
+            atoms[iu.natom + i].lo = packed_float3(xl);
             atoms_f4[iu.natom + i] = float4(xh, atoms[iu.natom + i].q);
         } else if (iu.pack_solute != 0u) {
             uint p = atom_to_packed[i];
@@ -1791,29 +2197,86 @@ kernel void vel_and_ekin(device Atom *atoms [[buffer(0)]],
                 p_a4[p] = float4(xh, a.q);
             }
         }
-        float3 xl = float3(a.lo);
         if (su.trj_slot >= 0) {
             uint base = uint(su.trj_slot) * iu.natom + i;
             snap_x_hi[base] = float4(xh, 0.0f);
             snap_x_lo[base] = float4(xl, 0.0f);
         }
-        Ds3 x_new = Ds3{Ds{xh.x, xl.x}, Ds{xh.y, xl.y}, Ds{xh.z, xl.z}};
-        Ds3 v_new;
-        if (iu.has_constraints != 0u) {
-            Ds3 x_old = load_f4_ds3(x_old_hi, x_old_lo, i);
-            Ds inv_dt = Ds{iu.inv_dt_hi, iu.inv_dt_lo};
-            v_new = ds3_scale(ds3_sub(x_new, x_old), inv_dt);
-            v_hi[i] = float4(v_new.x.hi, v_new.y.hi, v_new.z.hi, 0.0f);
-            v_lo[i] = float4(v_new.x.lo, v_new.y.lo, v_new.z.lo, 0.0f);
-        } else {
-            v_new = load_f4_ds3(v_hi, v_lo, i);
-        }
+        v_new.x = canon_vel_ds(v_new.x);
+        v_new.y = canon_vel_ds(v_new.y);
+        v_new.z = canon_vel_ds(v_new.z);
+        v_hi[i] = float4(v_new.x.hi, v_new.y.hi, v_new.z.hi, 0.0f);
+        v_lo[i] = float4(v_new.x.lo, v_new.y.lo, v_new.z.lo, 0.0f);
         AtomMeta m = atom_meta[i];
         Ds mass = Ds{m.mass_hi, m.mass_lo};
         Ds v2 = ds3_dot(v_new, v_new);
         Ds k = ds_mul(ds_mul(Ds{0.5f, 0.0f}, mass), v2);
         Ds ekinmax = Ds{iu.ekinmax_hi, iu.ekinmax_lo};
         if (!ds3_isfinite(x_new) || !ds3_isfinite(v_new) || !ds_isfinite(k) || ds_gt(k, ekinmax)) {
+            atomic_fetch_or_explicit(batch_error_flag, 8u, memory_order_relaxed);
+        } else {
+            uint is_solvent = m.group_flags & 1u;
+            uint is_excl = (m.group_flags >> 1u) & 1u;
+            uint ch = (is_excl << 1u) | is_solvent;
+            k_ch[ch] = k;
+        }
+    }
+    for (uint c = 0u; c < 4u; c++) {
+        sh_kh[4u * ltid + c] = k_ch[c].hi;
+        sh_kl[4u * ltid + c] = k_ch[c].lo;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (ltid < stride) {
+            uint a = 4u * ltid;
+            uint b = 4u * (ltid + stride);
+            for (uint c = 0u; c < 4u; c++) {
+                Ds s = ds_add(Ds{sh_kh[a + c], sh_kl[a + c]}, Ds{sh_kh[b + c], sh_kl[b + c]});
+                sh_kh[a + c] = s.hi;
+                sh_kl[a + c] = s.lo;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (ltid < 4u) {
+        device float *dst = ke_tg + 8u * tg_id;
+        dst[2u * ltid] = sh_kh[ltid];
+        dst[2u * ltid + 1u] = sh_kl[ltid];
+    }
+}
+
+// Startup kinetic-energy TG reduction from uploaded `(v_hi, v_lo)` so the initial
+// / restarted `thermo_state[0]` before step 0 is computed by the exact same GPU
+// `Ds` reduction and `temp_update` kernel as inter-step updates inside a batch.
+kernel void init_ekin(const device Atom *atoms [[buffer(0)]],
+                      const device float4 *v_hi [[buffer(1)]],
+                      const device float4 *v_lo [[buffer(2)]],
+                      const device AtomMeta *atom_meta [[buffer(3)]],
+                      device float *ke_tg [[buffer(4)]],
+                      device atomic_uint *batch_error_flag [[buffer(5)]],
+                      constant IntegratorUniforms &iu [[buffer(6)]],
+                      uint tg_id [[threadgroup_position_in_grid]],
+                      uint ltid [[thread_index_in_threadgroup]]) {
+    threadgroup float sh_kh[256u * 4u];
+    threadgroup float sh_kl[256u * 4u];
+
+    uint i = tg_id * 256u + ltid;
+    Ds k_ch[4];
+    for (uint c = 0u; c < 4u; c++) {
+        k_ch[c] = Ds{0.0f, 0.0f};
+    }
+    if (i < iu.natom) {
+        Atom a = atoms[i];
+        float3 xh = float3(a.hi);
+        float3 xl = float3(a.lo);
+        Ds3 x_cur = Ds3{Ds{xh.x, xl.x}, Ds{xh.y, xl.y}, Ds{xh.z, xl.z}};
+        Ds3 v_cur = load_f4_ds3(v_hi, v_lo, i);
+        AtomMeta m = atom_meta[i];
+        Ds mass = Ds{m.mass_hi, m.mass_lo};
+        Ds v2 = ds3_dot(v_cur, v_cur);
+        Ds k = ds_mul(ds_mul(Ds{0.5f, 0.0f}, mass), v2);
+        Ds ekinmax = Ds{iu.ekinmax_hi, iu.ekinmax_lo};
+        if (!ds3_isfinite(x_cur) || !ds3_isfinite(v_cur) || !ds_isfinite(k) || ds_gt(k, ekinmax)) {
             atomic_fetch_or_explicit(batch_error_flag, 8u, memory_order_relaxed);
         } else {
             uint is_solvent = m.group_flags & 1u;
@@ -1976,26 +2439,28 @@ kernel void temp_update(const device float *ke_tg [[buffer(0)]],
     thermo[0].r_eff_hi = r_eff.hi;
     thermo[0].r_eff_lo = r_eff.lo;
 
-    GpuStepTemp out;
-    out.temp_hi = temp.hi;
-    out.temp_lo = temp.lo;
-    out.tfree_hi = tfree.hi;
-    out.tfree_lo = tfree.lo;
-    out.tfree_solute_hi = tfs.hi;
-    out.tfree_solute_lo = tfs.lo;
-    out.tfree_solvent_hi = tfw.hi;
-    out.tfree_solvent_lo = tfw.lo;
-    out.kinetic_hi = kinetic.hi;
-    out.kinetic_lo = kinetic.lo;
-    out.kinetic_free_hi = kinetic_free.hi;
-    out.kinetic_free_lo = kinetic_free.lo;
-    out.texcl_hi = texcl.hi;
-    out.texcl_lo = texcl.lo;
-    out.tscale_solute_hi = tsu.hi;
-    out.tscale_solute_lo = tsu.lo;
-    out.tscale_solvent_hi = tsw.hi;
-    out.tscale_solvent_lo = tsw.lo;
-    out.grms_sq_hi = grms_sq.hi;
-    out.grms_sq_lo = grms_sq.lo;
-    step_temps[su.step_idx] = out;
+    if (su.step_idx != 0xffffffffu) {
+        GpuStepTemp out;
+        out.temp_hi = temp.hi;
+        out.temp_lo = temp.lo;
+        out.tfree_hi = tfree.hi;
+        out.tfree_lo = tfree.lo;
+        out.tfree_solute_hi = tfs.hi;
+        out.tfree_solute_lo = tfs.lo;
+        out.tfree_solvent_hi = tfw.hi;
+        out.tfree_solvent_lo = tfw.lo;
+        out.kinetic_hi = kinetic.hi;
+        out.kinetic_lo = kinetic.lo;
+        out.kinetic_free_hi = kinetic_free.hi;
+        out.kinetic_free_lo = kinetic_free.lo;
+        out.texcl_hi = texcl.hi;
+        out.texcl_lo = texcl.lo;
+        out.tscale_solute_hi = tsu.hi;
+        out.tscale_solute_lo = tsu.lo;
+        out.tscale_solvent_hi = tsw.hi;
+        out.tscale_solvent_lo = tsw.lo;
+        out.grms_sq_hi = grms_sq.hi;
+        out.grms_sq_lo = grms_sq.lo;
+        step_temps[su.step_idx] = out;
+    }
 }

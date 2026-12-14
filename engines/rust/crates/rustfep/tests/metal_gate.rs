@@ -12715,18 +12715,13 @@ fn metal_pl_lrf_30_checkpoint_energy_parity() {
     );
 }
 
-/// RC.3 / RC.5 (docs/metal-restart-continuity.md): RC.3 is NOT met when Q's
-/// `f64` `.re` format and non-restarted Metal runs are kept unchanged (byte-identical
-/// to `build/rustfep_s4_e31fbb9`), because Metal loses the sub-`f64` centre-relative
-/// `Ds` `(hi, lo)` coordinate tail across `.re` and re-initialises `thermo_state[0]`
-/// from CPU serial `f64` `System::temperature`. Skipping LINCS startup re-projection
-/// on already-constrained continuation restarts makes a 0-step Metal restart (`25 + 0`)
-/// byte-identical on G, B, and L (was `2.234e-7` A on G and B) and drops `25 + 1` and
-/// `25 + 25` on G and B from `~5.5e-6..7.6e-6` to the `Ds` `.re` round-trip floor.
-///
-/// NOTE: The `1e-10` (`k = 1`) and `1e-7` (`k = 25`) bounds below are a regression
-/// guard set after measurement, NOT a committed pre-evaluation criterion. Fails on
-/// the base binary's code.
+/// RC.3 / RC.5 (docs/metal-restart-continuity.md, Metal follow-up M2 + M4):
+/// With per-step software binary64 round-trip canonicalisation (`canon_pos_ds`
+/// and `canon_vel_ds` in `vel_and_ekin`) and on-GPU `thermo_state[0]` startup
+/// initialisation (`init_ekin` + `temp_update` before step 0 when `!thermo_resident`),
+/// Metal `25 + restart + k` is strictly byte-identical in `final.re` to one
+/// uninterrupted `25 + k` run for `k in {0, 1, 2, 5, 25}` on `gapsys`, `beutler`,
+/// and `linear`, while keeping Q's `f64` `.re` format unchanged. Fails on base code.
 #[test]
 fn metal_restart_lincs_reprojection_and_ds_floor() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12843,7 +12838,7 @@ fn metal_restart_lincs_reprojection_and_ds_floor() {
             ));
         }
 
-        for (k, bound) in [(1usize, 1.0e-10f64), (25usize, 1.0e-7f64)] {
+        for k in [1usize, 2, 5, 25] {
             let whole = run_segment(&format!("whole{}", 25 + k), 25 + k, start_path.clone());
             let split = run_segment(&format!("second{k}"), k, first25_path.clone());
             let same = whole == split;
@@ -12859,13 +12854,12 @@ fn metal_restart_lincs_reprojection_and_ds_floor() {
                     .zip(&rb.v)
                     .map(|(u, w)| (u - w).abs())
                     .fold(0.0f64, f64::max);
-            let worst = dx.max(dv);
             println!(
-                "RC.3 Metal {kind:7} 25+{k:<2}: byte-identical={same}, max|dx|={dx:.3e}, max|dv|={dv:.3e} (bound {bound:.1e})"
+                "RC.3 Metal {kind:7} 25+{k:<2}: byte-identical={same}, max|dx|={dx:.3e}, max|dv|={dv:.3e}"
             );
-            if worst > bound {
+            if !same {
                 failures.push(format!(
-                    "{kind} Metal 25+{k}: max diff {worst:.3e} > {bound:.1e} (max|dx|={dx:.3e}, max|dv|={dv:.3e})"
+                    "{kind} Metal 25+{k}: final.re not byte-identical (max|dx|={dx:.3e}, max|dv|={dv:.3e})"
                 ));
             }
         }
