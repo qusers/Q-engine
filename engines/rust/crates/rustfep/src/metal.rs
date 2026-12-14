@@ -13782,7 +13782,19 @@ impl MetalPairs {
         let thermo_resident = self.resident.state_resident
             && self.resident.last_downloaded_thermo == Some(thermo_key);
         if !thermo_resident {
-            self.upload_thermo_state((1.0, 1.0), 1.0, 0.0, restraints.rwat, restraints.fk_wsphere);
+            // Upload the host's current `tscale` before `init_ekin + temp_update(u32::MAX)`.
+            // For every normal nonzero-KE group `temp_update` overwrites `tscale` from `ke_tg`
+            // (preserving exact GPU `Ds` bits). For a zero-KE group, `temp_update`'s init path
+            // keeps the uploaded `tscale` instead of re-applying `sqrt(1 + ratio * 1.0)`, so a
+            // mid-run residency break or overflow retry stays bit-identical to an uninterrupted
+            // run (issue #65).
+            self.upload_thermo_state(
+                tscale,
+                tscale_excl,
+                last_tfree,
+                restraints.rwat,
+                restraints.fk_wsphere,
+            );
         }
         if run_aux && self.full.aux.uni.term_mask != 3 {
             self.full.aux.uni.term_mask = 3;
@@ -17505,5 +17517,343 @@ impl MetalPairs {
             3 * n,
             th_lines.join("; "),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::input;
+    use crate::md::{CompletedGpuBatch, GpuBatchStepSpec, System};
+    use crate::topology::{
+        AtomType, Bond, BondType, Boundary, ChargeGroup, MAX_NBR_RANGE, NLJTYP, Residue, Topology,
+    };
+
+    /// Minimal 4-atom sphere (1 solute atom + 1 uncharged zero-LJ SPC water):
+    /// forces are identically zero, so any group initialized with zero velocity
+    /// keeps zero kinetic energy across every step.
+    fn zero_force_solvated_sphere() -> Topology {
+        // SPC water geometry: O-H = 1.0 A, H-H = 1.632993161855452 A (109.4712 deg).
+        let oh = 1.0_f64;
+        let half_hh = 0.816_496_580_927_726_f64;
+        let dz = (oh * oh - half_hh * half_hh).sqrt();
+        Topology {
+            version: 5.06,
+            title: "zero_ke_sphere".into(),
+            date: String::new(),
+            pdb_file: String::new(),
+            lib_files: String::new(),
+            forcefield: String::new(),
+            prm_file: String::new(),
+            ff_type: 2,
+            nat_pro: 4,
+            nat_solute: 1,
+            xtop: vec![
+                0.0,
+                0.0,
+                0.0, // solute atom 1
+                5.0,
+                0.0,
+                0.0, // water O
+                5.0 + half_hh,
+                0.0,
+                dz, // water H1
+                5.0 - half_hh,
+                0.0,
+                dz, // water H2
+            ],
+            iac: vec![1, 2, 3, 3],
+            bonds: vec![
+                Bond { i: 2, j: 3, cod: 1 },
+                Bond { i: 2, j: 4, cod: 1 },
+                Bond { i: 3, j: 4, cod: 2 },
+            ],
+            nbonds_solute: 0,
+            bond_types: vec![
+                BondType {
+                    fk: 500.0,
+                    bnd0: oh,
+                    sybyl: String::new(),
+                },
+                BondType {
+                    fk: 500.0,
+                    bnd0: 2.0 * half_hh,
+                    sybyl: String::new(),
+                },
+            ],
+            angles: Vec::new(),
+            nangles_solute: 0,
+            angle_types: Vec::new(),
+            torsions: Vec::new(),
+            ntors_solute: 0,
+            torsion_types: Vec::new(),
+            impropers: Vec::new(),
+            nimps_solute: 0,
+            imp_type: 1,
+            improper_types: Vec::new(),
+            crg: vec![0.0; 4],
+            charge_groups: vec![
+                ChargeGroup {
+                    iswitch: 1,
+                    first: 1,
+                    last: 1,
+                },
+                ChargeGroup {
+                    iswitch: 2,
+                    first: 2,
+                    last: 4,
+                },
+            ],
+            ncgp_solute: 1,
+            iuse_switch_atom: 1,
+            cgpatom: vec![1, 2, 3, 4],
+            ivdw_rule: 2,
+            el14_scale: 0.8333,
+            coulomb_constant: 332.0,
+            atom_types: vec![
+                AtomType {
+                    mass: 22.99,
+                    avdw: [0.0; NLJTYP],
+                    bvdw: [0.0; NLJTYP],
+                    name: "NA".into(),
+                    sybyl: String::new(),
+                },
+                AtomType {
+                    mass: 15.9994,
+                    avdw: [0.0; NLJTYP],
+                    bvdw: [0.0; NLJTYP],
+                    name: "OW".into(),
+                    sybyl: String::new(),
+                },
+                AtomType {
+                    mass: 1.008,
+                    avdw: [0.0; NLJTYP],
+                    bvdw: [0.0; NLJTYP],
+                    name: "HW".into(),
+                    sybyl: String::new(),
+                },
+            ],
+            lj2: Vec::new(),
+            heavy: vec![true, true, false, false],
+            n14nbrs: 0,
+            list14: vec![[false; MAX_NBR_RANGE]; 4],
+            list14long: Vec::new(),
+            nexnbrs: 3,
+            listex: vec![
+                [false; MAX_NBR_RANGE],
+                {
+                    let mut r = [false; MAX_NBR_RANGE];
+                    r[0] = true;
+                    r[1] = true;
+                    r
+                },
+                {
+                    let mut r = [false; MAX_NBR_RANGE];
+                    r[0] = true;
+                    r
+                },
+                [false; MAX_NBR_RANGE],
+            ],
+            listexlong: Vec::new(),
+            residues: vec![
+                Residue {
+                    start: 1,
+                    name: "NA".into(),
+                },
+                Residue {
+                    start: 2,
+                    name: "HOH".into(),
+                },
+            ],
+            nres_solute: 1,
+            istart_mol: vec![1, 2],
+            solvent_type: 0,
+            boundary: Boundary::Sphere {
+                rexcl_o: 20.0,
+                rexcl_i: None,
+                rwat: 20.0,
+                xpcent: [0.0; 3],
+                xwcent: [0.0; 3],
+                nexats: 0,
+                nexwat: 0,
+                excl: vec![false; 4],
+            },
+        }
+    }
+
+    /// Issue #65 (item 2): a mid-run residency break with a zero-KE thermostat
+    /// group must produce bit-identical `tscale` (and state) to an uninterrupted
+    /// GPU-resident run, for both `separate_scaling on` (zero solvent KE or zero
+    /// solute KE) and `separate_scaling off` (zero total KE).
+    #[test]
+    fn zero_ke_thermostat_init_preserves_tscale_across_residency_break() {
+        let top = zero_force_solvated_sphere();
+        let make_spec = |rebuild: bool| GpuBatchStepSpec {
+            observed: true,
+            foreign: false,
+            want_trj: false,
+            want_grms: false,
+            rebuild_lists: rebuild,
+        };
+
+        let cases: &[(&str, bool, [f64; 12])] = &[
+            (
+                "sep_zero_solvent",
+                true,
+                [
+                    0.25, -0.1, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                ],
+            ),
+            (
+                "sep_zero_solute",
+                true,
+                [
+                    0.0, 0.0, 0.0, 0.15, -0.05, 0.08, 0.15, -0.05, 0.08, 0.15, -0.05, 0.08,
+                ],
+            ),
+            ("coupled_zero_all", false, [0.0; 12]),
+        ];
+
+        for &(label, separate_scaling, v0) in cases {
+            let text = format!(
+                "\
+[MD]
+steps                     3
+stepsize                  1.0
+temperature               298.0
+bath_coupling             10.0
+random_seed               1
+initial_temperature       298.0
+constrain_solvent         on
+separate_scaling          {}
+lrf                       off
+
+[cut-offs]
+solute_solvent            10.0
+solute_solute             10.0
+solvent_solvent           10.0
+
+[sphere]
+shell_force               0.0
+shell_radius              20.0
+
+[solvent]
+radial_force              0.0
+polarization              off
+
+[intervals]
+output                    1
+non_bond                  25
+energy                    0
+trajectory                0
+
+[files]
+topology                  system.top
+final                     final.re
+",
+                if separate_scaling { "on" } else { "off" }
+            );
+            let inp = input::parse(&text).unwrap();
+
+            // Run A: uninterrupted 3-step GPU-resident batch.
+            let mut sys_a = System::try_new(&top, None, &inp).unwrap();
+            sys_a.set_metal(true).unwrap();
+            let mut xa = top.xtop.clone();
+            let mut va = v0.to_vec();
+            sys_a.begin_md_run(&mut va);
+            let _ = sys_a.temperature(&mut va);
+            sys_a.make_pair_lists(&xa);
+            assert!(sys_a.can_gpu_batch(), "{label}: expected GPU batch path");
+            let specs_a = vec![make_spec(false), make_spec(false), make_spec(false)];
+            let pa = sys_a
+                .begin_gpu_batch(0, specs_a, &xa, &va)
+                .unwrap()
+                .unwrap();
+            let CompletedGpuBatch::Raw { outcome: out_a, .. } =
+                sys_a.complete_gpu_batch(pa, &mut xa, &mut va).unwrap()
+            else {
+                panic!("{label}: uninterrupted batch rolled back");
+            };
+
+            // Run B: 1-step batch, then force residency break (`!thermo_resident`),
+            // then 2-step batch. Before the #65 fix, `init_ekin + temp_update`
+            // clobbered the zero-KE group's `tscale` back to `sqrt(1 + ratio)`.
+            let mut sys_b = System::try_new(&top, None, &inp).unwrap();
+            sys_b.set_metal(true).unwrap();
+            let mut xb = top.xtop.clone();
+            let mut vb = v0.to_vec();
+            sys_b.begin_md_run(&mut vb);
+            let _ = sys_b.temperature(&mut vb);
+            sys_b.make_pair_lists(&xb);
+            let pb1 = sys_b
+                .begin_gpu_batch(0, vec![make_spec(false)], &xb, &vb)
+                .unwrap()
+                .unwrap();
+            let CompletedGpuBatch::Raw {
+                outcome: out_b1, ..
+            } = sys_b.complete_gpu_batch(pb1, &mut xb, &mut vb).unwrap()
+            else {
+                panic!("{label}: batch 1 rolled back");
+            };
+
+            sys_b.invalidate_metal_resident_state();
+
+            let pb2 = sys_b
+                .begin_gpu_batch(1, vec![make_spec(false), make_spec(false)], &xb, &vb)
+                .unwrap()
+                .unwrap();
+            let CompletedGpuBatch::Raw {
+                outcome: out_b2, ..
+            } = sys_b.complete_gpu_batch(pb2, &mut xb, &mut vb).unwrap()
+            else {
+                panic!("{label}: batch 2 rolled back");
+            };
+
+            let ta_last = &out_a.steps[2].temperatures;
+            let tb_last = &out_b2.steps[1].temperatures;
+            // Confirm the zero-KE group's tscale actually evolved past step 0's value
+            // so a clobber back to `sqrt(1 + ratio)` would be caught.
+            if label == "sep_zero_solute" {
+                assert_ne!(
+                    ta_last.tscale_solute.to_bits(),
+                    out_b1.steps[0].temperatures.tscale_solute.to_bits(),
+                    "{label}: expected zero-KE tscale_solute to evolve across steps"
+                );
+            } else {
+                assert_ne!(
+                    ta_last.tscale_solvent.to_bits(),
+                    out_b1.steps[0].temperatures.tscale_solvent.to_bits(),
+                    "{label}: expected zero-KE tscale_solvent to evolve across steps"
+                );
+            }
+            assert_eq!(
+                ta_last.tscale_solute.to_bits(),
+                tb_last.tscale_solute.to_bits(),
+                "{label}: tscale_solute diverged across residency break ({} vs {})",
+                ta_last.tscale_solute,
+                tb_last.tscale_solute
+            );
+            assert_eq!(
+                ta_last.tscale_solvent.to_bits(),
+                tb_last.tscale_solvent.to_bits(),
+                "{label}: tscale_solvent diverged across residency break ({} vs {})",
+                ta_last.tscale_solvent,
+                tb_last.tscale_solvent
+            );
+            assert_eq!(
+                out_a.tscale.0.to_bits(),
+                out_b2.tscale.0.to_bits(),
+                "{label}: final thermo tscale_solute diverged"
+            );
+            assert_eq!(
+                out_a.tscale.1.to_bits(),
+                out_b2.tscale.1.to_bits(),
+                "{label}: final thermo tscale_solvent diverged"
+            );
+            assert_eq!(xa, xb, "{label}: positions diverged across residency break");
+            assert_eq!(
+                va, vb,
+                "{label}: velocities diverged across residency break"
+            );
+        }
     }
 }

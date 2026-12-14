@@ -3196,4 +3196,11 @@ impl System {
         }
         Ok((v, iters))
     }
+
+    #[cfg(all(test, feature = "metal", target_os = "macos"))]
+    pub(crate) fn invalidate_metal_resident_state(&mut self) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.invalidate_resident_state();
+        }
+    }
 }

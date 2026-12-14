@@ -2388,18 +2388,21 @@ kernel void temp_update(const device float *ke_tg [[buffer(0)]],
     bool ok = true;
     if (iu.separate_scaling != 0u) {
         if (tfw.hi != 0.0f || tfw.lo != 0.0f) {
-            tsw = ds_sub(ds_div(temp0, tfw), one);
+            tsw = ds_sqrt_checked(ds_add(one, ds_mul(ratio, ds_sub(ds_div(temp0, tfw), one))), ok);
+        } else if (su.step_idx != 0xffffffffu) {
+            tsw = ds_sqrt_checked(ds_add(one, ds_mul(ratio, tsw)), ok);
         }
-        tsw = ds_sqrt_checked(ds_add(one, ds_mul(ratio, tsw)), ok);
         if (tfs.hi != 0.0f || tfs.lo != 0.0f) {
-            tsu = ds_sub(ds_div(temp0, tfs), one);
+            tsu = ds_sqrt_checked(ds_add(one, ds_mul(ratio, ds_sub(ds_div(temp0, tfs), one))), ok);
+        } else if (su.step_idx != 0xffffffffu) {
+            tsu = ds_sqrt_checked(ds_add(one, ds_mul(ratio, tsu)), ok);
         }
-        tsu = ds_sqrt_checked(ds_add(one, ds_mul(ratio, tsu)), ok);
     } else {
         if (tfree.hi != 0.0f || tfree.lo != 0.0f) {
-            tsw = ds_sub(ds_div(temp0, tfree), one);
+            tsw = ds_sqrt_checked(ds_add(one, ds_mul(ratio, ds_sub(ds_div(temp0, tfree), one))), ok);
+        } else if (su.step_idx != 0xffffffffu) {
+            tsw = ds_sqrt_checked(ds_add(one, ds_mul(ratio, tsw)), ok);
         }
-        tsw = ds_sqrt_checked(ds_add(one, ds_mul(ratio, tsw)), ok);
         tsu = tsw;
     }
 
