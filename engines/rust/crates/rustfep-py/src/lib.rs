@@ -750,7 +750,7 @@ fn parse_inp<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("fep", q.fep_file.as_str())?;
     d.set_item("restart", q.restart_file.as_deref().unwrap_or(""))?;
     d.set_item("seed", q.iseed)?;
-    let init_temp = (q.tmaxw > 0.0 || q.iseed != 0).then_some(q.tmaxw);
+    let init_temp = q.has_initial_temperature.then_some(q.tmaxw);
     d.set_item("initial_temperature", init_temp)?;
     d.set_item("shell_radius", q.rexcl_i.unwrap_or(f64::from(0.85f32)))?;
     d.set_item("exclude_bonded", q.exclude_bonded)?;

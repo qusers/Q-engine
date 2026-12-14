@@ -284,11 +284,16 @@ fn get_fep_refusals() {
         &with(&|i| i.iene_cycle = 5),
         "production energy output requires [foreign_lambdas] direct-H targets",
     );
-    sys_err(
-        top,
-        fep,
-        &with(&|i| i.foreign_lambdas = vec![0.0, 1.0]),
-        "[foreign_lambdas] must include the source state-2 weight",
+    // G7 I1/I3: QGPU allows [foreign_lambdas] without listing the source state-2 weight.
+    let f_nl = fep::load(fep, top).unwrap();
+    assert!(
+        System::try_new(
+            top,
+            Some(&f_nl),
+            &with(&|i| i.foreign_lambdas = vec![0.0, 1.0])
+        )
+        .is_ok(),
+        "[foreign_lambdas] without source weight should be accepted (G7)"
     );
     sys_err(
         top,
@@ -416,10 +421,14 @@ fn qdyn_input_refusals() {
         &text.replace("\n0.9999\n", "\n0.5\n"),
         "duplicate [foreign_lambdas] entry 4",
     );
-    input_err(
-        &text
-            .replace("energy 5\n", "energy 0\n")
-            .replace("energy run.en\n", ""),
-        "[foreign_lambdas] requires energy output",
+    // G7 I1/I3: QGPU allows [foreign_lambdas] with energy=0 (final_foreign_work only).
+    assert!(
+        input::parse(
+            &text
+                .replace("energy 5\n", "energy 0\n")
+                .replace("energy run.en\n", ""),
+        )
+        .is_ok(),
+        "[foreign_lambdas] with energy=0 should be accepted (G7)"
     );
 }

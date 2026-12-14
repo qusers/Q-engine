@@ -187,16 +187,8 @@ pub(super) fn check(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> Resul
                 .into(),
         );
     }
-    if !inp.foreign_lambdas.is_empty()
-        && !inp
-            .foreign_lambdas
-            .iter()
-            .any(|&t| (t - lam[1]).abs() < 1.0e-12)
-    {
-        return Err(
-            "nonlinear softcore [foreign_lambdas] must include the source state-2 weight".into(),
-        );
-    }
+    // QGPU's HREX neighbours needn't include the source weight. Work
+    // uses the source energy evaluated with this step's coordinates.
     if f.qq_use_library_charges {
         return Err("nonlinear softcore does not yet support qq_use_library_charges".into());
     }
