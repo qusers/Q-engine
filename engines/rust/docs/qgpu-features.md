@@ -69,6 +69,62 @@ keys.
   The behaviour of a restart from the CLI is documented.
 - **N0** holds.
 
+**Amendment 1 (2026-12-09, before re-evaluation).** The first L3 run
+(job 35647385, T14 water edge 1a_1c, 2 fs, γ = 10/ps) measured 301.3 K
+for the whole system and 310.8 K for the solute, against a 298 K target.
+L3 as written assumed that the reported kinetic temperature equals the
+bath temperature. For a leap-frog integrator that holds only as dt → 0.
+Q reports the half-step kinetic energy, which overestimates kT by about
+(ωdt/2)² for stiff unconstrained modes; Berendsen hides this by forcing
+the reported value onto the target. L3 stays recorded as failed. Two
+criteria replace it:
+
+- **L3a.** The excess ΔT = T − T0 scales as dt². Runs at 2, 1 and
+  0.5 fs from the same equilibrated state each give ΔT and its blocked
+  SE. The fitted exponent p in ΔT ∝ dt^p has 1.5 ≤ p ≤ 2.5, and the
+  0.5 fs run has |ΔT| ≤ max(3 SE, 0.5 K) for all, solute and solvent.
+  A real error in the noise or in the constraint handling would not
+  vanish as dt².
+- **L3b.** The same runs with Berendsen give |ΔT| ≤ 3 SE at every dt.
+  This is the control.
+
+L5 as first tested (job 35647386) required two `run(100)` calls to
+equal one `run(200)` bitwise. That does not hold for any thermostat,
+because each `run()` restarts per-run state (docs/python-api.md). It is
+replaced by **L5a**. After two runs the counter is at the sum of their
+steps. A second run from the same state with the counter continued
+differs from one with the counter reset. The split-versus-whole
+difference with Langevin is of the same order as with Berendsen
+(within a factor of 10).
+
+**Amendment 2 (2026-12-10, user approved; before implementation).**
+QGPU's Langevin update (noise added to the leap-frog half-step velocity)
+heats stiff modes: the configurational temperature of a harmonic mode is
+7–43 % too high at ωdt = 0.5–0.8 (`scripts/qgpu/langevin_harmonic.py`), and
+HMR at 4 fs ran 22–38 K hot (job 35704607). rustFEP replaces it with a
+splitting that samples configurations correctly, such as BAOAB or its
+leap-frog form, with the constraints applied as RATTLE or as in GROMACS'
+`sd` integrator. The choice is researched and documented in
+`docs/langevin-integrator.md`. This is a repaired QGPU defect: it is the
+default for `thermostat langevin`, with no switch back. The keys, the
+noise stream (L1) and the counter (L5a) stay. The criteria:
+
+- **B1.** A fixture-free test integrates a harmonic oscillator (and one
+  bond under the same constraint code path) with the new update. ⟨ω²x²⟩/kT
+  is 1 within 3 SE and within 2 % at ωdt = 0.5 and 0.8, γdt = 0.004 and 0.4.
+  An exact (stdlib) analysis of the new update in
+  `scripts/qgpu/langevin_harmonic.py` shows the same.
+- **B2.** L1, L2, L4, L5a and N0 still pass: Berendsen is byte-identical.
+- **B3.** On the T14 water edge at 2 fs (L3 setup), Langevin (10/ps)
+  against Berendsen (10 fs, the Q-identical control): Tfree for all,
+  solute and solvent, and the mean potential energy agree within
+  max(3 combined SE, 0.5 K) and 3 combined SE. This replaces L3a/L3b.
+- **H3''.** HMR, Langevin 10/ps, LINCS SETTLE, 4 fs, starting from the HMR
+  state: two seeds × 400 ps on the T14 protein edge 1a_1c with no crash,
+  no hot atoms after 5 ps, Tfree within ±3 K of 298 K, and mean Upot
+  within 3 combined SE of the stable 4 fs Berendsen-100 fs HMR run on
+  the same start.
+
 ### G2 Hydrogen mass repartitioning (#126 and #153)
 
 Input keys `hmr` (`off` by default) and `hmr-target-mass` (3.024 by
@@ -90,6 +146,23 @@ the unmodified masses do now.
   hot-atom warning storm and a bounded temperature. A 2 fs run without HMR
   is the control.
 - **N0** holds (`hmr off`).
+
+**Amendment 2 (2026-12-10, user; before the run that evaluates it).**
+H3 is restated as **H3'**: with `hmr on`, `thermostat langevin`,
+`constraint_algorithm LINCS SETTLE` on hydrogen bonds and a 4 fs step,
+starting from a state equilibrated with HMR on (as QGPU's workflow does),
+a T14 protein leg runs 400 ps with no crash, no hot-atom warnings after
+the first 5 ps, and Tfree within ±30 K of the target. It must hold for
+two seeds. The friction and the pair-list interval are chosen by the
+single-variable experiment of [hmr-4fs.md](hmr-4fs.md) (job to come),
+stated here before the confirmation run. Berendsen at 4 fs is not
+required.
+
+**Amendment 1 (2026-12-09).** The first H3 run (job 35647166) crashed
+at 4 fs with HMR (LINCS failure at step 11310 of 25000). The 2 fs control
+passed. H3 stays open until the cause is known: which constraint failed,
+whether HMR masses reached that atom, and whether SHAKE or more LINCS
+iterations change the outcome. A fix needs its own criterion.
 
 *Design note (G2).* Input keys in `[MD]`: `hmr` (`off` by default; accepts
 `on`/`off`/`1`/`0`/`true`/`false`/`yes`/`no`, case-insensitive) and
@@ -163,6 +236,43 @@ from #144 (at `a0e8eb98`) to the `rustfep` package, using the in-memory
   ΔG lies within 3 combined SE of the equilibrium rustFEP result for that
   leg (`fep_two_pr` table).
 
+**Amendment 1 (2026-12-10, before the re-run).** R4 did not fix the
+window placement. The first run used 12 evenly spaced windows and found
+no overlap next to the end states (job 35704902). The re-run takes its 12
+windows from the λ schedule of the equilibrium campaign it is compared
+with: QligFEP's 101-window sigmoidal schedule for T14 (the `order` of the
+rendered `manifest.json`), indices round(k·100/11) for k = 0…11, which is
+denser at the ends. Everything else in R4 is unchanged: acceptance above
+0.1 for every pair, and ΔG within 3 combined SE of the `fep_two_pr`
+result for that leg.
+
+**Amendment 2 (2026-12-10, before the screen).** Two causes may limit
+acceptance: the window spacing and the REST2 scale step between neighbours
+(the whole ligand is Q, so s changes all ligand–water energies). A screen
+on the same edge and seed separates them: (A) 12 campaign windows, REST2
+off (rest_min 1); (B) 20 campaign windows (indices round(k·100/19)),
+rest_min 0.6; (C) 20 campaign windows, REST2 off. R4 is then evaluated by
+one confirmation run with a new seed (54321), using the window count and
+rest_min of the best screen arm that meets R4. If only REST2-off arms meet
+it, R4 is met for the HREX driver, and REST2 across the λ ladder is
+reported as not useful on this leg (QGPU's later workflow, b539828c, puts
+REST2 on a separate branch at the end states instead). The criteria are
+unchanged.
+
+**Amendment 3 (2026-12-10, before the run).** All four R4 runs agree with
+the equilibrium ΔG (|z| ≤ 1.9) but fail acceptance at the same pairs,
+with or without REST2 and with 12 or 20 windows (screen arms A–C). The T14
+water leg has linear λ and no soft-core, so the windows at the crossover
+and next to the end states hold disjoint configurations. QGPU's HREX
+(#144) was written for soft-core FEP files. R4 is therefore evaluated on
+the soft-core T15 water leg of FEP_6e_1b (Gapsys, rendered by
+`scripts/neq/render_t15.py`), with 20 windows evenly spaced in λ (the
+nonlinear soft-core path) and REST2 off and on (rest_min 0.6). The
+criteria are unchanged: acceptance > 0.1 for every pair, and ΔG within
+3 combined SE of the rustFEP T15 equilibrium result for that leg
+(`thrombin_qligfep/campaign_t15_result.json`, 5 replicates). The T14
+runs stay recorded as failed for acceptance.
+
 ### G6 Python API parity (#139 and its follow-ups)
 
 - **A1.** A table in `docs/python-api.md` lists every public name and
@@ -172,6 +282,45 @@ from #144 (at `a0e8eb98`) to the `rustfep` package, using the in-memory
   Examples are the `foreign_lambdas` and `final_foreign_work` fields, the
   typed errors and the new G1/G2/G5 keys in `update_config`. Deliberate
   differences are documented.
+
+### G7 Interchangeability with QGPU (user, 2026-12-10)
+
+QGPU and rustFEP are to be interchangeable engines for a perturbation:
+QGPU on a GPU, rustFEP on CPUs, with the same inputs, the same Python
+workflow and statistically equivalent results. This governs G1–G6 too:
+a rustFEP-only convention that QGPU does not share is a defect unless it
+repairs a QGPU defect and the deviation is documented (as BAOAB does,
+G1 amendment 2; it should be reported upstream).
+
+- **I1. Inputs.** Every `.inp` that QGPU's `Config` writes, and every key
+  and section QGPU's parser accepts for the features of G1–G6 (both the
+  underscore and the hyphen spelling), is accepted by rustFEP with the
+  same meaning. A fixture-free test feeds rustFEP the inputs that QGPU's
+  `Config.to_inp` produces for the T14/T15 templates (recorded from QGPU
+  at `cd32f09f`).
+- **I2. Python API.** Every name and argument that QGPU's `fep` package
+  (`cd32f09f`, `python/src/fep/`) uses from `qgpu` exists in `rustfep`
+  with the same semantics: `Config` fields (including `thermostat`,
+  `langevin_friction`, `langevin_seed`, `hmr`, `hmr_target_mass`,
+  `rest_scale`, `foreign_rest`), `Engine` methods (`run`,
+  `update_config`, `get_state`, `set_state`, `load_restart`, `close`,
+  `coordinates`, `log`, `n_atoms`) and `RunResult` fields. A test checks
+  the list mechanically against QGPU's source.
+- **I3. Workflow.** QGPU's replica-exchange workflow (`fep.run_hrex` at
+  `cd32f09f`, unmodified) runs with rustFEP as its engine through a
+  documented one-line switch, on the T15 Gapsys water leg of FEP_6e_1b,
+  with QGPU's REST2 layout (a REST2 branch at each end state,
+  `chain_with_rest`; `rest_ladder` unchanged). Acceptance > 0.1 for every
+  pair, and ΔG within 3 combined SE of the rustFEP T15 equilibrium result.
+  This replaces the REST2-on part of R4; HREX and REST2 are judged on
+  soft-core inputs only (user, 2026-12-10).
+- **I4. Numbers.** On the same coordinates, rustFEP (exact mode) and
+  QGPU's CPU build at `cd32f09f` (built from `git archive` as
+  `scripts/reference/qgpu_cases.py` does) agree on the potential energy
+  terms with `rest_scale` < 1 and HMR on, and on the foreign work to
+  each `[foreign_lambdas]` target with `[foreign_rest]`, within 1e-6
+  kcal/mol relative. Langevin trajectories are not compared (BAOAB is a
+  documented deviation); Berendsen dynamics are, as in T7.8.
 
 ## Process
 
@@ -190,3 +339,170 @@ from #144 (at `a0e8eb98`) to the `rustfep` package, using the in-memory
 ## Results
 
 (Recorded per item as it is evaluated: job IDs, commits and numbers.)
+
+- **Baseline** `90cf501` (contract only, code as `main`), job 35646152
+  (`gate`): fmt, clippy and the fixture-free roster pass (91 tests pass;
+  every other test fails only on its missing Q fixture).
+- **G2 4 fs experiment** (job 35704607, `4e9b440`, T14 protein edge
+  1a_1c, LINCS SETTLE, non_bond 12 unless stated; [hmr-4fs.md](hmr-4fs.md)):
+  | Arm (4 fs, HMR) | Result | mean Tfree | mean Upot (kcal/mol) |
+  | --- | --- | --- | --- |
+  | A: start without HMR, Berendsen 10 fs | crash 11 ps | | |
+  | A + velocities rescaled to HMR masses | crash 7 ps | | |
+  | B: start with HMR, Berendsen 10 fs | crash 8 ps | | |
+  | B, Berendsen 10 fs, non_bond 25 / 6 | crash 8 ps / 8 ps | | |
+  | B, SHAKE instead of LINCS | crash 7 ps | | |
+  | B, Berendsen **100 fs** | **100 ps, no hot atoms** | 299.7 K | −10070 |
+  | B, Langevin 1 / ps | 100 ps | 335.8 K | −9127 |
+  | B, Langevin 10 / ps | **400 ps, no hot atoms** | 327.8 K (max block 329.6) | −9200 |
+  | B, Langevin 100 / ps | 100 ps | 320.1 K | −7738 |
+  | control: 2 fs, no HMR, Berendsen 10 fs | 100 ps | 298.3 K | −10115 |
+
+  Findings: every crash is in a Phe/Tyr/Trp ring (CA–HA), mostly of
+  excluded-shell atoms; the start state and the pair-list interval do not
+  matter. The 10 fs Berendsen coupling is what fails: with 100 fs the run
+  is stable at 4 fs. Langevin is stable too, but the system is 22–38 K
+  too hot and its potential energy is 900–2400 kcal/mol higher, so this is
+  real heating, not a measurement artefact; it grows as the friction
+  falls. QGPU's integrator (`cpu_integrator.cpp:15-57`) applies the same
+  update as rustFEP. This is the same problem as the failed L3a (warm
+  water at 2 fs), much larger here. H3' is not met: a 30 K error is not
+  acceptable for FEP even where it stays inside ±30 K.
+- **Cause of the Langevin heating (analysis, no job).** For a harmonic mode
+  the stationary temperatures of QGPU's scheme (`v' = c1(v − dt F/m) +
+  c2 ξ`, `x' = x + dt v'`) can be computed exactly
+  (`scripts/qgpu/langevin_harmonic.py`). Its configurational temperature is
+  too high by a factor that grows with ωdt and with γdt: at ωdt = 0.8,
+  +19 % (γdt = 0.004) to +43 % (γdt = 0.4); at ωdt = 0.5, +7 % to +31 %.
+  HMR at 4 fs pushes the fastest unconstrained modes (aromatic ring
+  bends, lightened carbons) to ωdt ≈ 0.5–1, which explains +22 to +38 K and
+  the higher potential energy. BAOAB (Leimkuhler–Matthews) gives exactly
+  the right configurational temperature for every ωdt and γdt. This is a
+  defect of QGPU's integrator, ported as is.
+- **G5 R4, first run** (job 35704902, `9137a86`, T14 water edge 6a_6e,
+  12 evenly spaced windows, REST2 ladder 1 → 0.6 → 1, 80 cycles × 500
+  steps, 8 threads, fast mode, 1005 s): ΔG = −0.96 ± 0.37 kcal/mol versus
+  −1.11 ± 0.26 from the equilibrium rustFEP campaign (`fep_two_pr`,
+  z = +0.34): the ΔG part passes. The acceptance part **fails**: pairs
+  0–1 and 10–11 accept 0.000 (inner pairs 0.22–0.70), and their BAR steps
+  are +7.5 and −7.9 kcal/mol. Evenly spaced linear-λ windows leave no
+  overlap next to the end states; no round trips. See amendment 1 of G5.
+- **G2 H3'' with leap-frog BAOAB** (job 35712882, `098b523`, T14 protein
+  edge 1a_1c, HMR equilibrated with HMR on, 4 fs, LINCS SETTLE,
+  non_bond 12): **met.**
+  | Run | Tfree (after 5 ps) | Upot (kcal/mol) | hot atoms after 5 ps | speed |
+  | --- | --- | --- | --- | --- |
+  | Berendsen 100 fs (reference) | 299.57 ± 0.06 K | −10085.1 ± 3.6 | 0 | 109 ns/day |
+  | Langevin 10/ps, seed 2924 | 298.69 ± 0.09 K | −10094.5 ± 4.0 (\|z\| 1.76) | 0 | 90 ns/day |
+  | Langevin 10/ps, seed 2925 | 298.65 ± 0.08 K | −10080.5 ± 3.7 (\|z\| 0.90) | 0 | 90 ns/day |
+
+  Both seeds ran 400 ps without a crash, within ±3 K of 298 K, and with
+  Upot within 3 combined SE of the reference. The old QGPU scheme ran
+  22–38 K hot in the same setup (job 35704607). The 2 fs control without
+  HMR ran at 60 ns/day (job 35682083): HMR at 4 fs is 1.5× faster with
+  Langevin.
+- **G1 B1, B2 gate with leap-frog BAOAB** (job 35713235,
+  `feat/qgpu-baoab-hmr` `c986ec1`): fmt, clippy and the fixture-free
+  roster pass (112 tests); langevin 6/6, including
+  `b1_harmonic_and_constrained_bond_equipartition` (B1: harmonic modes and
+  LINCS/SHAKE-constrained bonds at ωdt 0.5, 0.8 and γdt 0.004, 0.4, within
+  3 SE and 2 %); hmr 5/5. The exact table (`langevin_harmonic.py`) gives
+  T_conf = T_kin = 1.000000 for the new scheme. **B1 and B2 are met.**
+- **G1 B3, first run with leap-frog BAOAB** (job 35712881, `098b523`, T14
+  water edge 1a_1c, 2 fs, 22 ps per arm): **fails** on the solvent.
+  Langevin 10/ps against Berendsen 10 fs: Tfree all 299.42 ± 0.23 vs
+  298.27 ± 0.05 K (+1.15 K, |z| 5.0); solvent 299.44 vs 298.28 K
+  (+1.17 K, |z| 5.1); solute 298.46 vs 297.94 K (passes); Upot −19436 ±
+  10 vs −19452 ± 10 kcal/mol (passes). The old QGPU scheme gave +3.15 K
+  in the solvent at 2 fs, so BAOAB removes about two thirds of it. The
+  rest is in the rigid (SETTLE) water.
+- **G1 L4, L5a, N0 with leap-frog BAOAB** (job 35712880, `098b523`):
+  **pass**; the split-versus-whole difference is 0.03–0.23 times the
+  Berendsen one.
+- **G5 R4 screen arm A** (job 35711873, 12 campaign windows, REST2 off):
+  ΔG −1.37 ± 0.31 (z −0.65); acceptance 0.025 and 0.050 at the end pairs
+  and 0.000 in the middle, as with REST2 on. REST2 is not the cause; the
+  window spacing is.
+- **G5 R4 on T15, REST2 on** (job 35715567, rest_min 0.6, otherwise as
+  above, 2503 s): acceptance **fails** at the end pairs (0.000 at λ2 0 →
+  0.053, 0.075 and 0.100 at the last two pairs; inner pairs 0.13–0.63).
+  ΔG 12.88 ± 0.27 (z −1.68) still agrees. Next to the end states the REST2
+  scale changes (1 → 0.945) in the same step as the steepest part of the
+  soft-core λ path, which removes overlap that REST2 off still has.
+  Per amendment 2, R4 is met for the HREX driver by the REST2-off run;
+  REST2 across the whole λ ladder is not useful on this leg. QGPU's later
+  workflow (b539828c) puts REST2 on a separate branch at each end state,
+  which is not part of #144.
+- **G5 R4 on T15, REST2 off** (job 35715566, `feat/qgpu-integration`
+  `5ab0c04`, FEP_6e_1b water leg, Gapsys soft-core, 20 even windows,
+  80 cycles × 500 steps, 8 threads, 1729 s): **met.** Acceptance 0.125–0.750
+  for every pair (minimum 0.125 at the last pair); ΔG = 13.19 ± 0.46
+  against 13.48 ± 0.24 kcal/mol from the rustFEP T15 equilibrium campaign
+  (z = −0.56). No round trip completed in 80 cycles; R4 does not ask for
+  one.
+- **G5 R4 screen arm C** (job 35711875, 20 campaign windows, REST2 off):
+  ΔG −1.74 ± 0.21 (z −1.88, passes); acceptance 0.28–0.83 except **0.000
+  at the middle pair** and 0.075 at the last pair. With arms A and B this
+  shows the zero-acceptance pairs do not depend on REST2 or on the window
+  count: the linear-λ crossover of a hard-core (no soft-core) FEP file.
+- **G5 R4 screen arm B** (job 35711874, 20 campaign windows, REST2 0.6):
+  ΔG −1.41 ± 0.13 (z −1.03, passes). Acceptance 0.55–0.75 for 16 of 19
+  pairs, but 0.075 and 0.050 at the end pairs (λ2 0 → 0.005 and 0.995 →
+  1) and **0.000 at the middle pair** (λ2 0.294 → 0.706), whose BAR step
+  is small (−0.31 kcal/mol). A small ΔG with zero acceptance means the
+  two windows hold different configurations: at linear λ with no
+  soft-core the end windows are catastrophe-prone (a vanishing atom's LJ
+  core collapses), and the middle pair is the linear-λ crossover. QGPU's
+  HREX is meant for soft-core (Gapsys) FEP files.
+- **Combined branch gate** (job 35711386, `feat/qgpu-integration`
+  `a9a5ee5` = G1 + G2 + G5 + G6): fmt, clippy (`-D warnings`, workspace
+  and rustfep-py) and the fixture-free roster pass (117 tests pass; every
+  other test fails only on its missing Q fixture). Integration tests:
+  rest_scale 6/6 (R1 bitwise at s = 1; R2 components, finite-difference
+  forces in all six mode/rule cases, foreign work to 1e-8, fast = exact),
+  qgpu_audit 2/2 (S2), hmr 5/5 (H1, H2, N0), langevin 5/5 (L1, L2, L4,
+  L5, N0). Python (job 35709160, `c7c866f`): 16/16 (R3, S2, A2, H1).
+- **G5 R4, second run** (job 35709161, campaign schedule, 12 windows,
+  REST2 1 → 0.6 → 1): ΔG = −1.63 ± 0.26 against −1.11 ± 0.26 (z = −1.39,
+  passes). Acceptance fails again: 0.025 and 0.050 at the end pairs
+  (Δλ = 0.01, REST scale 1 → 0.903) and **0.000 in the middle** (λ2 0.225 →
+  0.775: 12 samples of a sigmoidal schedule leave a large middle gap).
+- **G2 H3 diagnosis** (job 35682083, `4f5e1db`, T14 protein edge
+  1a_1c, from one state equilibrated at 2 fs without HMR, 100 ps per arm):
+  **H3 still fails at 4 fs.**
+  - (a) 4 fs, HMR, LINCS SETTLE: crash at step 11310 (45 ps), LINCS
+    constraint 1064 = Tyr135 CA–HA (protein, not ligand; masses 9.99 and
+    3.02). No relative-error value is printed, so LINCS diverged
+    geometrically; it did not merely miss its 1e-6 tolerance.
+  - (b) 4 fs, HMR, SHAKE SETTLE: crash at step 7283 (29 ps), SHAKE on
+    Trp264 CA–HA, an atom in the excluded shell. Both solvers fail, so the
+    cause is not LINCS-specific.
+  - (d) 3 fs, HMR, LINCS: **passes**, 100 ps, Tfree 297.9 K, no hot atoms.
+  - (e) 4 fs without HMR: crash at step 104 (relative error 2.8e-5). HMR
+    therefore extends the stable step, as intended.
+  - (ctrl) 2 fs without HMR: passes (298.4 K).
+  - Not yet tested: velocities carried unchanged from the non-HMR state
+    (hydrogen kinetic energy triples at the switch; review G2 point 2), the
+    48 fs pair-list interval at 4 fs, and whether QGPU's own HMR survives
+    4 fs on this input.
+- **G1 L4, L5a, N0** (job 35682082, `dc9575d`, T14 water edge 1a_1c,
+  8 threads): **pass.** 1 vs 8 threads bitwise identical; same seed
+  identical, different seeds differ; after 100 + 100 steps the counter is
+  200, a reset counter diverges (|dx| ≈ 2.6 Å), and the split-versus-whole
+  difference with Langevin is 0.6–3.8 times the Berendsen one (limit 10).
+- **G1 L3a/L3b** (job 35682081, `9e66b6e`+`dc9575d` scripts, T14 water
+  edge 1a_1c, 20 ps per arm, 20 blocks): **both fail.**
+  - Langevin (γ = 10/ps) excess ΔT for (2, 1, 0.5 fs): all +3.35, +1.76,
+    +1.15 K (p = 0.77); solvent +3.15, +1.81, +1.16 K (p = 0.72); solute
+    +12.79, −0.49, +0.42 K (p = 2.46). The solute excess vanishes as dt²
+    (stiff unconstrained modes); the solvent excess does not. It fits
+    ΔT ≈ 0.47 K + 1.34 K·(dt/fs), a first-order term. The leap-frog
+    dt² hypothesis of amendment 1 is refuted for the solvent.
+  - Berendsen control: a constant +0.25 to +0.30 K in the solvent at every
+    dt (SE 0.05 K, |z| 5–6); solute within 1 SE. This is the unchanged
+    Q-identical Berendsen path, so L3b's assumption was also wrong.
+  - Open: whether the first-order solvent term comes from QGPU's scheme
+    itself (noise added to the half-step velocity, then SETTLE and
+    v = Δx/dt) or from the port. Next: run QGPU's CPU path at `cd32f09f`
+    on the same input, and a pure-water box, before any change.
+
