@@ -724,6 +724,9 @@ struct IntegratorUniforms {
     ndeg_excl: f32,
     inv_dt_hi: f32,
     inv_dt_lo: f32,
+    origin_bits_lo: [u32; 3],
+    origin_bits_hi: [u32; 3],
+    pad_origin: [u32; 2],
 }
 
 #[repr(C)]
@@ -948,7 +951,7 @@ const _: () = assert!(size_of::<WpolUniformSlot>() == 256);
 const _: () = assert!(size_of::<StepIntUniform>() == 256);
 const _: () = assert!(size_of::<AtomMeta>() == 16);
 const _: () = assert!(size_of::<GpuThermoState>() == 48);
-const _: () = assert!(size_of::<IntegratorUniforms>() == 144);
+const _: () = assert!(size_of::<IntegratorUniforms>() == 176);
 const _: () = assert!(size_of::<GpuStepTemp>() == 80);
 const _: () = assert!(size_of::<GpuObsEnergies>() == 128);
 const _: () = assert!(size_of::<SettleUniforms>() == 64);
@@ -3066,6 +3069,7 @@ struct GpuResident {
     lincs_small_pipe: Pipeline,
     settle_pipe: Pipeline,
     vel_ekin_pipe: Pipeline,
+    init_ekin_pipe: Pipeline,
     temp_update_pipe: Pipeline,
     lincs_width: usize,
     lincs_single_width: usize,
@@ -3796,6 +3800,7 @@ impl MetalPairs {
         let lincs_small_pipe = compile_pipe(&resident_lib, "resident", "lincs_small_components")?;
         let settle_pipe = compile_pipe(&resident_lib, "resident", "settle_waters")?;
         let vel_ekin_pipe = compile_pipe(&resident_lib, "resident", "vel_and_ekin")?;
+        let init_ekin_pipe = compile_pipe(&resident_lib, "resident", "init_ekin")?;
         let temp_update_pipe = compile_pipe(&resident_lib, "resident", "temp_update")?;
 
         let rebuild_lib = device
@@ -3867,6 +3872,7 @@ impl MetalPairs {
                 && combine_pipe_en.maxTotalThreadsPerThreadgroup() >= 256
                 && leap_frog_pipe.maxTotalThreadsPerThreadgroup() >= 256
                 && vel_ekin_pipe.maxTotalThreadsPerThreadgroup() >= 256
+                && init_ekin_pipe.maxTotalThreadsPerThreadgroup() >= 256
                 && pp_pipe.maxTotalThreadsPerThreadgroup() >= 256
                 && pw_pipe.maxTotalThreadsPerThreadgroup() >= 256
                 && ww_pipe.maxTotalThreadsPerThreadgroup() >= 64
@@ -4166,6 +4172,7 @@ impl MetalPairs {
             lincs_small_pipe,
             settle_pipe,
             vel_ekin_pipe,
+            init_ekin_pipe,
             temp_update_pipe,
             lincs_width,
             lincs_single_width,
@@ -4183,7 +4190,7 @@ impl MetalPairs {
             int_uniforms: Shared::new(&device, 1)?,
             int_uni: IntegratorUniforms::default(),
             step_wpol_unis: Shared::new(&device, MAX_BATCH_STEPS)?,
-            step_int_unis: Shared::new(&device, MAX_BATCH_STEPS)?,
+            step_int_unis: Shared::new(&device, MAX_BATCH_STEPS + 1)?,
             step_neq_unis: Shared::new(&device, MAX_BATCH_STEPS)?,
             ke_tg: Shared::new(&device, combine_num_tg.max(1))?,
             grms_tg: Shared::new(&device, combine_num_tg.max(1))?,
@@ -13093,6 +13100,7 @@ impl MetalPairs {
         let has_constraints =
             !lincs_comps.is_empty() || !settle_ox_u32.is_empty() || !shake_comps.is_empty();
         let (inv_dt_hi, inv_dt_lo) = split_hi_lo(1.0 / p.dt);
+        let origin_bits = self.origin.map(f64::to_bits);
         self.resident.int_uni = IntegratorUniforms {
             natom: n as u32,
             nat_solute: ns as u32,
@@ -13130,6 +13138,9 @@ impl MetalPairs {
             ndeg_excl,
             inv_dt_hi,
             inv_dt_lo,
+            origin_bits_lo: origin_bits.map(|b| b as u32),
+            origin_bits_hi: origin_bits.map(|b| (b >> 32) as u32),
+            pad_origin: [0; 2],
         };
         self.resident.int_uniforms.as_mut_slice()[0] = self.resident.int_uni;
         self.resident.active = true;
@@ -13525,6 +13536,35 @@ impl MetalPairs {
     }
 
     #[allow(unsafe_code)]
+    fn encode_init_ekin(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        encoder.setComputePipelineState(&self.resident.init_ekin_pipe);
+        for (index, buffer) in [
+            &self.atoms.buf,
+            &self.resident.v_hi.buf,
+            &self.resident.v_lo.buf,
+            &self.resident.atom_meta.buf,
+            &self.resident.ke_tg.buf,
+            &self.resident.batch_error_flag.buf,
+            &self.resident.int_uniforms.buf,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // SAFETY: bindings 0..7 of `init_ekin`, offset 0, buffers owned by
+            // `self`. Reads `atoms[0..natom]`, `v_hi/v_lo[0..natom]`, and
+            // `atom_meta[0..natom]`, and writes `ke_tg[0..combine_num_tg]`.
+            unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+        }
+        encoder
+            .dispatchThreadgroups_threadsPerThreadgroup(size(self.full.combine_num_tg), size(256));
+    }
+
+    #[allow(unsafe_code)]
     fn encode_vel_and_ekin(
         &self,
         encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
@@ -13739,9 +13779,15 @@ impl MetalPairs {
         if with_qbonds && (!xv_resident || !self.resident.morse_resident) {
             self.upload_morse_state(morse);
         }
-        if !(self.resident.state_resident
-            && self.resident.last_downloaded_thermo == Some(thermo_key))
-        {
+        let thermo_resident = self.resident.state_resident
+            && self.resident.last_downloaded_thermo == Some(thermo_key);
+        if !thermo_resident {
+            // Upload the host's current `tscale` before `init_ekin + temp_update(u32::MAX)`.
+            // For every normal nonzero-KE group `temp_update` overwrites `tscale` from `ke_tg`
+            // (preserving exact GPU `Ds` bits). For a zero-KE group, `temp_update`'s init path
+            // keeps the uploaded `tscale` instead of re-applying `sqrt(1 + ratio * 1.0)`, so a
+            // mid-run residency break or overflow retry stays bit-identical to an uninterrupted
+            // run (issue #65).
             self.upload_thermo_state(
                 tscale,
                 tscale_excl,
@@ -13775,6 +13821,15 @@ impl MetalPairs {
                     obs_slot,
                     trj_slot,
                     want_grms: u32::from(want_grms),
+                    pad: [0; 60],
+                };
+            }
+            if !thermo_resident {
+                dst[MAX_BATCH_STEPS] = StepIntUniform {
+                    step_idx: u32::MAX,
+                    obs_slot: -1,
+                    trj_slot: -1,
+                    want_grms: 0,
                     pad: [0; 60],
                 };
             }
@@ -13833,6 +13888,13 @@ impl MetalPairs {
         let has_lincs_settle = self.resident.n_lincs_comps > 0 || self.resident.n_settle_waters > 0;
         let has_shake = self.resident.n_shake_small > 0 || self.resident.n_shake_general > 0;
         let n_steps = requests.len();
+
+        if !thermo_resident {
+            self.encode_init_ekin(&encoder);
+            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            self.encode_temp_update(&encoder, MAX_BATCH_STEPS * size_of::<StepIntUniform>());
+            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        }
 
         for (s, req) in requests.iter().enumerate() {
             let obs = req.observed;
@@ -17322,5 +17384,476 @@ impl MetalPairs {
             s.resident_rollbacks,
             s.gpu_list_rebuilds,
         )
+    }
+
+    /// Test-only inspection of the GPU-resident double-single (`hi + lo`) state
+    /// lost across an `f64` `.re` file round-trip (`download_*` -> `upload_*`).
+    #[cfg(test)]
+    pub(crate) fn inspect_restart_ds_loss(
+        &self,
+        cpu_tscale: (f64, f64),
+        cpu_tscale_excl: f64,
+        cpu_last_tfree: f64,
+        rwat: f64,
+        fk_wsphere: f64,
+    ) -> String {
+        let n = self.natom;
+        let origin = self.origin;
+        let atoms = &self.atoms.as_slice()[..n];
+        let mut pos_bits = 0usize;
+        let mut pos_hi = 0usize;
+        let mut pos_nz = 0usize;
+        let mut pos_max = 0.0f64;
+        let mut pos_sq = 0.0f64;
+        let mut pos_worst = (0usize, 'x', 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f64);
+        for (i, a) in atoms.iter().enumerate() {
+            for c in 0..3 {
+                let (hi, lo) = (a.hi[c], a.lo[c]);
+                let x_re = f64::from(hi) + f64::from(lo) + origin[c];
+                let rel = x_re - origin[c];
+                let hi_r = rel as f32;
+                let lo_r = (rel - f64::from(hi_r)) as f32;
+                let delta = (f64::from(hi_r) - f64::from(hi)) + (f64::from(lo_r) - f64::from(lo));
+                if hi_r.to_bits() != hi.to_bits() || lo_r.to_bits() != lo.to_bits() {
+                    pos_bits += 1;
+                }
+                if hi_r.to_bits() != hi.to_bits() {
+                    pos_hi += 1;
+                }
+                if delta != 0.0 {
+                    pos_nz += 1;
+                }
+                pos_sq += delta * delta;
+                if delta.abs() > pos_max {
+                    pos_max = delta.abs();
+                    pos_worst = (i + 1, ['x', 'y', 'z'][c], hi, lo, hi_r, lo_r, delta);
+                }
+            }
+        }
+        let pos_rms = (pos_sq / (3 * n) as f64).sqrt();
+
+        let vh_slice = &self.resident.v_hi.as_slice()[..n];
+        let vl_slice = &self.resident.v_lo.as_slice()[..n];
+        let mut vel_bits = 0usize;
+        let mut vel_hi = 0usize;
+        let mut vel_nz = 0usize;
+        let mut vel_max = 0.0f64;
+        let mut vel_sq = 0.0f64;
+        for (h, l) in vh_slice.iter().zip(vl_slice) {
+            for c in 0..3 {
+                let (vh, vl) = (h[c], l[c]);
+                let v_re = f64::from(vh) + f64::from(vl);
+                let (vh_r, vl_r) = split_hi_lo(v_re);
+                let dv = (f64::from(vh_r) - f64::from(vh)) + (f64::from(vl_r) - f64::from(vl));
+                if vh_r.to_bits() != vh.to_bits() || vl_r.to_bits() != vl.to_bits() {
+                    vel_bits += 1;
+                }
+                if vh_r.to_bits() != vh.to_bits() {
+                    vel_hi += 1;
+                }
+                if dv != 0.0 {
+                    vel_nz += 1;
+                }
+                vel_sq += dv * dv;
+                vel_max = vel_max.max(dv.abs());
+            }
+        }
+        let vel_rms = (vel_sq / (3 * n) as f64).sqrt();
+
+        let th = self.resident.thermo_state.as_slice()[0];
+        let shift = if fk_wsphere != 0.0 {
+            (f64::from(BOLTZ) * cpu_last_tfree / fk_wsphere).sqrt()
+        } else {
+            0.0
+        };
+        let th_cmp = [
+            (
+                "tscale_solute",
+                (th.tscale_solute_hi, th.tscale_solute_lo),
+                split_hi_lo(cpu_tscale.0),
+            ),
+            (
+                "tscale_solvent",
+                (th.tscale_solvent_hi, th.tscale_solvent_lo),
+                split_hi_lo(cpu_tscale.1),
+            ),
+            (
+                "tscale_excl",
+                (th.tscale_excl_hi, th.tscale_excl_lo),
+                split_hi_lo(cpu_tscale_excl),
+            ),
+            (
+                "last_tfree",
+                (th.last_tfree_hi, th.last_tfree_lo),
+                split_hi_lo(cpu_last_tfree),
+            ),
+            (
+                "r_eff",
+                (th.r_eff_hi, th.r_eff_lo),
+                split_hi_lo(rwat - shift),
+            ),
+        ];
+        let mut th_lines = Vec::new();
+        for (name, (gh, gl), (ch, cl)) in th_cmp {
+            let d = (f64::from(ch) - f64::from(gh)) + (f64::from(cl) - f64::from(gl));
+            let bits_diff = ch.to_bits() != gh.to_bits() || cl.to_bits() != gl.to_bits();
+            th_lines.push(format!(
+                "{name}: bits_diff={bits_diff}, delta={d:+.3e} (gpu=({gh:.8e},{gl:+.3e}), cpu_rst=({ch:.8e},{cl:+.3e}))"
+            ));
+        }
+
+        format!(
+            "pos (3*n={}): bits_changed={pos_bits} (hi_changed={pos_hi}, nonzero={pos_nz}), max|delta_x|={pos_max:.3e} A, rms={pos_rms:.3e} A, worst=atom {} '{}' (gpu=({:.8e},{:+.3e}) -> rst=({:.8e},{:+.3e}), delta={:+.3e} A)\n\
+             vel (3*n={}): bits_changed={vel_bits} (hi_changed={vel_hi}, nonzero={vel_nz}), max|delta_v|={vel_max:.3e}, rms={vel_rms:.3e}\n\
+             thermo: {}",
+            3 * n,
+            pos_worst.0,
+            pos_worst.1,
+            pos_worst.2,
+            pos_worst.3,
+            pos_worst.4,
+            pos_worst.5,
+            pos_worst.6,
+            3 * n,
+            th_lines.join("; "),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::input;
+    use crate::md::{CompletedGpuBatch, GpuBatchStepSpec, System};
+    use crate::topology::{
+        AtomType, Bond, BondType, Boundary, ChargeGroup, MAX_NBR_RANGE, NLJTYP, Residue, Topology,
+    };
+
+    /// Minimal 4-atom sphere (1 solute atom + 1 uncharged zero-LJ SPC water):
+    /// forces are identically zero, so any group initialized with zero velocity
+    /// keeps zero kinetic energy across every step.
+    fn zero_force_solvated_sphere() -> Topology {
+        // SPC water geometry: O-H = 1.0 A, H-H = 1.632993161855452 A (109.4712 deg).
+        let oh = 1.0_f64;
+        let half_hh = 0.816_496_580_927_726_f64;
+        let dz = (oh * oh - half_hh * half_hh).sqrt();
+        Topology {
+            version: 5.06,
+            title: "zero_ke_sphere".into(),
+            date: String::new(),
+            pdb_file: String::new(),
+            lib_files: String::new(),
+            forcefield: String::new(),
+            prm_file: String::new(),
+            ff_type: 2,
+            nat_pro: 4,
+            nat_solute: 1,
+            xtop: vec![
+                0.0,
+                0.0,
+                0.0, // solute atom 1
+                5.0,
+                0.0,
+                0.0, // water O
+                5.0 + half_hh,
+                0.0,
+                dz, // water H1
+                5.0 - half_hh,
+                0.0,
+                dz, // water H2
+            ],
+            iac: vec![1, 2, 3, 3],
+            bonds: vec![
+                Bond { i: 2, j: 3, cod: 1 },
+                Bond { i: 2, j: 4, cod: 1 },
+                Bond { i: 3, j: 4, cod: 2 },
+            ],
+            nbonds_solute: 0,
+            bond_types: vec![
+                BondType {
+                    fk: 500.0,
+                    bnd0: oh,
+                    sybyl: String::new(),
+                },
+                BondType {
+                    fk: 500.0,
+                    bnd0: 2.0 * half_hh,
+                    sybyl: String::new(),
+                },
+            ],
+            angles: Vec::new(),
+            nangles_solute: 0,
+            angle_types: Vec::new(),
+            torsions: Vec::new(),
+            ntors_solute: 0,
+            torsion_types: Vec::new(),
+            impropers: Vec::new(),
+            nimps_solute: 0,
+            imp_type: 1,
+            improper_types: Vec::new(),
+            crg: vec![0.0; 4],
+            charge_groups: vec![
+                ChargeGroup {
+                    iswitch: 1,
+                    first: 1,
+                    last: 1,
+                },
+                ChargeGroup {
+                    iswitch: 2,
+                    first: 2,
+                    last: 4,
+                },
+            ],
+            ncgp_solute: 1,
+            iuse_switch_atom: 1,
+            cgpatom: vec![1, 2, 3, 4],
+            ivdw_rule: 2,
+            el14_scale: 0.8333,
+            coulomb_constant: 332.0,
+            atom_types: vec![
+                AtomType {
+                    mass: 22.99,
+                    avdw: [0.0; NLJTYP],
+                    bvdw: [0.0; NLJTYP],
+                    name: "NA".into(),
+                    sybyl: String::new(),
+                },
+                AtomType {
+                    mass: 15.9994,
+                    avdw: [0.0; NLJTYP],
+                    bvdw: [0.0; NLJTYP],
+                    name: "OW".into(),
+                    sybyl: String::new(),
+                },
+                AtomType {
+                    mass: 1.008,
+                    avdw: [0.0; NLJTYP],
+                    bvdw: [0.0; NLJTYP],
+                    name: "HW".into(),
+                    sybyl: String::new(),
+                },
+            ],
+            lj2: Vec::new(),
+            heavy: vec![true, true, false, false],
+            n14nbrs: 0,
+            list14: vec![[false; MAX_NBR_RANGE]; 4],
+            list14long: Vec::new(),
+            nexnbrs: 3,
+            listex: vec![
+                [false; MAX_NBR_RANGE],
+                {
+                    let mut r = [false; MAX_NBR_RANGE];
+                    r[0] = true;
+                    r[1] = true;
+                    r
+                },
+                {
+                    let mut r = [false; MAX_NBR_RANGE];
+                    r[0] = true;
+                    r
+                },
+                [false; MAX_NBR_RANGE],
+            ],
+            listexlong: Vec::new(),
+            residues: vec![
+                Residue {
+                    start: 1,
+                    name: "NA".into(),
+                },
+                Residue {
+                    start: 2,
+                    name: "HOH".into(),
+                },
+            ],
+            nres_solute: 1,
+            istart_mol: vec![1, 2],
+            solvent_type: 0,
+            boundary: Boundary::Sphere {
+                rexcl_o: 20.0,
+                rexcl_i: None,
+                rwat: 20.0,
+                xpcent: [0.0; 3],
+                xwcent: [0.0; 3],
+                nexats: 0,
+                nexwat: 0,
+                excl: vec![false; 4],
+            },
+        }
+    }
+
+    /// Issue #65 (item 2): a mid-run residency break with a zero-KE thermostat
+    /// group must produce bit-identical `tscale` (and state) to an uninterrupted
+    /// GPU-resident run, for both `separate_scaling on` (zero solvent KE or zero
+    /// solute KE) and `separate_scaling off` (zero total KE).
+    #[test]
+    fn zero_ke_thermostat_init_preserves_tscale_across_residency_break() {
+        let top = zero_force_solvated_sphere();
+        let make_spec = |rebuild: bool| GpuBatchStepSpec {
+            observed: true,
+            foreign: false,
+            want_trj: false,
+            want_grms: false,
+            rebuild_lists: rebuild,
+        };
+
+        let cases: &[(&str, bool, [f64; 12])] = &[
+            (
+                "sep_zero_solvent",
+                true,
+                [
+                    0.25, -0.1, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                ],
+            ),
+            (
+                "sep_zero_solute",
+                true,
+                [
+                    0.0, 0.0, 0.0, 0.15, -0.05, 0.08, 0.15, -0.05, 0.08, 0.15, -0.05, 0.08,
+                ],
+            ),
+            ("coupled_zero_all", false, [0.0; 12]),
+        ];
+
+        for &(label, separate_scaling, v0) in cases {
+            let text = format!(
+                "\
+[MD]
+steps                     3
+stepsize                  1.0
+temperature               298.0
+bath_coupling             10.0
+random_seed               1
+initial_temperature       298.0
+constrain_solvent         on
+separate_scaling          {}
+lrf                       off
+
+[cut-offs]
+solute_solvent            10.0
+solute_solute             10.0
+solvent_solvent           10.0
+
+[sphere]
+shell_force               0.0
+shell_radius              20.0
+
+[solvent]
+radial_force              0.0
+polarization              off
+
+[intervals]
+output                    1
+non_bond                  25
+energy                    0
+trajectory                0
+
+[files]
+topology                  system.top
+final                     final.re
+",
+                if separate_scaling { "on" } else { "off" }
+            );
+            let inp = input::parse(&text).unwrap();
+
+            // Run A: uninterrupted 3-step GPU-resident batch.
+            let mut sys_a = System::try_new(&top, None, &inp).unwrap();
+            sys_a.set_metal(true).unwrap();
+            let mut xa = top.xtop.clone();
+            let mut va = v0.to_vec();
+            sys_a.begin_md_run(&mut va);
+            let _ = sys_a.temperature(&mut va);
+            sys_a.make_pair_lists(&xa);
+            assert!(sys_a.can_gpu_batch(), "{label}: expected GPU batch path");
+            let specs_a = vec![make_spec(false), make_spec(false), make_spec(false)];
+            let pa = sys_a
+                .begin_gpu_batch(0, specs_a, &xa, &va)
+                .unwrap()
+                .unwrap();
+            let CompletedGpuBatch::Raw { outcome: out_a, .. } =
+                sys_a.complete_gpu_batch(pa, &mut xa, &mut va).unwrap()
+            else {
+                panic!("{label}: uninterrupted batch rolled back");
+            };
+
+            // Run B: 1-step batch, then force residency break (`!thermo_resident`),
+            // then 2-step batch. Before the #65 fix, `init_ekin + temp_update`
+            // clobbered the zero-KE group's `tscale` back to `sqrt(1 + ratio)`.
+            let mut sys_b = System::try_new(&top, None, &inp).unwrap();
+            sys_b.set_metal(true).unwrap();
+            let mut xb = top.xtop.clone();
+            let mut vb = v0.to_vec();
+            sys_b.begin_md_run(&mut vb);
+            let _ = sys_b.temperature(&mut vb);
+            sys_b.make_pair_lists(&xb);
+            let pb1 = sys_b
+                .begin_gpu_batch(0, vec![make_spec(false)], &xb, &vb)
+                .unwrap()
+                .unwrap();
+            let CompletedGpuBatch::Raw {
+                outcome: out_b1, ..
+            } = sys_b.complete_gpu_batch(pb1, &mut xb, &mut vb).unwrap()
+            else {
+                panic!("{label}: batch 1 rolled back");
+            };
+
+            sys_b.invalidate_metal_resident_state();
+
+            let pb2 = sys_b
+                .begin_gpu_batch(1, vec![make_spec(false), make_spec(false)], &xb, &vb)
+                .unwrap()
+                .unwrap();
+            let CompletedGpuBatch::Raw {
+                outcome: out_b2, ..
+            } = sys_b.complete_gpu_batch(pb2, &mut xb, &mut vb).unwrap()
+            else {
+                panic!("{label}: batch 2 rolled back");
+            };
+
+            let ta_last = &out_a.steps[2].temperatures;
+            let tb_last = &out_b2.steps[1].temperatures;
+            // Confirm the zero-KE group's tscale actually evolved past step 0's value
+            // so a clobber back to `sqrt(1 + ratio)` would be caught.
+            if label == "sep_zero_solute" {
+                assert_ne!(
+                    ta_last.tscale_solute.to_bits(),
+                    out_b1.steps[0].temperatures.tscale_solute.to_bits(),
+                    "{label}: expected zero-KE tscale_solute to evolve across steps"
+                );
+            } else {
+                assert_ne!(
+                    ta_last.tscale_solvent.to_bits(),
+                    out_b1.steps[0].temperatures.tscale_solvent.to_bits(),
+                    "{label}: expected zero-KE tscale_solvent to evolve across steps"
+                );
+            }
+            assert_eq!(
+                ta_last.tscale_solute.to_bits(),
+                tb_last.tscale_solute.to_bits(),
+                "{label}: tscale_solute diverged across residency break ({} vs {})",
+                ta_last.tscale_solute,
+                tb_last.tscale_solute
+            );
+            assert_eq!(
+                ta_last.tscale_solvent.to_bits(),
+                tb_last.tscale_solvent.to_bits(),
+                "{label}: tscale_solvent diverged across residency break ({} vs {})",
+                ta_last.tscale_solvent,
+                tb_last.tscale_solvent
+            );
+            assert_eq!(
+                out_a.tscale.0.to_bits(),
+                out_b2.tscale.0.to_bits(),
+                "{label}: final thermo tscale_solute diverged"
+            );
+            assert_eq!(
+                out_a.tscale.1.to_bits(),
+                out_b2.tscale.1.to_bits(),
+                "{label}: final thermo tscale_solvent diverged"
+            );
+            assert_eq!(xa, xb, "{label}: positions diverged across residency break");
+            assert_eq!(
+                va, vb,
+                "{label}: velocities diverged across residency break"
+            );
+        }
     }
 }

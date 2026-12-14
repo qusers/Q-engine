@@ -12714,3 +12714,159 @@ fn metal_pl_lrf_30_checkpoint_energy_parity() {
         flip_failures.join("\n"),
     );
 }
+
+/// RC.3 / RC.5 (docs/metal-restart-continuity.md, Metal follow-up M2 + M4):
+/// With per-step software binary64 round-trip canonicalisation (`canon_pos_ds`
+/// and `canon_vel_ds` in `vel_and_ekin`) and on-GPU `thermo_state[0]` startup
+/// initialisation (`init_ekin` + `temp_update` before step 0 when `!thermo_resident`),
+/// Metal `25 + restart + k` is strictly byte-identical in `final.re` to one
+/// uninterrupted `25 + k` run for `k in {0, 1, 2, 5, 25}` on `gapsys`, `beutler`,
+/// and `linear`, while keeping Q's `f64` `.re` format unchanged. Fails on base code.
+#[test]
+fn metal_restart_lincs_reprojection_and_ds_floor() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    let top = topology::read(&fixture("solvated/thrombin.top")).unwrap();
+    let natom = top.nat_pro;
+    let start_path = fixture("solvated/thrombin_relaxed.re");
+    let mut failures = Vec::new();
+
+    let system_inp = |kind: &str, steps: usize| -> String {
+        if kind != "linear" {
+            return nonlinear_input_text(steps);
+        }
+        let meta: Value = serde_json::from_str(
+            &std::fs::read_to_string(fixture("solvated/thrombin_relaxed.json")).unwrap(),
+        )
+        .unwrap();
+        meta["input"]
+            .as_str()
+            .unwrap()
+            .replace(
+                "steps                     5001",
+                &format!("steps                     {steps}"),
+            )
+            .replace("output                    1\n", "output                    25\n")
+            .replace("energy                    0", "energy                    10")
+            .replace("trajectory                0", "trajectory                100")
+            .replace(
+                "final                     final.re",
+                "final                     final.re\nenergy                    run.en\ntrajectory                run.dcd",
+            )
+    };
+
+    for kind in ["gapsys", "beutler", "linear"] {
+        let fep_src = match kind {
+            "gapsys" => nonlinear_fep_text("GAPSYS"),
+            "beutler" => nonlinear_fep_text("BEUTLER"),
+            "linear" => std::fs::read_to_string(fixture("solvated/thrombin_mid.fep")).unwrap(),
+            _ => unreachable!(),
+        };
+        let loaded = rustfep::qdyn::Loaded {
+            fep: Some(fep::load(&fep_src, &top).unwrap()),
+            top: top.clone(),
+        };
+        let is_nonlinear = kind != "linear";
+
+        let run_segment = |tag: &str, steps: usize, restart: std::path::PathBuf| -> Vec<u8> {
+            let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "rustfep_rc3_{kind}_{tag}_{}_{id}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let inp = input::parse(&system_inp(kind, steps)).unwrap();
+            let out = rustfep::qdyn::Outputs {
+                energy: (!is_nonlinear).then(|| dir.join("run.en")),
+                trajectory: Some(dir.join("run.dcd")),
+                restart: Some(dir.join("final.re")),
+            };
+            let mut log_buf = Vec::new();
+            let finished = rustfep::qdyn::run_loaded_configured(
+                &inp,
+                &loaded,
+                rustfep::qdyn::Start::RestartFile {
+                    path: restart,
+                    name: "restart.re".into(),
+                },
+                &out,
+                |_| {},
+                &mut log_buf,
+                |sys| {
+                    sys.set_metal(true)?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let log = String::from_utf8(log_buf).unwrap();
+            assert!(
+                log.contains(&format!(
+                    "Metal GPU-resident steps: {steps} of {steps}; rollbacks: 0"
+                )),
+                "RC.3 {kind} {tag} ({steps} steps): not all steps ran GPU-resident with 0 rollbacks:\n{log}"
+            );
+            let (_, rep) = finished.system.metal_report().unwrap();
+            assert!(
+                rep.contains("0 rollbacks"),
+                "RC.3 {kind} {tag}: unexpected rollback in report:\n{rep}"
+            );
+            std::fs::read(dir.join("final.re")).unwrap()
+        };
+
+        let first25 = run_segment("first25", 25, start_path.clone());
+        let re_id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let re_dir = std::env::temp_dir().join(format!(
+            "rustfep_rc3_re_{kind}_{}_{re_id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&re_dir).unwrap();
+        let first25_path = re_dir.join("first25.re");
+        std::fs::write(&first25_path, &first25).unwrap();
+
+        let zero = run_segment("second0", 0, first25_path.clone());
+        if zero != first25 {
+            let ra = restart::Restart::read(&first25, natom, false).unwrap();
+            let rb = restart::Restart::read(&zero, natom, false).unwrap();
+            let dx0 =
+                ra.x.iter()
+                    .zip(&rb.x)
+                    .map(|(u, w)| (u - w).abs())
+                    .fold(0.0f64, f64::max);
+            failures.push(format!(
+                "{kind} Metal 25+0: 0-step restart altered final.re (max|dx|={dx0:.3e})"
+            ));
+        }
+
+        for k in [1usize, 2, 5, 25] {
+            let whole = run_segment(&format!("whole{}", 25 + k), 25 + k, start_path.clone());
+            let split = run_segment(&format!("second{k}"), k, first25_path.clone());
+            let same = whole == split;
+            let ra = restart::Restart::read(&whole, natom, false).unwrap();
+            let rb = restart::Restart::read(&split, natom, false).unwrap();
+            let dx =
+                ra.x.iter()
+                    .zip(&rb.x)
+                    .map(|(u, w)| (u - w).abs())
+                    .fold(0.0f64, f64::max);
+            let dv =
+                ra.v.iter()
+                    .zip(&rb.v)
+                    .map(|(u, w)| (u - w).abs())
+                    .fold(0.0f64, f64::max);
+            println!(
+                "RC.3 Metal {kind:7} 25+{k:<2}: byte-identical={same}, max|dx|={dx:.3e}, max|dv|={dv:.3e}"
+            );
+            if !same {
+                failures.push(format!(
+                    "{kind} Metal 25+{k}: final.re not byte-identical (max|dx|={dx:.3e}, max|dv|={dv:.3e})"
+                ));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "Metal restart continuity check failed:\n{}",
+        failures.join("\n")
+    );
+}

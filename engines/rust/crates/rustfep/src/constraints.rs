@@ -343,6 +343,22 @@ impl Constraints {
         Ok(excluded)
     }
 
+    /// True when no LINCS constraints exist or every LINCS constraint's
+    /// relative bond-length error in `x` is finite and within the step
+    /// solver's tolerance (`l.tolerance`, `1e-6` in qdyn).
+    pub fn lincs_satisfied(&self, x: &[f64]) -> bool {
+        match &self.lincs {
+            None => true,
+            Some(l) => {
+                if l.is_empty() {
+                    return true;
+                }
+                let (err, _, finite) = l.measure(x);
+                finite && err <= l.tolerance
+            }
+        }
+    }
+
     /// The initial LINCS projection of the starting coordinates
     /// (`init_constraints`), when LINCS is active.
     pub fn project_initial(&mut self, x: &mut [f64]) -> Result<(), String> {

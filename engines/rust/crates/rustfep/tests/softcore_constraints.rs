@@ -114,10 +114,19 @@ fn compare(case: &str, dir: &Path, frames: &[rustfep::energy_table::Frame], name
 
 /// SC4: rustFEP's run of the case's own input writes Q's trajectory and
 /// restart, and its energy table holds Q's energy and foreign-work files.
+fn oracle_run_input(case: &str) -> String {
+    let t = text(case, "run.inp");
+    if matches!(case, "rst_adaptive" | "rst_zero") {
+        t.replacen("[MD]\n", "[MD]\nlincs_reproject_restart on\n", 1)
+    } else {
+        t
+    }
+}
+
 fn run(case: &str) {
     let dir = scratch("run", case);
     let summary = qdyn::run_with(
-        &text(case, "run.inp"),
+        &oracle_run_input(case),
         &dir,
         &mut std::io::sink(),
         collect(),
@@ -477,11 +486,11 @@ fn sc6_restarts_match_q() {
 fn sc6_restarts_from_state_match_q() {
     for case in ["rst_adaptive", "rst_zero"] {
         let dir = scratch("state", case);
-        let inp = input::parse(&text(case, "run.inp")).unwrap();
+        let inp = input::parse(&oracle_run_input(case)).unwrap();
         let loaded = qdyn::load(&inp, &dir).unwrap();
         // The state as the adaptive input reads the restart file: its
         // offsets are those of the file whichever case runs from it.
-        let adaptive = input::parse(&text("rst_adaptive", "run.inp")).unwrap();
+        let adaptive = input::parse(&oracle_run_input("rst_adaptive")).unwrap();
         let (state, _) = qdyn::initial_state(
             &adaptive,
             &loaded,
