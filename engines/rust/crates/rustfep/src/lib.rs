@@ -10,6 +10,7 @@ pub mod energy_table;
 pub mod fep;
 pub mod foreign_bar;
 pub mod fortran;
+pub mod hmr;
 pub mod input;
 pub mod lincs;
 pub mod lrf;

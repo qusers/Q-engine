@@ -71,20 +71,28 @@ pub struct OffDiagonal {
     pub rkl: f64,
 }
 
-/// `pot_energy`'s q-atom summary: `EQ` per state, with Q's summation
-/// order for `qx` and `total`.
+/// `pot_energy`'s q-atom summary: `EQ` per state, unweighted by λ but
+/// at the source REST2 scale. The raw terms in `e` stay available for
+/// recombination at foreign scales.
 pub fn q_state_energies(e: &Energies, lambdas: &[f64]) -> Vec<QStateEnergies> {
     lambdas
         .iter()
         .enumerate()
         .map(|(s, &lambda)| {
-            let q = e.q_bonded.get(s).copied().unwrap_or([0.0; 4]);
+            let mut q = e.q_bonded.get(s).copied().unwrap_or([0.0; 4]);
             let pair = e.q.get(s).copied().unwrap_or_default();
-            let qq = (pair.qq_el, pair.qq_vdw);
-            let qp = (pair.qp_el, pair.qp_vdw);
-            let qw = e.qw.get(s).copied().unwrap_or((0.0, 0.0));
+            let mut qq = (pair.qq_el, pair.qq_vdw);
+            let mut qp = (pair.qp_el, pair.qp_vdw);
+            let mut qw = e.qw.get(s).copied().unwrap_or((0.0, 0.0));
             let restraint = e.restraints.states.get(s).copied().unwrap_or(0.0);
-            let qx = (qq.0 + qp.0 + qw.0, qq.1 + qp.1 + qw.1);
+            let r = e.rest_scale;
+            let qx = r.qx(pair, qw);
+            if r.is_scaled() {
+                q[2] *= r.full;
+                qq = (r.full * qq.0, r.full * qq.1);
+                qp = (r.half * qp.0, r.half * qp.1);
+                qw = (r.half * qw.0, r.half * qw.1);
+            }
             let mut total = q[0] + q[1] + q[2] + q[3] + qx.0 + qx.1 + restraint;
             if let Some(b) = e.born.get(s) {
                 total += b;

@@ -203,13 +203,13 @@ fn get_fep_refusals() {
         &with(&|i| i.lambdas = vec![1.5, -0.5]),
         "must be in [0,1] and sum to one",
     );
-    // Linear (STANDARD) soft-core with foreign targets.
+    // Linear (STANDARD) soft-core with foreign targets is allowed since G5
+    // (exact algebraic recombination for HREX/REST2); verify it is accepted.
     let standard = fep.replace("softcore_method gapsys", "softcore_method STANDARD");
-    sys_err(
-        top,
-        &standard,
-        &with(&|i| i.foreign_lambdas = vec![0.5]),
-        "[foreign_lambdas] currently requires nonlinear softcore",
+    let f_std = fep::load(&standard, top).unwrap();
+    assert!(
+        System::try_new(top, Some(&f_std), &with(&|i| i.foreign_lambdas = vec![0.5])).is_ok(),
+        "STANDARD FEP with [foreign_lambdas] should be accepted (G5)"
     );
     // No [change_atoms] (and no [softcore], which needs it).
     let cut = |t: &str, from: &str, to: &str| {
@@ -284,11 +284,16 @@ fn get_fep_refusals() {
         &with(&|i| i.iene_cycle = 5),
         "production energy output requires [foreign_lambdas] direct-H targets",
     );
-    sys_err(
-        top,
-        fep,
-        &with(&|i| i.foreign_lambdas = vec![0.0, 1.0]),
-        "[foreign_lambdas] must include the source state-2 weight",
+    // G7 I1/I3: QGPU allows [foreign_lambdas] without listing the source state-2 weight.
+    let f_nl = fep::load(fep, top).unwrap();
+    assert!(
+        System::try_new(
+            top,
+            Some(&f_nl),
+            &with(&|i| i.foreign_lambdas = vec![0.0, 1.0])
+        )
+        .is_ok(),
+        "[foreign_lambdas] without source weight should be accepted (G7)"
     );
     sys_err(
         top,
@@ -416,10 +421,14 @@ fn qdyn_input_refusals() {
         &text.replace("\n0.9999\n", "\n0.5\n"),
         "duplicate [foreign_lambdas] entry 4",
     );
-    input_err(
-        &text
-            .replace("energy 5\n", "energy 0\n")
-            .replace("energy run.en\n", ""),
-        "[foreign_lambdas] requires energy output",
+    // G7 I1/I3: QGPU allows [foreign_lambdas] with energy=0 (final_foreign_work only).
+    assert!(
+        input::parse(
+            &text
+                .replace("energy 5\n", "energy 0\n")
+                .replace("energy run.en\n", ""),
+        )
+        .is_ok(),
+        "[foreign_lambdas] with energy=0 should be accepted (G7)"
     );
 }

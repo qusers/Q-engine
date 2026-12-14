@@ -129,12 +129,28 @@ impl QBonded {
         d: &mut [f64],
         morse: &mut MorseState,
     ) -> StateEnergies {
+        self.state_rest(state, lambda, 1.0, x, d, morse)
+    }
+
+    /// [`Self::state`] with REST2 torsion scaling (`rest_full`): Q torsions
+    /// (and their coupled Morse gradients) scale their forces by `rest_full`,
+    /// while the returned per-state torsion energy remains raw (unscaled).
+    #[allow(clippy::too_many_arguments)]
+    pub fn state_rest(
+        &self,
+        state: usize,
+        lambda: f64,
+        rest_full: f64,
+        x: &[f64],
+        d: &mut [f64],
+        morse: &mut MorseState,
+    ) -> StateEnergies {
         let b = self.qbond(state, lambda, x, d, morse);
         let mut a = self.qangle(state, lambda, x, d, morse);
         if self.charmm {
             a = self.qurey_bradley(state, lambda, x, d, morse, a);
         }
-        let t = self.qtorsion(state, lambda, x, d, morse);
+        let t = self.qtorsion(state, lambda, rest_full, x, d, morse);
         let i = self.qimproper(state, lambda, x, d, morse);
         [b, a, t, i]
     }
@@ -306,8 +322,17 @@ impl QBonded {
         e
     }
 
-    fn qtorsion(&self, s: usize, lambda: f64, x: &[f64], d: &mut [f64], m: &MorseState) -> f64 {
+    fn qtorsion(
+        &self,
+        s: usize,
+        lambda: f64,
+        rest_full: f64,
+        x: &[f64],
+        d: &mut [f64],
+        m: &MorseState,
+    ) -> f64 {
         let mut e = 0.0;
+        let weight = lambda * rest_full;
         for (ip, t) in self.torsions.iter().enumerate() {
             let ic = t.cod[s];
             if ic <= 0 {
@@ -320,7 +345,7 @@ impl QBonded {
             let (sin, cos) = crate::bonded::sin_cos(arg);
             let pe = p.fk * (1.0 + cos);
             e += pe * gamma;
-            let dv = -(p.rmult * p.fk * sin * gamma * lambda);
+            let dv = -(p.rmult * p.fk * sin * gamma * weight);
             if g.near_plane() {
                 g.apply_planar(&t.atoms, dv, d);
             } else if self.qgpu_singularity {
@@ -329,7 +354,8 @@ impl QBonded {
             } else {
                 g.apply(&t.atoms, dv, d);
             }
-            self.add_morse(bond, pe, d, m);
+            // The Morse derivative already contains lambda, not the REST2 scale.
+            self.add_morse(bond, pe * rest_full, d, m);
         }
         e
     }

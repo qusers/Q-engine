@@ -456,6 +456,68 @@ use no_metal::{
 /// Q's `boltz` (default `REAL`).
 pub const BOLTZ: f32 = 0.001986;
 
+/// REST2 Hamiltonian scaling factor `s = T_0 / T_eff ∈ (0, 1]` (QGPU PR #144).
+///
+/// Q–Q nonbonded pairs, Q torsions, and topology torsions whose four atoms are
+/// all in the Q region scale by `full = s`; Q–P and Q–W nonbonded pairs scale
+/// by `half = sqrt(s)`. At `s = 1` every term is untouched.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RestScale {
+    pub full: f64,
+    pub half: f64,
+}
+
+impl Default for RestScale {
+    fn default() -> Self {
+        Self {
+            full: 1.0,
+            half: 1.0,
+        }
+    }
+}
+
+impl RestScale {
+    pub fn new(scale: f64) -> Self {
+        if scale == 1.0 {
+            Self::default()
+        } else {
+            Self {
+                full: scale,
+                half: scale.sqrt(),
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_scaled(self) -> bool {
+        self.full != 1.0
+    }
+
+    /// Q-X in the order used for the simulation potential. At unit
+    /// scale preserve Q's (QQ + QP) + QW, even under cancellation.
+    #[inline]
+    pub(crate) fn qx(self, p: QEnergies, qw: (f64, f64)) -> (f64, f64) {
+        if self.is_scaled() {
+            (
+                self.full * p.qq_el + self.half * (p.qp_el + qw.0),
+                self.full * p.qq_vdw + self.half * (p.qp_vdw + qw.1),
+            )
+        } else {
+            (p.qq_el + p.qp_el + qw.0, p.qq_vdw + p.qp_vdw + qw.1)
+        }
+    }
+
+    /// Factor for an interaction involving `n_q` Q atoms (0, 1, or 2).
+    #[inline]
+    pub fn pair(self, n_q: u8) -> f64 {
+        match n_q {
+            2 => self.full,
+            1 => self.half,
+            _ => 1.0,
+        }
+    }
+}
+
 /// Energies of one force evaluation (Q's `E` and `EQ`).
 #[derive(Debug, Clone, Default)]
 pub struct Energies {
@@ -491,6 +553,12 @@ pub struct Energies {
     /// Q branch foreign-Hamiltonian work of an energy step (energy-table
     /// columns `W_k`, docs/foreign-work-table.md).
     pub foreign: Option<ForeignRow>,
+    /// Unscaled energy of topology torsions whose four atoms are all Q atoms
+    /// (REST2, QGPU PR #144). Included in `torsion` scaled by `rest_scale.full`.
+    /// Absent if this run tracked no scaled source or foreign Hamiltonian.
+    pub rest_tor: Option<f64>,
+    /// Active REST2 scale of this evaluation (`1.0` when unscaled).
+    pub rest_scale: RestScale,
 }
 
 /// The λ-weighted totals `pot_energy` forms at its end (`E%q`, `E%qx`,
@@ -510,23 +578,55 @@ pub struct Totals {
 }
 
 impl Energies {
+    /// Per-state Q energy evaluated at REST2 scale `rest` (unweighted by λ;
+    /// matches `q_state_energies` at the source scale).
+    pub fn state_energy(&self, s: usize, rest: RestScale) -> f64 {
+        let q = self.q_bonded.get(s).copied().unwrap_or([0.0; 4]);
+        let p = self.q.get(s).copied().unwrap_or_default();
+        let qw = self.qw.get(s).copied().unwrap_or((0.0, 0.0));
+        let restraint = self.restraints.states.get(s).copied().unwrap_or(0.0);
+        let (qx0, qx1) = rest.qx(p, qw);
+        let mut total = q[0] + q[1] + rest.full * q[2] + q[3] + qx0 + qx1 + restraint;
+        if let Some(&b) = self.born.get(s) {
+            total += b;
+        }
+        total
+    }
+
     /// The end of `pot_energy`: Q-state summary and total energy.
     pub fn totals(&self, lambdas: &[f64]) -> Totals {
         let mut t = Totals {
             protein: self.restraints.protein,
             ..Totals::default()
         };
-        for (s, &l) in lambdas.iter().enumerate() {
-            let q = self.q_bonded.get(s).copied().unwrap_or([0.0; 4]);
-            let p = self.q.get(s).copied().unwrap_or_default();
-            let qw = self.qw.get(s).copied().unwrap_or((0.0, 0.0));
-            let qx = (p.qq_el + p.qp_el + qw.0, p.qq_vdw + p.qp_vdw + qw.1);
-            for k in 0..4 {
-                t.q[k] += q[k] * l;
+        let r = self.rest_scale;
+        if !r.is_scaled() {
+            for (s, &l) in lambdas.iter().enumerate() {
+                let q = self.q_bonded.get(s).copied().unwrap_or([0.0; 4]);
+                let p = self.q.get(s).copied().unwrap_or_default();
+                let qw = self.qw.get(s).copied().unwrap_or((0.0, 0.0));
+                let qx = r.qx(p, qw);
+                for k in 0..4 {
+                    t.q[k] += q[k] * l;
+                }
+                t.qx.0 += qx.0 * l;
+                t.qx.1 += qx.1 * l;
+                t.protein += self.restraints.states.get(s).copied().unwrap_or(0.0) * l;
             }
-            t.qx.0 += qx.0 * l;
-            t.qx.1 += qx.1 * l;
-            t.protein += self.restraints.states.get(s).copied().unwrap_or(0.0) * l;
+        } else {
+            for (s, &l) in lambdas.iter().enumerate() {
+                let q = self.q_bonded.get(s).copied().unwrap_or([0.0; 4]);
+                let p = self.q.get(s).copied().unwrap_or_default();
+                let qw = self.qw.get(s).copied().unwrap_or((0.0, 0.0));
+                let qx = r.qx(p, qw);
+                t.q[0] += q[0] * l;
+                t.q[1] += q[1] * l;
+                t.q[2] += r.full * q[2] * l;
+                t.q[3] += q[3] * l;
+                t.qx.0 += qx.0 * l;
+                t.qx.1 += qx.1 * l;
+                t.protein += self.restraints.states.get(s).copied().unwrap_or(0.0) * l;
+            }
         }
         t.restraint = self.fix + self.shell + t.protein + self.radial + self.water_pol;
         t.potential = self.bond
@@ -593,6 +693,8 @@ pub struct System {
     pub constraints: Constraints,
     pub lambdas: Vec<f64>,
     pub mass: Vec<f64>,
+    /// HMR summary when `[MD] hmr on` (`None` when off, so N0 logs stay unchanged).
+    hmr_report: Option<crate::hmr::HmrReport>,
     pub rcpp: f64,
     pub rcpw: f64,
     pub rcww: f64,
@@ -678,7 +780,9 @@ pub struct System {
     /// Q branch per-state exterior Born energies (empty when off).
     pub born: Vec<f64>,
     /// Q branch foreign-Hamiltonian targets (`[foreign_lambdas]`).
-    pub foreign: Option<Foreign>,
+    pub(crate) foreign: Option<Foreign>,
+    /// REST2 Hamiltonian scaling factor (`[MD] rest_scale`, default 1.0).
+    rest_scale: RestScale,
     /// The opt-in Metal path (`docs/metal.md`): the solute–solute,
     /// solute–water and water–water kernels of the fast mode on the GPU.
     gpu: Option<MetalPairs>,
@@ -2369,6 +2473,12 @@ impl ExcludedThermostat {
 }
 
 impl System {
+    /// Repartitioning selected when building the system. The same setting
+    /// controls whether enabling Metal is allowed.
+    pub fn hmr_report(&self) -> Option<&crate::hmr::HmrReport> {
+        self.hmr_report.as_ref()
+    }
+
     /// [`Self::try_new`], panicking if the requested Metal path cannot be
     /// set up.
     pub fn new(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> System {
@@ -2389,7 +2499,59 @@ impl System {
         Ok(sys)
     }
 
+    /// Check new settings before a persistent engine adopts them. Recheck
+    /// constraint construction only if its inputs changed, without allocating
+    /// a new pair list or opening a device.
+    pub fn validate_update(
+        top: &Topology,
+        fep: Option<&Fep>,
+        old: &QdynInput,
+        inp: &QdynInput,
+    ) -> Result<(), String> {
+        nonlinear::check(top, fep, inp)?;
+        if !inp.periodic && crate::par::metal() {
+            if inp.hmr {
+                return Err("the Metal path does not support HMR; use the CPU".into());
+            }
+            if inp.uses_rest2() {
+                return Err("the Metal path does not support REST2; use the CPU".into());
+            }
+            if !inp.foreign_lambdas.is_empty()
+                && fep.is_some_and(|f| !f.softcore_method.nonlinear())
+            {
+                return Err(
+                    "the Metal path does not support linear foreign work; use the CPU".into(),
+                );
+            }
+        }
+        let (masses, _) = crate::hmr::atom_masses(top, fep, inp)?;
+        InputRestraints::validate(top, inp)?;
+        if old.constraint_rules != inp.constraint_rules
+            || old.solute_constraint != inp.solute_constraint
+            || old.solvent_constraint != inp.solvent_constraint
+            || old.shake_solute != inp.shake_solute
+            || old.shake_solvent != inp.shake_solvent
+            || old.shake_hydrogens != inp.shake_hydrogens
+            || old.hmr != inp.hmr
+            || old.hmr_target_mass != inp.hmr_target_mass
+            || (old.lambdas != inp.lambdas && fep.is_some_and(|f| !f.shake.is_empty()))
+        {
+            let periodic;
+            let excl = match &top.boundary {
+                Boundary::Sphere { excl, .. } => excl,
+                Boundary::Periodic { .. } => {
+                    periodic = vec![false; top.nat_pro];
+                    &periodic
+                }
+            };
+            Constraints::build(top, fep, inp, excl, &masses)?;
+        }
+        Ok(())
+    }
+
     fn new_cpu(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> Result<System, String> {
+        // HMR checks one-based bond and FEP indices before constructing pair lists.
+        let (mass, hmr_report) = crate::hmr::atom_masses(top, fep, inp)?;
         let q_atoms: Vec<usize> = fep.map_or(Vec::new(), |f| {
             f.iqseq.iter().map(|&a| a as usize - 1).collect()
         });
@@ -2398,7 +2560,7 @@ impl System {
             sp.apply_special_exclusions(f).expect("special exclusions");
         }
         // init_shake (Q main) or init_constraints (Q dev rules).
-        let built = Constraints::build(top, fep, inp, &sp.excl)?;
+        let built = Constraints::build(top, fep, inp, &sp.excl, &mass)?;
         let (shake, constraints, detail_temps) =
             (built.shake, built.constraints, built.detail_temps);
         let removed: Vec<usize> = shake
@@ -2457,13 +2619,8 @@ impl System {
         let restraints = if matches!(top.boundary, Boundary::Periodic { .. }) {
             SphereRestraints::periodic(top)
         } else {
-            SphereRestraints::new(top, &sp, &settings)
+            SphereRestraints::with_masses(top, &sp, &settings, &mass)
         };
-        let mass: Vec<f64> = top
-            .iac
-            .iter()
-            .map(|&t| top.atom_types[t as usize - 1].mass)
-            .collect();
         let (rexcl_o, xpcent, pbc) = match &top.boundary {
             Boundary::Sphere {
                 rexcl_o, xpcent, ..
@@ -2495,12 +2652,12 @@ impl System {
             let mut istart_mol: Vec<usize> =
                 top.istart_mol.iter().map(|&m| m as usize - 1).collect();
             istart_mol.push(natom);
-            let mass: Vec<f64> = shake.winv.iter().map(|&w| f64::from(1.0f32 / w)).collect();
+            let pbc_mass: Vec<f64> = shake.winv.iter().map(|&w| f64::from(1.0f32 / w)).collect();
             let mol_mass = (0..istart_mol.len() - 1)
                 .map(|m| {
                     let mut t = 0.0;
                     for j in istart_mol[m]..istart_mol[m + 1] {
-                        t += top.atom_types[top.iac[j] as usize - 1].mass;
+                        t += mass[j];
                     }
                     1.0 / t
                 })
@@ -2510,7 +2667,7 @@ impl System {
                 rigid_box_center: inp.rigid_box_center,
                 put_solute: inp.put_solute_back_in_box,
                 put_solvent: inp.put_solvent_back_in_box,
-                mass,
+                mass: pbc_mass,
                 mol_mass,
                 istart_mol,
             }
@@ -2558,11 +2715,21 @@ impl System {
                 q_compat: l.q_compat,
             }),
             born,
-            foreign: (!inp.foreign_lambdas.is_empty()).then(|| Foreign {
-                mode: inp.foreign_mode,
-                targets: inp.foreign_lambdas.clone(),
-                iene_cycle: inp.iene_cycle.max(1) as usize,
+            foreign: (!inp.foreign_lambdas.is_empty()).then(|| {
+                let rest = if inp.foreign_rest.is_empty() {
+                    vec![RestScale::default(); inp.foreign_lambdas.len()]
+                } else {
+                    let fr = &inp.foreign_rest;
+                    fr.iter().map(|&s| RestScale::new(s)).collect()
+                };
+                Foreign {
+                    mode: inp.foreign_mode,
+                    targets: inp.foreign_lambdas.clone(),
+                    rest,
+                    iene_cycle: inp.iene_cycle.max(0) as usize,
+                }
             }),
+            rest_scale: RestScale::new(inp.rest_scale_value()),
             dlambda: 0.0,
             du_dlambda: 0.0,
             du_dlambda_linear: 0.0,
@@ -2582,9 +2749,10 @@ impl System {
             q,
             morse: MorseState::new(nqb),
             restraints,
-            input_restraints: InputRestraints::new(top, inp).expect("input restraints"),
+            input_restraints: InputRestraints::with_masses(top, inp, &mass)?,
             lambdas: inp.lambdas.clone(),
             mass,
+            hmr_report,
             rcpp: inp.rcpp,
             rcpw: inp.rcpw,
             rcww: inp.rcww,
@@ -2823,6 +2991,7 @@ impl System {
         };
         // Q branch: foreign works before the coordinates advance.
         if let Some(fw) = &self.foreign
+            && fw.iene_cycle > 0
             && istep.is_multiple_of(fw.iene_cycle)
             && istep > 0
         {
@@ -3058,7 +3227,7 @@ impl System {
         crate::par::profile::add(8, t_upd);
         let error = match rl {
             Ok(e) => e,
-            Err(f) => return Some(Err(f.message())),
+            Err(f) => return Some(Err(lincs.failure_message(f))),
         };
         if error > crate::lincs::FATAL_ERROR {
             return Some(Err(format!(

@@ -6,9 +6,10 @@ from pathlib import Path
 
 from . import _native
 from .energy import RunResult
+from .errors import QgpuError
 
 
-class QfepError(RuntimeError):
+class QfepError(QgpuError):
     """qfep stopped (as `rustfep qfep` terminates abnormally); .output has its report so far."""
 
     def __init__(self, message, output):
@@ -23,6 +24,7 @@ def qfep(inp, energies: Mapping[str, object] | None = None, workdir=None,
     inp:      the qfep input (its text, or a path to it).
     energies: energy files by the names the input lists, each a RunResult, bytes, or a
               path; names not given are read from workdir (default: the current folder).
+              REST2 runs are unsupported. Q record bytes cannot identify their scales.
     energies_csv: True (the command's default): Q dev's qfep, which writes energies.csv
               into workdir as `rustfep qfep` does in its folder; a path: write it there;
               False: Q main's qfep and no energies.csv (`rustfep qfep --no-energies-csv`).
@@ -33,6 +35,8 @@ def qfep(inp, energies: Mapping[str, object] | None = None, workdir=None,
     files = {}
     for name, e in (energies or {}).items():
         if isinstance(e, RunResult):
+            if e.has_rest:
+                raise QfepError(f"{name}: qfep cannot reconstruct REST2 Hamiltonians", "")
             files[name] = e.energy_file_bytes()
         elif isinstance(e, (bytes, bytearray)):
             files[name] = bytes(e)

@@ -25,6 +25,7 @@ pub fn replay(sys: &mut System, top: &Topology, fep: &Fep, inp: &QdynInput, meta
             strict: false,
             ..ShakeOwners::main()
         },
+        &sys.mass,
     );
     assert_eq!(sys.shake.constraints(), old.constraints());
     assert_eq!(sys.shake.removed_bonds, old.removed_bonds);

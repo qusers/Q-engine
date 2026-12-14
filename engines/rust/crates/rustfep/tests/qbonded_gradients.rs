@@ -125,6 +125,26 @@ fn morse_product_rule() {
 }
 
 #[test]
+fn rest_torsion_morse_product_rule() {
+    let scale = 0.5;
+    let lambda = 0.375;
+    let q = morse_terms(0);
+    let mut reference = q.clone();
+    reference.torsion_types[0].fk *= scale;
+    let x = positions(1.75);
+    let mut d = [0.; 18];
+    let e = q.state_rest(0, lambda, scale, &x, &mut d, &mut MorseState::new(1));
+    let (want, expected) = evaluate(&reference, &x, 0, lambda, &mut MorseState::new(1));
+    assert_ne!(want[2], 0.);
+    assert_eq!([e[0], e[1], scale * e[2], e[3]], want);
+    // The Morse pair is separate from the torsion; compare both factors.
+    for (&g, r) in d.iter().zip(expected) {
+        assert!((g - r).abs() <= 1e-12 * (1. + r.abs()));
+    }
+    check_derivative(&reference, &x, lambda);
+}
+
+#[test]
 fn absent_morse_bond_is_dissociated() {
     for flag in [0, 1] {
         let mut q = morse_terms(flag);

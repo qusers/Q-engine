@@ -251,6 +251,14 @@ fn pair_general(
     (vel, va, (dv_lj + dv_el) * lam)
 }
 
+// The fast inner kernels use a single weight for both forces and exact
+// overlap checks. If REST2 would move an active state across the overlap
+// threshold, keep the physical lambda and the force scale separate in the
+// general kernel. This only happens at near-zero state weights.
+fn needs_unscaled_overlap_check(lambdas: &[f64], rest_half: f64) -> bool {
+    rest_half != 1.0 && lambdas.iter().any(|&l| l > 1e-12 && l * rest_half <= 1e-12)
+}
+
 impl Nonlinear {
     /// Whether the fast Q–ordinary kernel takes partner type `jt`.
     pub(crate) fn fast_qp_type_ok(&self, jt: usize) -> bool {
@@ -274,10 +282,31 @@ impl Nonlinear {
         d: &mut [f64],
         eq: &mut [QEnergies],
     ) {
+        self.qp_energy_fast_rest(qp, sp, list, has_q14, lambdas, 1.0, x, d, eq);
+    }
+
+    /// REST2-aware [`Self::qp_energy_fast`]: scales Q–P forces by `rest_half`
+    /// (per-state energies stay raw).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qp_energy_fast_rest(
+        &self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        list: &[QPPair],
+        has_q14: &[bool],
+        lambdas: &[f64],
+        rest_half: f64,
+        x: &[f64],
+        d: &mut [f64],
+        eq: &mut [QEnergies],
+    ) {
+        if needs_unscaled_overlap_check(lambdas, rest_half) {
+            return self.qp_energy_rest(qp, sp, list, lambdas, rest_half, x, d, eq);
+        }
         if self.method.beutler() {
-            self.qp_fast_impl::<true, true>(qp, sp, list, has_q14, lambdas, x, d, eq);
+            self.qp_fast_impl::<true, true>(qp, sp, list, has_q14, lambdas, rest_half, x, d, eq);
         } else {
-            self.qp_fast_impl::<false, true>(qp, sp, list, has_q14, lambdas, x, d, eq);
+            self.qp_fast_impl::<false, true>(qp, sp, list, has_q14, lambdas, rest_half, x, d, eq);
         }
     }
 
@@ -297,9 +326,13 @@ impl Nonlinear {
     ) {
         let mut empty = [];
         if self.method.beutler() {
-            self.qp_fast_impl::<true, false>(qp, sp, list, has_q14, lambdas, x, &mut empty, eq);
+            self.qp_fast_impl::<true, false>(
+                qp, sp, list, has_q14, lambdas, 1.0, x, &mut empty, eq,
+            );
         } else {
-            self.qp_fast_impl::<false, false>(qp, sp, list, has_q14, lambdas, x, &mut empty, eq);
+            self.qp_fast_impl::<false, false>(
+                qp, sp, list, has_q14, lambdas, 1.0, x, &mut empty, eq,
+            );
         }
     }
 
@@ -492,6 +525,7 @@ impl Nonlinear {
         list: &[QPPair],
         has_q14: &[bool],
         lambdas: &[f64],
+        rest_half: f64,
         x: &[f64],
         d: &mut [f64],
         eq: &mut [QEnergies],
@@ -547,7 +581,7 @@ impl Nonlinear {
                     end += 1;
                 }
                 if GRAD {
-                    self.qp_energy(qp, sp, &list[idx..end], lambdas, x, d, eq);
+                    self.qp_energy_rest(qp, sp, &list[idx..end], lambdas, rest_half, x, d, eq);
                 } else {
                     if fallback_d.len() < x.len() {
                         fallback_d.resize(x.len(), 0.0);
@@ -568,7 +602,11 @@ impl Nonlinear {
             };
             let mut dj = [[0.0f64; 4]; 3];
             for s in 0..ns {
-                let lam = lambdas[s];
+                let lam = if rest_half == 1.0 {
+                    lambdas[s]
+                } else {
+                    lambdas[s] * rest_half
+                };
                 let st = &fq.states[s];
                 let nc = packed[s].len();
                 let rows = &st.lj4[jt * nc..(jt + 1) * nc];
@@ -1288,6 +1326,26 @@ impl Nonlinear {
         x: &[f64],
         d: &mut [f64],
     ) -> Vec<(f64, f64)> {
+        self.qw_energy_fast_rest(qp, sp, sv, list, lambdas, 1.0, x, d)
+    }
+
+    /// REST2-aware [`Self::qw_energy_fast`]: builds/caches soft-core radii at
+    /// true `lambdas` and scales Q–W forces by `rest_half`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qw_energy_fast_rest(
+        &self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        sv: &crate::solvent::Solvent,
+        list: &[usize],
+        lambdas: &[f64],
+        rest_half: f64,
+        x: &[f64],
+        d: &mut [f64],
+    ) -> Vec<(f64, f64)> {
+        if needs_unscaled_overlap_check(lambdas, rest_half) {
+            return self.qw_energy_rest(qp, sp, sv, list, lambdas, rest_half, x, d);
+        }
         let built;
         let tables = match self.fast_qw.get() {
             Some(t) if t.lambdas == lambdas => t,
@@ -1300,17 +1358,26 @@ impl Nonlinear {
                 &built
             }
         };
+        let eff_buf: Vec<f64>;
+        let force_lam = if rest_half == 1.0 {
+            lambdas
+        } else {
+            eff_buf = lambdas.iter().map(|&l| l * rest_half).collect();
+            &eff_buf
+        };
         #[cfg(target_arch = "x86_64")]
         if list.len() >= 4 && std::arch::is_x86_feature_detected!("avx") {
             // SAFETY: CPU and OS support the AVX instructions in nonlinear().
             #[allow(unsafe_code)]
-            return unsafe { qw_avx::nonlinear(self, tables, list, lambdas, x, d) };
+            return unsafe { qw_avx::nonlinear(self, tables, list, force_lam, x, d) };
         }
         match (self.method.beutler(), tables.h_lj) {
-            (true, true) => self.qw_fast_impl::<true, true, true>(tables, list, lambdas, x, d),
-            (true, false) => self.qw_fast_impl::<true, false, true>(tables, list, lambdas, x, d),
-            (false, true) => self.qw_fast_impl::<false, true, true>(tables, list, lambdas, x, d),
-            (false, false) => self.qw_fast_impl::<false, false, true>(tables, list, lambdas, x, d),
+            (true, true) => self.qw_fast_impl::<true, true, true>(tables, list, force_lam, x, d),
+            (true, false) => self.qw_fast_impl::<true, false, true>(tables, list, force_lam, x, d),
+            (false, true) => self.qw_fast_impl::<false, true, true>(tables, list, force_lam, x, d),
+            (false, false) => {
+                self.qw_fast_impl::<false, false, true>(tables, list, force_lam, x, d)
+            }
         }
     }
 

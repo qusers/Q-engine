@@ -29,7 +29,7 @@
 //! as the oracle's sentinels (see `reference/q6/rustfep-input.patch`).
 
 use crate::fortran::{self, Records};
-use crate::prmfile::{PrmFile, first_real8, fstr};
+use crate::prmfile::{PrmFile, first_int, first_real8, fstr};
 use std::fmt::Write as _;
 
 /// Q's internal time unit per fs: the default-`REAL` literal `0.020462`.
@@ -112,6 +112,13 @@ pub enum ConstraintAlgorithm {
     Lincs,
 }
 
+/// `[MD] thermostat`: Berendsen (Q's default). Langevin (#40) is rejected until landed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Thermostat {
+    #[default]
+    Berendsen,
+}
+
 /// `[lambda_scaling]`: `scaling_parameter` (Q compares it with
 /// `'sigmoidal'` exactly; anything else is linear) and `L_sigmoid`.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -148,6 +155,13 @@ pub struct QdynInput {
     pub dt: f64,
     pub temp0: f64,
     pub tau_t: f64,
+    pub thermostat: Thermostat,
+    /// `[MD] langevin_friction` / `langevin-friction` in 1/ps (default `1000 / bath_coupling`;
+    /// parsed for QGPU config compatibility, unused under Berendsen).
+    pub langevin_friction: f64,
+    /// `[MD] langevin_seed` / `langevin-seed` (default `random_seed`, or 1 when absent;
+    /// parsed for QGPU config compatibility, unused under Berendsen).
+    pub langevin_seed: i32,
     pub separate_scaling: bool,
     /// Q's `excluded_thermostat` (lower case): `separate` (default),
     /// `none` or `legacy`. Q main also accepted `frozen`; Q dev `344d17cc`
@@ -155,6 +169,8 @@ pub struct QdynInput {
     pub excluded_thermostat: String,
     pub iseed: i32,
     pub tmaxw: f64,
+    /// Whether `[MD] initial_temperature` (or `initial-temperature`) was explicitly given.
+    pub has_initial_temperature: bool,
     /// `shake_*` (Q main) or `constrain_*` (Q `dev`) switches.
     pub shake_solvent: bool,
     pub shake_solute: bool,
@@ -166,6 +182,10 @@ pub struct QdynInput {
     pub solvent_constraint: ConstraintAlgorithm,
     pub use_lrf: bool,
     pub force_rms: bool,
+    /// QGPU `[MD] hmr` (default `false`): solute hydrogen mass repartitioning.
+    pub hmr: bool,
+    /// QGPU `[MD] hmr_target_mass` / `hmr-target-mass` (amu; default 3.024).
+    pub hmr_target_mass: f64,
     pub rcpp: f64,
     pub rcww: f64,
     pub rcpw: f64,
@@ -193,6 +213,11 @@ pub struct QdynInput {
     /// state-2 weights) of the same branch.
     pub foreign_mode: ForeignMode,
     pub foreign_lambdas: Vec<f64>,
+    /// QGPU PR #144 REST2 scaling of the Q atoms (`[MD] rest_scale` in (0, 1],
+    /// `None` = 1.0 off) and `[foreign_rest]` (one scale per `[foreign_lambdas]`
+    /// entry; empty = all 1.0).
+    pub rest_scale: Option<f64>,
+    pub foreign_rest: Vec<f64>,
     pub nb_cycle: i32,
     pub iout_cycle: i32,
     pub itemp_cycle: i32,
@@ -413,14 +438,43 @@ pub fn parse(text: &str) -> R<QdynInput> {
     q.temp0 = prm
         .real8_by_key("temperature")
         .ok_or_else(|| InputError("temperature not specified (section MD)".into()))?;
-    q.tau_t = time_unit() * prm.real8_by_key("bath_coupling").unwrap_or(10.0);
+    let bath_coupling =
+        either_real8_by_key(&mut prm, "bath_coupling", "bath-coupling")?.unwrap_or(10.0);
+    q.tau_t = time_unit() * bath_coupling;
     if q.temp0 <= 0.0 {
         return err("no dynamics at zero temperature");
     }
     if q.tau_t < q.dt {
         return err("tau_t must be >= stepsize");
     }
-    q.separate_scaling = flag(&mut prm, "separate_scaling", false, false)?;
+    if let Some(t) = prm.string_by_key("thermostat", 80) {
+        q.thermostat = match t.trim().to_ascii_lowercase().as_str() {
+            "berendsen" => Thermostat::Berendsen,
+            "langevin" => {
+                return err("thermostat 'langevin' is not yet enabled on main (tracked in PR #40)");
+            }
+            other => {
+                return err(format!(
+                    "thermostat must be berendsen or langevin, not '{other}'"
+                ));
+            }
+        };
+    }
+    if let Some(v) = either_string_by_key(&mut prm, "langevin_friction", "langevin-friction")? {
+        let Some(f) = first_real8(&v).filter(|f| f.is_finite() && *f > 0.0) else {
+            return err(format!("invalid langevin_friction: {v}"));
+        };
+        q.langevin_friction = f;
+    } else {
+        q.langevin_friction = 1000.0 / bath_coupling;
+    }
+    q.separate_scaling = either_flag(
+        &mut prm,
+        "separate_scaling",
+        "separate-scaling",
+        false,
+        false,
+    )?;
     // character(len=16), lower-cased (`locase`).
     q.excluded_thermostat = prm
         .string_by_key("excluded_thermostat", 16)
@@ -440,11 +494,31 @@ pub fn parse(text: &str) -> R<QdynInput> {
             m => return err(format!("unknown foreign_hamiltonian_mode: {m}")),
         };
     }
-    q.iseed = prm.integer_by_key("random_seed").map_or(1, |v| v as i32);
-    match prm.real8_by_key("initial_temperature") {
-        Some(t) => q.tmaxw = t,
+    if let Some(v) = either_string_by_key(&mut prm, "rest_scale", "rest-scale")? {
+        let s = first_real8(&v)
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
+            .ok_or_else(|| InputError("rest_scale must be in (0, 1]".into()))?;
+        q.rest_scale = Some(s);
+    }
+    let raw_seed =
+        either_integer_by_key(&mut prm, "random_seed", "random-seed")?.map_or(1, |v| v as i32);
+    q.iseed = raw_seed;
+    if let Some(v) = either_string_by_key(&mut prm, "langevin_seed", "langevin-seed")? {
+        let Some(s) = first_int(&v) else {
+            return err(format!("invalid langevin_seed: {v}"));
+        };
+        q.langevin_seed = s as i32;
+    } else {
+        q.langevin_seed = raw_seed;
+    }
+    match either_real8_by_key(&mut prm, "initial_temperature", "initial-temperature")? {
+        Some(t) => {
+            q.tmaxw = t;
+            q.has_initial_temperature = true;
+        }
         None => {
             q.tmaxw = 0.0;
+            q.has_initial_temperature = false;
             q.iseed = 0;
             need_restart = true;
         }
@@ -458,12 +532,15 @@ pub fn parse(text: &str) -> R<QdynInput> {
             );
         }
     } else {
-        q.shake_solvent = flag(&mut prm, "shake_solvent", true, true)?;
-        q.shake_solute = flag(&mut prm, "shake_solute", false, true)?;
-        q.shake_hydrogens = flag(&mut prm, "shake_hydrogens", false, true)?;
+        q.shake_solvent = either_flag(&mut prm, "shake_solvent", "shake-solvent", true, true)?;
+        q.shake_solute = either_flag(&mut prm, "shake_solute", "shake-solute", false, true)?;
+        q.shake_hydrogens =
+            either_flag(&mut prm, "shake_hydrogens", "shake-hydrogens", false, true)?;
     }
     q.use_lrf = flag(&mut prm, "lrf", false, false)?;
     q.force_rms = flag(&mut prm, "force_rms", false, false)?;
+    q.hmr = hmr_flag(&mut prm)?;
+    q.hmr_target_mass = hmr_target_mass(&mut prm)?;
     q.minimize = flag(&mut prm, "minimize", false, false)?;
     q.min_reset_wpol = flag(&mut prm, "minimize_reset_polarisation", true, true)?;
     q.lincs_reproject_restart = flag(&mut prm, "lincs_reproject_restart", false, true)?;
@@ -513,13 +590,26 @@ pub fn parse(text: &str) -> R<QdynInput> {
         }
     }
 
-    if !prm.find_section("cut-offs") {
+    let has_cut_dash = prm.find_section("cut-offs");
+    let has_cut_under = prm.find_section("cut_offs");
+    if has_cut_dash && has_cut_under {
+        return err("specify only [cut-offs], not also [cut_offs]");
+    }
+    let has_cut = if has_cut_dash {
+        prm.find_section("cut-offs")
+    } else if has_cut_under {
+        prm.find_section("cut_offs")
+    } else {
+        false
+    };
+    if !has_cut {
         (q.rcpp, q.rcww, q.rcpw, q.rcq, q.rc_lrf) = (10.0, 10.0, 10.0, 99.0, Some(99.0));
     } else {
-        q.rcpp = prm.real8_by_key("solute_solute").unwrap_or(10.0);
-        q.rcww = prm.real8_by_key("solvent_solvent").unwrap_or(10.0);
-        q.rcpw = prm.real8_by_key("solute_solvent").unwrap_or(10.0);
-        q.rcq = prm.real8_by_key("q_atom").unwrap_or(99.0);
+        q.rcpp = either_real8_by_key(&mut prm, "solute_solute", "solute-solute")?.unwrap_or(10.0);
+        q.rcww =
+            either_real8_by_key(&mut prm, "solvent_solvent", "solvent-solvent")?.unwrap_or(10.0);
+        q.rcpw = either_real8_by_key(&mut prm, "solute_solvent", "solute-solvent")?.unwrap_or(10.0);
+        q.rcq = either_real8_by_key(&mut prm, "q_atom", "q-atom")?.unwrap_or(99.0);
         if q.use_lrf {
             let rc = prm.real8_by_key("lrf").unwrap_or(99.0);
             if rc < q.rcpp || rc < q.rcpw || rc < q.rcww {
@@ -534,22 +624,36 @@ pub fn parse(text: &str) -> R<QdynInput> {
             q.fk_pshell = Some(10.0);
             q.rexcl_i = Some(SHELL_DEFAULT);
         } else {
-            let shell = prm.real8_by_key("shell_radius");
+            let shell = either_real8_by_key(&mut prm, "shell_radius", "shell-radius")?;
             if let Some(r) = shell
                 && r < 0.0
             {
                 return err("inner radius of restrained shell must be >= 0");
             }
             q.rexcl_i = Some(shell.unwrap_or(SHELL_DEFAULT));
-            q.fk_pshell = Some(prm.real8_by_key("shell_force").unwrap_or(10.0));
-            q.exclude_bonded = flag(&mut prm, "exclude_bonded", false, false)?;
+            q.fk_pshell =
+                Some(either_real8_by_key(&mut prm, "shell_force", "shell-force")?.unwrap_or(10.0));
+            q.exclude_bonded =
+                either_flag(&mut prm, "exclude_bonded", "exclude-bonded", false, false)?;
         }
         if prm.find_section("solvent") || prm.find_section("water") {
             q.rwat_in = Some(prm.real8_by_key("radius").unwrap_or(0.0));
-            q.fk_wsphere = Some(prm.real8_by_key("radial_force").unwrap_or(-1.0));
+            q.fk_wsphere = Some(
+                either_real8_by_key(&mut prm, "radial_force", "radial-force")?.unwrap_or(-1.0),
+            );
             q.wpol_restr = flag(&mut prm, "polarization", true, false)?;
             let born_default = q.wpol_restr;
-            q.wpol_born = match prm.logical_by_key("charge_correction") {
+            let has_cc_u = line_by_key(&mut prm, "charge_correction").is_some();
+            let has_cc_h = line_by_key(&mut prm, "charge-correction").is_some();
+            if has_cc_u && has_cc_h {
+                return err("specify only charge_correction, not also charge-correction");
+            }
+            let cc_key = if has_cc_h {
+                "charge-correction"
+            } else {
+                "charge_correction"
+            };
+            q.wpol_born = match prm.logical_by_key(cc_key) {
                 Ok(Some(v)) => v,
                 Ok(None) => born_default,
                 Err(()) => false,
@@ -571,7 +675,16 @@ pub fn parse(text: &str) -> R<QdynInput> {
             if q.perstate_born && eps <= 1.0 {
                 return err("born_dielectric must be > 1 for perstate_born_correction");
             }
-            q.fkwpol = Some(prm.real8_by_key("polarization_force").unwrap_or(-1.0));
+            let pf_us = prm.real8_by_key("polarization_force");
+            let pf_dash =
+                either_real8_by_key(&mut prm, "polarization-force", "polarisation-force")?;
+            q.fkwpol = Some(match (pf_us, pf_dash) {
+                (Some(_), Some(_)) => {
+                    return err("specify only polarization_force, not also polarization-force");
+                }
+                (Some(v), None) | (None, Some(v)) => v,
+                (None, None) => -1.0,
+            });
             q.dwmz = Some(prm.real8_by_key("morse_depth").unwrap_or(-1.0));
             q.awmz = Some(prm.real8_by_key("morse_width").unwrap_or(-1.0));
         } else {
@@ -591,7 +704,8 @@ pub fn parse(text: &str) -> R<QdynInput> {
         ) = (10, 10, 10, 0, 0);
         q.ivolume_cycle = Some(10);
     } else {
-        q.nb_cycle = prm.integer_by_key("non_bond").map_or(10, |v| v as i32);
+        q.nb_cycle =
+            either_integer_by_key(&mut prm, "non_bond", "non-bond")?.map_or(10, |v| v as i32);
         q.iout_cycle = prm.integer_by_key("output").map_or(10, |v| v as i32);
         q.itemp_cycle = prm.integer_by_key("temperature").map_or(10, |v| v as i32);
         q.iene_cycle = prm.integer_by_key("energy").map_or(0, |v| v as i32);
@@ -611,7 +725,7 @@ pub fn parse(text: &str) -> R<QdynInput> {
         }
     }
 
-    let mask_rows = prm.count("trajectory_atoms");
+    let mask_rows = either_section_count(&mut prm, "trajectory_atoms", "trajectory-atoms")?;
     if q.itrj_cycle > 0 {
         if mask_rows == 0 {
             q.trajectory_mask.push("all".into());
@@ -678,27 +792,58 @@ pub fn parse(text: &str) -> R<QdynInput> {
     if !q.lambdas.is_empty() && q.fep_file.is_empty() {
         return err("FEP file required to use lambdas");
     }
-    let n_foreign = prm.count("foreign_lambdas");
+    let n_foreign = either_section_count(&mut prm, "foreign_lambdas", "foreign-lambdas")?;
     if n_foreign > 0 {
-        if q.iene_cycle < 0 {
-            return err("[foreign_lambdas] requires energy output in [intervals]/[files]");
-        }
-        for i in 1..=n_foreign {
+        for _ in 0..n_foreign {
             let line = fstr(&prm.get_line().unwrap_or_default(), 200);
-            let v = Records::single(&line)
-                .list_upto(1)
-                .ok()
-                .and_then(|v| v.first().and_then(|f| fortran::real8(f).ok()))
-                .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
-                .ok_or_else(|| InputError(format!("invalid [foreign_lambdas] entry {i}")))?;
-            if q.foreign_lambdas.iter().any(|&f| (f - v).abs() < 1.0e-12) {
-                return err(format!("duplicate [foreign_lambdas] entry {i}"));
+            let tokens: Vec<&str> = line.split([' ', '\t']).filter(|f| !f.is_empty()).collect();
+            if tokens.is_empty() {
+                let idx = q.foreign_lambdas.len() + 1;
+                return err(format!("invalid [foreign_lambdas] entry {idx}"));
             }
-            q.foreign_lambdas.push(v);
+            for tok in tokens {
+                let idx = q.foreign_lambdas.len() + 1;
+                let v = fortran::real8(tok)
+                    .ok()
+                    .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+                    .ok_or_else(|| InputError(format!("invalid [foreign_lambdas] entry {idx}")))?;
+                q.foreign_lambdas.push(v);
+            }
+        }
+    }
+    let n_foreign_rest = either_section_count(&mut prm, "foreign_rest", "foreign-rest")?;
+    if n_foreign_rest > 0 {
+        for _ in 0..n_foreign_rest {
+            let line = fstr(&prm.get_line().unwrap_or_default(), 200);
+            let tokens: Vec<&str> = line.split([' ', '\t']).filter(|f| !f.is_empty()).collect();
+            if tokens.is_empty() {
+                let idx = q.foreign_rest.len() + 1;
+                return err(format!("invalid [foreign_rest] entry {idx}"));
+            }
+            for tok in tokens {
+                let idx = q.foreign_rest.len() + 1;
+                let v = fortran::real8(tok)
+                    .ok()
+                    .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
+                    .ok_or_else(|| InputError(format!("invalid [foreign_rest] entry {idx}")))?;
+                q.foreign_rest.push(v);
+            }
+        }
+        if q.foreign_rest.len() != q.foreign_lambdas.len() {
+            return err("foreign_rest must have one value per [foreign_lambdas] entry");
+        }
+    }
+    for (i, &lam) in q.foreign_lambdas.iter().enumerate() {
+        let rest = q.foreign_rest.get(i).copied().unwrap_or(1.0);
+        if (0..i).any(|j| {
+            (q.foreign_lambdas[j] - lam).abs() < 1.0e-12
+                && (q.foreign_rest.get(j).copied().unwrap_or(1.0) - rest).abs() < 1.0e-12
+        }) {
+            return err(format!("duplicate [foreign_lambdas] entry {}", i + 1));
         }
     }
 
-    for _ in 0..prm.count("sequence_restraints") {
+    for _ in 0..either_section_count(&mut prm, "sequence_restraints", "sequence-restraints")? {
         // `read(text, *, end=, err=) rstseq(i)` with to_center preset to 0:
         // i, j, fk and ih must be readable (Q would otherwise keep undefined
         // values); a missing or unreadable to_center stays 0.
@@ -722,7 +867,7 @@ pub fn parse(text: &str) -> R<QdynInput> {
             to_center,
         });
     }
-    for _ in 0..prm.count("atom_restraints") {
+    for _ in 0..either_section_count(&mut prm, "atom_restraints", "atom-restraints")? {
         let v = line_values(&mut prm, 8, "atom")?;
         q.atom_restraints.push(AtomRestraint {
             i: int_of(&v[0], 4, "atom")?,
@@ -739,7 +884,7 @@ pub fn parse(text: &str) -> R<QdynInput> {
             ipsi: int_of(&v[7], 2, "atom")?,
         });
     }
-    for _ in 0..prm.count("distance_restraints") {
+    for _ in 0..either_section_count(&mut prm, "distance_restraints", "distance-restraints")? {
         let text = fstr(&prm.get_line().unwrap_or_default(), 80);
         let v = Records::single(&text)
             .list_exact(6)
@@ -757,7 +902,7 @@ pub fn parse(text: &str) -> R<QdynInput> {
             ipsi: int_of(&v[5], 2, "distance")?,
         });
     }
-    for _ in 0..prm.count("angle_restraints") {
+    for _ in 0..either_section_count(&mut prm, "angle_restraints", "angle-restraints")? {
         let v = line_values(&mut prm, 6, "angle")?;
         q.angle_restraints.push(AngleRestraint {
             i: int_of(&v[0], 4, "angle")?,
@@ -770,7 +915,7 @@ pub fn parse(text: &str) -> R<QdynInput> {
     }
     if !q.periodic {
         let mut walls = Vec::new();
-        for _ in 0..prm.count("wall_restraints") {
+        for _ in 0..either_section_count(&mut prm, "wall_restraints", "wall-restraints")? {
             let v = line_values(&mut prm, 7, "wall")?;
             walls.push(WallRestraint {
                 i: int_of(&v[0], 4, "wall")?,
@@ -788,18 +933,22 @@ pub fn parse(text: &str) -> R<QdynInput> {
 }
 
 /// Keys that only Q `dev` knows (their presence selects `dev` rules).
-const DEV_KEYS: [&str; 4] = [
+const DEV_KEYS: [&str; 8] = [
     "constrain_solvent",
+    "constrain-solvent",
     "constrain_solute",
+    "constrain-solute",
     "constrain_hydrogens",
+    "constrain-hydrogens",
     "constraint_algorithm",
+    "constraint-algorithm",
 ];
 
 /// rustFEP's `[MD] constraint_rules main|dev`, or `dev` when a key of
 /// [`DEV_KEYS`] is present.
 fn constraint_rules(prm: &mut PrmFile) -> R<ConstraintRules> {
     let dev_key = DEV_KEYS.iter().find(|k| line_by_key(prm, k).is_some());
-    match line_by_key(prm, "constraint_rules") {
+    match either_line_by_key(prm, "constraint_rules", "constraint-rules")? {
         None => Ok(if dev_key.is_some() {
             ConstraintRules::Dev
         } else {
@@ -823,24 +972,40 @@ fn constraint_rules(prm: &mut PrmFile) -> R<ConstraintRules> {
 }
 
 /// Q `dev`'s constraint keys (`initialize`): `constrain_*` with the legacy
-/// `shake_*` spellings as aliases, and `constraint_algorithm`.
+/// `shake_*` spellings as aliases, and `constraint_algorithm` (both
+/// underscore and QGPU hyphen spellings).
 fn dev_constraints(prm: &mut PrmFile, q: &mut QdynInput) -> R<()> {
     let mut legacy = false;
     let mut switch = |prm: &mut PrmFile, part: &str, default: bool| -> R<bool> {
-        let new = format!("constrain_{part}");
-        let old = format!("shake_{part}");
-        let (has_new, has_old) = (
-            line_by_key(prm, &new).is_some(),
-            line_by_key(prm, &old).is_some(),
-        );
-        if has_new && has_old {
-            return err(format!("specify only {new}, not also {old}"));
+        let new_u = format!("constrain_{part}");
+        let new_h = format!("constrain-{part}");
+        let old_u = format!("shake_{part}");
+        let old_h = format!("shake-{part}");
+        let has_new_u = line_by_key(prm, &new_u).is_some();
+        let has_new_h = line_by_key(prm, &new_h).is_some();
+        let has_old_u = line_by_key(prm, &old_u).is_some();
+        let has_old_h = line_by_key(prm, &old_h).is_some();
+        if has_new_u && has_new_h {
+            return err(format!("specify only {new_u}, not also {new_h}"));
         }
-        let key = if has_new {
-            new
-        } else if has_old {
+        if has_old_u && has_old_h {
+            return err(format!("specify only {old_u}, not also {old_h}"));
+        }
+        let has_new = has_new_u || has_new_h;
+        let has_old = has_old_u || has_old_h;
+        if has_new && has_old {
+            return err(format!("specify only {new_u}, not also {old_u}"));
+        }
+        let key = if has_new_u {
+            new_u
+        } else if has_new_h {
+            new_h
+        } else if has_old_u {
             legacy = true;
-            old
+            old_u
+        } else if has_old_h {
+            legacy = true;
+            old_h
         } else {
             return Ok(default);
         };
@@ -852,20 +1017,23 @@ fn dev_constraints(prm: &mut PrmFile, q: &mut QdynInput) -> R<()> {
     q.shake_solvent = switch(prm, "solvent", true)?;
     q.shake_solute = switch(prm, "solute", false)?;
     q.shake_hydrogens = switch(prm, "hydrogens", false)?;
-    let (solute, solvent) = match line_by_key(prm, "constraint_algorithm") {
-        Some(line) => {
-            // read(instring, *) into two character(16), then upcase.
-            let words = Records::single(&fstr(&line, 80))
-                .list_exact(2)
-                .map_err(|_| {
-                    InputError("constraint_algorithm requires solute and solvent methods".into())
-                })?;
-            let name = |w: &str| crate::prmfile::upcase(&w.chars().take(16).collect::<String>());
-            (name(&words[0]), name(&words[1]))
-        }
-        None if legacy => ("SHAKE".to_string(), "SHAKE".to_string()),
-        None => ("LINCS".to_string(), "SETTLE".to_string()),
-    };
+    let name = |w: &str| crate::prmfile::upcase(&w.chars().take(16).collect::<String>());
+    let (solute, solvent) =
+        match either_line_by_key(prm, "constraint_algorithm", "constraint-algorithm")? {
+            Some(line) => {
+                // read(instring, *) into two character(16), then upcase.
+                let words = Records::single(&fstr(&line, 80))
+                    .list_exact(2)
+                    .map_err(|_| {
+                        InputError(
+                            "constraint_algorithm requires solute and solvent methods".into(),
+                        )
+                    })?;
+                (name(&words[0]), name(&words[1]))
+            }
+            None if legacy => ("SHAKE".to_string(), "SHAKE".to_string()),
+            None => ("LINCS".to_string(), "SETTLE".to_string()),
+        };
     q.solute_constraint = match solute.trim_end() {
         "SHAKE" => ConstraintAlgorithm::Shake,
         "LINCS" => ConstraintAlgorithm::Lincs,
@@ -878,6 +1046,122 @@ fn dev_constraints(prm: &mut PrmFile, q: &mut QdynInput) -> R<()> {
         s => return err(format!("unsupported solvent constraint algorithm: {s}")),
     };
     Ok(())
+}
+
+/// Read an optional key accepting both Q-style underscore and QGPU-style hyphen spellings.
+fn either_string_by_key(prm: &mut PrmFile, underscore: &str, hyphen: &str) -> R<Option<String>> {
+    let a = prm.string_by_key(underscore, 80);
+    let b = prm.string_by_key(hyphen, 80);
+    match (a, b) {
+        (Some(_), Some(_)) => err(format!("specify only {underscore}, not also {hyphen}")),
+        (Some(v), None) | (None, Some(v)) => Ok(Some(v)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn either_real8_by_key(prm: &mut PrmFile, underscore: &str, hyphen: &str) -> R<Option<f64>> {
+    let a = prm.real8_by_key(underscore);
+    let b = prm.real8_by_key(hyphen);
+    match (a, b) {
+        (Some(_), Some(_)) => err(format!("specify only {underscore}, not also {hyphen}")),
+        (Some(v), None) | (None, Some(v)) => Ok(Some(v)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn either_integer_by_key(prm: &mut PrmFile, underscore: &str, hyphen: &str) -> R<Option<i64>> {
+    let a = prm.integer_by_key(underscore);
+    let b = prm.integer_by_key(hyphen);
+    match (a, b) {
+        (Some(_), Some(_)) => err(format!("specify only {underscore}, not also {hyphen}")),
+        (Some(v), None) | (None, Some(v)) => Ok(Some(v)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn either_flag(
+    prm: &mut PrmFile,
+    underscore: &str,
+    hyphen: &str,
+    default: bool,
+    checked: bool,
+) -> R<bool> {
+    let has_u = line_by_key(prm, underscore).is_some();
+    let has_h = line_by_key(prm, hyphen).is_some();
+    if has_u && has_h {
+        return err(format!("specify only {underscore}, not also {hyphen}"));
+    }
+    if has_h {
+        flag(prm, hyphen, default, checked)
+    } else {
+        flag(prm, underscore, default, checked)
+    }
+}
+
+fn either_line_by_key(prm: &mut PrmFile, underscore: &str, hyphen: &str) -> R<Option<String>> {
+    let a = line_by_key(prm, underscore);
+    let b = line_by_key(prm, hyphen);
+    match (a, b) {
+        (Some(_), Some(_)) => err(format!("specify only {underscore}, not also {hyphen}")),
+        (Some(v), None) | (None, Some(v)) => Ok(Some(v)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn either_section_count(prm: &mut PrmFile, underscore: &str, hyphen: &str) -> R<usize> {
+    let has_u = prm.find_section(underscore);
+    let has_h = prm.find_section(hyphen);
+    if has_u && has_h {
+        return err(format!("specify only [{underscore}], not also [{hyphen}]"));
+    }
+    if has_u {
+        Ok(prm.count(underscore))
+    } else if has_h {
+        Ok(prm.count(hyphen))
+    } else {
+        Ok(0)
+    }
+}
+
+/// `[MD] hmr`: accepts Q (`on`/`off`/`1`/`0`) and QGPU (`true`/`false`/`yes`/`no`)
+/// values (case-insensitive); defaults to `false`.
+fn hmr_flag(prm: &mut PrmFile) -> R<bool> {
+    let Some(v) = line_by_key(prm, "hmr") else {
+        return Ok(false);
+    };
+    let word = v
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match word.as_str() {
+        "on" | "1" | "true" | "yes" => Ok(true),
+        "off" | "0" | "false" | "no" => Ok(false),
+        _ => err("hmr must be on or off"),
+    }
+}
+
+/// `[MD] hmr_target_mass` or `hmr-target-mass` (default 3.024 amu).
+fn hmr_target_mass(prm: &mut PrmFile) -> R<f64> {
+    let has_under = line_by_key(prm, "hmr_target_mass").is_some();
+    let has_dash = line_by_key(prm, "hmr-target-mass").is_some();
+    if has_under && has_dash {
+        return err("specify only hmr_target_mass, not also hmr-target-mass");
+    }
+    let key = if has_under {
+        "hmr_target_mass"
+    } else if has_dash {
+        "hmr-target-mass"
+    } else {
+        return Ok(crate::hmr::DEFAULT_TARGET_MASS);
+    };
+    let v = prm
+        .real8_by_key(key)
+        .ok_or_else(|| InputError(format!("invalid {key}")))?;
+    if !v.is_finite() || v <= 0.0 {
+        return err(format!("{key} must be finite and > 0"));
+    }
+    Ok(v)
 }
 
 /// `prm_get_line_by_key` (case-sensitive key; value up to `!`, `#`, `*`).
@@ -897,6 +1181,16 @@ const SENTINEL_INT: i64 = -1_234_567_891;
 const SENTINEL_STR: &str = "<unset>";
 
 impl QdynInput {
+    /// REST2 scale of the Q atoms (`1.0` when unset).
+    pub fn rest_scale_value(&self) -> f64 {
+        self.rest_scale.unwrap_or(1.0)
+    }
+
+    /// Whether the source or any foreign target uses nonunit REST2 scaling.
+    pub fn uses_rest2(&self) -> bool {
+        self.rest_scale_value() != 1.0 || self.foreign_rest.iter().any(|&v| v != 1.0)
+    }
+
     /// Canonical dump, identical in form to `rustfep-input.patch`.
     pub fn canonical_dump(&self) -> String {
         let mut o = String::new();

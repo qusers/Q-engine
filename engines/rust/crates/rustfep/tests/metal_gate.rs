@@ -6832,7 +6832,7 @@ fn metal_c1_500step_oracle_beutler_linear_and_solute_shake() {
         sys.temperature(&mut v);
 
         let nb = sys.nb_cycle;
-        let has_foreign = sys.foreign.is_some();
+        let has_foreign = sys.foreign().is_some();
         let has_shake = sys.shake.constraints() > 0;
         let batches: [(usize, usize); 3] = [(0, 200), (200, 400), (400, 500)];
 
@@ -7727,7 +7727,7 @@ fn metal_r3b_error_first_raised_mid_batch() {
             ss.temperature(&mut vs);
 
             let nb = sb.nb_cycle;
-            let has_foreign = sb.foreign.is_some();
+            let has_foreign = sb.foreign().is_some();
 
             // Optional prefix single step(s) so `mid_epoch_start` starts with
             // `specs[0].rebuild_lists == false` while spanning GPU rebuilds at 25 and 50.
@@ -7956,7 +7956,7 @@ fn metal_dense_oracle() {
         sys.temperature(&mut v);
 
         let nb = sys.nb_cycle;
-        let has_foreign = sys.foreign.is_some();
+        let has_foreign = sys.foreign().is_some();
         let shells_0 = sys.restraints.shells.clone();
 
         // Split 0..133 into two GPU batches `(0..100)` and `(100..133)` so each
@@ -9131,7 +9131,7 @@ fn metal_c2_500step_oracle_and_dense_stretch() {
         sys_gpu.temperature(&mut vg);
 
         let nb = sys_gpu.nb_cycle;
-        let has_foreign = sys_gpu.foreign.is_some();
+        let has_foreign = sys_gpu.foreign().is_some();
         let mut worst_rel_rms = 0.0f64;
         let mut worst_nonq_rel = 0.0f64;
         let mut worst_upot_rel = 0.0f64;
@@ -9629,7 +9629,7 @@ fn metal_c2_mid_batch_rollback() {
         sr.temperature(&mut vr);
 
         let nb = sb.nb_cycle;
-        let has_foreign = sb.foreign.is_some();
+        let has_foreign = sb.foreign().is_some();
         let batch_len = 60usize;
         let inject_k = 33usize;
         let specs: Vec<_> = (0..batch_len)
@@ -11142,7 +11142,7 @@ fn metal_c3_foreign_direct_and_validate() {
         };
         let (mut sg, _, mut xg, mut vg) = c1_thrombin_system(kind, STEPS, edit);
         let (mut sf, _, _, mut vf) = c1_thrombin_system(kind, STEPS, edit);
-        assert_eq!(sg.foreign.as_ref().unwrap().mode, mode);
+        assert_eq!(sg.foreign().as_ref().unwrap().mode, mode);
         sg.set_metal(true).unwrap();
         sf.set_metal(false).unwrap();
         sf.set_fast(true);
@@ -11964,7 +11964,7 @@ fn metal_p0_term_force_diagnostic() {
         sys.temperature(&mut v);
 
         let nb = sys.nb_cycle;
-        let has_foreign = sys.foreign.is_some();
+        let has_foreign = sys.foreign().is_some();
         let shells_0 = sys.restraints.shells.clone();
 
         let mut x_before: std::collections::BTreeMap<usize, Vec<f64>> =
@@ -12226,7 +12226,7 @@ fn metal_p0_term_force_diagnostic() {
         sys.temperature(&mut v);
 
         let nb = sys.nb_cycle;
-        let has_foreign = sys.foreign.is_some();
+        let has_foreign = sys.foreign().is_some();
         let mut x_before: std::collections::BTreeMap<usize, Vec<f64>> =
             std::collections::BTreeMap::new();
 
@@ -12554,7 +12554,7 @@ fn metal_pl_lrf_30_checkpoint_energy_parity() {
         sys.begin_md_run(&mut v);
         sys.temperature(&mut v);
         let nb = sys.nb_cycle;
-        let has_foreign = sys.foreign.is_some();
+        let has_foreign = sys.foreign().is_some();
         assert_eq!(nb, 25, "PL {tag}: expected nb_cycle == 25, got {nb}");
 
         let mut checked = Vec::with_capacity(checkpoints.len());

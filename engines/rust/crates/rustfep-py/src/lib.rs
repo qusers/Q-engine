@@ -99,6 +99,15 @@ impl Frames {
         }
         d.set_item("n_states", self.nstates)?;
         let fw = self.frames.first().and_then(|f| f.foreign.as_ref());
+        // The scale list and target order are fixed for the run, including
+        // the final frame when there are no intermediate energy samples.
+        let rest = self.frames.first().and_then(|f| f.rest.as_ref());
+        d.set_item("rest_scale", rest.map_or(1.0, |r| r.source))?;
+        let scales = rest.map_or_else(
+            || vec![1.0; fw.map_or(0, |w| w.targets.len())],
+            |r| r.targets.clone(),
+        );
+        d.set_item("foreign_rest", PyBytes::new(py, &le_bytes(&scales)))?;
         d.set_item("softcore_method", fw.map(|f| f.method.clone()))?;
         d.set_item("softcore_parameters", fw.map(|f| f.parameters.clone()))?;
         d.set_item(
@@ -199,8 +208,27 @@ impl NativeEngine {
                  states are fixed for an engine; create a new Engine to change them",
             ));
         }
+        rustfep::md::System::validate_update(
+            &self.loaded.top,
+            self.loaded.fep.as_ref(),
+            &self.inp,
+            &inp,
+        )
+        .map_err(invalid)?;
         self.inp = inp;
         Ok(())
+    }
+
+    /// Clones this engine in memory without re-reading topology or FEP files.
+    fn clone_engine(&self) -> Self {
+        NativeEngine {
+            inp: self.inp.clone(),
+            dir: self.dir.clone(),
+            loaded: self.loaded.clone(),
+            state: self.state.clone(),
+            nstates: self.nstates,
+            nshells: self.nshells,
+        }
     }
 
     #[getter]
@@ -211,6 +239,11 @@ impl NativeEngine {
     #[getter]
     fn n_states(&self) -> usize {
         self.nstates
+    }
+
+    #[getter]
+    fn has_rest(&self) -> bool {
+        self.inp.uses_rest2()
     }
 
     #[getter]
@@ -349,7 +382,14 @@ impl NativeEngine {
         };
         let (loaded, state) = (&self.loaded, self.state.clone());
         let (mut frames, mut en, mut log) = (Vec::new(), Vec::new(), Vec::new());
-        let fin = py
+        let qdyn::Finished {
+            summary,
+            state,
+            energies,
+            q,
+            temperatures,
+            system,
+        } = py
             .detach(|| {
                 qdyn::run_loaded(
                     inp,
@@ -365,25 +405,28 @@ impl NativeEngine {
                 )
             })
             .map_err(runtime)?;
-        let n = fin.summary.steps;
-        // The final values (qdyn's FINAL block), not a table row.
-        let last = Table::new(
-            n,
-            n as f64 * (inp.dt / input::time_unit()) / 1000.0,
-            &fin.system.lambdas,
-            &fin.energies,
-            &fin.q,
-            &fin.temperatures,
+        let n = summary.steps;
+        // The final values (qdyn's FINAL block, which carries the final
+        // foreign work when `[foreign_lambdas]` is configured), not a table row.
+        let last = qdyn::table_frame(
+            inp,
+            &Frame {
+                istep: n,
+                energies: &energies,
+                q: &q,
+                temperatures: &temperatures,
+                system: &system,
+            },
         );
-        self.state = fin.state;
+        self.state = state;
         let d = PyDict::new(py);
         d.set_item("frames", Frames::new(frames, self.nstates))?;
         d.set_item("final", Frames::new(vec![last], self.nstates))?;
         d.set_item("energy_file_bytes", PyBytes::new(py, &en))?;
         d.set_item("log", String::from_utf8_lossy(&log).into_owned())?;
-        d.set_item("n_steps", fin.summary.steps)?;
-        d.set_item("volume_moves", fin.summary.volume_moves.len())?;
-        d.set_item("neq_work", fin.summary.neq_work)?;
+        d.set_item("n_steps", summary.steps)?;
+        d.set_item("volume_moves", summary.volume_moves.len())?;
+        d.set_item("neq_work", summary.neq_work)?;
         Ok(d)
     }
 
@@ -392,20 +435,143 @@ impl NativeEngine {
     /// be (step `istep`).
     #[pyo3(signature = (istep = 0))]
     fn compute<'py>(&self, py: Python<'py>, istep: usize) -> PyResult<Bound<'py, PyDict>> {
-        let (e, eq, grad, lambdas) = py
+        let (frame, grad) = py
             .detach(|| -> Result<_, String> {
                 let mut sys = qdyn::system_at(&self.inp, &self.loaded, &self.state)?;
                 sys.make_pair_lists(&self.state.x);
-                let (e, d) = sys.pot_energy(istep, &self.state.x);
+                let (mut e, d) = sys.pot_energy(istep, &self.state.x);
+                if sys.foreign().is_some() {
+                    e.foreign = Some(sys.foreign_row(istep, &self.state.x, &e)?);
+                }
                 let eq = q_state_energies(&e, &sys.lambdas);
-                Ok((e, eq, d, sys.lambdas.clone()))
+                let t = Temperatures::default();
+                let mut frame = qdyn::table_frame(
+                    &self.inp,
+                    &Frame {
+                        istep,
+                        energies: &e,
+                        q: &eq,
+                        temperatures: &t,
+                        system: &sys,
+                    },
+                );
+                frame.time_ps = 0.0;
+                Ok((frame, d))
             })
             .map_err(runtime)?;
         let d = PyDict::new(py);
-        let t = Temperatures::default();
-        let frame = Table::new(istep, 0.0, &lambdas, &e, &eq, &t);
         d.set_item("frame", Frames::new(vec![frame], self.nstates))?;
         d.set_item("gradient", PyBytes::new(py, &le_bytes(&grad)))?;
+        Ok(d)
+    }
+
+    /// Read-only inspection of the system the next run would build: masses
+    /// (raw and active), HMR report, atom/residue metadata, Q-atom metadata,
+    /// solute bonds, and active LINCS/SETTLE/SHAKE constraints.
+    fn inspect_system<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let sys = py
+            .detach(|| qdyn::system_at(&self.inp, &self.loaded, &self.state))
+            .map_err(runtime)?;
+        let top = &self.loaded.top;
+        let raw = rustfep::hmr::raw_masses(top);
+        let d = PyDict::new(py);
+        d.set_item("n_atoms", top.nat_pro)?;
+        d.set_item("n_solute", top.nat_solute)?;
+        d.set_item("raw_masses", PyBytes::new(py, &le_bytes(&raw)))?;
+        d.set_item("masses", PyBytes::new(py, &le_bytes(&sys.mass)))?;
+        d.set_item("heavy", top.heavy.clone())?;
+        d.set_item("excluded", sys.sp.excl.clone())?;
+        d.set_item("shell", sys.restraints.shell.clone())?;
+        d.set_item("atom_type_codes", top.iac.clone())?;
+        let atom_types: Vec<(String, String, f64)> = top
+            .atom_types
+            .iter()
+            .map(|t| {
+                let name = t.name.trim().to_string();
+                let sybyl = t.sybyl.trim().to_string();
+                (name, sybyl, t.mass)
+            })
+            .collect();
+        d.set_item("atom_types", atom_types)?;
+        let residues: Vec<(i32, String)> = top
+            .residues
+            .iter()
+            .map(|r| (r.start, r.name.trim().to_string()))
+            .collect();
+        d.set_item("residues", residues)?;
+        let nsol = top.nat_solute as i32;
+        let solute_bonds: Vec<(i32, i32, i32)> = top
+            .bonds
+            .iter()
+            .filter(|b| b.i <= nsol && b.j <= nsol)
+            .map(|b| (b.i, b.j, b.cod))
+            .collect();
+        d.set_item("solute_bonds", solute_bonds)?;
+
+        if let Some(f) = &self.loaded.fep {
+            d.set_item("q_atoms", f.iqseq.clone())?;
+            d.set_item("q_softcore", f.alpha_max.clone())?;
+            let q_state_types: Vec<Vec<String>> = f
+                .qiac
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|&code| {
+                            usize::try_from(code - 1)
+                                .ok()
+                                .and_then(|idx| f.atom_types.get(idx))
+                                .map_or_else(String::new, |t| t.name.trim().to_string())
+                        })
+                        .collect()
+                })
+                .collect();
+            d.set_item("q_state_types", q_state_types)?;
+            let fep_bonds: Vec<(i32, i32, Vec<i32>)> = f
+                .bonds
+                .iter()
+                .filter(|b| b.atoms.len() == 2)
+                .map(|b| (b.atoms[0], b.atoms[1], b.cod.clone()))
+                .collect();
+            d.set_item("fep_bonds", fep_bonds)?;
+        } else {
+            d.set_item("q_atoms", Vec::<i32>::new())?;
+            d.set_item("q_softcore", Option::<Vec<Vec<f64>>>::None)?;
+            d.set_item("q_state_types", Vec::<Vec<String>>::new())?;
+            d.set_item("fep_bonds", Vec::<(i32, i32, Vec<i32>)>::new())?;
+        }
+
+        let hmr_report = if let Some(hmr) = sys.hmr_report() {
+            let h = PyDict::new(py);
+            h.set_item("target_mass", hmr.target_mass)?;
+            h.set_item("repartitioned_hydrogens", hmr.repartitioned_hydrogens)?;
+            let kept: Vec<(usize, f64, f64)> = hmr
+                .kept_heavier
+                .iter()
+                .map(|k| (k.atom, k.mass, k.naive_mass))
+                .collect();
+            h.set_item("kept_heavier", kept)?;
+            Some(h)
+        } else {
+            None
+        };
+        d.set_item("hmr_report", hmr_report)?;
+
+        let mut lincs_constraints = Vec::new();
+        if let Some(l) = &sys.constraints.lincs {
+            for ((&i, &j), &t) in l.atom_i.iter().zip(&l.atom_j).zip(&l.target) {
+                lincs_constraints.push((i + 1, j + 1, t));
+            }
+        }
+        d.set_item("lincs_constraints", lincs_constraints)?;
+        let shake_constraints: Vec<(usize, usize, f64)> = sys
+            .shake
+            .molecules
+            .iter()
+            .flatten()
+            .map(|c| (c.i + 1, c.j + 1, c.dist2.sqrt()))
+            .collect();
+        d.set_item("shake_constraints", shake_constraints)?;
+        d.set_item("settle_constraints", sys.constraints.settle_constraints)?;
         Ok(d)
     }
 }
@@ -478,11 +644,11 @@ fn read_energy_file<'py>(
 }
 
 /// The energy table's header line for `n_states` states and `n_targets`
-/// foreign targets, with the NEQ columns if `neq` (with newline).
+/// foreign targets, with NEQ or REST2 columns when requested (with newline).
 #[pyfunction]
-#[pyo3(signature = (n_states, n_targets = 0, neq = false))]
-fn table_header(n_states: usize, n_targets: usize, neq: bool) -> String {
-    energy_table::header_with(n_states, n_targets, neq)
+#[pyo3(signature = (n_states, n_targets = 0, neq = false, rest = false))]
+fn table_header(n_states: usize, n_targets: usize, neq: bool, rest: bool) -> String {
+    energy_table::header_with_rest(n_states, n_targets, neq, rest)
 }
 
 /// `rustfep::foreign_bar` on energy tables `(name, text)`: the result as
@@ -569,6 +735,113 @@ fn fast() -> bool {
     rustfep::par::fast()
 }
 
+/// Parses a qdyn input text and returns its resolved settings as a Python
+/// dict (matching `rustfep.Config` field names and rustFEP's own defaults).
+#[pyfunction]
+fn parse_inp<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyDict>> {
+    let q = parse(text)?;
+    let alg = |a: input::ConstraintAlgorithm| match a {
+        input::ConstraintAlgorithm::Shake => "shake",
+        input::ConstraintAlgorithm::Settle => "settle",
+        input::ConstraintAlgorithm::Lincs => "lincs",
+    };
+    let thermo = match q.thermostat {
+        input::Thermostat::Berendsen => "berendsen",
+    };
+    let cycle = |v: i32| v.max(0);
+    let tu = input::time_unit();
+    let d = PyDict::new(py);
+    d.set_item("topology", q.top_file.as_str())?;
+    d.set_item("fep", q.fep_file.as_str())?;
+    d.set_item("restart", q.restart_file.as_deref().unwrap_or(""))?;
+    d.set_item("seed", q.iseed)?;
+    let init_temp = q.has_initial_temperature.then_some(q.tmaxw);
+    d.set_item("initial_temperature", init_temp)?;
+    d.set_item("shell_radius", q.rexcl_i.unwrap_or(f64::from(0.85f32)))?;
+    d.set_item("exclude_bonded", q.exclude_bonded)?;
+    d.set_item("solute_solute", q.rcpp)?;
+    d.set_item("solvent_solvent", q.rcww)?;
+    d.set_item("solute_solvent", q.rcpw)?;
+    d.set_item("q_atom", q.rcq)?;
+    d.set_item("lrf", q.use_lrf)?;
+    d.set_item("lrf_cutoff", q.rc_lrf.unwrap_or(99.0))?;
+    d.set_item("radial_force", q.fk_wsphere.unwrap_or(-1.0))?;
+    d.set_item("polarisation", q.wpol_restr)?;
+    d.set_item("polarisation_force", q.fkwpol.unwrap_or(-1.0))?;
+    d.set_item("charge_correction", q.wpol_born)?;
+    d.set_item("non_bond", q.nb_cycle)?;
+    d.set_item("hmr", q.hmr)?;
+    d.set_item("hmr_target_mass", q.hmr_target_mass)?;
+    d.set_item("solute_constraint_algorithm", alg(q.solute_constraint))?;
+    d.set_item("solvent_constraint_algorithm", alg(q.solvent_constraint))?;
+    d.set_item("steps", q.nsteps)?;
+    d.set_item("stepsize", q.dt / tu)?;
+    d.set_item("temperature", q.temp0)?;
+    d.set_item("thermostat", thermo)?;
+    d.set_item("bath_coupling", q.tau_t / tu)?;
+    d.set_item("langevin_friction", q.langevin_friction)?;
+    d.set_item("langevin_seed", q.langevin_seed)?;
+    d.set_item("constrain_solvent", q.shake_solvent)?;
+    d.set_item("constrain_solute", q.shake_solute)?;
+    d.set_item("constrain_hydrogens", q.shake_hydrogens)?;
+    d.set_item("separate_scaling", q.separate_scaling)?;
+    d.set_item("shell_force", q.fk_pshell.unwrap_or(10.0))?;
+    d.set_item("output", cycle(q.iout_cycle))?;
+    d.set_item("energy", cycle(q.iene_cycle))?;
+    d.set_item("trajectory", cycle(q.itrj_cycle))?;
+    d.set_item("energy_file", q.ene_file.as_deref().unwrap_or(""))?;
+    d.set_item("trajectory_file", q.trj_file.as_deref().unwrap_or(""))?;
+    d.set_item("final_file", q.xfin_file.as_str())?;
+    d.set_item("trajectory_atoms", q.trajectory_mask.join("\n"))?;
+    d.set_item("rest_scale", q.rest_scale_value())?;
+    d.set_item("lambdas", q.lambdas)?;
+    d.set_item("foreign_lambdas", q.foreign_lambdas)?;
+    d.set_item("foreign_rest", q.foreign_rest)?;
+    let seq: Vec<_> = q
+        .sequence_restraints
+        .iter()
+        .map(|r| (r.i, r.j, r.fk, r.ih != 0, r.to_center))
+        .collect();
+    let dist: Vec<_> = q
+        .distance_restraints
+        .iter()
+        .filter_map(|r| match &r.atoms {
+            input::DistanceAtoms::Numbers(i, j) => Some((*i, *j, r.d1, r.d2, r.fk, r.ipsi)),
+            input::DistanceAtoms::Text(_, _) => None,
+        })
+        .collect();
+    let ang: Vec<_> = q
+        .angle_restraints
+        .iter()
+        .map(|r| (r.i, r.j, r.k, r.ipsi, r.ang, r.fk))
+        .collect();
+    let wall: Vec<_> = q
+        .wall_restraints
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|r| (r.i, r.j, r.d, r.fk, r.a_morse, r.d_morse, r.ih != 0))
+        .collect();
+    let pos: Vec<_> = q
+        .atom_restraints
+        .iter()
+        .map(|r| {
+            (
+                r.i,
+                r.ipsi,
+                (r.x[0], r.x[1], r.x[2]),
+                (r.fk[0], r.fk[1], r.fk[2]),
+            )
+        })
+        .collect();
+    d.set_item("seq_restraints", seq)?;
+    d.set_item("dist_restraints", dist)?;
+    d.set_item("ang_restraints", ang)?;
+    d.set_item("wall_restraints", wall)?;
+    d.set_item("pos_restraints", pos)?;
+    Ok(d)
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // The command's default: the fast mode (`RUSTFEP_FAST=0` or
@@ -576,6 +849,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // `rustfep qdyn` give the same bits.
     rustfep::par::set_default_fast(true);
     m.add_class::<NativeEngine>()?;
+    m.add_function(wrap_pyfunction!(parse_inp, m)?)?;
     m.add_function(wrap_pyfunction!(qfep, m)?)?;
     m.add_function(wrap_pyfunction!(read_energy_file, m)?)?;
     m.add_function(wrap_pyfunction!(set_threads, m)?)?;
