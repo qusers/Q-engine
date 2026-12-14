@@ -203,6 +203,39 @@ rustFEP follows Q6, which QGPU's #146 copies. This item is an audit.
   `update_config(lambdas=...)` changes λ, the FEP constraint lengths
   `Σ λ_s d_s` are rebuilt, and a test checks this.
 
+#### S1 audit against PR #146 (`eb55e4d7`) and Q6 (`ebb00769`)
+
+| PR #146 bullet | Q6 reference | rustFEP implementation | Status |
+| --- | --- | --- | --- |
+| Parser of `[shake_constraints]` | `qatom.f90:1559-1574` (new format: `iqshake, jqshake, qshake_dist(1:nstates)` with `offset` added to both atoms), `qatom.f90:869-878` (legacy format) | `crates/rustfep/src/fep.rs:829-838` (new format: `pair_line(&mut prm, nstates)` reads `2 + nstates` values, applies `offset` to both atoms, enforces `<= MAX_QAT`, stores in `Fep::shake`), `fep.rs:1210-1222` (legacy format) | Parity (Q6) |
+| Skipping topology bonds redefined in `[change_bonds]` | `md.f90:1807-1816, 2676, 2719` | `shake.rs:97` sets matching codes to zero in either order. `Shake::from_targets` and `Constraints::init_lincs` skip them. | Parity |
+| FEP constraint length Σ λₛ dₛ | `md.f90:2757-2758` | `shake.rs:169` computes the target once. SHAKE uses its square and LINCS uses its length. | Parity |
+| Adding to the molecule of atom i | `md.f90:2691-2698, 2735-2741` | `fep_targets` finds the molecule from `istart_mol` for both atoms. | Same assignment on valid inputs. Reject cross-molecule FEP pairs as in #146. |
+| Overwriting an existing constraint | `md.f90:2742-2759` | `Shake::from_targets` and `Constraints::init_lincs` replace a match in either order, without duplicating it. | Parity |
+| Contiguity per molecule | `md.f90:2659-2781` | `shake.rs:344` keeps the compacted order but calls `coupled_groups` before solving. | [Intentional correction](shake-convergence.md): converge groups sharing an atom together, including intermolecular topology bonds. |
+| Bond energy for an FEP-only constraint | `md.f90:2728-2760, 2808-2821, 15777-15830, 16308-16324` | `shake.rs:295` and `constraints.rs:207, 324` record automatic removals only. Adding FEP targets retains the bond energy. The first angle spanning each constraint is cleared. | Parity |
+| Rebuilding constraints when λ changes | Q6 initializes once per process, with one λ. | Python `Engine.update_config` calls `NativeEngine::set_input`. `System::validate_update` checks new λ-dependent targets. Every `qdyn::run_loaded_configured` calls `System::try_new` and rebuilds constraints. | Parity; see S2. |
+| Improper form by force field | `md.f90:15072, 15182-15215, 15834-15975` | `bonded.rs:538` selects periodic impropers for AMBER and harmonic ones for GROMOS and CHARMM. `qbonded.rs:337` always uses harmonic Q impropers. | Parity |
+| Harmonic improper gradient near a plane | Q main clamps the sine denominator at 1e-12 (`md.f90:2018-2020, 15913-15915`). | Ordinary impropers keep their own force-field path. For Q impropers, `qbonded.rs:361` uses `apply_planar` when 1 − abs(cos φ) ≤ 1e-8, in linear and nonlinear runs. | [Intentional correction](q-planar-derivatives.md): differentiate the harmonic energy even at the plane. |
+
+**S2 input checks.** The FEP reader preserves Q6's dump bytes.
+`Constraints::build` requires two distinct atoms in the same molecule
+and one distance and λ per state. It checks both topology numbers after
+applying the offset (`shake.rs:169`; QGPU #146,
+`src/core/common/src/constraint_force.cpp:75-124`). Unlike QGPU's
+`dist <= 0` check, rustFEP requires finite positive distances in every
+state, including zero-weight states. The weighted length and its square
+must also be finite and positive. NEQ refuses unequal state lengths and
+identifies `[shake_constraints]` (`qdyn.rs:605`).
+See [FEP constraint checks for G3](qgpu-shake-checks.md).
+
+The fixture-free tests in `crates/rustfep/tests/qgpu_audit.rs` cover
+rejections, valid SHAKE and LINCS targets, offset, overwrite, bond energy,
+λ changes and improper forms. The Python test
+`crates/rustfep-py/tests/test_qgpu_parity.py::test_g3_s2_fep_shake_rebuilt_on_update_config_lambdas`
+checks that `Engine.update_config(lambdas=...)` moves the constrained bond
+from `d(λ₁)` to `d(λ₂)` for both SHAKE and LINCS.
+
 ### G4 GPU speed changes of #145
 
 - **P1.** A written assessment for the CPU fast path and the Metal path:
@@ -212,6 +245,53 @@ rustFEP follows Q6, which QGPU's #146 copies. This item is an audit.
   kept only if the standing speed rule holds: the 95 % CI upper bound of
   the paired ratio is below 0.99. The f32 change for 1-4 pairs and
   impropers is **not** ported: mixed precision needs the user's approval.
+
+#### P1 assessment (QGPU `b69ade12` and rustFEP `41dba10`)
+
+QGPU #145 prepares EVB off-diagonals on positive energy multiples
+(`Handler::prepare_offdiags`, `src/core/common/src/handler.cpp:355–364`)
+and separates force-only pair work on CUDA. In rustFEP, logging,
+pressure moves and work calculations can also need energies. The paths
+below are relative to `crates/rustfep/src` on main after #62.
+
+- **CPU and single-step Metal.** An energy sample is a positive multiple
+  of the energy interval. The driver also observes log blocks, including
+  step zero, and volume moves (`qdyn.rs:911–947`). CPU fast mode still
+  sums pair, bonded, restraint, Q and long-range-field (LRF) energies on
+  unobserved steps. Threaded exact sphere runs skip recording and replay
+  of eligible pair energies only without NEQ or foreign targets. Foreign
+  work itself runs only when due. The single-step path, including batch
+  replays, evaluates configured EVB off-diagonals and updates `last_grms`
+  every step. The driver writes EVB on sampled frames and prints RMS
+  force only for `force_rms` log blocks. See `md/mod.rs:2733–2804`
+  (`needs_energies`, `step_impl_inner`) and `md/forces.rs`
+  (`threaded_kernel`, `fast_terms`).
+- **Metal.** Force-only ordinary-pair pipelines already exist
+  (`48cf3b5`, `WANT_ENERGIES` in `metal_shaders/pair.metal`).
+  Single-step Metal requests energies for observed steps, NEQ or a due
+  foreign row. Successful resident batches enable ordinary pair, solute
+  bonded and LRF energy sums and GPU energy reduction only for log
+  blocks, samples or due foreign rows. The CPU completes observed
+  snapshots in f64, including EVB where supported. Log-only steps can
+  therefore evaluate EVB. Resident RMS force is computed only for
+  `force_rms` log blocks. NEQ still saves every pre-step snapshot for CPU
+  Q energies, restraints and work increments. Active water polarisation
+  still sums and checks shell energies every step. See `qdyn.rs:719–740`,
+  `metal.rs:13789–13851` (`submit_gpu_batch`),
+  `md/forces.rs:2010–2268` (`eval_gpu_batch_snapshots`,
+  `eval_neq_batch_snapshots`) and `metal_shaders/full.metal:992–1029`.
+
+#### P2 proposals (not implemented)
+
+The earlier proposal to specialize the Metal ordinary pair kernel is
+obsolete. CPU LRF energy terms (`lrf.rs:1038–1064`) and exact-mode replay
+between foreign rows remain candidates. Use `needs_energies`, not just
+`observed`. Any driver-specific EVB or RMS guard must preserve public
+`System::step` outputs and `last_grms` after `step_unobserved`; see
+`metal_gapsys_fallback_and_coverage` in `tests/metal_gate.rs:2499–2533`.
+This audit makes no speed claim. Each proposal needs a single-variable
+control and the existing paired speed screen. No precision change is
+proposed.
 
 ### G5 REST2 and Hamiltonian replica exchange (#144)
 
@@ -282,6 +362,60 @@ runs stay recorded as failed for acceptance.
   Examples are the `foreign_lambdas` and `final_foreign_work` fields, the
   typed errors and the new G1/G2/G5 keys in `update_config`. Deliberate
   differences are documented.
+
+#### G6 design note (A1–A2)
+
+- **A1 comparison table**: added to `docs/python-api.md` ("QGPU parity
+  (`88b776a5`, `03daf0a4`)"), covering every public symbol, `Config`/`FIXED`,
+  `Engine` methods/properties/kwargs, `RunResult` fields, exceptions,
+  restraint classes, `fep`/`run_walk` helpers, and PR #139 input defaults.
+  G1/G2/G5 keys (`thermostat`, `langevin_friction`, `langevin_seed`, `hmr`,
+  `hmr_target_mass`, `rest_scale`, `foreign_rest`) are listed as "added by
+  G1/G2/G5" and left to those items.
+- **Typed exceptions** (`rustfep/errors.py`, exported from `rustfep`):
+  `QgpuError(RuntimeError)`, `InputError(QgpuError, ValueError)`,
+  `ConstraintError(QgpuError)` (raised on SHAKE/LINCS/SETTLE failures; state
+  remains unchanged), `CudaError(QgpuError)` (defined for compatibility,
+  never raised). `InputError` also subclasses `ValueError` so existing
+  callers catching `ValueError` keep working, and `QfepError` subclasses
+  `QgpuError`.
+- **`Config`, `FIXED`, and restraint dataclasses** (`rustfep/config.py`,
+  `rustfep/restraints.py`): frozen `Config` with `Config.from_inp(path, **overrides)`
+  backed by rustFEP's own parser (`_native.parse_inp`), `Coord`,
+  `SeqRestraint`, `PosRestraint`, `DistRestraint`, `AngRestraint`,
+  `WallRestraint`. `Engine` now accepts `Config` (as well as path/text),
+  `device=0` (ignored on CPU/Metal), `precision="double"` (any other value
+  raises `InputError`), and exposes `engine.config` and `engine.precision`.
+  When rendering `.inp` text from `Config` or `Engine.update_config`, `[files]`
+  paths under `workdir` are written relative to `workdir` (avoiding silent
+  truncation at Q's 80-character `prmfile` limit), and any path that still
+  exceeds 80 characters raises `InputError` naming the limit; existing
+  path/text inputs (`Engine(path)`, `Engine.from_inp`) are untouched (**N0**).
+- **`Engine.update_config`**: added QGPU's non-G1/G2/G5 keys
+  (`constrain_solvent`, `constrain_solute`, `constrain_hydrogens`,
+  `separate_scaling`, `shell_force`, `foreign_lambdas`, `trajectory_atoms`,
+  `seq_restraints`, `dist_restraints`, `ang_restraints`, `wall_restraints`,
+  `pos_restraints`). Both constraint spellings keep the loaded rules and
+  algorithms. Passing both names for the same switch raises `InputError`.
+  See [the state and input checks](qgpu-api-checks.md) for restart,
+  snapshot and validation semantics.
+- **`RunResult.final_foreign_work`**: computed in `crates/rustfep-py/src/lib.rs`
+  via `System::foreign_work` (`crates/rustfep/src/md/nonlinear.rs`) from the
+  post-run `pot_energy` state, leaving CLI `qdyn::run_loaded` untouched
+  (**N0**). `foreign_lambdas`, `foreign_work` (shape `(n_frames, M)`,
+  including `(0, M)` when `n_frames == 0`), and `final_foreign_work` (shape
+  `(M,)`) are populated whenever `[foreign_lambdas]` is active, and `None`
+  for linear runs (preserving F6).
+- **Deliberate differences**: `polarisation`/`polarisation_force` on `Config`
+  serialize to Q6's American spelling `polarization`/`polarization_force` in
+  `.inp`; `Config` allows `energy > 0` with `energy_file=""` (rustFEP records
+  energies in memory without writing `.en`); `Engine.get_state()["theta_corr"]`
+  stays `None` (not `np.empty(0)`) without water shells, while `set_state`
+  accepts empty `[]` on 0-shell systems; `Engine` keeps Q's per-run
+  continuation semantics rather than QGPU's persistent thermostat/list state.
+- **Tests**: fixture-free tests in
+  `crates/rustfep-py/tests/test_qgpu_parity.py` (runnable with `pytest` or
+  `python -B crates/rustfep-py/tests/test_qgpu_parity.py`).
 
 ### G7 Interchangeability with QGPU (user, 2026-12-10)
 
@@ -505,4 +639,3 @@ G1 amendment 2; it should be reported upstream).
     itself (noise added to the half-step velocity, then SETTLE and
     v = Δx/dt) or from the port. Next: run QGPU's CPU path at `cd32f09f`
     on the same input, and a pure-water box, before any change.
-

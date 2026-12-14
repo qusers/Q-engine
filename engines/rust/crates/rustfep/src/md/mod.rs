@@ -2366,6 +2366,44 @@ impl System {
         Ok(sys)
     }
 
+    /// Check new settings before a persistent engine adopts them. Recheck
+    /// constraint construction only if its inputs changed, without allocating
+    /// a new pair list or opening a device.
+    pub fn validate_update(
+        top: &Topology,
+        fep: Option<&Fep>,
+        old: &QdynInput,
+        inp: &QdynInput,
+    ) -> Result<(), String> {
+        nonlinear::check(top, fep, inp)?;
+        if inp.hmr && !inp.periodic && crate::par::metal() {
+            return Err("the Metal path does not support HMR; use the CPU".into());
+        }
+        let (masses, _) = crate::hmr::atom_masses(top, fep, inp)?;
+        InputRestraints::validate(top, inp)?;
+        if old.constraint_rules != inp.constraint_rules
+            || old.solute_constraint != inp.solute_constraint
+            || old.solvent_constraint != inp.solvent_constraint
+            || old.shake_solute != inp.shake_solute
+            || old.shake_solvent != inp.shake_solvent
+            || old.shake_hydrogens != inp.shake_hydrogens
+            || old.hmr != inp.hmr
+            || old.hmr_target_mass != inp.hmr_target_mass
+            || (old.lambdas != inp.lambdas && fep.is_some_and(|f| !f.shake.is_empty()))
+        {
+            let periodic;
+            let excl = match &top.boundary {
+                Boundary::Sphere { excl, .. } => excl,
+                Boundary::Periodic { .. } => {
+                    periodic = vec![false; top.nat_pro];
+                    &periodic
+                }
+            };
+            Constraints::build(top, fep, inp, excl, &masses)?;
+        }
+        Ok(())
+    }
+
     fn new_cpu(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> Result<System, String> {
         // HMR checks one-based bond and FEP indices before constructing pair lists.
         let (mass, hmr_report) = crate::hmr::atom_masses(top, fep, inp)?;

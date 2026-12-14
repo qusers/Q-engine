@@ -199,11 +199,13 @@ impl NativeEngine {
                  states are fixed for an engine; create a new Engine to change them",
             ));
         }
-        if inp.hmr && !inp.periodic && rustfep::par::metal() {
-            return Err(invalid("the Metal path does not support HMR; use the CPU"));
-        }
-        rustfep::hmr::atom_masses(&self.loaded.top, self.loaded.fep.as_ref(), &inp)
-            .map_err(invalid)?;
+        rustfep::md::System::validate_update(
+            &self.loaded.top,
+            self.loaded.fep.as_ref(),
+            &self.inp,
+            &inp,
+        )
+        .map_err(invalid)?;
         self.inp = inp;
         Ok(())
     }
@@ -352,7 +354,14 @@ impl NativeEngine {
         };
         let (loaded, state) = (&self.loaded, self.state.clone());
         let (mut frames, mut en, mut log) = (Vec::new(), Vec::new(), Vec::new());
-        let fin = py
+        let qdyn::Finished {
+            summary,
+            state,
+            mut energies,
+            q,
+            temperatures,
+            mut system,
+        } = py
             .detach(|| {
                 qdyn::run_loaded(
                     inp,
@@ -368,25 +377,32 @@ impl NativeEngine {
                 )
             })
             .map_err(runtime)?;
-        let n = fin.summary.steps;
+        let n = summary.steps;
+        if system.foreign.is_some() {
+            energies.foreign = py
+                .detach(|| system.foreign_work(n, &state.x, &energies))
+                .map_err(runtime)?;
+        }
         // The final values (qdyn's FINAL block), not a table row.
-        let last = Table::new(
-            n,
-            n as f64 * (inp.dt / input::time_unit()) / 1000.0,
-            &fin.system.lambdas,
-            &fin.energies,
-            &fin.q,
-            &fin.temperatures,
+        let last = qdyn::table_frame(
+            inp,
+            &Frame {
+                istep: n,
+                energies: &energies,
+                q: &q,
+                temperatures: &temperatures,
+                system: &system,
+            },
         );
-        self.state = fin.state;
+        self.state = state;
         let d = PyDict::new(py);
         d.set_item("frames", Frames::new(frames, self.nstates))?;
         d.set_item("final", Frames::new(vec![last], self.nstates))?;
         d.set_item("energy_file_bytes", PyBytes::new(py, &en))?;
         d.set_item("log", String::from_utf8_lossy(&log).into_owned())?;
-        d.set_item("n_steps", fin.summary.steps)?;
-        d.set_item("volume_moves", fin.summary.volume_moves.len())?;
-        d.set_item("neq_work", fin.summary.neq_work)?;
+        d.set_item("n_steps", summary.steps)?;
+        d.set_item("volume_moves", summary.volume_moves.len())?;
+        d.set_item("neq_work", summary.neq_work)?;
         Ok(d)
     }
 
@@ -682,6 +698,105 @@ fn fast() -> bool {
     rustfep::par::fast()
 }
 
+/// Parses a qdyn input text and returns its resolved settings as a Python
+/// dict (matching `rustfep.Config` field names and rustFEP's own defaults).
+#[pyfunction]
+fn parse_inp<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyDict>> {
+    let q = parse(text)?;
+    let alg = |a: input::ConstraintAlgorithm| match a {
+        input::ConstraintAlgorithm::Shake => "shake",
+        input::ConstraintAlgorithm::Settle => "settle",
+        input::ConstraintAlgorithm::Lincs => "lincs",
+    };
+    let cycle = |v: i32| v.max(0);
+    let tu = input::time_unit();
+    let d = PyDict::new(py);
+    d.set_item("topology", q.top_file.as_str())?;
+    d.set_item("fep", q.fep_file.as_str())?;
+    d.set_item("restart", q.restart_file.as_deref().unwrap_or(""))?;
+    d.set_item("seed", q.iseed)?;
+    let init_temp = (q.tmaxw > 0.0 || q.iseed != 0).then_some(q.tmaxw);
+    d.set_item("initial_temperature", init_temp)?;
+    d.set_item("shell_radius", q.rexcl_i.unwrap_or(f64::from(0.85f32)))?;
+    d.set_item("exclude_bonded", q.exclude_bonded)?;
+    d.set_item("solute_solute", q.rcpp)?;
+    d.set_item("solvent_solvent", q.rcww)?;
+    d.set_item("solute_solvent", q.rcpw)?;
+    d.set_item("q_atom", q.rcq)?;
+    d.set_item("lrf", q.use_lrf)?;
+    d.set_item("lrf_cutoff", q.rc_lrf.unwrap_or(99.0))?;
+    d.set_item("radial_force", q.fk_wsphere.unwrap_or(-1.0))?;
+    d.set_item("polarisation", q.wpol_restr)?;
+    d.set_item("polarisation_force", q.fkwpol.unwrap_or(-1.0))?;
+    d.set_item("charge_correction", q.wpol_born)?;
+    d.set_item("non_bond", q.nb_cycle)?;
+    d.set_item("hmr", q.hmr)?;
+    d.set_item("hmr_target_mass", q.hmr_target_mass)?;
+    d.set_item("solute_constraint_algorithm", alg(q.solute_constraint))?;
+    d.set_item("solvent_constraint_algorithm", alg(q.solvent_constraint))?;
+    d.set_item("steps", q.nsteps)?;
+    d.set_item("stepsize", q.dt / tu)?;
+    d.set_item("temperature", q.temp0)?;
+    d.set_item("bath_coupling", q.tau_t / tu)?;
+    d.set_item("constrain_solvent", q.shake_solvent)?;
+    d.set_item("constrain_solute", q.shake_solute)?;
+    d.set_item("constrain_hydrogens", q.shake_hydrogens)?;
+    d.set_item("separate_scaling", q.separate_scaling)?;
+    d.set_item("shell_force", q.fk_pshell.unwrap_or(10.0))?;
+    d.set_item("output", cycle(q.iout_cycle))?;
+    d.set_item("energy", cycle(q.iene_cycle))?;
+    d.set_item("trajectory", cycle(q.itrj_cycle))?;
+    d.set_item("energy_file", q.ene_file.as_deref().unwrap_or(""))?;
+    d.set_item("trajectory_file", q.trj_file.as_deref().unwrap_or(""))?;
+    d.set_item("final_file", q.xfin_file.as_str())?;
+    d.set_item("trajectory_atoms", q.trajectory_mask.join("\n"))?;
+    d.set_item("lambdas", q.lambdas)?;
+    d.set_item("foreign_lambdas", q.foreign_lambdas)?;
+    let seq: Vec<_> = q
+        .sequence_restraints
+        .iter()
+        .map(|r| (r.i, r.j, r.fk, r.ih != 0, r.to_center))
+        .collect();
+    let dist: Vec<_> = q
+        .distance_restraints
+        .iter()
+        .filter_map(|r| match &r.atoms {
+            input::DistanceAtoms::Numbers(i, j) => Some((*i, *j, r.d1, r.d2, r.fk, r.ipsi)),
+            input::DistanceAtoms::Text(_, _) => None,
+        })
+        .collect();
+    let ang: Vec<_> = q
+        .angle_restraints
+        .iter()
+        .map(|r| (r.i, r.j, r.k, r.ipsi, r.ang, r.fk))
+        .collect();
+    let wall: Vec<_> = q
+        .wall_restraints
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|r| (r.i, r.j, r.d, r.fk, r.a_morse, r.d_morse, r.ih != 0))
+        .collect();
+    let pos: Vec<_> = q
+        .atom_restraints
+        .iter()
+        .map(|r| {
+            (
+                r.i,
+                r.ipsi,
+                (r.x[0], r.x[1], r.x[2]),
+                (r.fk[0], r.fk[1], r.fk[2]),
+            )
+        })
+        .collect();
+    d.set_item("seq_restraints", seq)?;
+    d.set_item("dist_restraints", dist)?;
+    d.set_item("ang_restraints", ang)?;
+    d.set_item("wall_restraints", wall)?;
+    d.set_item("pos_restraints", pos)?;
+    Ok(d)
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // The command's default: the fast mode (`RUSTFEP_FAST=0` or
@@ -689,6 +804,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // `rustfep qdyn` give the same bits.
     rustfep::par::set_default_fast(true);
     m.add_class::<NativeEngine>()?;
+    m.add_function(wrap_pyfunction!(parse_inp, m)?)?;
     m.add_function(wrap_pyfunction!(qfep, m)?)?;
     m.add_function(wrap_pyfunction!(read_energy_file, m)?)?;
     m.add_function(wrap_pyfunction!(set_threads, m)?)?;

@@ -12,13 +12,18 @@
 use crate::input::{DistanceAtoms, QdynInput};
 use crate::topology::{Boundary, Topology};
 
-#[derive(Debug, Clone)]
-pub struct InputRestraints {
+#[derive(Debug, Clone, Default)]
+struct Terms {
     seq: Vec<(usize, usize, f64, bool, i32)>,
     pos: Vec<(usize, [f64; 3], [f64; 3], usize)>,
     dist: Vec<(usize, usize, f64, f64, f64, usize)>,
     angle: Vec<(usize, usize, usize, f64, f64, usize)>,
     wall: Vec<(usize, usize, f64, f64, f64, f64, bool)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct InputRestraints {
+    terms: Terms,
     heavy: Vec<bool>,
     mass: Vec<f64>,
     xtop: Vec<f64>,
@@ -32,35 +37,112 @@ pub struct RestraintEnergies {
     pub states: Vec<f64>,
 }
 
-/// `get_atom_from_resnum_atnum` (0-based result).
-fn resolve(top: &Topology, text: &str) -> Result<usize, String> {
-    if !text.contains(':') {
-        return text
-            .trim()
-            .parse::<usize>()
-            .map(|a| a - 1)
-            .map_err(|e| e.to_string());
+fn atom_index(top: &Topology, kind: &str, i: i32) -> Result<usize, String> {
+    if i < 1 || i as usize > top.nat_pro {
+        return Err(format!(
+            "{kind} restraint: atom {i} outside 1..={}",
+            top.nat_pro
+        ));
     }
-    let (r, a) = text.split_once(':').unwrap();
-    let (r, a): (usize, usize) = (
-        r.trim().parse().map_err(|_| text.to_string())?,
-        a.trim().parse().map_err(|_| text.to_string())?,
-    );
+    Ok(i as usize - 1)
+}
+
+/// `get_atom_from_resnum_atnum` (0-based result). Either endpoint can
+/// still be an absolute number when the other is a residue:atom label.
+fn distance_atom(top: &Topology, text: &str) -> Result<usize, String> {
+    let invalid = |_| format!("distance restraint: invalid atom {text:?}");
+    let Some((r, a)) = text.split_once(':') else {
+        return atom_index(top, "distance", text.trim().parse().map_err(invalid)?);
+    };
+    let r: usize = r.trim().parse().map_err(invalid)?;
+    let a: usize = a.trim().parse().map_err(invalid)?;
     if r < 1 || r > top.residues.len() {
-        return Err(format!("no residue {r}"));
+        return Err(format!("distance restraint: no residue {r}"));
     }
     let start = top.residues[r - 1].start as usize;
     let end = top
         .residues
         .get(r)
         .map_or(top.nat_pro + 1, |n| n.start as usize);
-    if a > end - start {
-        return Err(format!("no atom number {a} in residue {r}"));
+    if start == 0 || a == 0 || a > end.min(top.nat_pro + 1).saturating_sub(start) {
+        return Err(format!("distance restraint: no atom {a} in residue {r}"));
     }
     Ok(start + a - 2)
 }
 
+impl Terms {
+    fn resolve(top: &Topology, inp: &QdynInput) -> Result<Self, String> {
+        let state = |kind: &str, p: i32| {
+            if p < 0 || p as usize > inp.lambdas.len() {
+                return Err(format!(
+                    "{kind} restraint: ipsi {p} outside 0..={}",
+                    inp.lambdas.len()
+                ));
+            }
+            Ok(p as usize)
+        };
+        let mut terms = Self::default();
+        for r in &inp.sequence_restraints {
+            terms.seq.push((
+                atom_index(top, "sequence", r.i)?,
+                atom_index(top, "sequence", r.j)?,
+                r.fk,
+                r.ih == 1,
+                r.to_center,
+            ));
+        }
+        for r in &inp.atom_restraints {
+            terms.pos.push((
+                atom_index(top, "atom", r.i)?,
+                r.x,
+                r.fk,
+                state("atom", r.ipsi)?,
+            ));
+        }
+        for r in &inp.distance_restraints {
+            let (i, j) = match &r.atoms {
+                DistanceAtoms::Numbers(i, j) => (
+                    atom_index(top, "distance", *i)?,
+                    atom_index(top, "distance", *j)?,
+                ),
+                DistanceAtoms::Text(i, j) => (distance_atom(top, i)?, distance_atom(top, j)?),
+            };
+            terms
+                .dist
+                .push((i, j, r.d1, r.d2, r.fk, state("distance", r.ipsi)?));
+        }
+        for r in &inp.angle_restraints {
+            terms.angle.push((
+                atom_index(top, "angle", r.i)?,
+                atom_index(top, "angle", r.j)?,
+                atom_index(top, "angle", r.k)?,
+                r.ang,
+                r.fk,
+                state("angle", r.ipsi)?,
+            ));
+        }
+        for r in inp.wall_restraints.iter().flatten() {
+            terms.wall.push((
+                atom_index(top, "wall", r.i)?,
+                atom_index(top, "wall", r.j)?,
+                r.d,
+                r.fk,
+                r.a_morse,
+                r.d_morse,
+                r.ih == 1,
+            ));
+        }
+        Ok(terms)
+    }
+}
+
 impl InputRestraints {
+    /// Check a proposed input before replacing a live engine's settings,
+    /// without copying the topology coordinates or masses.
+    pub fn validate(top: &Topology, inp: &QdynInput) -> Result<(), String> {
+        Terms::resolve(top, inp).map(drop)
+    }
+
     /// With the topology's unmodified masses; runs use [`Self::with_masses`]
     /// with `System`'s (possibly HMR) masses.
     pub fn new(top: &Topology, inp: &QdynInput) -> Result<InputRestraints, String> {
@@ -73,69 +155,12 @@ impl InputRestraints {
         inp: &QdynInput,
         masses: &[f64],
     ) -> Result<InputRestraints, String> {
-        let state = |p: i32| p.max(0) as usize;
-        let mut dist = Vec::new();
-        for r in &inp.distance_restraints {
-            let (i, j) = match &r.atoms {
-                DistanceAtoms::Numbers(i, j) => (*i as usize - 1, *j as usize - 1),
-                DistanceAtoms::Text(i, j) => (resolve(top, i)?, resolve(top, j)?),
-            };
-            dist.push((i, j, r.d1, r.d2, r.fk, state(r.ipsi)));
-        }
         let xwcent = match &top.boundary {
             Boundary::Sphere { xwcent, .. } => *xwcent,
             Boundary::Periodic { .. } => [0.0; 3],
         };
         Ok(InputRestraints {
-            seq: inp
-                .sequence_restraints
-                .iter()
-                .map(|r| {
-                    (
-                        r.i as usize - 1,
-                        r.j as usize - 1,
-                        r.fk,
-                        r.ih == 1,
-                        r.to_center,
-                    )
-                })
-                .collect(),
-            pos: inp
-                .atom_restraints
-                .iter()
-                .map(|r| (r.i as usize - 1, r.x, r.fk, state(r.ipsi)))
-                .collect(),
-            dist,
-            angle: inp
-                .angle_restraints
-                .iter()
-                .map(|r| {
-                    (
-                        r.i as usize - 1,
-                        r.j as usize - 1,
-                        r.k as usize - 1,
-                        r.ang,
-                        r.fk,
-                        state(r.ipsi),
-                    )
-                })
-                .collect(),
-            wall: inp
-                .wall_restraints
-                .iter()
-                .flatten()
-                .map(|r| {
-                    (
-                        r.i as usize - 1,
-                        r.j as usize - 1,
-                        r.d,
-                        r.fk,
-                        r.a_morse,
-                        r.d_morse,
-                        r.ih == 1,
-                    )
-                })
-                .collect(),
+            terms: Terms::resolve(top, inp)?,
             heavy: top.heavy.clone(),
             mass: masses.to_vec(),
             xtop: top.xtop.clone(),
@@ -162,6 +187,7 @@ impl InputRestraints {
     /// dispatches them through `aux_seq_center`.
     pub(crate) fn gpu_covered(&self) -> bool {
         !self
+            .terms
             .seq
             .iter()
             .any(|&(_, _, _, _, mode)| mode == 1 || mode == 2)
@@ -169,27 +195,27 @@ impl InputRestraints {
 
     #[cfg(all(feature = "metal", target_os = "macos"))]
     pub(crate) fn seq(&self) -> &[(usize, usize, f64, bool, i32)] {
-        &self.seq
+        &self.terms.seq
     }
 
     #[cfg(all(feature = "metal", target_os = "macos"))]
     pub(crate) fn pos(&self) -> &[(usize, [f64; 3], [f64; 3], usize)] {
-        &self.pos
+        &self.terms.pos
     }
 
     #[cfg(all(feature = "metal", target_os = "macos"))]
     pub(crate) fn dist(&self) -> &[(usize, usize, f64, f64, f64, usize)] {
-        &self.dist
+        &self.terms.dist
     }
 
     #[cfg(all(feature = "metal", target_os = "macos"))]
     pub(crate) fn angle(&self) -> &[(usize, usize, usize, f64, f64, usize)] {
-        &self.angle
+        &self.terms.angle
     }
 
     #[cfg(all(feature = "metal", target_os = "macos"))]
     pub(crate) fn wall(&self) -> &[(usize, usize, f64, f64, f64, f64, bool)] {
-        &self.wall
+        &self.terms.wall
     }
 
     #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -231,7 +257,7 @@ impl InputRestraints {
             }
         };
         let wgt = |s: usize| if s == 0 { 1.0 } else { lambdas[s - 1] };
-        for &(a, b, fk, ih, mode) in &self.seq {
+        for &(a, b, fk, ih, mode) in &self.terms.seq {
             let pick = |i: usize| self.heavy[i] || ih;
             match mode {
                 1 | 2 => {
@@ -280,7 +306,7 @@ impl InputRestraints {
                 }
             }
         }
-        for &(i, x0, fk, s) in &self.pos {
+        for &(i, x0, fk, s) in &self.terms.pos {
             let dr = [x[3 * i] - x0[0], x[3 * i + 1] - x0[1], x[3 * i + 2] - x0[2]];
             let w = wgt(s);
             let edum = 0.5 * fk[0] * (dr[0] * dr[0])
@@ -291,7 +317,7 @@ impl InputRestraints {
             }
             book(&mut e, s, edum);
         }
-        for &(i, j, d1, d2, fk, s) in &self.dist {
+        for &(i, j, d1, d2, fk, s) in &self.terms.dist {
             let dr = [
                 x[3 * j] - x[3 * i],
                 x[3 * j + 1] - x[3 * i + 1],
@@ -316,7 +342,7 @@ impl InputRestraints {
             book(&mut e, s, edum);
         }
         let deg2rad = f64::from(std::f32::consts::PI) / 180.0;
-        for &(i, j, k, ang, fk, s) in &self.angle {
+        for &(i, j, k, ang, fk, s) in &self.terms.angle {
             let dr = [
                 x[3 * i] - x[3 * j],
                 x[3 * i + 1] - x[3 * j + 1],
@@ -359,7 +385,7 @@ impl InputRestraints {
             }
             book(&mut e, s, edum);
         }
-        for &(a, b, dw, fk, am, dm, ih) in &self.wall {
+        for &(a, b, dw, fk, am, dm, ih) in &self.terms.wall {
             for i in a..=b {
                 if !(self.heavy[i] || ih) {
                     continue;
@@ -396,11 +422,10 @@ mod tests {
 
     fn group(mass: Vec<f64>, mode: i32, ih: bool, fk: f64) -> InputRestraints {
         InputRestraints {
-            seq: vec![(0, mass.len() - 1, fk, ih, mode)],
-            pos: vec![],
-            dist: vec![],
-            angle: vec![],
-            wall: vec![],
+            terms: super::Terms {
+                seq: vec![(0, mass.len() - 1, fk, ih, mode)],
+                ..Default::default()
+            },
             heavy: mass.iter().map(|&m| m > 2.0).collect(),
             xtop: vec![0.5; 3 * mass.len()],
             mass,

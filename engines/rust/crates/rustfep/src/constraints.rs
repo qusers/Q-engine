@@ -15,7 +15,7 @@ use crate::fep::Fep;
 use crate::input::{ConstraintAlgorithm, ConstraintRules, QdynInput};
 use crate::lincs::{Lincs, es12_4};
 use crate::settle::Settle;
-use crate::shake::{Shake, ShakeFlags, ShakeOwners, fep_bond_codes};
+use crate::shake::{FepTarget, Shake, ShakeFlags, ShakeOwners, fep_bond_codes, fep_targets};
 use crate::topology::Topology;
 
 /// The constraint solvers of a run.
@@ -83,21 +83,15 @@ impl Constraints {
         excl: &[bool],
         masses: &[f64],
     ) -> Result<Built, String> {
+        let targets = fep_targets(top, fep, &inp.lambdas)?;
         let flags = ShakeFlags {
             solvent: inp.shake_solvent,
             solute: inp.shake_solute,
             hydrogens: inp.shake_hydrogens,
         };
         if inp.constraint_rules == ConstraintRules::Main {
-            let shake = Shake::with_owners(
-                top,
-                fep,
-                &inp.lambdas,
-                flags,
-                excl,
-                ShakeOwners::main(),
-                masses,
-            );
+            let shake =
+                Shake::from_targets(top, fep, &targets, flags, excl, ShakeOwners::main(), masses);
             let detail_temps = shake.ndegfree_solvent * shake.ndegfree_solute != 0;
             return Ok(Built {
                 constraints: Constraints::none(),
@@ -109,19 +103,18 @@ impl Constraints {
         let ns = top.nat_solute;
         let nwat = (top.nat_pro - ns) / 3;
         let winv: Vec<f32> = masses.iter().map(|&m| (1.0 / m) as f32).collect();
-        let nqshake = fep.map_or(0, |f| f.shake.len());
         let mut cod = fep_bond_codes(top, fep);
         let mut c = Constraints::none();
         let mut cleared = vec![false; top.angles.len()];
         let mut excluded = 0.0f64;
 
         if (solute_alg == ConstraintAlgorithm::Lincs
-            && (inp.shake_solute || inp.shake_hydrogens || nqshake > 0))
+            && (inp.shake_solute || inp.shake_hydrogens || !targets.is_empty()))
             || (solvent_alg == ConstraintAlgorithm::Lincs
                 && (inp.shake_solvent || inp.shake_hydrogens)
                 && nwat > 0)
         {
-            excluded += c.init_lincs(top, fep, inp, excl, &winv, &mut cod, &mut cleared)?;
+            excluded += c.init_lincs(top, &targets, inp, excl, &winv, &mut cod, &mut cleared)?;
         }
         if solvent_alg == ConstraintAlgorithm::Settle
             && (inp.shake_solvent || inp.shake_hydrogens)
@@ -130,10 +123,10 @@ impl Constraints {
             excluded += c.init_settle(top, excl, &winv, &mut cod, &mut cleared)?;
         }
         let claimed: Vec<bool> = cod.iter().map(|&k| k < 0).collect();
-        let mut shake = Shake::with_owners(
+        let mut shake = Shake::from_targets(
             top,
             fep,
-            &inp.lambdas,
+            &targets,
             flags,
             excl,
             ShakeOwners {
@@ -165,7 +158,7 @@ impl Constraints {
     fn init_lincs(
         &mut self,
         top: &Topology,
-        fep: Option<&Fep>,
+        targets: &[FepTarget],
         inp: &QdynInput,
         excl: &[bool],
         winv: &[f32],
@@ -213,10 +206,9 @@ impl Constraints {
             cod[b] = -1;
             self.removed_bonds.push(b);
         }
-        if solute && let Some(f) = fep {
-            for (i, j, dist) in &f.shake {
-                let (ia, ja) = (*i as usize - 1, *j as usize - 1);
-                let length: f64 = inp.lambdas.iter().zip(dist).map(|(l, d)| l * d).sum();
+        if solute {
+            for t in targets {
+                let (ia, ja, length) = (t.i, t.j, t.length);
                 match (0..atom_i.len()).find(|&k| {
                     (atom_i[k] == ia && atom_j[k] == ja) || (atom_i[k] == ja && atom_j[k] == ia)
                 }) {

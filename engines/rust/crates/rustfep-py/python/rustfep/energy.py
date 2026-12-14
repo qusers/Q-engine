@@ -15,6 +15,7 @@ import os
 import numpy as np
 
 from . import _native
+from .errors import InputError
 
 SYSTEM_TERM_NAMES = tuple(_native.SYSTEM_TERMS)
 Q_TERM_NAMES = tuple(_native.Q_TERMS)
@@ -88,6 +89,7 @@ class RunResult:
     # nonlinear soft-core runs with [foreign_lambdas] (else None):
     foreign_lambdas: object      # (n_targets,) target state-2 weights
     foreign_work: object         # (n_frames, n_targets) H(target) - H(source), kcal/mol
+    final_foreign_work: object   # (n_targets,) H(target) - H(source) of the final state, kcal/mol
     softcore_method: object      # "gapsys" or "beutler"
     softcore_parameters: object  # Gapsys (alpha_lj, alpha_q, sigma_q); Beutler (alpha_lj, alpha_c)
     n_steps: int
@@ -126,6 +128,34 @@ class RunResult:
             # A NEQ run without energy frames: empty per-frame arrays.
             a.update(neq_lambda=np.empty(0), neq_dudl=np.empty(0), neq_work=np.empty(0))
         et, fet = a["et"], f["et"][0]
+        n_targets = f["n_targets"] or a["n_targets"]
+        if n_targets:
+            foreign_lambdas = (
+                f["foreign_lambdas"][0]
+                if f["foreign_lambdas"] is not None
+                else a["foreign_lambdas"][0]
+            )
+            foreign_work = (
+                a["foreign_work"]
+                if a["foreign_work"] is not None
+                else np.empty((0, n_targets), dtype=np.float64)
+            )
+            final_foreign_work = (
+                f["foreign_work"][0] if f["foreign_work"] is not None else None
+            )
+            softcore_method = f["softcore_method"] or a["softcore_method"]
+            params = (
+                f["softcore_parameters"]
+                if f["softcore_parameters"] is not None
+                else a["softcore_parameters"]
+            )
+            softcore_parameters = tuple(params) if params is not None else None
+        else:
+            foreign_lambdas = None
+            foreign_work = None
+            final_foreign_work = None
+            softcore_method = None
+            softcore_parameters = None
         return cls(
             lambdas=f["lambdas"][0],
             steps=a["steps"],
@@ -140,11 +170,11 @@ class RunResult:
             final_temperature=float(fet[3]), final_tfree=float(fet[4]),
             final_tfree_solute=float(fet[5]), final_tfree_solvent=float(fet[6]),
             final_q_terms=f["q"][0], final_system_terms=f["system"][0],
-            foreign_lambdas=(a["foreign_lambdas"][0] if a["n_targets"] and len(a["steps"]) else None),
-            foreign_work=a["foreign_work"],
-            softcore_method=a["softcore_method"],
-            softcore_parameters=(tuple(a["softcore_parameters"])
-                                 if a["softcore_parameters"] is not None else None),
+            foreign_lambdas=foreign_lambdas,
+            foreign_work=foreign_work,
+            final_foreign_work=final_foreign_work,
+            softcore_method=softcore_method,
+            softcore_parameters=softcore_parameters,
             n_steps=int(d["n_steps"]),
             neq_work=(float(d["neq_work"]) if d.get("neq_work") is not None else None),
             neq_lambda=a["neq_lambda"],
@@ -173,7 +203,10 @@ class RunResult:
         form. A label already in the table is refused (if_exists="error"), added as the
         next part ("continue": more sampling) or replaced ("replace"). Writes nothing for
         a run without energy frames."""
-        self._frames.append(os.fspath(path), str(run), str(if_exists))
+        try:
+            self._frames.append(os.fspath(path), str(run), str(if_exists))
+        except ValueError as e:
+            raise InputError(str(e)) from None
 
     def to_records(self, run, part=1):
         """The table rows as dicts (pandas: DataFrame.from_records)."""
@@ -219,7 +252,10 @@ def foreign_bar(tables, temperature=298.0, skip=None, stride=1):
             texts.append((os.fspath(t), fh.read()))
     if skip is None:
         skip = _native.FOREIGN_BAR_DEFAULT_SKIP
-    return json.loads(_native.foreign_bar(texts, float(temperature), int(skip), int(stride)))
+    try:
+        return json.loads(_native.foreign_bar(texts, float(temperature), int(skip), int(stride)))
+    except ValueError as e:
+        raise InputError(str(e)) from None
 
 
 @dataclass(frozen=True, eq=False)
@@ -261,7 +297,10 @@ def read_energy_file(source, n_states, n_offdiag=0):
     as (i, j, Hij, rkl).
     """
     data = source if isinstance(source, (bytes, bytearray)) else open(source, "rb").read()
-    s, o, n = _native.read_energy_file(bytes(data), n_states, n_offdiag)
+    try:
+        s, o, n = _native.read_energy_file(bytes(data), n_states, n_offdiag)
+    except ValueError as e:
+        raise InputError(str(e)) from None
     return {"records": _f64(s, (n, n_states, 15)), "offdiag": _f64(o, (n, n_offdiag, 4))}
 
 
