@@ -284,6 +284,15 @@ fn qgpu_config_t14_and_t15_templates_parse_identically() {
         .expect_err("langevin thermostat must be rejected while #40 is parked");
     assert!(err.0.contains("PR #40"), "got {:?}", err.0);
 
+    for bad_friction in ["0.0", "-1.0"] {
+        let bad = QGPU_T15_UNDERSCORE.replace(
+            "langevin_friction         10.0",
+            &format!("langevin_friction         {bad_friction}"),
+        );
+        let err = input::parse(&bad).expect_err("non-positive langevin_friction must fail");
+        assert!(err.0.contains("langevin_friction"), "got {:?}", err.0);
+    }
+
     // Explicit initial_temperature 0.0 with random_seed 0 preserves has_initial_temperature.
     let zero_init = "\
 [MD]

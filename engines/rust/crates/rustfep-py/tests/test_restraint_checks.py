@@ -122,3 +122,54 @@ def test_unrepresentable_records_fail_without_mutation(engine, key, row):
         engine.update_config(**settings)
     assert engine.input_text == text
     np.testing.assert_array_equal(engine.compute().forces, forces)
+
+
+def test_m4_restraint_field_validation():
+    from rustfep import AngRestraint, Coord, DistRestraint, SeqRestraint
+
+    # Valid bool and 0/1 int ih flags normalize to bool.
+    assert SeqRestraint(1, 2, 10.0, ih=0, to_center=0).ih is False
+    assert SeqRestraint(1, 2, 10.0, ih=1, to_center=1).ih is True
+    assert WallRestraint(1, 2, 1.0, 10.0, 1.0, 2.0, ih=0).ih is False
+    assert WallRestraint(1, 2, 1.0, 10.0, 1.0, 2.0, ih=1).ih is True
+
+    # Invalid ih flags.
+    for bad_ih in (2, -1, 1.0, "on", None):
+        with pytest.raises(InputError):
+            SeqRestraint(1, 2, 10.0, ih=bad_ih)
+        with pytest.raises(InputError):
+            WallRestraint(1, 2, 1.0, 10.0, 1.0, 2.0, ih=bad_ih)
+
+    # Invalid to_center (bool, float, out of 32-bit int range, non-numeric).
+    for bad_tc in (True, False, np.bool_(True), 1.5, 2**31, "bad"):
+        with pytest.raises(InputError):
+            SeqRestraint(1, 2, 10.0, ih=False, to_center=bad_tc)
+
+    # Invalid float fields (bool, non-finite, non-numeric) rejected in __post_init__.
+    for bad_f in (True, False, np.bool_(True), float("nan"), float("inf"), "bad"):
+        with pytest.raises(InputError):
+            Coord(bad_f, 0.0, 0.0)
+        with pytest.raises(InputError):
+            PosRestraint(1, 0, (bad_f, 0.0, 0.0), (1.0, 1.0, 1.0))
+        with pytest.raises(InputError):
+            PosRestraint(1, 0, (0.0, 0.0, 0.0), (1.0, bad_f, 1.0))
+        with pytest.raises(InputError):
+            SeqRestraint(1, 2, bad_f)
+        with pytest.raises(InputError):
+            DistRestraint(1, 2, bad_f, 2.0, 10.0)
+        with pytest.raises(InputError):
+            DistRestraint(1, 2, 1.0, bad_f, 10.0)
+        with pytest.raises(InputError):
+            DistRestraint(1, 2, 1.0, 2.0, bad_f)
+        with pytest.raises(InputError):
+            AngRestraint(1, 2, 3, 0, bad_f, 10.0)
+        with pytest.raises(InputError):
+            AngRestraint(1, 2, 3, 0, 109.5, bad_f)
+        with pytest.raises(InputError):
+            WallRestraint(1, 2, bad_f, 10.0, 1.0, 2.0)
+        with pytest.raises(InputError):
+            WallRestraint(1, 2, 1.0, bad_f, 1.0, 2.0)
+        with pytest.raises(InputError):
+            WallRestraint(1, 2, 1.0, 10.0, bad_f, 2.0)
+        with pytest.raises(InputError):
+            WallRestraint(1, 2, 1.0, 10.0, 1.0, bad_f)

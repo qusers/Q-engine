@@ -10,7 +10,7 @@
 See docs/python-api.md in the rustFEP repository.
 """
 
-from . import _native, hrex
+from . import _native, hrex, qgpu_compat
 from ._native import METAL_AVAILABLE, Q_REVISION, fast, threads
 from .config import FIXED, Config
 from .energy import (
@@ -66,6 +66,7 @@ __all__ = [
     "RunResult",
     "FrameEnergies",
     "hrex",
+    "qgpu_compat",
     "QgpuError",
     "InputError",
     "ConstraintError",

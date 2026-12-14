@@ -307,6 +307,11 @@ def _validate_windows(windows, scales):
                 or not all(np.isfinite(v) and 0.0 <= v <= 1.0 for v in weights)
                 or abs(sum(weights) - 1.0) > 1e-12):
             raise ValueError(f"window {k} needs two-state lambda weights in [0, 1] summing to one")
+        if any(
+            abs(other_w[1] - weights[1]) < 1e-12 and abs(other_s - scales[k]) < 1e-12
+            for other_w, other_s in zip(windows[max(0, k - 2):k], scales[max(0, k - 2):k])
+        ):
+            raise ValueError("neighbour foreign targets require distinct (lambda, rest) pairs")
     if len(set(zip(windows, scales))) != n:
         raise ValueError("replica exchange needs distinct (lambdas, scale) windows")
 

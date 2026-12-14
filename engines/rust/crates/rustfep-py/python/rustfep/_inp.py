@@ -122,8 +122,16 @@ def remove_section(text, section):
     return ("\n".join(new) + "\n") if new else ""
 
 
+def _is_bool(value):
+    return isinstance(value, bool) or (
+        type(value).__module__ == "numpy" and type(value).__name__ in ("bool", "bool_")
+    )
+
+
 def integer(value):
     """Represent a setting as a Q integer, never truncating or wrapping it."""
+    if _is_bool(value):
+        raise InputError(f"expected a 32-bit integer, got {value!r}")
     try:
         n = int(value)
         if -(2**31) <= n < 2**31 and (isinstance(value, str) or n == value):
@@ -135,6 +143,8 @@ def integer(value):
 
 def real(x):
     """A finite real for a Q input: Python's shortest round-trip form."""
+    if _is_bool(x):
+        raise InputError(f"expected a finite number, got {x!r}")
     try:
         value = float(x)
         if math.isfinite(value):
@@ -149,9 +159,15 @@ def real_vector(values, name):
     try:
         if isinstance(values, (str, bytes)):
             raise TypeError
-        out = tuple(float(v) for v in values)
-        if all(map(math.isfinite, out)):
-            return out
+        out = []
+        for v in values:
+            if _is_bool(v):
+                raise TypeError
+            f = float(v)
+            if not math.isfinite(f):
+                raise ValueError
+            out.append(f)
+        return tuple(out)
     except (TypeError, ValueError, OverflowError):
         pass
     raise InputError(f"{name} must be a sequence of finite numbers")

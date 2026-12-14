@@ -136,14 +136,15 @@ API summary:
 
 | Name | What it does |
 |---|---|
-| `Engine(inp, workdir=None, *, device=0, precision="double")` | load a `Config` or qdyn input (path or text); files resolve in `workdir` (default: the input's folder); `precision` must be `"double"` (`device` ignored) |
-| `Config`, `FIXED`, `Config.from_inp(path, **overrides)` | QGPU-compatible frozen configuration resolved by rustFEP's own `.inp` parser; restraint dataclasses `Coord`, `SeqRestraint`, `PosRestraint`, `DistRestraint`, `AngRestraint`, `WallRestraint` |
+| `Engine(inp, workdir=None, *, device=0, precision="double", log=None)` | load a `Config` or qdyn input (path or text); files resolve in `workdir` (default: the input's folder); `precision` must be `"double"` (`device` ignored; `log` writes run logs to a file). Supports `close()` and `with Engine(...) as e:` |
+| `Config`, `FIXED`, `Config.from_inp(path, **overrides)` | QGPU-compatible frozen configuration resolved by rustFEP's own `.inp` parser (including `thermostat`, `langevin_friction`, `langevin_seed`, `hmr`, `hmr_target_mass`, `rest_scale`, `foreign_rest`); restraint dataclasses `Coord`, `SeqRestraint`, `PosRestraint`, `DistRestraint`, `AngRestraint`, `WallRestraint` |
 | `Engine.run(steps=None)` | one qdyn run from the current state → `RunResult`; state unchanged on error (`ConstraintError` on SHAKE/LINCS/SETTLE failure) |
-| `Engine.update_config(...)` | `steps, stepsize, temperature, bath_coupling, seed, initial_temperature, shake_*, constrain_*, separate_scaling, shell_force, hmr, hmr_target_mass, output, non_bond, energy, trajectory, lambdas, foreign_lambdas, trajectory_atoms, *_restraints, energy_file, trajectory_file, final_file` |
+| `Engine.update_config(...)` | `steps, stepsize, temperature, thermostat, bath_coupling, langevin_friction, langevin_seed, seed, initial_temperature, rest_scale, shake_*, constrain_*, separate_scaling, shell_force, hmr, hmr_target_mass, output, non_bond, energy, trajectory, lambdas, foreign_lambdas, foreign_rest, trajectory_atoms, *_restraints, energy_file, trajectory_file, final_file` |
 | `Engine.set_input(inp)` | replace the whole qdyn input (any setting; topology, FEP file and box type fixed) |
-| `Engine.config`, `Engine.precision`, `Engine.input_text`, `get_setting(section, key)` | frozen `Config` snapshot, `"double"`, and the equivalent qdyn input |
+| `Engine.config`, `Engine.precision`, `Engine.log`, `Engine.input_text`, `get_setting(section, key)` | frozen `Config` snapshot, `"double"`, most recent run log, and the equivalent qdyn input |
 | `Engine.compute(istep=0)` | `FrameEnergies` (Q energies, terms, `upot`, `forces`) of the current coordinates |
-| `get_state`/`set_state`, `positions`, `velocities`, `box`, `theta_corr` | state access (QGPU's keys `coords`, `velocities`, `theta_corr`, plus `box`) |
+| `get_state`/`set_state`, `coordinates(atoms=None)`, `positions`, `velocities`, `box`, `theta_corr` | state access (QGPU's keys `coords`, `velocities`, `theta_corr`, plus `box`; `coordinates` returns `(n, 3)` `float32`) |
+| `rustfep.qgpu_compat` (`install()`, `uninstall()`) | one-line workflow switch aliasing `qgpu` to rustFEP and adapting QGPU's unmodified `fep` package (`precision="spfp"` accepted/ignored, in-process `InProcessAsyncEngine`) |
 | `write_restart`, `load_restart`, `restart_bytes` | Q restart files |
 | `QgpuError`, `InputError`, `ConstraintError`, `CudaError` | QGPU-compatible exception hierarchy (`InputError` also subclasses `ValueError`) |
 | `RunResult` | QGPU's fields (`lambdas, steps, q_energy, upot, ukin, utot, final_q, final_upot, final_ukin, final_utot, foreign_lambdas, foreign_work, final_foreign_work`) plus `time_ps, temperature, tfree, tfree_solute, tfree_solvent, q_terms, system_terms, final_*`, `energy_file_bytes()`, `append_csv`, `to_records`, `to_dataframe` |
@@ -334,12 +335,12 @@ both crates. P5 now also checks Q dev mode: `rustfep.qfep()` equals
 
 No speed claim is made: timing on the shared machine is deferred.
 
-## QGPU parity (`88b776a5`, `03daf0a4`) — G6 criterion A1
+## QGPU parity (`88b776a5`, `03daf0a4`, `cd32f09f`) — G6 criterion A1 & G7 criteria I1–I3
 
-Every public name and behaviour of `qgpu` at PR #139 (`88b776a5`) and
-`Engine.load_restart` (`03daf0a4`), plus the `RunResult` foreign-work fields
-from PR #144, compared with `rustfep` (`crates/rustfep-py`). G1/G2/G5 keys
-(Langevin, HMR, REST2) are owned by those items and marked accordingly.
+Every public name and behaviour of `qgpu` at PR #139 (`88b776a5`),
+`Engine.load_restart` (`03daf0a4`), PR #144, and `feature/qgpu_fep_workflow`
+(`cd32f09f`), compared with `rustfep` (`crates/rustfep-py`) and checked
+mechanically by `crates/rustfep-py/tests/test_qgpu_surface.py`.
 
 ### Top-level exports and exceptions
 
@@ -364,27 +365,31 @@ from PR #144, compared with `rustfep` (`crates/rustfep-py`). G1/G2/G5 keys
 | `qgpu.Config` member | `rustfep.Config` | Status / notes |
 | --- | --- | --- |
 | `Config.from_inp(path, **overrides)` | `Config.from_inp(path, **overrides)` | Equivalent; resolves relative `[files]` paths against `path.parent`; missing file raises `InputError`. When rendering `.inp` text for `Engine`, paths under `workdir` are written relative to `workdir`, and paths that cannot fit within Q's 80-character file-name limit raise `InputError` |
-| `FIXED` (`topology, fep, restart, seed, initial_temperature, shell_radius, exclude_bonded, solute_solute, solvent_solvent, solute_solvent, q_atom, lrf, lrf_cutoff, radial_force, polarisation, polarisation_force, charge_correction, non_bond, solute_constraint_algorithm, solvent_constraint_algorithm`) | `rustfep.FIXED` | Equivalent (G2's `hmr`/`hmr_target_mass` added by G2) |
+| `FIXED` (`topology, fep, restart, seed, initial_temperature, shell_radius, exclude_bonded, solute_solute, solvent_solvent, solute_solvent, q_atom, lrf, lrf_cutoff, radial_force, polarisation, polarisation_force, charge_correction, non_bond, hmr, hmr_target_mass, solute_constraint_algorithm, solvent_constraint_algorithm`) | `rustfep.FIXED` | Equivalent (exact match to QGPU `cd32f09f`, 22 fields) |
 | `polarisation`, `polarisation_force` | `Config.polarisation`, `Config.polarisation_force` | Equivalent field names; serialized to Q6's American spelling `polarization`/`polarization_force` in `.inp` |
 | `steps, stepsize, temperature, bath_coupling, constrain_solvent, constrain_solute, constrain_hydrogens, separate_scaling, shell_force, lambdas, foreign_lambdas, seq_restraints, dist_restraints, ang_restraints, wall_restraints, pos_restraints, output, energy, trajectory, energy_file, trajectory_file, final_file, trajectory_atoms` | Same names on `Config` and `Engine.update_config` | Equivalent; deliberate improvement: `energy > 0` with `energy_file=""` is accepted (in-memory recording without `.en`) |
-| `thermostat`, `langevin_friction`, `langevin_seed` | — | Added by G1 |
-| `hmr`, `hmr_target_mass` | Same names | G2; also available in `Engine.update_config` |
-| `rest_scale`, `foreign_rest` | — | Added by G5 |
+| `thermostat`, `langevin_friction`, `langevin_seed` | `Config.thermostat`, `langevin_friction`, `langevin_seed` | Parsed for QGPU config compatibility under `thermostat="berendsen"` (G7 I1/I2); `thermostat="langevin"` raises `InputError` referencing PR #40 (G1 deferred until HPC clusters return) |
+| `hmr`, `hmr_target_mass` | `Config.hmr`, `Config.hmr_target_mass` | Equivalent (G2 + G7 I2; in `FIXED`) |
+| `rest_scale`, `foreign_rest` | `Config.rest_scale`, `foreign_rest` | Equivalent (G5 + G7 I2; updating `foreign_lambdas` without `foreign_rest` clears `foreign_rest`) |
 
 ### `Engine` methods, properties and keyword arguments
 
 | `qgpu.Engine` member | `rustfep.Engine` | Status / notes |
 | --- | --- | --- |
-| `Engine(config, device=0, precision="double")` | `Engine(inp, workdir=None, *, device=0, precision="double")` | Equivalent for `Config` + `"double"`; also accepts path or text (`Engine.from_inp`). `device` is ignored (no CUDA); `precision != "double"` raises `InputError` (rustFEP computes in f64 only) |
+| `Engine(config, device=0, precision="double")` | `Engine(inp, workdir=None, *, device=0, precision="double", log=None)` | Equivalent for `Config` + `"double"`; also accepts path or text (`Engine.from_inp`). `device` is ignored (no CUDA); `precision != "double"` raises `InputError` on `rustfep.Engine` (`rustfep.qgpu_compat.Engine` accepts and ignores `"spfp"`, computing in f64) |
 | `engine.config` | `engine.config` | Equivalent (frozen `Config` snapshot of current settings) |
 | `engine.precision` | `engine.precision` | Equivalent (always `"double"`) |
-| `engine.n_atoms` | `engine.n_atoms` | Equivalent (plus `n_states`, `runs`, `lambdas`, `stepsize`, `input_text`, `workdir`) |
-| `engine.update_config(**kwargs)` | `engine.update_config(**kwargs)` | Equivalent for all non-G1/G2/G5 keys, plus rustFEP's `shake_*`, `seed`, `initial_temperature`, `non_bond`. `constrain_*` and `shake_*` are kept mutually exclusive in `.inp` (passing both raises `InputError`). G1/G2/G5 keys added by G1/G2/G5 |
+| `engine.n_atoms` | `engine.n_atoms` | Equivalent (plus `n_states`, `runs`, `lambdas`, `stepsize`, `rest_scale`, `foreign_lambdas`, `foreign_rest`, `input_text`, `workdir`) |
+| `engine.log` | `engine.log` | Most recent run's log string (`""` before the first run); `Engine(..., log=path)` also writes run logs to `path` (G7 I2) |
+| `engine.coordinates(atoms)` (`AsyncEngine`) | `engine.coordinates(atoms=None)` | Returns `(n, 3)` `float32` coordinates for 0-based `atoms` (or all atoms if `None`) (G7 I2) |
+| `engine.close()`, `__enter__`, `__exit__` (`AsyncEngine`) | `engine.close()`, `__enter__`, `__exit__` | Releases the native engine (idempotent; subsequent calls raise `QgpuError`) (G7 I2) |
+| `engine.update_config(**kwargs)` | `engine.update_config(**kwargs)` | Explicit keyword signature for all 28 QGPU changeable parameters (including G1/G2/G5 keys), plus rustFEP extras `shake_*`, `seed`, `initial_temperature`, `non_bond`, `hmr`, `hmr_target_mass`. `constrain_*` and `shake_*` are kept mutually exclusive in `.inp` |
 | `engine.run()` | `engine.run(steps=None)` | Equivalent (optional `steps` override). Deliberate difference: each `run()` rebuilds per-run state as chained `rustfep qdyn` restarts; state is unchanged on error |
-| `engine.get_state()` | `engine.get_state()` | Returns `coords`, `velocities`, `theta_corr`, plus `box` (for PBC). Deliberate difference: `theta_corr` is `None` (not `np.empty(0)`) when there are no water shells |
-| `engine.set_state(state)` | `engine.set_state(state)` | Equivalent; accepts partial dicts, `box`, and empty `theta_corr=[]` on 0-shell systems; raises `InputError` (`ValueError`) on bad shapes/keys |
-| `engine.load_restart(path)` (`03daf0a4`) | `engine.load_restart(path)` | Equivalent; relative paths resolve against `workdir`; missing or malformed file raises `InputError` |
+| `engine.get_state()` | `engine.get_state()` | Returns `coords`, `velocities`, `theta_corr`, plus `box` (for PBC). `rustfep.Engine` returns `theta_corr=None` on 0-shell systems; `rustfep.qgpu_compat.Engine` returns `np.empty(0, float64)` for `save_states`/`load_states` parity |
+| `engine.set_state(state)` | `engine.set_state(state)` | Equivalent; accepts partial dicts, `box`, and empty `theta_corr=[]` on 0-shell systems; preserves non-zero loaded velocities on fresh-start engines; raises `InputError` (`ValueError`) on bad shapes/keys |
+| `engine.load_restart(path)` (`03daf0a4`) | `engine.load_restart(path)` | Equivalent; relative paths resolve against `workdir`; preserves restart velocities on fresh-start engines; missing or malformed file raises `InputError` |
 | Engine broken-state guard (`guard()`) | Not needed (absent with reason) | `rustfep`'s `NativeEngine::run` runs on a cloned `State` and only replaces `self.state` on success, so a failed `run()` leaves the engine cleanly usable without requiring `set_state()` |
+| `fep.async_engine.AsyncEngine`, `qgpu.hrex.Workers` | `rustfep.qgpu_compat.InProcessAsyncEngine`, `Workers` | Activated by `rustfep.qgpu_compat.install()` (G7 I3); runs in-process on rustFEP's shared Rayon thread pool (avoiding `spawn` and thread oversubscription) |
 
 ### `RunResult` fields and methods
 
@@ -397,7 +402,7 @@ from PR #144, compared with `rustfep` (`crates/rustfep-py`). G1/G2/G5 keys
 | `final_q` `(n_states,)` | `RunResult.final_q` | Equivalent |
 | `final_upot`, `final_ukin`, `final_utot` (`float`) | `RunResult.final_upot`, `final_ukin`, `final_utot` | Equivalent |
 | `n_frames`, `n_states` properties | `RunResult.n_frames`, `n_states` | Equivalent |
-| `foreign_lambdas`, `foreign_work`, `final_foreign_work` (PR #144) | `RunResult.foreign_lambdas` `(M,)`, `foreign_work` `(n_frames, M)`, `final_foreign_work` `(M,)` | Equivalent for nonlinear soft-core runs with `[foreign_lambdas]` (including when `n_frames == 0`); deliberate difference: `None` (instead of empty arrays) for linear runs without `[foreign_lambdas]` (`docs/foreign-work-table.md` F6) |
+| `foreign_lambdas`, `foreign_work`, `final_foreign_work` (PR #144) | `RunResult.foreign_lambdas` `(M,)`, `foreign_work` `(n_frames, M)`, `final_foreign_work` `(M,)` | Available for linear and nonlinear runs with targets, including when `n_frames == 0`; `None` without targets. Use [the REST2 energy table](qgpu-rest-output.md) for scaled windows. |
 | `RunResult.from_energy_file(path, n_states)` | `rustfep.read_energy_file(path_or_bytes, n_states, n_offdiag=0)` | Equivalent capability as a top-level function returning full 15-field Q `.en` records and off-diagonals |
 
 ### `qgpu.fep` and `qgpu.run_walk` helpers

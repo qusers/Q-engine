@@ -454,7 +454,7 @@ pub fn parse(text: &str) -> R<QdynInput> {
         };
     }
     if let Some(v) = either_string_by_key(&mut prm, "langevin_friction", "langevin-friction")? {
-        let Some(f) = first_real8(&v) else {
+        let Some(f) = first_real8(&v).filter(|f| f.is_finite() && *f > 0.0) else {
             return err(format!("invalid langevin_friction: {v}"));
         };
         q.langevin_friction = f;

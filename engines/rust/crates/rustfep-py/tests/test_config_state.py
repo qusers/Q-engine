@@ -236,3 +236,89 @@ def test_fire_joint_projection_error():
 
     msg = "constraints sharing atoms did not converge together in FIRE"
     assert isinstance(_wrap_runtime(RuntimeError(msg)), ConstraintError)
+
+
+@pytest.mark.parametrize("rules_key", ["constraint_rules", "constraint-rules"])
+def test_m1_upgrade_constraint_rules_main_to_dev(tmp_path, rules_key):
+    inp = _case(tmp_path)
+    inp.write_text(inp.read_text().replace("[MD]\n", f"[MD]\n{rules_key} main\n", 1))
+    cfg = Config.from_inp(inp)
+    assert not cfg._dev_constraints and cfg.solute_constraint_algorithm == "shake"
+    upgraded = replace(
+        cfg, solute_constraint_algorithm="lincs", solvent_constraint_algorithm="settle"
+    )
+    assert upgraded.solute_constraint_algorithm == "lincs"
+    assert upgraded.solvent_constraint_algorithm == "settle"
+    rendered = upgraded._to_inp_text(workdir=tmp_path)
+    assert "constraint-rules" not in rendered
+    assert "constraint_rules" in rendered and "dev" in rendered
+    eng = Engine(upgraded)
+    assert eng.config.solute_constraint_algorithm == "lincs"
+    eng.run(steps=1)
+
+
+def test_m2_zero_initial_temperature_preserved_with_zero_seed(tmp_path):
+    from rustfep import _inp
+
+    inp = _case(tmp_path)
+    restart = Engine(inp).write_restart("start.re")
+    text = inp.read_text()
+    text = _inp.set_key(text, "MD", "random_seed", "0")
+    text = _inp.set_key(text, "MD", "initial_temperature", "0.0")
+    text = _inp.set_key(text, "files", "restart", restart.name)
+    zero_inp = tmp_path / "zero.inp"
+    zero_inp.write_text(text)
+    cfg = Config.from_inp(zero_inp)
+    assert cfg.seed == 0
+    assert cfg.initial_temperature == 0.0
+    assert Engine(cfg).config.initial_temperature == 0.0
+
+    omitted = tmp_path / "omitted.inp"
+    omitted.write_text(_inp.set_key(text, "MD", "initial_temperature", None))
+    cfg_none = Config.from_inp(omitted)
+    assert cfg_none.initial_temperature is None
+
+
+def test_m3_set_input_preserves_placeholder_nonwrite(tmp_path):
+    inp = _case(tmp_path)
+    cfg = Config.from_inp(
+        inp, steps=2, energy=1, energy_file="", trajectory=0, trajectory_file="", final_file=""
+    )
+    eng = Engine(cfg)
+    edited = eng.input_text.replace("steps                     2", "steps                     3")
+    eng.set_input(edited)
+    assert eng.config.final_file == ""
+    assert eng.config.energy_file == ""
+    assert eng.config.trajectory_file == ""
+    res = eng.run()
+    assert res.n_steps == 3 and res.n_frames == 2
+    assert not (tmp_path / "rustfep_state.re").exists()
+    assert not (tmp_path / "rustfep_memory.en").exists()
+    assert not (tmp_path / "rustfep_memory.dcd").exists()
+
+
+def test_m4_reject_bool_in_numeric_fields_and_vectors(tmp_path):
+    cfg = Config.from_inp(_case(tmp_path), steps=2)
+    eng = Engine(cfg)
+    before = eng.input_text, eng.restart_bytes()
+    for b in (True, False, np.bool_(True), np.bool_(False)):
+        for bad_kw in (
+            dict(steps=b),
+            dict(seed=b),
+            dict(energy=b),
+            dict(temperature=b),
+            dict(stepsize=b),
+            dict(bath_coupling=b),
+            dict(rest_scale=b),
+        ):
+            with pytest.raises(InputError):
+                replace(cfg, **bad_kw)
+            with pytest.raises(InputError):
+                eng.update_config(**bad_kw)
+            assert before == (eng.input_text, eng.restart_bytes())
+        for vec_key in ("lambdas", "foreign_lambdas", "foreign_rest"):
+            with pytest.raises(InputError):
+                replace(cfg, **{vec_key: (b, 1.0)})
+            with pytest.raises(InputError):
+                eng.update_config(**{vec_key: (b, 1.0)})
+            assert before == (eng.input_text, eng.restart_bytes())

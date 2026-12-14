@@ -17,6 +17,11 @@ class Coord:
     y: float = 0.0
     z: float = 0.0
 
+    def __post_init__(self):
+        object.__setattr__(self, "x", float(_inp.real(self.x)))
+        object.__setattr__(self, "y", float(_inp.real(self.y)))
+        object.__setattr__(self, "z", float(_inp.real(self.z)))
+
 
 def _coord(value):
     """Keep Coord defaults explicit; never pad a supplied sequence with zeros."""
@@ -26,16 +31,24 @@ def _coord(value):
         if isinstance(value, (str, bytes)):
             raise TypeError
         x, y, z = value
-        return Coord(float(x), float(y), float(z))
     except (TypeError, ValueError):
         raise InputError("position restraint x and k each need exactly 3 numbers") from None
+    return Coord(x, y, z)
 
 
 def _indices(*atoms, ipsi=0):
-    if any(not isinstance(a, Integral) or isinstance(a, bool) or a < 1 for a in atoms):
+    if any(not isinstance(a, Integral) or _inp._is_bool(a) or a < 1 for a in atoms):
         raise InputError("restraint atom indices must be integers >= 1")
-    if not isinstance(ipsi, Integral) or isinstance(ipsi, bool) or ipsi < 0:
+    if not isinstance(ipsi, Integral) or _inp._is_bool(ipsi) or ipsi < 0:
         raise InputError("restraint ipsi must be an integer >= 0")
+
+
+def _flag_01(value, field_name="ih"):
+    if _inp._is_bool(value):
+        return bool(value)
+    if isinstance(value, Integral) and value in (0, 1):
+        return bool(value)
+    raise InputError(f"restraint {field_name} must be a bool or 0/1 integer, got {value!r}")
 
 
 def _line(kind, atoms, values, *flags):
@@ -75,6 +88,9 @@ class SeqRestraint:
 
     def __post_init__(self):
         _indices(self.ai, self.aj)
+        object.__setattr__(self, "k", float(_inp.real(self.k)))
+        object.__setattr__(self, "ih", _flag_01(self.ih, "ih"))
+        object.__setattr__(self, "to_center", int(_inp.integer(self.to_center)))
 
     def _inp_line(self):
         return _line("sequence", (self.ai, self.aj), (self.k,), bool(self.ih), self.to_center)
@@ -108,6 +124,9 @@ class DistRestraint:
 
     def __post_init__(self):
         _indices(self.ai, self.aj, ipsi=self.ipsi)
+        object.__setattr__(self, "d1", float(_inp.real(self.d1)))
+        object.__setattr__(self, "d2", float(_inp.real(self.d2)))
+        object.__setattr__(self, "k", float(_inp.real(self.k)))
 
     def _inp_line(self):
         return _line("distance", (self.ai, self.aj), (self.d1, self.d2, self.k), self.ipsi)
@@ -124,6 +143,8 @@ class AngRestraint:
 
     def __post_init__(self):
         _indices(self.ai, self.aj, self.ak, ipsi=self.ipsi)
+        object.__setattr__(self, "ang", float(_inp.real(self.ang)))
+        object.__setattr__(self, "k", float(_inp.real(self.k)))
 
     def _inp_line(self):
         return _line("angle", (self.ai, self.aj, self.ak), (self.ang, self.k), self.ipsi)
@@ -141,6 +162,11 @@ class WallRestraint:
 
     def __post_init__(self):
         _indices(self.ai, self.aj)
+        object.__setattr__(self, "d", float(_inp.real(self.d)))
+        object.__setattr__(self, "k", float(_inp.real(self.k)))
+        object.__setattr__(self, "a_morse", float(_inp.real(self.a_morse)))
+        object.__setattr__(self, "d_morse", float(_inp.real(self.d_morse)))
+        object.__setattr__(self, "ih", _flag_01(self.ih, "ih"))
 
     def _inp_line(self):
         values = (self.d, self.k, self.a_morse, self.d_morse)

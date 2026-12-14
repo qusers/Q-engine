@@ -743,6 +743,9 @@ fn parse_inp<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyDict>> {
         input::ConstraintAlgorithm::Settle => "settle",
         input::ConstraintAlgorithm::Lincs => "lincs",
     };
+    let thermo = match q.thermostat {
+        input::Thermostat::Berendsen => "berendsen",
+    };
     let cycle = |v: i32| v.max(0);
     let tu = input::time_unit();
     let d = PyDict::new(py);
@@ -772,7 +775,10 @@ fn parse_inp<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("steps", q.nsteps)?;
     d.set_item("stepsize", q.dt / tu)?;
     d.set_item("temperature", q.temp0)?;
+    d.set_item("thermostat", thermo)?;
     d.set_item("bath_coupling", q.tau_t / tu)?;
+    d.set_item("langevin_friction", q.langevin_friction)?;
+    d.set_item("langevin_seed", q.langevin_seed)?;
     d.set_item("constrain_solvent", q.shake_solvent)?;
     d.set_item("constrain_solute", q.shake_solute)?;
     d.set_item("constrain_hydrogens", q.shake_hydrogens)?;

@@ -45,7 +45,10 @@ _INP_KEYS = {
     "steps": ("MD", "steps", int),
     "stepsize": ("MD", "stepsize", float),
     "temperature": ("MD", "temperature", float),
+    "thermostat": ("MD", "thermostat", str),
     "bath_coupling": ("MD", "bath_coupling", float),
+    "langevin_friction": ("MD", "langevin_friction", float),
+    "langevin_seed": ("MD", "langevin_seed", int),
     "constrain_solvent": ("MD", "constrain_solvent", bool),
     "constrain_solute": ("MD", "constrain_solute", bool),
     "constrain_hydrogens": ("MD", "constrain_hydrogens", bool),
@@ -78,6 +81,8 @@ def _fmt(value, kind):
         return _inp.onoff(value)
     if kind is int:
         return _inp.integer(value)
+    if kind is str:
+        return str(value).strip().lower()
     return _inp.real(value)
 
 
@@ -144,7 +149,7 @@ def _parse_inp_exact(text):
     raw_dt = _inp.get(text, "MD", "stepsize")
     if raw_dt is not None:
         values["stepsize"] = float(raw_dt.split()[0].replace("D", "E").replace("d", "e"))
-    raw_tau = _inp.get(text, "MD", "bath_coupling")
+    raw_tau = _inp.get(text, "MD", "bath_coupling") or _inp.get(text, "MD", "bath-coupling")
     values["bath_coupling"] = (
         float(raw_tau.split()[0].replace("D", "E").replace("d", "e"))
         if raw_tau is not None
@@ -156,12 +161,21 @@ def _parse_inp_exact(text):
 def _has_dev_keys_in_text(text):
     if not text:
         return False
-    if (_inp.get(text, "MD", "constraint_rules") or "").strip().lower() == "dev":
+    rules = (
+        _inp.get(text, "MD", "constraint_rules")
+        or _inp.get(text, "MD", "constraint-rules")
+        or ""
+    ).strip().lower()
+    if rules == "dev":
         return True
     return any(
         _inp.get(text, "MD", k) is not None
-        for k in ("constrain_solvent", "constrain_solute", "constrain_hydrogens",
-                  "constraint_algorithm")
+        for k in (
+            "constrain_solvent", "constrain-solvent",
+            "constrain_solute", "constrain-solute",
+            "constrain_hydrogens", "constrain-hydrogens",
+            "constraint_algorithm", "constraint-algorithm",
+        )
     )
 
 
@@ -202,7 +216,10 @@ class Config:
     steps: int | None = None
     stepsize: float | None = None
     temperature: float | None = None
+    thermostat: str | None = None
     bath_coupling: float | None = None
+    langevin_friction: float | None = None
+    langevin_seed: int | None = None
     constrain_solvent: bool | None = None
     constrain_solute: bool | None = None
     constrain_hydrogens: bool | None = None
@@ -251,6 +268,8 @@ class Config:
                 object.__setattr__(self, name, int(_inp.integer(value)))
             elif kind is float:
                 object.__setattr__(self, name, float(_inp.real(value)))
+            elif kind is str:
+                object.__setattr__(self, name, _fmt(value, str))
         object.__setattr__(self, "rest_scale", float(_inp.real(self.rest_scale)))
         for name in _ALGORITHMS:
             value = getattr(self, name)
@@ -341,9 +360,20 @@ class Config:
             self.solute_constraint_algorithm not in (None, "shake")
             or self.solvent_constraint_algorithm not in (None, "shake")
         )
-        if resolving and use_dev and self._base_text is None:
-            # Even without a constraint switch the QGPU defaults are LINCS/SETTLE.
-            text = _inp.set_key(text, "MD", "constraint_rules", "dev")
+        if use_dev:
+            raw_u = _inp.get(text, "MD", "constraint_rules")
+            raw_h = _inp.get(text, "MD", "constraint-rules")
+            raw_rules = raw_u if raw_u is not None else raw_h
+            if raw_rules is not None:
+                text = _inp.set_key(text, "MD", "constraint-rules", None)
+                token = (raw_rules.split() or [""])[0].lower()
+                if token == "main":
+                    text = _inp.set_key(text, "MD", "constraint_rules", "dev")
+                else:
+                    text = _inp.set_key(text, "MD", "constraint_rules", raw_rules)
+            elif resolving and self._base_text is None:
+                # Even without a constraint switch the QGPU defaults are LINCS/SETTLE.
+                text = _inp.set_key(text, "MD", "constraint_rules", "dev")
         solvent = next(
             (key for key in ("solvent", "water") if _inp.section_lines(text, key) is not None),
             None,
@@ -355,15 +385,25 @@ class Config:
             or (self.charge_correction is not None and not self.charge_correction)
         )
 
-        # Scalar keys.
+        # Normalise [cut_offs] (QGPU hyphen/underscore alias) into [cut-offs].
+        if _inp.section_lines(text, "cut_offs") is not None:
+            text = _inp.remove_section(text, "cut_offs")
+
+        # Scalar keys (clear any QGPU hyphenated alias before writing canonical underscore key).
         for name, (section, key, kind) in _INP_KEYS.items():
             val = getattr(self, name)
-            if name == "hmr_target_mass":
-                text = _inp.set_key(text, section, "hmr-target-mass", None)
+            if section == "solvent":
+                section = solvent or "solvent"
+            if "_" in key:
+                text = _inp.set_key(text, section, key.replace("_", "-"), None)
+            if name == "polarisation_force":
+                text = _inp.set_key(text, section, "polarisation-force", None)
             if name in ("constrain_solvent", "constrain_solute", "constrain_hydrogens"):
                 part = name.split("_", 1)[1]
                 if val is None:
                     continue
+                text = _inp.set_key(text, "MD", f"shake-{part}", None)
+                text = _inp.set_key(text, "MD", f"constrain-{part}", None)
                 if use_dev:
                     text = _inp.set_key(text, "MD", f"shake_{part}", None)
                     text = _inp.set_key(text, "MD", f"constrain_{part}", _fmt(val, bool))
@@ -387,10 +427,8 @@ class Config:
                 if val is not None and self.lrf:
                     text = _inp.set_key(text, "cut-offs", "lrf", _fmt(val, float))
                 continue
-            if section == "solvent":
-                if not (solvent or solvent_nondefault):
-                    continue
-                section = solvent or "solvent"
+            if section == "solvent" and not (solvent or solvent_nondefault):
+                continue
             if val is not None:
                 text = _inp.set_key(text, section, key, _fmt(val, kind))
 
@@ -400,6 +438,7 @@ class Config:
         else:
             text = _inp.set_key(text, "MD", "rest_scale", None)
 
+        text = _inp.set_key(text, "MD", "constraint-algorithm", None)
         if use_dev and self.solute_constraint_algorithm is not None:
             text = _inp.set_key(
                 text, "MD", "constraint_algorithm",
@@ -478,6 +517,7 @@ class Config:
                 text = _inp.set_key(text, "files", "trajectory", None)
 
         # [trajectory_atoms]
+        text = _inp.remove_section(text, "trajectory-atoms")
         if self.trajectory_atoms:
             lines = self.trajectory_atoms.splitlines()
             text = _inp.set_section(text, "trajectory_atoms", lines)
@@ -493,6 +533,7 @@ class Config:
             text = _inp.remove_section(text, "lambdas")
 
         # [foreign_lambdas]
+        text = _inp.remove_section(text, "foreign-lambdas")
         if self.foreign_lambdas:
             text = _inp.set_section(
                 text, "foreign_lambdas", [_inp.real(float(x)) for x in self.foreign_lambdas]
@@ -511,14 +552,20 @@ class Config:
 
         # Restraint sections.
         for name, (section, _) in RESTRAINT_SECTIONS.items():
+            text = _inp.remove_section(text, section.replace("_", "-"))
             items = getattr(self, name)
             if items:
                 text = _inp.set_section(text, section, [r._inp_line() for r in items])
             elif not resolving:
                 # Preserve text-based distance restraints from _base_text if untouched.
                 if name == "dist_restraints" and self._base_text is not None:
-                    existing = _inp.section_lines(self._base_text, section) or []
+                    existing = (
+                        _inp.section_lines(self._base_text, section)
+                        or _inp.section_lines(self._base_text, section.replace("_", "-"))
+                        or []
+                    )
                     if any(":" in ln for ln in existing):
+                        text = _inp.set_section(text, section, existing)
                         continue
                 text = _inp.remove_section(text, section)
 
@@ -539,11 +586,61 @@ class Config:
     @classmethod
     def _from_text(cls, text, workdir=None, *, resolve_paths=False, write=None,
                    overrides=None, memory_restart=False):
-        values = _parse_inp_exact(text)
+        parse_text = text
+        if overrides and "thermostat" in overrides:
+            th_ov = overrides["thermostat"]
+            parse_text = _inp.set_key(
+                parse_text,
+                "MD",
+                "thermostat",
+                None if th_ov is None else _fmt(th_ov, str),
+            )
+        if overrides and "seed" in overrides:
+            seed_ov = overrides["seed"]
+            parse_text = _inp.set_key(parse_text, "MD", "random-seed", None)
+            parse_text = _inp.set_key(
+                parse_text,
+                "MD",
+                "random_seed",
+                None if seed_ov is None else _inp.integer(seed_ov),
+            )
+        # A QGPU template can omit both restart and initial temperature:
+        # run_hrex supplies the draw before the first stage. Resolve that
+        # override before applying the CLI's fresh-start requirements.
+        if overrides and "initial_temperature" in overrides:
+            initial = overrides["initial_temperature"]
+            parse_text = _inp.set_key(parse_text, "MD", "initial-temperature", None)
+            parse_text = _inp.set_key(
+                parse_text, "MD", "initial_temperature",
+                None if initial is None else _inp.real(initial),
+            )
+        if overrides and "restart" in overrides:
+            parse_text = _inp.set_key(
+                parse_text, "files", "restart",
+                _PLACEHOLDER_RESTART if overrides["restart"] else None,
+            )
+        missing_final = _inp.get(parse_text, "files", "final") is None
+        if missing_final:
+            parse_text = _inp.set_key(parse_text, "files", "final", _PLACEHOLDER_FINAL)
+        raw_energy = _inp.get(parse_text, "intervals", "energy")
+        try:
+            en_int = int(raw_energy.split()[0]) if raw_energy else 0
+        except ValueError:
+            en_int = 0
+        missing_energy = en_int > 0 and _inp.get(parse_text, "files", "energy") is None
+        if missing_energy:
+            parse_text = _inp.set_key(parse_text, "files", "energy", _PLACEHOLDER_ENERGY)
+        values = _parse_inp_exact(parse_text)
+        if missing_final:
+            values["final_file"] = ""
+        if missing_energy:
+            values["energy_file"] = ""
         if memory_restart:
             values["restart"] = ""
         # qdyn ignores the selection entirely when trajectory output is off.
         mask = _inp.section_lines(text, "trajectory_atoms")
+        if mask is None:
+            mask = _inp.section_lines(text, "trajectory-atoms")
         if mask is not None:
             values["trajectory_atoms"] = "\n".join(_inp.mask_rows(mask))
         if write is not None:
@@ -556,10 +653,15 @@ class Config:
         if resolve_paths and workdir is not None:
             for k in ("topology", "fep", "restart", "energy_file", "trajectory_file", "final_file"):
                 values[k] = _resolve_path(values[k], workdir)
-        dist = _inp.section_lines(text, "distance_restraints") or []
+        dist = (
+            _inp.section_lines(text, "distance_restraints")
+            or _inp.section_lines(text, "distance-restraints")
+            or []
+        )
         if any(":" in line for line in dist):
             if overrides and "dist_restraints" in overrides:
                 text = _inp.remove_section(text, "distance_restraints")
+                text = _inp.remove_section(text, "distance-restraints")
             elif values["dist_restraints"]:
                 raise InputError(
                     "Config cannot mix named and numbered distance restraints; "

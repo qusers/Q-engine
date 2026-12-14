@@ -125,6 +125,15 @@ noise stream (L1) and the counter (L5a) stay. The criteria:
   within 3 combined SE of the stable 4 fs Berendsen-100 fs HMR run on
   the same start.
 
+**Decision (2026-12-14): G1 deferred to PR #40.** G1 (Langevin BAOAB, PR #40)
+is deferred until HPC clusters return so the remaining B3 rigid-water /
+shell-restraint investigation and multi-seed validation can run without
+relaxing B3. PR #43 lands G2, G3, G4, G5, G6 and G7 (non-Langevin QGPU
+interchangeability on Berendsen): `[MD] thermostat berendsen`,
+`langevin_friction` and `langevin_seed` are parsed for QGPU config
+compatibility, while `thermostat langevin` raises an `InputError` referencing
+PR #40.
+
 ### G2 Hydrogen mass repartitioning (#126 and #153)
 
 Input keys `hmr` (`off` by default) and `hmr-target-mass` (3.024 by
@@ -474,8 +483,30 @@ G1 amendment 2; it should be reported upstream).
   `scripts/reference/qgpu_cases.py` does) agree on the potential energy
   terms with `rest_scale` < 1 and HMR on, and on the foreign work to
   each `[foreign_lambdas]` target with `[foreign_rest]`, within 1e-6
-  kcal/mol relative. Langevin trajectories are not compared (BAOAB is a
-  documented deviation); Berendsen dynamics are, as in T7.8.
+  kcal/mol relative. Langevin trajectories are not compared (G1 is
+  deferred on PR #40); Berendsen dynamics are, as in T7.8.
+
+**Design note (G7, non-Langevin landing on PR #43).**
+- **I1 (inputs):** `crates/rustfep/src/input.rs` accepts QGPU's hyphen and
+  underscore key/section aliases, multi-token `[foreign_lambdas]` and
+  `[foreign_rest]`, `[foreign_lambdas]` with `energy = 0` and without listing
+  the source state-2 weight, and `[MD] thermostat berendsen` plus
+  `langevin_friction`/`langevin_seed` (rejecting `thermostat langevin` with an
+  error referencing PR #40). Covered by
+  `crates/rustfep/tests/qgpu_interop_inputs.rs` and
+  `crates/rustfep-py/tests/test_qgpu_surface.py`.
+- **I2 (Python API):** `Config` exposes all 22 `FIXED` and 28 changeable QGPU
+  fields at `cd32f09f`; `Engine` adds `log`, `coordinates()`, `close()`,
+  context manager support, and explicit keyword arguments for all 28 QGPU
+  changeable parameters in `update_config()`. Mechanically checked against
+  the vendored `fep` package AST by `test_qgpu_surface.py`.
+- **I3 (workflow):** `rustfep.qgpu_compat.install()` provides the one-line
+  switch aliasing `qgpu` and adapting `fep.async_engine.AsyncEngine` in-process
+  without modifying any vendored `scripts/qgpu/qgpu_fep/fep/` source (verbatim
+  at `cd32f09f`). The runner is `scripts/qgpu/run_qgpu_hrex_t15.py` with
+  integrity checks in `crates/rustfep-py/tests/test_qgpu_i3.py` and workflow
+  I/O checks in `crates/rustfep-py/tests/test_qgpu_workflow_io.py` (see also
+  [qgpu-landing.md](qgpu-landing.md)).
 
 ## Process
 
