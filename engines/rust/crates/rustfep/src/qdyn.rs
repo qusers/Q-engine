@@ -602,8 +602,8 @@ pub fn run_loaded_configured(
             {
                 return Err(
                     "lambda_scaling (NEQ) with a constrained bond whose length differs \
-                            between the states ([change_bonds]) is not supported: the constraint \
-                            length is fixed at the input lambda"
+                     between the states ([shake_constraints]) is not supported: the \
+                     constraint length is fixed at the input lambda"
                         .into(),
                 );
             }

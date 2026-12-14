@@ -4,8 +4,11 @@ Atom indices are 1-based, exactly as in Q `.inp` files.
 """
 
 from dataclasses import dataclass
+from itertools import groupby
+from numbers import Integral
 
 from . import _inp
+from .errors import InputError
 
 
 @dataclass(frozen=True)
@@ -16,8 +19,50 @@ class Coord:
 
 
 def _coord(value):
-    """Accept a Coord or any (x, y, z) sequence."""
-    return value if isinstance(value, Coord) else Coord(*value)
+    """Keep Coord defaults explicit; never pad a supplied sequence with zeros."""
+    if isinstance(value, Coord):
+        return value
+    try:
+        if isinstance(value, (str, bytes)):
+            raise TypeError
+        x, y, z = value
+        return Coord(float(x), float(y), float(z))
+    except (TypeError, ValueError):
+        raise InputError("position restraint x and k each need exactly 3 numbers") from None
+
+
+def _indices(*atoms, ipsi=0):
+    if any(not isinstance(a, Integral) or isinstance(a, bool) or a < 1 for a in atoms):
+        raise InputError("restraint atom indices must be integers >= 1")
+    if not isinstance(ipsi, Integral) or isinstance(ipsi, bool) or ipsi < 0:
+        raise InputError("restraint ipsi must be an integer >= 0")
+
+
+def _line(kind, atoms, values, *flags):
+    """Fit Q's character(80) record without rounding or clipping the last field."""
+    prefix = " ".join(str(int(i)) for i in atoms)
+    suffix = " ".join(str(int(i)) for i in flags)
+    fields = [_inp.real(v) for v in values]
+    line = f"{prefix} {' '.join(fields)} {suffix}"
+    if len(line) <= 80:
+        return line
+
+    # Q's list-directed read accepts a repetition count (3*100.25) and a
+    # signed exponent without E (1.25-5). Group strings to keep -0 distinct.
+    compact = []
+    for field, group in groupby(fields):
+        count = len(list(group))
+        mantissa, _, exponent = field.partition("e")
+        token = mantissa.removesuffix(".0")
+        if token.startswith(("0.", "-0.")):
+            token = token.replace("0.", ".", 1)
+        if exponent:
+            token += f"{int(exponent):+d}"
+        compact.append(f"{count}*{token}" if count > 1 else token)
+    line = f"{prefix} {' '.join(compact)} {suffix}"
+    if len(line) > 80:
+        raise InputError(f"{kind} restraint exceeds Q's 80-character record limit")
+    return line
 
 
 @dataclass(frozen=True)
@@ -28,8 +73,11 @@ class SeqRestraint:
     ih: bool = False
     to_center: int = 0
 
+    def __post_init__(self):
+        _indices(self.ai, self.aj)
+
     def _inp_line(self):
-        return f"{int(self.ai)} {int(self.aj)} {_inp.real(self.k)} {1 if self.ih else 0} {int(self.to_center)}"
+        return _line("sequence", (self.ai, self.aj), (self.k,), bool(self.ih), self.to_center)
 
 
 @dataclass(frozen=True)
@@ -40,16 +88,13 @@ class PosRestraint:
     k: Coord
 
     def __post_init__(self):
+        _indices(self.a, ipsi=self.ipsi)
         object.__setattr__(self, "x", _coord(self.x))
         object.__setattr__(self, "k", _coord(self.k))
 
     def _inp_line(self):
-        return (
-            f"{int(self.a)} "
-            f"{_inp.real(self.x.x)} {_inp.real(self.x.y)} {_inp.real(self.x.z)} "
-            f"{_inp.real(self.k.x)} {_inp.real(self.k.y)} {_inp.real(self.k.z)} "
-            f"{int(self.ipsi)}"
-        )
+        values = (self.x.x, self.x.y, self.x.z, self.k.x, self.k.y, self.k.z)
+        return _line("atom", (self.a,), values, self.ipsi)
 
 
 @dataclass(frozen=True)
@@ -61,11 +106,11 @@ class DistRestraint:
     k: float
     ipsi: int = 0
 
+    def __post_init__(self):
+        _indices(self.ai, self.aj, ipsi=self.ipsi)
+
     def _inp_line(self):
-        return (
-            f"{int(self.ai)} {int(self.aj)} "
-            f"{_inp.real(self.d1)} {_inp.real(self.d2)} {_inp.real(self.k)} {int(self.ipsi)}"
-        )
+        return _line("distance", (self.ai, self.aj), (self.d1, self.d2, self.k), self.ipsi)
 
 
 @dataclass(frozen=True)
@@ -77,11 +122,11 @@ class AngRestraint:
     ang: float
     k: float
 
+    def __post_init__(self):
+        _indices(self.ai, self.aj, self.ak, ipsi=self.ipsi)
+
     def _inp_line(self):
-        return (
-            f"{int(self.ai)} {int(self.aj)} {int(self.ak)} "
-            f"{_inp.real(self.ang)} {_inp.real(self.k)} {int(self.ipsi)}"
-        )
+        return _line("angle", (self.ai, self.aj, self.ak), (self.ang, self.k), self.ipsi)
 
 
 @dataclass(frozen=True)
@@ -94,11 +139,12 @@ class WallRestraint:
     d_morse: float
     ih: bool = False
 
+    def __post_init__(self):
+        _indices(self.ai, self.aj)
+
     def _inp_line(self):
-        return (
-            f"{int(self.ai)} {int(self.aj)} {_inp.real(self.d)} {_inp.real(self.k)} "
-            f"{_inp.real(self.a_morse)} {_inp.real(self.d_morse)} {1 if self.ih else 0}"
-        )
+        values = (self.d, self.k, self.a_morse, self.d_morse)
+        return _line("wall", (self.ai, self.aj), values, bool(self.ih))
 
 
 # Config/update_config field -> (.inp section name, restraint class)

@@ -5,7 +5,12 @@ The engine keeps its settings as qdyn input text, so that every run() is the
 a change touches are rewritten; everything else is kept as written.
 """
 
+import math
 import re
+
+from .errors import InputError
+
+_COMMENT = re.compile(r"!|(?<!\S)[#*]")
 
 _SECTION = re.compile(r"^\s*\[\s*([^\]]+?)\s*\]")
 
@@ -44,7 +49,8 @@ def get(text, section, key):
     i, end = found
     for line in lines[i + 1:end]:
         if _key(line) == key.lower():
-            return line.split(None, 1)[1].strip() if len(line.split()) > 1 else ""
+            words = _COMMENT.split(line, maxsplit=1)[0].split(None, 1)
+            return words[1].strip() if len(words) > 1 else ""
     return None
 
 
@@ -55,7 +61,10 @@ def section_lines(text, section):
     if found is None:
         return None
     i, end = found
-    return [line for line in lines[i + 1:end] if _key(line) is not None]
+    return [
+        _COMMENT.split(line, maxsplit=1)[0].rstrip()
+        for line in lines[i + 1:end] if _key(line) is not None
+    ]
 
 
 def set_key(text, section, key, value):
@@ -109,10 +118,70 @@ def remove_section(text, section):
     return ("\n".join(new).rstrip("\n") + "\n") if new else ""
 
 
+def integer(value):
+    """Represent a setting as a Q integer, never truncating or wrapping it."""
+    try:
+        n = int(value)
+        if -(2**31) <= n < 2**31 and (isinstance(value, str) or n == value):
+            return str(n)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    raise InputError(f"expected a 32-bit integer, got {value!r}")
+
+
 def real(x):
-    """A real for a Q input: Python's shortest round-trip form (exact)."""
-    return repr(float(x))
+    """A finite real for a Q input: Python's shortest round-trip form."""
+    try:
+        value = float(x)
+        if math.isfinite(value):
+            return repr(value)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    raise InputError(f"expected a finite number, got {x!r}")
+
+
+def real_vector(values, name):
+    """A sequence of finite reals, not a string or the characters in one."""
+    try:
+        if isinstance(values, (str, bytes)):
+            raise TypeError
+        out = tuple(float(v) for v in values)
+        if all(map(math.isfinite, out)):
+            return out
+    except (TypeError, ValueError, OverflowError):
+        pass
+    raise InputError(f"{name} must be a sequence of finite numbers")
 
 
 def onoff(b):
-    return "on" if b else "off"
+    if isinstance(b, str):
+        b = b.strip().lower()
+    if b in (True, "on", "yes", "true", "1"):
+        return "on"
+    if b in (False, "off", "no", "false", "0"):
+        return "off"
+    raise InputError(f"expected a boolean switch, got {b!r}")
+
+
+def mask_rows(mask):
+    """Normalize a trajectory selection without Q's silent truncation."""
+    if mask is None:
+        return []
+    rows = mask.splitlines() if isinstance(mask, str) else mask
+    try:
+        rows = iter(rows)
+    except TypeError as exc:
+        raise InputError("trajectory_atoms needs a string or a sequence of lines") from exc
+    lines = []
+    for row in rows:
+        if not isinstance(row, str) or len(row.splitlines()) > 1:
+            raise InputError("trajectory_atoms needs a string or a sequence of lines")
+        row = _COMMENT.split(row, maxsplit=1)[0].strip()
+        if not row:
+            continue
+        if row.startswith(("[", "{")) or len(row) > 80:
+            raise InputError("invalid trajectory_atoms line (maximum 80 characters)")
+        lines.append(row)
+    if len(lines) > 20:
+        raise InputError("trajectory_atoms exceeds Q's 20-row limit")
+    return lines

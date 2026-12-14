@@ -4,8 +4,7 @@
     engine = rustfep.Engine(config)
 
 Unset fields (`None`) are filled in by rustFEP's own `.inp` parser (`_native.parse_inp`),
-so `Config(...)` matches an `.inp` file with the same keys. G1/G2/G5 keys (Langevin,
-HMR, REST2) are left to those items.
+using QGPU's constraint defaults for directly constructed configurations.
 """
 
 from dataclasses import dataclass, field, fields
@@ -25,13 +24,13 @@ _PLACEHOLDER_FINAL = "rustfep_state.re"
 _PLACEHOLDER_ENERGY = "rustfep_memory.en"
 _PLACEHOLDER_TRAJECTORY = "rustfep_memory.dcd"
 
-# Settings fixed when the Engine is created (QGPU's Config.FIXED, without G1/G2/G5 keys).
+# QGPU's Config.FIXED. rustFEP also supports changing the HMR settings.
 FIXED = frozenset({
     "topology", "fep", "restart", "seed", "initial_temperature",
     "shell_radius", "exclude_bonded",
     "solute_solute", "solvent_solvent", "solute_solvent", "q_atom", "lrf", "lrf_cutoff",
     "radial_force", "polarisation", "polarisation_force", "charge_correction",
-    "non_bond",
+    "non_bond", "hmr", "hmr_target_mass",
     "solute_constraint_algorithm", "solvent_constraint_algorithm",
 })
 
@@ -41,6 +40,8 @@ _INP_KEYS = {
     "seed": ("MD", "random_seed", int),
     "initial_temperature": ("MD", "initial_temperature", float),
     "lrf": ("MD", "lrf", bool),
+    "hmr": ("MD", "hmr", bool),
+    "hmr_target_mass": ("MD", "hmr_target_mass", float),
     "steps": ("MD", "steps", int),
     "stepsize": ("MD", "stepsize", float),
     "temperature": ("MD", "temperature", float),
@@ -70,17 +71,13 @@ _INP_KEYS = {
 _ALGORITHMS = ("solute_constraint_algorithm", "solvent_constraint_algorithm")
 _RESOLVED = (*_INP_KEYS, *_ALGORITHMS, "lambdas")
 _DEFAULTED = tuple(n for n in _RESOLVED if n != "initial_temperature")
-_DEV_KEY_NAMES = ("constrain_solvent", "constrain_solute", "constrain_hydrogens",
-                  "solute_constraint_algorithm", "solvent_constraint_algorithm")
 
 
 def _fmt(value, kind):
-    if isinstance(value, str):
-        return value
     if kind is bool:
         return _inp.onoff(value)
     if kind is int:
-        return str(int(value))
+        return _inp.integer(value)
     return _inp.real(value)
 
 
@@ -90,7 +87,7 @@ def _resolve_path(path_str, base_dir):
     p = Path(path_str).expanduser()
     if not p.is_absolute() and base_dir is not None:
         p = Path(base_dir) / p
-    return str(p.resolve())
+    return str(p.parent.resolve() / p.name)
 
 
 def _try_format_inp_path(path_str, workdir):
@@ -103,7 +100,7 @@ def _try_format_inp_path(path_str, workdir):
         return raw
     wd_raw = Path(workdir).expanduser()
     wd_res = wd_raw.resolve()
-    p_res = p.resolve()
+    p_res = p.parent.resolve() / p.name
     if p_res.is_relative_to(wd_res):
         return os.fspath(p_res.relative_to(wd_res))
     if wd_raw.is_absolute() and p.is_relative_to(wd_raw):
@@ -127,6 +124,8 @@ def format_inp_path(path_str, workdir, key):
     exceeds Q's 80-character file-name limit (`prmfile.f90::get_strings`).
     """
     candidate = _try_format_inp_path(path_str, workdir)
+    if any(c.isspace() or c == "!" for c in candidate) or candidate.startswith(("#", "*")):
+        raise InputError(f"ambiguous [files] {key} path: {candidate!r}")
     if len(candidate) > MAX_INP_PATH_LEN:
         raise InputError(
             f"[files] {key} path is {len(candidate)} characters, exceeding Q's "
@@ -194,6 +193,8 @@ class Config:
     polarisation_force: float | None = None
     charge_correction: bool | None = None
     non_bond: int | None = None
+    hmr: bool | None = None
+    hmr_target_mass: float | None = None
     solute_constraint_algorithm: str | None = None
     solvent_constraint_algorithm: str | None = None
 
@@ -225,7 +226,8 @@ class Config:
     # Internal metadata carried from from_inp / Engine to preserve extra Q sections.
     _base_text: str | None = field(default=None, repr=False, compare=False)
     _workdir: str | None = field(default=None, repr=False, compare=False)
-    _dev_constraints: bool | None = field(default=None, repr=False, compare=False)
+    _dev_constraints: bool = field(default=True, repr=False, compare=False)
+    _memory_restart: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self):
         object.__setattr__(self, "topology", os.fspath(self.topology) if self.topology else "")
@@ -237,19 +239,36 @@ class Config:
         )
         object.__setattr__(self, "final_file", os.fspath(self.final_file) if self.final_file else "")
 
-        if self._dev_constraints is None:
-            dev = _has_dev_keys_in_text(self._base_text) or any(
-                getattr(self, k) is not None for k in _DEV_KEY_NAMES
-            )
-            object.__setattr__(self, "_dev_constraints", dev)
-
+        for name, (_, _, kind) in _INP_KEYS.items():
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if kind is bool:
+                object.__setattr__(self, name, _inp.onoff(value) == "on")
+            elif kind is int:
+                object.__setattr__(self, name, int(_inp.integer(value)))
+            elif kind is float:
+                object.__setattr__(self, name, float(_inp.real(value)))
+        for name in _ALGORITHMS:
+            value = getattr(self, name)
+            if value is not None:
+                object.__setattr__(self, name, str(value).strip().lower())
+        for name in ("lambdas", "foreign_lambdas"):
+            values = getattr(self, name)
+            if values is not None:
+                object.__setattr__(self, name, _inp.real_vector(values, name))
+        mask = "\n".join(_inp.mask_rows(self.trajectory_atoms))
+        object.__setattr__(self, "trajectory_atoms", mask)
+        if self.fep and self.lambdas is not None and not len(self.lambdas):
+            raise InputError("an explicit FEP lambda vector must not be empty")
         if any(getattr(self, name) is None for name in _DEFAULTED):
             self._resolve()
 
-        object.__setattr__(self, "lambdas", tuple(float(x) for x in self.lambdas))
-        object.__setattr__(
-            self, "foreign_lambdas", tuple(float(x) for x in self.foreign_lambdas)
-        )
+        if self.seed and (self.seed < 0 or self.initial_temperature is None):
+            raise InputError("a velocity draw requires a positive seed and initial_temperature")
+        if not self.trajectory_atoms and self.trajectory > 0:
+            object.__setattr__(self, "trajectory_atoms", "all")
+        object.__setattr__(self, "lambdas", tuple(self.lambdas))
         for name in RESTRAINT_SECTIONS:
             object.__setattr__(self, name, validate_restraints(name, getattr(self, name)))
 
@@ -257,8 +276,6 @@ class Config:
             raise InputError("steps must be >= 0")
         if self.stepsize <= 0:
             raise InputError("stepsize must be > 0")
-        if self.trajectory > 0 and not self.trajectory_file:
-            raise InputError("trajectory > 0 needs trajectory_file (or set trajectory=0)")
         # Validate the fully resolved input through rustFEP's parser.
         inp_text = self._to_inp_text(workdir=self._effective_workdir())
         try:
@@ -279,7 +296,7 @@ class Config:
             self.final_file,
         )
         abs_paths = [
-            Path(os.fspath(s)).expanduser().resolve()
+            Path(_resolve_path(s, None))
             for s in file_values
             if s and Path(os.fspath(s)).expanduser().is_absolute()
         ]
@@ -321,12 +338,12 @@ class Config:
             self.solute_constraint_algorithm not in (None, "shake")
             or self.solvent_constraint_algorithm not in (None, "shake")
         )
-        has_solvent_section = (
-            self._base_text is not None
-            and (
-                _inp.section_lines(self._base_text, "solvent") is not None
-                or _inp.section_lines(self._base_text, "water") is not None
-            )
+        if resolving and use_dev and self._base_text is None:
+            # Even without a constraint switch the QGPU defaults are LINCS/SETTLE.
+            text = _inp.set_key(text, "MD", "constraint_rules", "dev")
+        solvent = next(
+            (key for key in ("solvent", "water") if _inp.section_lines(text, key) is not None),
+            None,
         )
         solvent_nondefault = (
             (self.radial_force is not None and self.radial_force != -1.0)
@@ -338,6 +355,8 @@ class Config:
         # Scalar keys.
         for name, (section, key, kind) in _INP_KEYS.items():
             val = getattr(self, name)
+            if name == "hmr_target_mass":
+                text = _inp.set_key(text, section, "hmr-target-mass", None)
             if name in ("constrain_solvent", "constrain_solute", "constrain_hydrogens"):
                 part = name.split("_", 1)[1]
                 if val is None:
@@ -365,8 +384,10 @@ class Config:
                 if val is not None and self.lrf:
                     text = _inp.set_key(text, "cut-offs", "lrf", _fmt(val, float))
                 continue
-            if section == "solvent" and not (has_solvent_section or solvent_nondefault):
-                continue
+            if section == "solvent":
+                if not (solvent or solvent_nondefault):
+                    continue
+                section = solvent or "solvent"
             if val is not None:
                 text = _inp.set_key(text, section, key, _fmt(val, kind))
 
@@ -379,13 +400,14 @@ class Config:
         # [files]
         en_interval = self.energy or 0
         trj_interval = self.trajectory or 0
+        in_memory = self._memory_restart and self.initial_temperature is None
         if resolving:
             text = _inp.set_key(
                 text, "files", "topology", _PLACEHOLDER_TOPOLOGY if self.topology else None
             )
             text = _inp.set_key(text, "files", "fep", _PLACEHOLDER_FEP if self.fep else None)
             text = _inp.set_key(
-                text, "files", "restart", _PLACEHOLDER_RESTART if self.restart else None
+                text, "files", "restart", _PLACEHOLDER_RESTART if self.restart or in_memory else None
             )
             text = _inp.set_key(text, "files", "final", _PLACEHOLDER_FINAL)
             text = _inp.set_key(
@@ -416,7 +438,8 @@ class Config:
                 text,
                 "files",
                 "restart",
-                format_inp_path(self.restart, wd, "restart") if self.restart else None,
+                format_inp_path(self.restart, wd, "restart") if self.restart
+                else (_PLACEHOLDER_RESTART if in_memory else None),
             )
             final_val = (
                 format_inp_path(self.final_file, wd, "final")
@@ -439,7 +462,7 @@ class Config:
                 trj_val = (
                     format_inp_path(self.trajectory_file, wd, "trajectory")
                     if self.trajectory_file
-                    else None
+                    else _PLACEHOLDER_TRAJECTORY
                 )
                 text = _inp.set_key(text, "files", "trajectory", trj_val)
             else:
@@ -447,7 +470,7 @@ class Config:
 
         # [trajectory_atoms]
         if self.trajectory_atoms:
-            lines = [ln.strip() for ln in str(self.trajectory_atoms).splitlines() if ln.strip()]
+            lines = self.trajectory_atoms.splitlines()
             text = _inp.set_section(text, "trajectory_atoms", lines)
         elif not resolving:
             text = _inp.remove_section(text, "trajectory_atoms")
@@ -496,18 +519,34 @@ class Config:
         return cls._from_text(text, p.parent, resolve_paths=True, overrides=overrides)
 
     @classmethod
-    def _from_text(cls, text, workdir=None, *, resolve_paths=False, write=None, overrides=None):
+    def _from_text(cls, text, workdir=None, *, resolve_paths=False, write=None,
+                   overrides=None, memory_restart=False):
         values = _parse_inp_exact(text)
+        if memory_restart:
+            values["restart"] = ""
+        # qdyn ignores the selection entirely when trajectory output is off.
+        mask = _inp.section_lines(text, "trajectory_atoms")
+        if mask is not None:
+            values["trajectory_atoms"] = "\n".join(_inp.mask_rows(mask))
         if write is not None:
             if not write.get("energy", True) or values["energy_file"] == _PLACEHOLDER_ENERGY:
                 values["energy_file"] = ""
             if not write.get("trajectory", True) or values["trajectory_file"] == _PLACEHOLDER_TRAJECTORY:
                 values["trajectory_file"] = ""
-            if not write.get("final", True) or values["final_file"] == _PLACEHOLDER_FINAL:
+            if not write.get("final", True):
                 values["final_file"] = ""
         if resolve_paths and workdir is not None:
             for k in ("topology", "fep", "restart", "energy_file", "trajectory_file", "final_file"):
                 values[k] = _resolve_path(values[k], workdir)
+        dist = _inp.section_lines(text, "distance_restraints") or []
+        if any(":" in line for line in dist):
+            if overrides and "dist_restraints" in overrides:
+                text = _inp.remove_section(text, "distance_restraints")
+            elif values["dist_restraints"]:
+                raise InputError(
+                    "Config cannot mix named and numbered distance restraints; "
+                    "use Engine(path) or replace dist_restraints"
+                )
         for name, (_, rcls) in RESTRAINT_SECTIONS.items():
             values[name] = tuple(rcls(*row) for row in values[name])
         values["lambdas"] = tuple(values["lambdas"])
@@ -521,15 +560,19 @@ class Config:
                 and "trajectory_file" not in overrides
             ):
                 values["trajectory_file"] = ""
+            if ("polarisation" in overrides and "charge_correction" not in overrides
+                    and all(_inp.get(text, section, key) is None
+                            for section in ("solvent", "water")
+                            for key in ("charge_correction", "charge-correction"))):
+                # Re-resolve the implicit default from the new polarization switch.
+                values["charge_correction"] = None
             values.update(overrides)
-        dev = _has_dev_keys_in_text(text) or bool(
-            overrides and any(k in _DEV_KEY_NAMES for k in overrides)
-        )
         return cls(
             **values,
             _base_text=text,
             _workdir=str(workdir) if workdir is not None else None,
-            _dev_constraints=dev,
+            _dev_constraints=_has_dev_keys_in_text(text),
+            _memory_restart=memory_restart,
         )
 
 

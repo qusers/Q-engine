@@ -208,27 +208,33 @@ rustFEP follows Q6, which QGPU's #146 copies. This item is an audit.
 | PR #146 bullet | Q6 reference | rustFEP implementation | Status |
 | --- | --- | --- | --- |
 | Parser of `[shake_constraints]` | `qatom.f90:1559-1574` (new format: `iqshake, jqshake, qshake_dist(1:nstates)` with `offset` added to both atoms), `qatom.f90:869-878` (legacy format) | `crates/rustfep/src/fep.rs:829-838` (new format: `pair_line(&mut prm, nstates)` reads `2 + nstates` values, applies `offset` to both atoms, enforces `<= MAX_QAT`, stores in `Fep::shake`), `fep.rs:1210-1222` (legacy format) | Parity (Q6) |
-| Skipping topology bonds redefined in `[change_bonds]` | `md.f90:1807-1816` (`get_fep` zeroes `bnd(i)%cod`); `md.f90:2676, 2719` (`init_shake` skips `cod == 0`) | `crates/rustfep/src/shake.rs:98-112` (`fep_bond_codes` sets `cod[k] = 0` matching `f.bonds` in either order); `shake.rs:139, 159` and `constraints.rs:106, 178, 280, 307` (LINCS/SETTLE) skip `cod <= 0` | Parity (Q6) |
-| FEP constraint length `Σ λ_s d_s` | `md.f90:2757-2758` (`dot_product(EQ(1:nstates)%lambda, qshake_dist(b, 1:nstates))**2`) | `crates/rustfep/src/shake.rs:185-189` (`lambdas.iter().zip(dist).map(\|(l, d)\| l * d).sum()`, `dist2: d * d`); LINCS (`Q dev` rules): `constraints.rs:211` | Parity (Q6) |
-| Adding to the molecule of `atom_i` | `md.f90:2691-2698, 2735-2741` (walks `istart_mol` until `ia < istart_mol(mol+1)`) | `crates/rustfep/src/shake.rs:135-136, 180-184, 191, 201` (`start` holds `istart_mol` + sentinel `nat_pro + 1`; assigns to `molecules[m]` for `atom_i`) | Parity (Q6) |
-| Overwriting an existing constraint | `md.f90:2742-2759` (searches molecule list for `(ia, ja)` in either order; updates in place without duplicating) | `crates/rustfep/src/shake.rs:192-197` (`Some(p) => list[p] = c`, `None => list.push(c)`); LINCS: `constraints.rs:212-215` | Parity (Q6) |
-| Contiguity per molecule | `md.f90:2659-2781` (each molecule owns `shake_mol(mol)%bond(1:nconstraints)`; empty molecules compacted out at `2766-2781`) | `crates/rustfep/src/shake.rs:150, 201, 209-210` (`Vec<Vec<Constraint>>`, empty molecules filtered out) | Parity (Q6) |
-| Bond energy kept for FEP-only constraints | `md.f90:2728-2730` sets `bnd(b)%cod = -1` only for auto-constrained bonds, never in the `nqshake` loop (`2735-2760`); `shrink_topology` (`16308-16324`) deletes only `cod <= 0`; `qbond` (`15777-15830`) keeps all Q-bonds. Angles spanning any constraint are cleared (`2808-2821`) | `crates/rustfep/src/shake.rs:175` and `constraints.rs:206` push to `removed_bonds` only for automatic constraints, never in the `f.shake` loops (`shake.rs:178-199`, `constraints.rs:208-228`); `md/mod.rs:522-534` and `bonded.rs:284-286, 305` remove only `removed_bonds`; `qbonded.rs:142-176` keeps all Q-bonds. Angles spanning any constraint are cleared (`shake.rs:211-220`, `constraints.rs:229-237`) | Parity (Q6) |
-| Rebuilding constraints when λ changes | Q6 runs one λ per process (`init_shake` runs per process) | `crates/rustfep/src/qdyn.rs:474` calls `System::try_new` -> `md/mod.rs:519` -> `Constraints::build` (`constraints.rs:89, 129, 211`, `shake.rs:185`) on every `run_loaded`. In Python (`crates/rustfep-py`), `Engine.update_config(lambdas=...)` (`engine.py`) rewrites `[lambdas]` and calls `_native.set_input` (`crates/rustfep-py/src/lib.rs:187-204`); every `Engine.run()` (`lib.rs:352`) calls `qdyn::run_loaded` and rebuilds `System` and constraints from the new `lambdas` | Parity (verified by S2 tests) |
-| Improper form chosen by `FF_TYPE` (GROMOS/CHARMM harmonic, AMBER periodic, Q-impropers harmonic) | `md.f90:15182-15215` (`pot_energy_bonds`): `FF_GROMOS` (`15192-15193`) & `FF_CHARMM` (`15212-15213`) -> `improper` (harmonic, `1952-2061`); `FF_AMBER` (`15201-15202`) -> `improper2` (periodic, `2064-2172`); Q-impropers always `qimproper` (harmonic, `15072, 15834-15975`) | `crates/rustfep/src/bonded.rs:24-26, 532-565` (`let periodic = self.ff_type == FF_AMBER;` at `538`; periodic `545-553`, harmonic `554-561`), called from `md/forces.rs:849-850` (exact), `md/forces.rs:970-972` (fast), `bonded.rs:578` (`energies`); Q-impropers `crates/rustfep/src/qbonded.rs:319-340` (always harmonic) | Parity (Q6) |
-| Harmonic improper limit near `sin φ = 0` | Q main (`md.f90:2018-2020`, `2127-2129`, `15913-15915`) clamps `\|sin φ\| < 1e-12` to `1e-12` (no L'Hôpital limit) | Default (`qgpu_singularity = false`) follows Q main (`bonded.rs:742-752`, `qbonded.rs:343-349, 416-418`, tested in `bonded/trig_tests.rs:113-163`). Under nonlinear soft-core (`qgpu_singularity = true`, `md/mod.rs:535, 546-549`, Q branch `1ba96fe8`), only torsions (`bonded.rs:515-518`, `qbonded.rs:301-310`) and periodic AMBER impropers (`bonded.rs:549-552`) use `apply_limit`; harmonic impropers (`bonded.rs:554-562`) and Q-impropers (`qbonded.rs:319-340`) keep Q main's `1e-12` clamp | Deliberate Q main parity (unchanged) |
+| Skipping topology bonds redefined in `[change_bonds]` | `md.f90:1807-1816, 2676, 2719` | `shake.rs:97` sets matching codes to zero in either order. `Shake::from_targets` and `Constraints::init_lincs` skip them. | Parity |
+| FEP constraint length Σ λₛ dₛ | `md.f90:2757-2758` | `shake.rs:169` computes the target once. SHAKE uses its square and LINCS uses its length. | Parity |
+| Adding to the molecule of atom i | `md.f90:2691-2698, 2735-2741` | `fep_targets` finds the molecule from `istart_mol` for both atoms. | Same assignment on valid inputs. Reject cross-molecule FEP pairs as in #146. |
+| Overwriting an existing constraint | `md.f90:2742-2759` | `Shake::from_targets` and `Constraints::init_lincs` replace a match in either order, without duplicating it. | Parity |
+| Contiguity per molecule | `md.f90:2659-2781` | `shake.rs:344` keeps the compacted order but calls `coupled_groups` before solving. | [Intentional correction](shake-convergence.md): converge groups sharing an atom together, including intermolecular topology bonds. |
+| Bond energy for an FEP-only constraint | `md.f90:2728-2760, 2808-2821, 15777-15830, 16308-16324` | `shake.rs:295` and `constraints.rs:207, 324` record automatic removals only. Adding FEP targets retains the bond energy. The first angle spanning each constraint is cleared. | Parity |
+| Rebuilding constraints when λ changes | Q6 initializes once per process, with one λ. | Python `Engine.update_config` calls `NativeEngine::set_input`. `System::validate_update` checks new λ-dependent targets. Every `qdyn::run_loaded_configured` calls `System::try_new` and rebuilds constraints. | Parity; see S2. |
+| Improper form by force field | `md.f90:15072, 15182-15215, 15834-15975` | `bonded.rs:538` selects periodic impropers for AMBER and harmonic ones for GROMOS and CHARMM. `qbonded.rs:337` always uses harmonic Q impropers. | Parity |
+| Harmonic improper gradient near a plane | Q main clamps the sine denominator at 1e-12 (`md.f90:2018-2020, 15913-15915`). | Ordinary impropers keep their own force-field path. For Q impropers, `qbonded.rs:361` uses `apply_planar` when 1 − abs(cos φ) ≤ 1e-8, in linear and nonlinear runs. | [Intentional correction](q-planar-derivatives.md): differentiate the harmonic energy even at the plane. |
 
-No functional gaps were found in rustFEP's implementation. Two minor notes:
-(1) unlike QGPU #146, which rejects out-of-range/cross-molecule/non-positive
-`[shake_constraints]` distances with `InputError`, rustFEP follows Q6's
-parser; (2) the NEQ refusal message in `qdyn.rs:588-590` says
-`([change_bonds])` when checking `f.shake` (`[shake_constraints]`). S2 is
-covered by fixture-free tests in `crates/rustfep/tests/qgpu_audit.rs` (SHAKE
-and LINCS `[shake_constraints]` offset/overwrite/bond-energy/λ-rebuild and
-improper `FF_TYPE` + Q-improper checks) and
+**S2 input checks.** The FEP reader preserves Q6's dump bytes.
+`Constraints::build` requires two distinct atoms in the same molecule
+and one distance and λ per state. It checks both topology numbers after
+applying the offset (`shake.rs:169`; QGPU #146,
+`src/core/common/src/constraint_force.cpp:75-124`). Unlike QGPU's
+`dist <= 0` check, rustFEP requires finite positive distances in every
+state, including zero-weight states. The weighted length and its square
+must also be finite and positive. NEQ refuses unequal state lengths and
+identifies `[shake_constraints]` (`qdyn.rs:605`).
+See [FEP constraint checks for G3](qgpu-shake-checks.md).
+
+The fixture-free tests in `crates/rustfep/tests/qgpu_audit.rs` cover
+rejections, valid SHAKE and LINCS targets, offset, overwrite, bond energy,
+λ changes and improper forms. The Python test
 `crates/rustfep-py/tests/test_qgpu_parity.py::test_g3_s2_fep_shake_rebuilt_on_update_config_lambdas`
-(verifying `Engine.update_config(lambdas=...)` moves the constrained bond
-length from `d(λ₁)` to `d(λ₂)` for both SHAKE and LINCS).
+checks that `Engine.update_config(lambdas=...)` moves the constrained bond
+from `d(λ₁)` to `d(λ₂)` for both SHAKE and LINCS.
 
 ### G4 GPU speed changes of #145
 
@@ -389,8 +395,10 @@ runs stay recorded as failed for acceptance.
   (`constrain_solvent`, `constrain_solute`, `constrain_hydrogens`,
   `separate_scaling`, `shell_force`, `foreign_lambdas`, `trajectory_atoms`,
   `seq_restraints`, `dist_restraints`, `ang_restraints`, `wall_restraints`,
-  `pos_restraints`). Setting `constrain_*` removes any conflicting `shake_*`
-  key and vice versa; passing both in one call raises `InputError`.
+  `pos_restraints`). Both constraint spellings keep the loaded rules and
+  algorithms. Passing both names for the same switch raises `InputError`.
+  See [the state and input checks](qgpu-api-checks.md) for restart,
+  snapshot and validation semantics.
 - **`RunResult.final_foreign_work`**: computed in `crates/rustfep-py/src/lib.rs`
   via `System::foreign_work` (`crates/rustfep/src/md/nonlinear.rs`) from the
   post-run `pot_energy` state, leaving CLI `qdyn::run_loaded` untouched

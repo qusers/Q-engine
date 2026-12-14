@@ -37,13 +37,34 @@ existing oracles; the Python engine runs the same code as `rustfep qdyn`.
   state that a restart file does not carry (pair-list step counter,
   polarisation running averages, Berendsen history, NEQ work, MC volume
   random stream) starts afresh each run, as in Q.
-- `random_seed`/`initial_temperature` apply to the first `run()` only
-  (as `FortranEngine._FIRST_RUN_ONLY`); later runs continue with the
-  current velocities unless `update_config(seed=...)` sets a new seed.
-- Files: a run writes what the input names (energy, trajectory, restart),
-  relative to the engine's working directory (the input file's folder).
-  `update_config(energy_file="")` etc. switch a file off; energies are
-  recorded in memory whenever `energy > 0`.
+- A fresh run draws velocities when the input supplies an initial
+  temperature and a positive seed. Calling `load_restart` or passing
+  velocities to `set_state` cancels that draw, including for all-zero
+  velocities. Updating only coordinates keeps the draw. To reinitialize
+  velocities after a run, call
+  `engine.update_config(seed=123, initial_temperature=298.0)`. A new
+  positive seed alone can't request a draw without a temperature.
+- `engine.config` describes settings, not the state arrays. If no restart
+  was written, a snapshot has no restart path. To create another engine
+  from that snapshot, write a restart and pass its path with
+  `dataclasses.replace(snapshot, restart=path)`, or set a new seed and
+  initial temperature.
+- `Config.from_inp` resolves file names, including output paths, against
+  the input file's folder. To write elsewhere, override the output paths.
+  Use `update_config(energy_file="")` to disable the file but keep the
+  sampled energies in memory. An empty trajectory file name disables
+  trajectory writes. A string or sequence of lines in `trajectory_atoms`
+  is retained even with the output interval set to zero.
+- Direct `Config(...)` uses QGPU's LINCS and SETTLE defaults. A template
+  keeps its Q main or Q dev constraint rules. Passing `shake_*` or
+  `constrain_*` to `update_config` changes the selected bonds, not the
+  algorithms. To change solvers, supply an explicit algorithm pair in a
+  new config or use `set_input`.
+- After changing a resolved config with `dataclasses.replace`, paired
+  values remain explicit. For example, to turn off both water polarization
+  and its charge correction, pass `polarisation=False, charge_correction=False`.
+  For a template with no explicit charge correction,
+  `Config.from_inp(path, polarisation=False)` disables both.
 - Threads and the fast mode are process-wide, as in the library
   (`RUSTFEP_THREADS`, `RUSTFEP_FAST`). `rustfep.set_threads(n)` and
   `rustfep.set_fast(b)` set them before the first engine is built. The
@@ -64,6 +85,16 @@ uv venv .venv && uv pip install -p .venv/bin/python maturin==1.16.0 numpy pytest
 cd crates/rustfep-py && VIRTUAL_ENV=../../.venv ../../.venv/bin/maturin develop --release
 # or a wheel: maturin build --release  (target/wheels/rustfep-*-abi3-*.whl)
 # Metal: maturin develop --release --features metal
+```
+
+For the fixture-free API checks after installing the extension, use
+`--noconftest` only with the self-contained test modules. The CLI
+equivalence tests require the fixtures and must run with their usual
+configuration.
+
+```sh
+python3 scripts/bench/locked.py .venv/bin/python -m pytest -q --noconftest \
+  crates/rustfep-py/tests/{test_hmr,test_qgpu_parity,test_config_state}.py
 ```
 
 Tests (criteria P2–P10; builds the release CLI and extension first):
@@ -108,7 +139,7 @@ API summary:
 | `Engine(inp, workdir=None, *, device=0, precision="double")` | load a `Config` or qdyn input (path or text); files resolve in `workdir` (default: the input's folder); `precision` must be `"double"` (`device` ignored) |
 | `Config`, `FIXED`, `Config.from_inp(path, **overrides)` | QGPU-compatible frozen configuration resolved by rustFEP's own `.inp` parser; restraint dataclasses `Coord`, `SeqRestraint`, `PosRestraint`, `DistRestraint`, `AngRestraint`, `WallRestraint` |
 | `Engine.run(steps=None)` | one qdyn run from the current state → `RunResult`; state unchanged on error (`ConstraintError` on SHAKE/LINCS/SETTLE failure) |
-| `Engine.update_config(...)` | `steps, stepsize, temperature, bath_coupling, seed, initial_temperature, shake_*, constrain_*, separate_scaling, shell_force, output, non_bond, energy, trajectory, lambdas, foreign_lambdas, trajectory_atoms, *_restraints, energy_file, trajectory_file, final_file` |
+| `Engine.update_config(...)` | `steps, stepsize, temperature, bath_coupling, seed, initial_temperature, shake_*, constrain_*, separate_scaling, shell_force, hmr, hmr_target_mass, output, non_bond, energy, trajectory, lambdas, foreign_lambdas, trajectory_atoms, *_restraints, energy_file, trajectory_file, final_file` |
 | `Engine.set_input(inp)` | replace the whole qdyn input (any setting; topology, FEP file and box type fixed) |
 | `Engine.config`, `Engine.precision`, `Engine.input_text`, `get_setting(section, key)` | frozen `Config` snapshot, `"double"`, and the equivalent qdyn input |
 | `Engine.compute(istep=0)` | `FrameEnergies` (Q energies, terms, `upot`, `forces`) of the current coordinates |
@@ -337,7 +368,7 @@ from PR #144, compared with `rustfep` (`crates/rustfep-py`). G1/G2/G5 keys
 | `polarisation`, `polarisation_force` | `Config.polarisation`, `Config.polarisation_force` | Equivalent field names; serialized to Q6's American spelling `polarization`/`polarization_force` in `.inp` |
 | `steps, stepsize, temperature, bath_coupling, constrain_solvent, constrain_solute, constrain_hydrogens, separate_scaling, shell_force, lambdas, foreign_lambdas, seq_restraints, dist_restraints, ang_restraints, wall_restraints, pos_restraints, output, energy, trajectory, energy_file, trajectory_file, final_file, trajectory_atoms` | Same names on `Config` and `Engine.update_config` | Equivalent; deliberate improvement: `energy > 0` with `energy_file=""` is accepted (in-memory recording without `.en`) |
 | `thermostat`, `langevin_friction`, `langevin_seed` | — | Added by G1 |
-| `hmr`, `hmr_target_mass` | — | Added by G2 |
+| `hmr`, `hmr_target_mass` | Same names | G2; also available in `Engine.update_config` |
 | `rest_scale`, `foreign_rest` | — | Added by G5 |
 
 ### `Engine` methods, properties and keyword arguments

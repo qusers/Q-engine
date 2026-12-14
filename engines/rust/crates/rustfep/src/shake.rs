@@ -155,7 +155,66 @@ fn coupled_groups(groups: Vec<Vec<Constraint>>, natom: usize) -> Vec<Vec<Constra
     merged
 }
 
+/// One checked FEP row, shared by SHAKE and LINCS. Atom indices are
+/// zero-based; molecule slots start at one as in `init_shake`.
+pub(crate) struct FepTarget {
+    pub i: usize,
+    pub j: usize,
+    pub length: f64,
+    molecule: usize,
+}
+
+/// Check the offset-adjusted topology numbers and the distances here, not
+/// in the Q-compatible FEP reader. Only the run knows the lambda weights.
+pub(crate) fn fep_targets(
+    top: &Topology,
+    fep: Option<&Fep>,
+    lambdas: &[f64],
+) -> Result<Vec<FepTarget>, String> {
+    let Some(f) = fep else {
+        return Ok(Vec::new());
+    };
+    let mut targets = Vec::with_capacity(f.shake.len());
+    for &(i, j, ref dist) in &f.shake {
+        let error = |why: &str| format!("[shake_constraints]: {why} ({i}, {j})");
+        let valid = |a: i32| a >= 1 && a as usize <= top.nat_pro;
+        if !valid(i) || !valid(j) || i == j {
+            return Err(error("invalid atom pair"));
+        }
+        let molecule_of = |a| top.istart_mol.partition_point(|&start| start <= a);
+        let molecule = molecule_of(i);
+        if molecule == 0 || molecule != molecule_of(j) {
+            return Err(error("atoms must belong to the same molecule"));
+        }
+        if f.nstates == 0 || dist.len() != f.nstates || lambdas.len() != f.nstates {
+            return Err(error("expected one distance and one lambda per state"));
+        }
+        if let Some(s) = dist.iter().position(|&d| !d.is_finite() || d <= 0.0) {
+            return Err(error(&format!(
+                "distance in state {} must be finite and positive",
+                s + 1
+            )));
+        }
+        let length: f64 = lambdas.iter().zip(dist).map(|(l, d)| l * d).sum();
+        let dist2 = length * length;
+        if length <= 0.0 || !dist2.is_finite() || dist2 <= 0.0 {
+            return Err(error(
+                "weighted distance and its square must be finite and positive",
+            ));
+        }
+        targets.push(FepTarget {
+            i: i as usize - 1,
+            j: j as usize - 1,
+            length,
+            molecule,
+        });
+    }
+    Ok(targets)
+}
+
 impl Shake {
+    /// Raw-mass convenience for valid inputs. For fallible setup from
+    /// user input, use [`crate::constraints::Constraints::build`].
     pub fn new(
         top: &Topology,
         fep: Option<&Fep>,
@@ -168,11 +227,25 @@ impl Shake {
     }
 
     /// `init_shake` with Q `dev`'s solver ownership (see [`ShakeOwners`]) and
-    /// the run's per-atom `masses` (raw or HMR-repartitioned).
+    /// the run's per-atom `masses` (raw or HMR-repartitioned). Like
+    /// [`Self::new`], this convenience panics on invalid FEP constraints.
     pub fn with_owners(
         top: &Topology,
         fep: Option<&Fep>,
         lambdas: &[f64],
+        flags: ShakeFlags,
+        excl: &[bool],
+        owners: ShakeOwners,
+        masses: &[f64],
+    ) -> Shake {
+        let targets = fep_targets(top, fep, lambdas).unwrap_or_else(|e| panic!("{e}"));
+        Self::from_targets(top, fep, &targets, flags, excl, owners, masses)
+    }
+
+    pub(crate) fn from_targets(
+        top: &Topology,
+        fep: Option<&Fep>,
+        targets: &[FepTarget],
         flags: ShakeFlags,
         excl: &[bool],
         owners: ShakeOwners,
@@ -222,23 +295,18 @@ impl Shake {
                 removed_bonds.push(k);
             }
         }
-        if let Some(f) = fep.filter(|_| owners.solute) {
-            for (i, j, dist) in &f.shake {
-                let (ia, ja) = (*i as usize, *j as usize);
-                let mut m = 1;
-                while ia >= start[m] {
-                    m += 1;
-                }
-                let d: f64 = lambdas.iter().zip(dist).map(|(l, d)| l * d).sum();
+        if owners.solute {
+            for t in targets {
                 let c = Constraint {
-                    i: ia - 1,
-                    j: ja - 1,
-                    dist2: d * d,
+                    i: t.i,
+                    j: t.j,
+                    dist2: t.length * t.length,
                 };
-                let list = &mut molecules[m];
-                match list.iter().position(|x| {
-                    (x.i == ia - 1 && x.j == ja - 1) || (x.j == ia - 1 && x.i == ja - 1)
-                }) {
+                let list = &mut molecules[t.molecule];
+                match list
+                    .iter()
+                    .position(|x| (x.i == c.i && x.j == c.j) || (x.j == c.i && x.i == c.j))
+                {
                     Some(p) => list[p] = c,
                     None => list.push(c),
                 }

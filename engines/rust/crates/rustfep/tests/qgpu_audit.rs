@@ -10,6 +10,7 @@ use rustfep::fep::{self, PI_F32};
 use rustfep::input;
 use rustfep::md::System;
 use rustfep::qbonded::{MorseState, QBonded};
+use rustfep::qdyn;
 use rustfep::topology;
 
 fn two_molecule_topology(ff_type: i32) -> topology::Topology {
@@ -239,6 +240,124 @@ offset 2
         })
         .expect("mol 2 constraint in LINCS");
     assert!((lincs.target[pos_mol2] - d2).abs() < 1e-14);
+}
+
+fn shake_row(top: &topology::Topology, row: &str) -> fep::Fep {
+    // Only 3 and 4 are Q atoms. The constraints can name other topology atoms.
+    let text =
+        format!("[FEP]\nstates 2\noffset 2\n[atoms]\n1 1\n2 2\n[shake_constraints]\n{row}\n");
+    fep::load(&text, top).unwrap()
+}
+
+fn shake_inputs() -> [input::QdynInput; 3] {
+    // Main SHAKE, strict SHAKE and LINCS, without automatic solute constraints.
+    [
+        "shake_solvent off",
+        "constraint_algorithm SHAKE SHAKE",
+        "constraint_algorithm LINCS SETTLE",
+    ]
+    .map(|md| md_input(md, 1.0, 0.0))
+}
+
+#[test]
+fn fep_shake_rejects_invalid_targets_at_build_time() {
+    let top = two_molecule_topology(FF_GROMOS);
+    let reject = |inp: &input::QdynInput, f: &fep::Fep, reason: &str| {
+        let (i, j, _) = f.shake[0];
+        let error = System::try_new(&top, Some(f), inp)
+            .err()
+            .expect("invalid FEP constraint accepted");
+        assert!(
+            error.contains("[shake_constraints]")
+                && error.contains(&format!("({i}, {j})"))
+                && error.contains(reason),
+            "{error}"
+        );
+    };
+
+    // The Q reader still accepts and dumps a malformed but readable row.
+    let f = shake_row(&top, "1 5 1 -0.5");
+    assert!(
+        f.canonical_dump(top.atom_types.len())
+            .contains("nqshake 1\nqshake 3 7 3FF0000000000000 BFE0000000000000\n")
+    );
+    for mut inp in shake_inputs() {
+        for (row, reason) in [
+            ("-2 2 1 1", "invalid atom pair"),
+            ("1 -2 1 1", "invalid atom pair"),
+            ("-3 2 1 1", "invalid atom pair"),
+            ("1 -3 1 1", "invalid atom pair"),
+            ("5 2 1 1", "invalid atom pair"),
+            ("1 5 1 1", "invalid atom pair"),
+            ("2 2 1 1", "invalid atom pair"),
+            ("2 3 1 1", "same molecule"),
+            ("3 2 1 1", "same molecule"),
+            ("1 2 0 1", "state 1"),
+            ("1 2 1 -1", "state 2"),
+            ("1 2 1 0", "state 2"),
+            ("1 2 1 NaN", "state 2"),
+            ("1 2 1 Inf", "state 2"),
+            ("1 2 1e200 1", "weighted distance"),
+            ("1 2 1e-200 1", "weighted distance"),
+        ] {
+            reject(&inp, &shake_row(&top, row), reason);
+        }
+
+        let mut f = shake_row(&top, "1 2 1 2");
+        for weights in [[2.0, -1.0], [3.0, -2.0], [0.0, f64::MAX], [f64::NAN, 1.0]] {
+            inp.lambdas = weights.to_vec();
+            reject(&inp, &f, "weighted distance");
+        }
+        inp.lambdas = vec![1.0];
+        reject(&inp, &f, "one lambda per state");
+        inp.lambdas = vec![1.0, 0.0];
+        f.shake[0].2.truncate(1);
+        reject(&inp, &f, "one distance");
+    }
+}
+
+#[test]
+fn fep_shake_preserves_valid_target_bits() {
+    let top = two_molecule_topology(FF_GROMOS);
+    let f = shake_row(&top, "4 3 1.1 1.6");
+    for mut inp in shake_inputs() {
+        for [a, b] in [[1.0, 0.0], [0.0, 1.0], [0.25, 0.75], [0.5, 0.25]] {
+            inp.lambdas = vec![a, b];
+            let sys = System::try_new(&top, Some(&f), &inp).unwrap();
+            let d = a * 1.1 + b * 1.6;
+            if inp.solute_constraint == input::ConstraintAlgorithm::Lincs {
+                let lincs = sys.constraints.lincs.unwrap();
+                assert_eq!((lincs.atom_i[0], lincs.atom_j[0]), (5, 4));
+                assert_eq!(lincs.target[0].to_bits(), d.to_bits());
+            } else {
+                let c = sys.shake.molecules[0][0];
+                assert_eq!((c.i, c.j), (5, 4));
+                assert_eq!(c.dist2.to_bits(), (d * d).to_bits());
+            }
+        }
+    }
+}
+
+#[test]
+fn neq_refusal_names_shake_constraints() {
+    let top = two_molecule_topology(FF_GROMOS);
+    let fep = Some(shake_row(&top, "1 2 1.1 1.5"));
+    let inp = md_input("shake_solvent off\n[lambda_scaling]", 1.0, 0.0);
+    let error = qdyn::run_loaded(
+        &inp,
+        &qdyn::Loaded { top, fep },
+        qdyn::Start::Topology,
+        &qdyn::Outputs::default(),
+        |_| {},
+        &mut std::io::sink(),
+    )
+    .err()
+    .expect("NEQ must refuse changing constraint lengths");
+    assert!(
+        error.contains("NEQ") && error.contains("[shake_constraints]"),
+        "{error}"
+    );
+    assert!(!error.contains("[change_bonds]"), "{error}");
 }
 
 #[test]

@@ -199,11 +199,13 @@ impl NativeEngine {
                  states are fixed for an engine; create a new Engine to change them",
             ));
         }
-        if inp.hmr && !inp.periodic && rustfep::par::metal() {
-            return Err(invalid("the Metal path does not support HMR; use the CPU"));
-        }
-        rustfep::hmr::atom_masses(&self.loaded.top, self.loaded.fep.as_ref(), &inp)
-            .map_err(invalid)?;
+        rustfep::md::System::validate_update(
+            &self.loaded.top,
+            self.loaded.fep.as_ref(),
+            &self.inp,
+            &inp,
+        )
+        .map_err(invalid)?;
         self.inp = inp;
         Ok(())
     }
@@ -713,7 +715,7 @@ fn parse_inp<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("fep", q.fep_file.as_str())?;
     d.set_item("restart", q.restart_file.as_deref().unwrap_or(""))?;
     d.set_item("seed", q.iseed)?;
-    let init_temp = (q.tmaxw > 0.0 || (!q.restart && q.iseed != 0)).then_some(q.tmaxw);
+    let init_temp = (q.tmaxw > 0.0 || q.iseed != 0).then_some(q.tmaxw);
     d.set_item("initial_temperature", init_temp)?;
     d.set_item("shell_radius", q.rexcl_i.unwrap_or(f64::from(0.85f32)))?;
     d.set_item("exclude_bonded", q.exclude_bonded)?;
@@ -728,6 +730,8 @@ fn parse_inp<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("polarisation_force", q.fkwpol.unwrap_or(-1.0))?;
     d.set_item("charge_correction", q.wpol_born)?;
     d.set_item("non_bond", q.nb_cycle)?;
+    d.set_item("hmr", q.hmr)?;
+    d.set_item("hmr_target_mass", q.hmr_target_mass)?;
     d.set_item("solute_constraint_algorithm", alg(q.solute_constraint))?;
     d.set_item("solvent_constraint_algorithm", alg(q.solvent_constraint))?;
     d.set_item("steps", q.nsteps)?;

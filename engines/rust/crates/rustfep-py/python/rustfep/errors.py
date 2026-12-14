@@ -29,6 +29,7 @@ _CONSTRAINT_MARKERS = (
     "LINCS maximum relative constraint error",
     "Initial LINCS projection failed",
     "SETTLE failed",
+    "constraints sharing atoms did not converge together in FIRE",
 )
 
 

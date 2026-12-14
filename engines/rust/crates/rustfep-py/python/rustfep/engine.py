@@ -18,7 +18,7 @@ from pathlib import Path
 import numpy as np
 
 from . import _inp, _native
-from .config import Config, format_inp_path
+from .config import Config, _has_dev_keys_in_text, format_inp_path
 from .energy import FrameEnergies, RunResult
 from .errors import InputError, _wrap_runtime
 from .restraints import RESTRAINT_SECTIONS, validate_restraints
@@ -36,11 +36,11 @@ _KEEP = _Keep()
 
 # update_config() parameter -> (section, key, formatter)
 _SETTINGS = {
-    "steps": ("MD", "steps", lambda v: str(int(v))),
+    "steps": ("MD", "steps", _inp.integer),
     "stepsize": ("MD", "stepsize", _inp.real),
     "temperature": ("MD", "temperature", _inp.real),
     "bath_coupling": ("MD", "bath_coupling", _inp.real),
-    "seed": ("MD", "random_seed", lambda v: str(int(v))),
+    "seed": ("MD", "random_seed", _inp.integer),
     "initial_temperature": ("MD", "initial_temperature", _inp.real),
     "shake_solvent": ("MD", "shake_solvent", _inp.onoff),
     "shake_solute": ("MD", "shake_solute", _inp.onoff),
@@ -52,10 +52,10 @@ _SETTINGS = {
     "shell_force": ("sphere", "shell_force", _inp.real),
     "hmr": ("MD", "hmr", _inp.onoff),
     "hmr_target_mass": ("MD", "hmr_target_mass", _inp.real),
-    "output": ("intervals", "output", lambda v: str(int(v))),
-    "non_bond": ("intervals", "non_bond", lambda v: str(int(v))),
-    "energy": ("intervals", "energy", lambda v: str(int(v))),
-    "trajectory": ("intervals", "trajectory", lambda v: str(int(v))),
+    "output": ("intervals", "output", _inp.integer),
+    "non_bond": ("intervals", "non_bond", _inp.integer),
+    "energy": ("intervals", "energy", _inp.integer),
+    "trajectory": ("intervals", "trajectory", _inp.integer),
 }
 _CONSTRAINT_PARTS = ("solvent", "solute", "hydrogens")
 _FILES = {"energy_file": "energy", "trajectory_file": "trajectory", "final_file": "final"}
@@ -87,6 +87,8 @@ class Engine:
         self._precision = "double"
         _ = device
         if isinstance(inp, Config):
+            if inp._memory_restart and not inp.restart and inp.initial_temperature is None:
+                raise InputError("snapshot has in-memory state only; supply a restart file")
             default_dir = inp._effective_workdir()
             self._workdir = Path(workdir).expanduser().resolve() if workdir else default_dir
             text = inp._to_inp_text(workdir=self._workdir)
@@ -115,6 +117,7 @@ class Engine:
         self._text = text if text.endswith("\n") else text + "\n"
         # Which output files the input names are written (update_config(energy_file="") etc.)
         self._write = write
+        self._memory_restart = False
         self._runs = 0
         self.last_result = None
 
@@ -127,7 +130,10 @@ class Engine:
     @property
     def config(self) -> Config:
         """Current settings as a frozen `Config` (QGPU-compatible snapshot)."""
-        return Config._from_text(self._text, self._workdir, write=self._write)
+        return Config._from_text(
+            self._text, self._workdir, write=self._write, resolve_paths=True,
+            memory_restart=self._memory_restart,
+        )
 
     @property
     def precision(self) -> str:
@@ -157,12 +163,12 @@ class Engine:
 
     @property
     def lambdas(self):
-        rows = _inp.section_lines(self._text, "lambdas") or []
-        return np.array([float(x) for x in " ".join(rows).split()][: self.n_states])
+        return np.array(_native.parse_inp(self._text)["lambdas"], dtype=np.float64)
 
     @property
     def stepsize(self):
-        return float(_inp.get(self._text, "MD", "stepsize") or 0.0)
+        step = _inp.get(self._text, "MD", "stepsize") or "0"
+        return float(step.split()[0].replace("d", "e").replace("D", "E"))
 
     def get_setting(self, section, key):
         """The value of `key` in `[section]` of input_text (None if absent)."""
@@ -210,43 +216,52 @@ class Engine:
                 raise InputError(f"specify only constrain_{part}, not also shake_{part}")
         text = self._text
         write = dict(self._write)
+        dev = _has_dev_keys_in_text(text)
+        if dev and any(k.startswith(("constrain_", "shake_")) for k in settings):
+            # Spelling alone affects BOTH the rules and default solvers in Q.
+            cfg = _native.parse_inp(text)
+            methods = f"{cfg['solute_constraint_algorithm']} {cfg['solvent_constraint_algorithm']}"
+            text = _inp.set_key(text, "MD", "constraint_algorithm", methods)
         for name, value in settings.items():
             section, key, fmt = _SETTINGS[name]
-            if name.startswith("constrain_"):
-                text = _inp.set_key(text, "MD", f"shake_{name.split('_', 1)[1]}", None)
-            elif name.startswith("shake_"):
-                text = _inp.set_key(text, "MD", f"constrain_{name.split('_', 1)[1]}", None)
+            if name.startswith(("constrain_", "shake_")):
+                part = name.split("_", 1)[1]
+                key = f"constrain_{part}" if dev else f"shake_{part}"
+                other = f"shake_{part}" if dev else f"constrain_{part}"
+                text = _inp.set_key(text, section, other, None)
             elif name == "hmr_target_mass":
                 text = _inp.set_key(text, section, "hmr-target-mass", None)
-            text = _inp.set_key(text, section, key, None if value is None else fmt(value))
+            try:
+                formatted = None if value is None else fmt(value)
+            except (TypeError, ValueError, OverflowError) as e:
+                raise InputError(f"invalid {name}: {value!r}") from e
+            text = _inp.set_key(text, section, key, formatted)
+        if "seed" in settings or "initial_temperature" in settings:
+            seed = int(settings.get("seed") or 0)
+            if seed < 0:
+                raise InputError("a new seed must be positive")
+            if _inp.get(text, "MD", "initial_temperature") is None:
+                if seed > 0:
+                    raise InputError("a new seed requires initial_temperature for the velocity draw")
+                text = _inp.set_key(text, "MD", "random_seed", None)
         if lambdas is not _KEEP:
-            values = [float(x) for x in lambdas]
+            values = _inp.real_vector(lambdas, "lambdas")
             if len(values) != self.n_states:
                 raise InputError(f"expected {self.n_states} lambdas, got {len(values)}")
             text = _inp.set_section(text, "lambdas", [" ".join(_inp.real(x) for x in values)])
         if foreign_lambdas is not _KEEP:
+            foreign_lambdas = _inp.real_vector(foreign_lambdas, "foreign_lambdas")
             if not foreign_lambdas:
                 text = _inp.remove_section(text, "foreign_lambdas")
             else:
                 lines = [_inp.real(float(x)) for x in foreign_lambdas]
                 text = _inp.set_section(text, "foreign_lambdas", lines)
         if trajectory_atoms is not _KEEP:
-            if not trajectory_atoms:
-                text = _inp.remove_section(text, "trajectory_atoms")
-            elif isinstance(trajectory_atoms, str):
-                lines = [ln.strip() for ln in trajectory_atoms.splitlines() if ln.strip()]
-                text = (
-                    _inp.set_section(text, "trajectory_atoms", lines)
-                    if lines
-                    else _inp.remove_section(text, "trajectory_atoms")
-                )
-            else:
-                lines = [str(ln).strip() for ln in trajectory_atoms if str(ln).strip()]
-                text = (
-                    _inp.set_section(text, "trajectory_atoms", lines)
-                    if lines
-                    else _inp.remove_section(text, "trajectory_atoms")
-                )
+            lines = _inp.mask_rows(trajectory_atoms)
+            text = (
+                _inp.set_section(text, "trajectory_atoms", lines)
+                if lines else _inp.remove_section(text, "trajectory_atoms")
+            )
         restraint_updates = (
             ("seq_restraints", seq_restraints),
             ("dist_restraints", dist_restraints),
@@ -272,6 +287,8 @@ class Engine:
             if value:
                 formatted = format_inp_path(os.fspath(value), self._workdir, key)
                 text = _inp.set_key(text, "files", key, formatted)
+            elif key != "final":
+                text = _inp.set_key(text, "files", key, None)
         text = self._normalise(text)
         try:
             self._native.set_input(text)  # parses: raises before anything changes
@@ -291,6 +308,10 @@ class Engine:
             self._native.set_input(text)
         except ValueError as e:
             raise InputError(str(e)) from None
+        # Replacing settings doesn't load a restart. In particular, editing
+        # input_text must not turn a private marker into a file to read.
+        self._memory_restart = (self._memory_restart
+                                and _inp.get(text, "files", "restart") == _STATE_FILE)
         self._text = text
         self._write = {"energy": True, "trajectory": True, "final": True}
 
@@ -335,10 +356,10 @@ class Engine:
         self._continue()
         return result
 
-    def _continue(self):
-        """After a run: later runs continue (seed and initial temperature are first-run only)."""
+    def _continue(self, *, supplied=False):
+        """Use current velocities, not a Maxwell draw, for the next run."""
         text = self._text
-        final = _inp.get(text, "files", "final") if self._write["final"] else None
+        final = None if supplied or not self._write["final"] else _inp.get(text, "files", "final")
         text = _inp.set_key(text, "files", "restart", final or _STATE_FILE)
         text = _inp.set_key(text, "MD", "random_seed", None)
         text = _inp.set_key(text, "MD", "initial_temperature", None)
@@ -347,6 +368,7 @@ class Engine:
         except ValueError as e:
             raise InputError(str(e)) from None
         self._text = text
+        self._memory_restart = not final
 
     def compute(self, istep=0) -> FrameEnergies:
         """Energies and forces of the current coordinates (Q's pot_energy at step istep),
@@ -361,7 +383,12 @@ class Engine:
 
     def inspect_system(self):
         """Read-only inspection of masses, HMR report, atoms and active constraints."""
-        d = self._native.inspect_system()
+        try:
+            d = self._native.inspect_system()
+        except ValueError as e:
+            raise InputError(str(e)) from None
+        except RuntimeError as e:
+            raise _wrap_runtime(e) from None
         return {
             "n_atoms": d["n_atoms"],
             "n_solute": d["n_solute"],
@@ -412,17 +439,34 @@ class Engine:
         n = self.n_atoms
 
         def arr(a, what):
-            a = np.asarray(a, dtype=np.float64)
+            try:
+                a = np.asarray(a, dtype=np.float64)
+            except (TypeError, ValueError, OverflowError) as e:
+                raise InputError(f"invalid {what}") from e
             if a.shape not in ((n, 3), (3 * n,)):
                 raise InputError(f"{what} must have shape ({n}, 3), not {a.shape}")
+            if not np.isfinite(a).all():
+                raise InputError(f"{what} must be finite")
             return np.ascontiguousarray(a, dtype="<f8").tobytes()
 
         box = cur["box"]
         if box is not None:
-            box = ([float(x) for x in box[0]], [float(x) for x in box[1]])
+            try:
+                data = np.asarray(box, dtype=np.float64)
+            except (TypeError, ValueError, OverflowError) as e:
+                raise InputError("invalid box: expected (lengths, centre)") from e
+            if data.shape != (2, 3) or not np.isfinite(data).all() or (data[0] <= 0).any():
+                raise InputError("box needs three positive lengths and three finite centre coordinates")
+            box = (data[0].tolist(), data[1].tolist())
         theta = cur["theta_corr"]
         if theta is not None:
-            theta = [float(x) for x in np.asarray(theta, dtype=np.float64).ravel()]
+            try:
+                vector = np.asarray(theta, dtype=np.float64)
+            except (TypeError, ValueError, OverflowError) as e:
+                raise InputError("invalid theta_corr") from e
+            if not np.isfinite(vector).all():
+                raise InputError("theta_corr must be finite")
+            theta = vector.ravel().tolist()
             if not theta and self._native.n_shells == 0:
                 theta = None
         try:
@@ -434,6 +478,9 @@ class Engine:
             )
         except ValueError as e:
             raise InputError(str(e)) from None
+
+        if "velocities" in state:
+            self._continue(supplied=True)
 
     @property
     def positions(self):
@@ -487,3 +534,4 @@ class Engine:
             self._native.load_restart(path.read_bytes())
         except ValueError as e:
             raise InputError(str(e)) from None
+        self._continue(supplied=True)
