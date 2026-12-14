@@ -861,6 +861,179 @@ impl QPairs {
         });
     }
 
+    /// Energy-only fast-mode linear Q–ordinary evaluation across all `nb`
+    /// parallel blocks: hoists Q-atom SoA packing once per step and skips all
+    /// gradient calculations and writes while preserving exact bit-identical
+    /// per-block summation order with [`Self::qp_energy_fast`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn qp_energies_only_fast_blocks(
+        &self,
+        sp: &SolutePairs,
+        full_list: &[QPPair],
+        nb: usize,
+        lambdas: &[f64],
+        x: &[f64],
+        eq: &mut [QEnergies],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        let avx = std::arch::is_x86_feature_detected!("avx");
+        #[cfg(not(target_arch = "x86_64"))]
+        let avx = false;
+        if avx || self.nonlinear.is_some() || sp.geometric || eq.len() < self.nstates {
+            let mut scratch_d = vec![0.0; x.len()];
+            let ns = self.nstates;
+            for k in 0..nb {
+                let mut o_q = vec![QEnergies::default(); ns];
+                let range = crate::par::block_range(full_list.len(), k);
+                self.qp_energy_fast(sp, &full_list[range], lambdas, x, &mut scratch_d, &mut o_q);
+                for s in 0..ns {
+                    eq[s].qp_el += o_q[s].qp_el;
+                    eq[s].qp_vdw += o_q[s].qp_vdw;
+                }
+            }
+            return;
+        }
+        let nqat = self.iqseq.len();
+        if nqat == 0 || full_list.is_empty() {
+            return;
+        }
+        let x_chunks = x.as_chunks::<3>().0;
+        let ns = self.nstates;
+        let mut fallback_d = Vec::new();
+        QP_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let s_buf = &mut *scratch;
+            s_buf.qx.clear();
+            s_buf.qy.clear();
+            s_buf.qz.clear();
+            s_buf.ranges.clear();
+            for s in 0..ns {
+                let hc_start = s_buf.qx.len();
+                for &i in &self.fast_qp_hc[s].atoms {
+                    let xi = x_chunks[i];
+                    s_buf.qx.push(xi[0]);
+                    s_buf.qy.push(xi[1]);
+                    s_buf.qz.push(xi[2]);
+                }
+                let hc_len = s_buf.qx.len() - hc_start;
+                let sc_start = s_buf.qx.len();
+                for &i in &self.fast_qp_sc[s].atoms {
+                    let xi = x_chunks[i];
+                    s_buf.qx.push(xi[0]);
+                    s_buf.qy.push(xi[1]);
+                    s_buf.qz.push(xi[2]);
+                }
+                let sc_len = s_buf.qx.len() - sc_start;
+                s_buf.ranges.push((hc_start, hc_len, sc_start, sc_len));
+            }
+            let total = s_buf.qx.len();
+            let qx_all = &s_buf.qx[..total];
+            let qy_all = &s_buf.qy[..total];
+            let qz_all = &s_buf.qz[..total];
+            let ranges = &s_buf.ranges[..ns];
+
+            for k in 0..nb {
+                let list = &full_list[crate::par::block_range(full_list.len(), k)];
+                if list.is_empty() {
+                    continue;
+                }
+                let mut el_acc = [0.0f64; 2];
+                let mut vdw_acc = [0.0f64; 2];
+                debug_assert!(ns <= 2);
+                let mut idx = 0;
+                while idx < list.len() {
+                    let j = list[idx].j;
+                    if idx + nqat <= list.len()
+                        && list[idx].iq == 0
+                        && list[idx + nqat - 1].j == j
+                        && list[idx + nqat - 1].iq == nqat - 1
+                        && !self.has_q14[j]
+                    {
+                        let xj = x_chunks[j];
+                        let pj = sp.atoms[j];
+                        let tj = pj.typ as usize;
+                        let cj = pj.crg;
+                        for s in 0..ns {
+                            let (hc_start, hc_len, sc_start, sc_len) = ranges[s];
+                            let mut els = el_acc[s];
+                            let mut vdws = vdw_acc[s];
+                            if hc_len > 0 {
+                                let hc = &self.fast_qp_hc[s];
+                                let row = tj * hc_len..(tj + 1) * hc_len;
+                                let r = hc_start..hc_start + hc_len;
+                                let (e, v) = qp_segment_energy_only(
+                                    xj,
+                                    cj,
+                                    &qx_all[r.clone()],
+                                    &qy_all[r.clone()],
+                                    &qz_all[r],
+                                    &hc.crg[..hc_len],
+                                    &hc.lj_a[row.clone()],
+                                    &hc.lj_b[row],
+                                    None,
+                                );
+                                els += e;
+                                vdws += v;
+                            }
+                            if sc_len > 0 {
+                                let sc = &self.fast_qp_sc[s];
+                                let row = tj * sc_len..(tj + 1) * sc_len;
+                                let r = sc_start..sc_start + sc_len;
+                                let (e, v) = qp_segment_energy_only(
+                                    xj,
+                                    cj,
+                                    &qx_all[r.clone()],
+                                    &qy_all[r.clone()],
+                                    &qz_all[r],
+                                    &sc.crg[..sc_len],
+                                    &sc.lj_a[row.clone()],
+                                    &sc.lj_b[row.clone()],
+                                    Some(&sc.lj_sc[row]),
+                                );
+                                els += e;
+                                vdws += v;
+                            }
+                            el_acc[s] = els;
+                            vdw_acc[s] = vdws;
+                        }
+                        idx += nqat;
+                    } else {
+                        let mut end = idx + 1;
+                        while end < list.len() && list[end].j == j {
+                            end += 1;
+                        }
+                        if fallback_d.len() < x.len() {
+                            fallback_d.resize(x.len(), 0.0);
+                        }
+                        let mut o_q = [QEnergies::default(); 2];
+                        for s in 0..ns {
+                            o_q[s].qp_el = el_acc[s];
+                            o_q[s].qp_vdw = vdw_acc[s];
+                        }
+                        self.qp_energy(
+                            sp,
+                            &list[idx..end],
+                            None,
+                            lambdas,
+                            x,
+                            &mut fallback_d,
+                            &mut o_q[..ns],
+                        );
+                        for s in 0..ns {
+                            el_acc[s] = o_q[s].qp_el;
+                            vdw_acc[s] = o_q[s].qp_vdw;
+                        }
+                        idx = end;
+                    }
+                }
+                for s in 0..ns {
+                    eq[s].qp_el += el_acc[s];
+                    eq[s].qp_vdw += vdw_acc[s];
+                }
+            }
+        });
+    }
+
     /// Q–ordinary kernel for the topology's rule (`nonbond_qp`,
     /// `nonbond_qp_qvdw` or `nonbon2_qp`), accumulating into `eq`.
     #[allow(clippy::too_many_arguments)]
@@ -1310,6 +1483,61 @@ struct QpSeg<'a> {
     a: &'a [f64],
     b: &'a [f64],
     sc: Option<&'a [f64]>,
+}
+
+/// Energies `(el, vdw)` of one run (no gradient writes).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn qp_segment_energy_only(
+    xj: [f64; 3],
+    cj: f32,
+    qx: &[f64],
+    qy: &[f64],
+    qz: &[f64],
+    crg: &[f32],
+    a: &[f64],
+    b: &[f64],
+    sc: Option<&[f64]>,
+) -> (f64, f64) {
+    let (mut els, mut vdws) = (0.0, 0.0);
+    match sc {
+        None => {
+            for p in 0..qx.len() {
+                let dx = xj[0] - qx[p];
+                let dy = xj[1] - qy[p];
+                let dz = xj[2] - qz[p];
+                let r2 = 1.0 / (dx * dx + dy * dy + dz * dz);
+                let r = r2.sqrt();
+                let r6 = r2 * r2 * r2;
+                let vel = f64::from(crg[p] * cj) * r;
+                let va = a[p] * r6 * r6;
+                let vb = b[p] * r6;
+                els += vel;
+                vdws += va - vb;
+            }
+        }
+        Some(sc) => {
+            for p in 0..qx.len() {
+                let dx = xj[0] - qx[p];
+                let dy = xj[1] - qy[p];
+                let dz = xj[2] - qz[p];
+                let rr = dx * dx + dy * dy + dz * dz;
+                let rr2 = rr * rr;
+                let rr3 = rr2 * rr;
+                let d_lj = rr3 + sc[p];
+                let inv = 1.0 / (rr * d_lj);
+                let r2 = d_lj * inv;
+                let r6 = rr * inv;
+                let r = r2.sqrt();
+                let vel = f64::from(crg[p] * cj) * r;
+                let va = a[p] * r6 * r6;
+                let vb = b[p] * r6;
+                els += vel;
+                vdws += va - vb;
+            }
+        }
+    }
+    (els, vdws)
 }
 
 /// Energies `(el, vdw)` and the solute atom's gradient of one run; each Q
