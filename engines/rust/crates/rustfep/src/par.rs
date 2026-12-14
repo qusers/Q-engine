@@ -540,8 +540,10 @@ pub mod profile {
     pub const BONDED_KERNEL: usize = 26;
     pub const TORSION_KERNEL: usize = 27;
     pub const LRF_KERNEL: usize = 28;
+    pub const NEQ_TABLES: usize = 29;
+    pub const NEQ_WORK: usize = 30;
 
-    pub const NAMES: [&str; 29] = [
+    pub const NAMES: [&str; 31] = [
         "pair lists and LRF fields",
         "  of which LRF fields",
         "nonbonded forces",
@@ -571,6 +573,8 @@ pub mod profile {
         "  of kernels: bonded, task sum",
         "    of bonded: torsions",
         "  of kernels: LRF energy, task sum",
+        "NEQ: soft-core tables to lambda",
+        "NEQ: work increment",
     ];
     static NS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
 
@@ -600,12 +604,33 @@ pub mod profile {
         Some(now)
     }
 
+    /// Event counters shown after the phase table (when enabled).
+    pub const COUNT_NAMES: [&str; 3] = [
+        "NEQ work increments from the near lists",
+        "NEQ work increments by the full scan",
+        "fast Q-water soft-core tables built",
+    ];
+    static COUNTS: [AtomicU64; COUNT_NAMES.len()] =
+        [const { AtomicU64::new(0) }; COUNT_NAMES.len()];
+
+    pub fn count(k: usize) {
+        if enabled() {
+            COUNTS[k].fetch_add(1, Relaxed);
+        }
+    }
+
     /// Per-phase milliseconds per step over `steps` steps.
     pub fn report(steps: usize) -> String {
         let mut s = String::from("Phase times (ms/step):\n");
         for (k, n) in NAMES.iter().enumerate() {
             let ms = NS[k].load(Relaxed) as f64 / 1e6 / steps.max(1) as f64;
             s.push_str(&format!("  {n:<30} {ms:8.2}\n"));
+        }
+        for (k, n) in COUNT_NAMES.iter().enumerate() {
+            let c = COUNTS[k].load(Relaxed);
+            if c > 0 {
+                s.push_str(&format!("  {n}: {c}\n"));
+            }
         }
         s
     }

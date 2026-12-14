@@ -79,13 +79,13 @@ epsilon 1-4:
 2 1 No. of residues, solute residues
 1 6
 Residue names:
-CH4  HOH 
+CH4  HOH
 2 No. of molecules
 1 6
 Atom type names:
-C        HC       OW       HW      
+C        HC       OW       HW
 SYBYL types:
-C.3   H     O.3   H    
+C.3   H     O.3   H
 0 Solvent type (SPC)
 20.0 20.0 Exclusion radius, solvent radius
 0.0 0.0 0.0 Solute centre
@@ -185,6 +185,15 @@ fn input_parsing_and_rejections() {
     }
 }
 
+#[test]
+fn hmr_rejects_metal_before_device_setup() {
+    let top = methane_water_top();
+    let inp = parse_md("hmr                       on\n").unwrap();
+    let mut sys = System::try_new(&top, None, &inp).unwrap();
+    assert!(sys.set_metal(true).unwrap_err().contains("HMR"));
+    sys.set_metal(false).unwrap();
+}
+
 /// Every consumer in `System` (integrator `winv`, SHAKE, LINCS, SETTLE,
 /// temperature, initial velocities + COM removal, sequence restraints and run
 /// log) reads the single HMR mass vector when `hmr on`.
@@ -251,6 +260,13 @@ fn consumers_all_use_hmr_masses() {
         "sequence COM energy: {} vs {want_e}",
         re.protein
     );
+
+    // Main's corrected centre gradient must distribute the spring by
+    // the same HMR masses used for the centre and sum to the net force.
+    for (i, &mass) in expected_mass[..5].iter().enumerate() {
+        let expected = 10.0 * dr_hmr * mass / 16.043;
+        assert!((d[3 * i] - expected).abs() < 1.0e-12);
+    }
 
     // Full qdyn run with SHAKE (Q main rules) at 4 fs and HMR log echo.
     let inp_shake = input::parse(&sphere_inp(

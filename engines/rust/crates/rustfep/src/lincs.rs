@@ -414,6 +414,26 @@ impl Lincs {
         Some((self.atom_i.get(k)? + 1, self.atom_j.get(k)? + 1))
     }
 
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn scale(&self) -> &[f64] {
+        &self.scale
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn coupled_start(&self) -> &[usize] {
+        &self.coupled_start
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn coupled_index(&self) -> &[usize] {
+        &self.coupled_index
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn coupled_prefactor(&self) -> &[f64] {
+        &self.coupled_prefactor
+    }
+
     fn par(&self) -> bool {
         // The per-constraint loops of one solver run serially by default:
         // forking them per item cost more than the work at every thread count
@@ -554,7 +574,7 @@ impl Lincs {
     /// The connected components of the constraint graph (constraints that
     /// share an atom), as lists of constraints in increasing order, ordered
     /// by their first constraint.
-    fn connected(&self) -> Vec<Vec<usize>> {
+    pub(crate) fn connected(&self) -> Vec<Vec<usize>> {
         let n = self.len();
         let mut parent: Vec<usize> = (0..n).collect();
         fn find(p: &mut [usize], mut k: usize) -> usize {

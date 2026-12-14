@@ -1,9 +1,9 @@
 //! FIRE minimiser: Q dev's `fire_minimize` (`md.f90` at `74f4739c2a`;
 //! commits `1cddd95c`, `6e508556`, `e47d5f17`) with the constraint
 //! correction of `reference/q6/fire-constraint-projection.patch` (not
-//! upstream), bit-identical to Q dev plus that patch. See docs/fire-fix.md for the defects of the uncorrected version and
-//! why they were fixed, and docs/fire-minimiser.md for the original
-//! analysis.
+//! upstream). Reject a bonded-only endpoint that creates a severe solute
+//! overlap (docs/fire-phase2.md). See docs/fire-fix.md for the projection
+//! correction and docs/fire-minimiser.md for the original analysis.
 //!
 //! Two phases of at most `max_steps` `pot_energy` calls each: bonded terms
 //! plus the SCAAS `fix_shell` restraint, then the full force field with
@@ -28,6 +28,11 @@ const ALPHA_START: f64 = 0.1;
 const FALPHA: f64 = 0.99;
 /// Rounds of LINCS + SHAKE after `apply_constraints` when they share atoms.
 const MAX_SHARED_ROUNDS: usize = 100;
+
+/// Catastrophic overlap, not a minimisation tolerance. At 1 Å this
+/// repulsive term alone exerts 12 million kcal/mol/Å, enough to clip
+/// even a carbon atom's first default FIRE step many times over.
+const CLASH_KCAL: f64 = 1.0e6;
 
 /// Σ aₖbₖ accumulated in order from 0.0, as patched Q dev's loops do.
 fn dot(a: &[f64], b: &[f64]) -> f64 {
@@ -110,6 +115,7 @@ impl System {
             .then(|| self.restraints.shells.clone());
 
         lines.push("--- Phase 1: bonded terms only ---".into());
+        let initial = x.to_vec();
         self.min_bonded_only = true;
         self.fire_fix_shell = true;
         let md_set: Vec<Vec<Constraint>> = self.shake.molecules.clone();
@@ -119,6 +125,20 @@ impl System {
         self.min_bonded_only = false;
         self.fire_fix_shell = false;
         result?;
+
+        // Bonded-only descent can move nonbonded neighbours through one
+        // another. Do not trade a usable start for a singular repulsion:
+        // the capped first steps can fold a ring into a torsion singularity.
+        // Phase 2 will impose its constraints and rebuild all lists afresh.
+        let peak = |x: &[f64]| self.sp.peak_repulsion(x, self.rcpp, self.pbc.as_ref());
+        let after = peak(x);
+        if after >= CLASH_KCAL && peak(&initial) < CLASH_KCAL {
+            lines.push(format!(
+                "Rejecting bonded-only endpoint: peak solute LJ repulsion {after:.4e} kcal/mol. \
+                 Starting phase 2 from the pre-FIRE coordinates."
+            ));
+            x.copy_from_slice(&initial);
+        }
 
         lines.push("--- Phase 2: full force field ---".into());
         let mut set = md_set;
@@ -669,5 +689,85 @@ impl<'a> ConstraintProjector<'a> {
         let mut b = vec![0.0; self.cons.len()];
         self.jac(y, &mut b);
         b.iter().fold(0.0, |m, a| m.max(a.abs()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{input, reference::fixture, topology};
+
+    #[test]
+    fn screen_uses_group_images_and_excludes_q_atoms() {
+        let top = topology::read(&fixture("na_benzene_geometric.top")).unwrap();
+        let cell = PbcBox::new([20.0; 3], [0.0; 3]);
+        let mut x = top.xtop.clone();
+        // Na (13) is one box length plus 0.35 Å above carbon 1.
+        x.copy_within(0..3, 36);
+        x[38] += 20.35;
+        let ordinary = SolutePairs::new(&top, &[]);
+        let alchemical = SolutePairs::new(&top, &[12]);
+        assert!(ordinary.peak_repulsion(&x, 9.0, None) < CLASH_KCAL);
+        assert!(ordinary.peak_repulsion(&x, 9.0, Some(&cell)) >= CLASH_KCAL);
+        assert!(alchemical.peak_repulsion(&x, 9.0, Some(&cell)) < CLASH_KCAL);
+    }
+
+    #[test]
+    fn reject_only_new_repulsive_overlaps() {
+        let inp = input::parse(
+            "[MD]\nsteps 0\nstepsize 0.5\ntemperature 1\nbath_coupling 1\n\
+             random_seed 1\ninitial_temperature 1\nshake_hydrogens off\n\
+             [files]\ntopology system.top\nfinal final.re\n",
+        )
+        .unwrap();
+        let fire = Fire {
+            max_steps: 200,
+            ..Fire::default()
+        };
+        for rule in ["arithmetic_synthetic", "geometric"] {
+            let top = topology::read(&fixture(&format!("na_benzene_{rule}.top"))).unwrap();
+            let system = || System::new(&top, None, &inp);
+            // Put Na above carbon 1, then expand the ring while keeping each
+            // C-H vector intact. Bonded descent contracts it back onto Na.
+            let mut close = top.xtop.clone();
+            close.copy_within(0..3, 36);
+            close[38] += 0.35;
+            let mut expanded = close.clone();
+            for i in 0..18 {
+                expanded[i] += close[i];
+                expanded[18 + i] += close[i];
+            }
+
+            let run = |start: &[f64], reject: bool| {
+                let mut sys = system();
+                let mut x = start.to_vec();
+                let mut v = vec![0.125; x.len()];
+                let mut lines = Vec::new();
+                sys.last_tfree = 0.987;
+                sys.fire_minimize(&mut x, &mut v, &fire, &mut lines)
+                    .unwrap();
+                assert_eq!(
+                    lines.iter().any(|s| s.starts_with("Rejecting bonded-only")),
+                    reject,
+                    "{rule}: {lines:?}"
+                );
+                assert!(x.iter().all(|a| a.is_finite()));
+                assert!(v.iter().all(|&a| a == 0.125));
+                assert_eq!(sys.last_tfree, 0.987);
+                x
+            };
+            run(&top.xtop, false);
+            run(&close, false); // Already strained: no safe fallback.
+            let guarded = run(&expanded, true);
+
+            // The guard must actually restore the input, not just warn.
+            let mut direct = system();
+            let set = [direct.fire_hydrogen_group().unwrap()];
+            let mut v = vec![0.0; expanded.len()];
+            direct
+                .fire_descend(&mut expanded, &mut v, &fire, &set, &mut Vec::new())
+                .unwrap();
+            assert_eq!(guarded, expanded);
+        }
     }
 }

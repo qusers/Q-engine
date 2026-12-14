@@ -2,7 +2,7 @@
 
 Adapted from Q qatom.f90, Copyright (c) 2017 Johan Aqvist, John Marelius,
 Shina Caroline Lynn Kamerlin and Paul Bauer; GPLv3, see
-reference/softcore/q6/LICENSE. See docs/softcore.md for the numerical contract.
+reference/q6/LICENSE.
 
 No simulation/pair-list parsing is implied by read_fep_parameters: it reads
 only the fields needed here and intentionally leaves other FEP sections alone.
@@ -195,7 +195,7 @@ def build_lookup(top, fep, softcore):
     top.bvdw must still contain raw epsilons (rule 2); fep.types contains raw
     Q epsilons. Do not preprocess/round either to F32. No input is mutated.
     Finite negative inputs are retained to reproduce Q's unchecked edge cases;
-    a returned negative/NaN/Inf alpha must not be supplied to Bend's kernels.
+    a returned negative/NaN/Inf alpha must not be used as a soft-core offset.
     """
     nq, ns, nt = len(fep.atoms), fep.nstates, len(top.avdw[0])
     if top.rule not in (1, 2) or not 1 <= ns <= 10 or nt < 1:

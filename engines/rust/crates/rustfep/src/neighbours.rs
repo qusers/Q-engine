@@ -17,6 +17,9 @@
 use crate::nonbonded::Pair;
 use rayon::prelude::*;
 
+/// The type of "no caller storage" for [`NeighbourTable::build_with`].
+type OwnStorage<'a> = fn(usize) -> &'a mut [u32];
+
 /// Bits of an atom entry that hold the atom index.
 pub const ATOM_MASK: u32 = (1 << 30) - 1;
 
@@ -42,7 +45,8 @@ impl NeighbourTable {
 
     /// The entries of all segments. Every atom entry names an atom below
     /// [`Self::natom`]; every water entry is the first atom of a water
-    /// whose three atoms are below it.
+    /// whose three atoms are below it. Empty after [`Self::build_into`],
+    /// which writes them to the caller's storage.
     pub fn entries(&self) -> &[u32] {
         &self.entries
     }
@@ -73,7 +77,25 @@ impl NeighbourTable {
         pw: &[Pair],
         ww: &[Option<usize>],
     ) {
-        self.build_with(crate::par::threads(), natom, nat_solute, pairs, pw, ww);
+        let tasks = crate::par::threads();
+        self.build_with(tasks, natom, nat_solute, pairs, pw, ww, None::<OwnStorage>);
+    }
+
+    /// [`Self::build`] with the entries written to `storage(len)`, which
+    /// must return a slice of `len` elements (the Metal path hands out its
+    /// buffer shared with the GPU, so the entries are not copied). Every
+    /// element is written. The offsets stay in the table.
+    pub fn build_into<'a>(
+        &mut self,
+        natom: usize,
+        nat_solute: usize,
+        pairs: &[Pair],
+        pw: &[Pair],
+        ww: &[Option<usize>],
+        storage: impl FnOnce(usize) -> &'a mut [u32],
+    ) {
+        let (tasks, storage) = (crate::par::threads(), Some(storage));
+        self.build_with(tasks, natom, nat_solute, pairs, pw, ww, storage);
     }
 
     /// The invariants the GPU kernel reads the table under: solute–solute
@@ -99,21 +121,25 @@ impl NeighbourTable {
             ));
         }
         let code = |p: &Pair| (1..=3).contains(&p.ljcod);
-        if let Some(p) = pairs
-            .iter()
-            .find(|p| !(p.i() < ns && p.j() < ns && code(p)))
-        {
+        let pp_ok = |p: &Pair| p.i() < ns && p.j() < ns && code(p);
+        let pw_ok = |p: &Pair| p.i() < ns && p.j() >= ns && p.j() < natom && code(p);
+        // The two long lists on the thread pool; the first offender is
+        // looked up in order only when there is one.
+        let fine = if crate::par::threads() > 1 {
+            pairs.par_iter().all(pp_ok) && pw.par_iter().all(pw_ok)
+        } else {
+            pairs.iter().all(pp_ok) && pw.iter().all(pw_ok)
+        };
+        if fine {
+            // Neither `find` below can succeed.
+        } else if let Some(p) = pairs.iter().find(|p| !pp_ok(p)) {
             return Err(format!(
                 "solute-solute pair ({}, {}) with LJ code {} is not two solute atoms with code 1-3",
                 p.i(),
                 p.j(),
                 p.ljcod
             ));
-        }
-        if let Some(p) = pw
-            .iter()
-            .find(|p| !(p.i() < ns && p.j() >= ns && p.j() < natom && code(p)))
-        {
+        } else if let Some(p) = pw.iter().find(|p| !pw_ok(p)) {
             return Err(format!(
                 "solute-water pair ({}, {}) with LJ code {} is not (solute atom, water atom) with code 1-3",
                 p.i(),
@@ -145,7 +171,8 @@ impl NeighbourTable {
     /// list, the fill per range of destination atoms (each range owns a
     /// contiguous part of `entries`, and scans the lists in order, so
     /// every segment is in list order whatever `tasks` is).
-    fn build_with(
+    #[allow(clippy::too_many_arguments)]
+    fn build_with<'a>(
         &mut self,
         tasks: usize,
         natom: usize,
@@ -153,6 +180,7 @@ impl NeighbourTable {
         pairs: &[Pair],
         pw: &[Pair],
         ww: &[Option<usize>],
+        storage: Option<impl FnOnce(usize) -> &'a mut [u32]>,
     ) {
         // Every invariant the GPU kernel relies on is checked here, before
         // the table changes: a failed (panicking) build leaves the previous
@@ -240,7 +268,17 @@ impl NeighbourTable {
         }
         debug_assert_eq!(next as usize, total);
         self.entries.clear();
-        self.entries.resize(total, 0);
+        let all_entries: &mut [u32] = match storage {
+            Some(storage) => {
+                let s = storage(total);
+                assert_eq!(s.len(), total, "neighbour table: storage of the wrong size");
+                s
+            }
+            None => {
+                self.entries.resize(total, 0);
+                &mut self.entries
+            }
+        };
         self.sizes = (2 * (pairs.len() + pw.len()), 2 * water_pairs);
         // Ranges of destination atoms with about equal numbers of entries.
         // The entries of atoms `lo..hi` are `entries[start(lo)..start(hi)]`
@@ -256,7 +294,7 @@ impl NeighbourTable {
         }
         bounds.push(natom);
         let mut ranges = Vec::with_capacity(tasks);
-        let (mut entries, mut cursor) = (&mut self.entries[..], &mut self.cursor[..]);
+        let (mut entries, mut cursor) = (all_entries, &mut self.cursor[..]);
         for k in 0..tasks {
             let (lo, hi) = (bounds[k], bounds[k + 1]);
             let (e, rest) = entries.split_at_mut(start(hi) - start(lo));
@@ -446,7 +484,7 @@ mod tests {
             ww.push(None);
         }
         let mut one = NeighbourTable::default();
-        one.build_with(1, natom, ns, &pairs, &pw, &ww);
+        one.build_with(1, natom, ns, &pairs, &pw, &ww, None::<OwnStorage>);
         assert_eq!(one.entries.len(), one.sizes.0 + one.sizes.1);
         // Every atom entry appears under its partner as well.
         let mut directed = 0;
@@ -471,10 +509,19 @@ mod tests {
         assert_eq!(directed, one.sizes.0);
         for tasks in [2, 3, 4, 7, 64, 1000] {
             let mut many = NeighbourTable::default();
-            many.build_with(tasks, natom, ns, &pairs, &pw, &ww);
+            many.build_with(tasks, natom, ns, &pairs, &pw, &ww, None::<OwnStorage>);
             assert_eq!(many.offsets, one.offsets, "{tasks} tasks");
             assert_eq!(many.entries, one.entries, "{tasks} tasks");
             assert_eq!(many.sizes, one.sizes);
         }
+        // The caller's storage receives the same entries.
+        let mut external = vec![u32::MAX; one.entries.len() + 5];
+        let mut into = NeighbourTable::default();
+        into.build_into(natom, ns, &pairs, &pw, &ww, |n| &mut external[..n]);
+        assert_eq!(into.offsets, one.offsets);
+        assert!(into.entries.is_empty());
+        assert_eq!(into.sizes, one.sizes);
+        assert_eq!(external[..one.entries.len()], one.entries[..]);
+        assert_eq!(external[one.entries.len()..], [u32::MAX; 5]);
     }
 }

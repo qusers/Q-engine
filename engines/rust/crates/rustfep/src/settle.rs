@@ -63,6 +63,26 @@ fn clamp_unit(v: f64) -> f64 {
 }
 
 impl Settle {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn radius_a(&self) -> f64 {
+        self.radius_a
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn radius_b(&self) -> f64 {
+        self.radius_b
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn radius_c(&self) -> f64 {
+        self.radius_c
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn inverse_total_mass(&self) -> f64 {
+        self.inverse_total_mass
+    }
+
     /// The largest relative distance error |d/d0 − 1| over the O–H1, O–H2
     /// and H1–H2 distances of every water at `x` (validation).
     pub fn max_error(&self, x: &[f64]) -> f64 {

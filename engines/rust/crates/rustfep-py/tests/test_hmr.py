@@ -81,13 +81,13 @@ epsilon 1-4:
 2 1 No. of residues, solute residues
 1 6
 Residue names:
-CH4  HOH 
+CH4  HOH
 2 No. of molecules
 1 6
 Atom type names:
-C        HC       OW       HW      
+C        HC       OW       HW
 SYBYL types:
-C.3   H     O.3   H    
+C.3   H     O.3   H
 0 Solvent type (SPC)
 20.0 20.0 Exclusion radius, solvent radius
 0.0 0.0 0.0 Solute centre

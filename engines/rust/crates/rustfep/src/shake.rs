@@ -8,25 +8,22 @@
 //! - molecules advance only forward (`istart_mol`);
 //! - FEP `[shake_constraints]` replace or add a constraint with the
 //!   λ-weighted distance (Q `dev`: only when SHAKE owns the solute);
-//! - empty molecules are compacted.
+//! - empty molecules are compacted, then groups sharing atoms are
+//!   solved together so a later solve cannot undo an earlier one.
 //!
 //! Shaken bonds leave the bonded terms (code −1), and the first angle
 //! spanning each constraint is cleared. Degrees of freedom are Q's: `Ndegf
 //! = 3 natom − constraints` and `Ndegfree = Ndegf − 3 nexats + exclshk`
 //! (truncated).
 //!
-//! The iteration keeps Q main's arithmetic: `winv` is default `REAL` (and
-//! `winv(i)+winv(j)` an f32 sum), the tolerance is the f32 literal
-//! `0.0001`, and the correction is applied even in the pass that marks a
-//! constraint converged.
-//!
-//! **Strict SHAKE** (Q `dev` `8fd45975`, used under `dev` rules): the
+//! Both input dialects use **strict SHAKE** (Q `dev` `8fd45975`): the
 //! tolerance is the f64 `0.0001d0`, the inverse-mass sum is formed in f64, a
 //! constraint already within tolerance is not corrected, and after every
 //! sweep that corrected anything all constraints of the molecule are
 //! rechecked; a molecule is accepted only when all hold at once. Invalid
 //! targets, non-finite bonds, a reference projection `≤ 1e-6·d0²` and a
-//! correction moving an atom by more than 1 Å stop the run.
+//! correction scale above one stop the run. Only unpatched-Q tests
+//! select the old ready-bit rule (docs/shake-convergence.md).
 
 use crate::fep::Fep;
 use crate::topology::Topology;
@@ -48,6 +45,8 @@ pub struct Constraint {
 
 #[derive(Debug, Clone)]
 pub struct Shake {
+    /// Atom-disjoint solve groups in strict mode; the original lists
+    /// in Q-main oracle tests. `nmol` remains the topology count.
     pub molecules: Vec<Vec<Constraint>>,
     pub nmol: usize,
     pub winv: Vec<f32>,
@@ -89,7 +88,7 @@ impl ShakeOwners<'_> {
             solute: true,
             solvent: true,
             claimed: &[],
-            strict: false,
+            strict: true,
         }
     }
 }
@@ -109,6 +108,51 @@ pub fn fep_bond_codes(top: &Topology, fep: Option<&Fep>) -> Vec<i32> {
         }
     }
     cod
+}
+
+/// SHAKE's convergence sweep is local to one group. An inter-molecular
+/// bond (for example a disulfide) or FEP constraint can put the same
+/// atom in several groups. Join those groups before CPU or Metal sees
+/// them, keeping the original visit order within each connected set.
+fn coupled_groups(groups: Vec<Vec<Constraint>>, natom: usize) -> Vec<Vec<Constraint>> {
+    fn root(parent: &mut [usize], mut g: usize) -> usize {
+        while parent[g] != g {
+            parent[g] = parent[parent[g]];
+            g = parent[g];
+        }
+        g
+    }
+
+    if groups.len() < 2 {
+        return groups;
+    }
+    let mut parent: Vec<_> = (0..groups.len()).collect();
+    let mut owner = vec![usize::MAX; natom];
+    let mut shared = false;
+    for (g, bonds) in groups.iter().enumerate() {
+        for c in bonds {
+            for atom in [c.i, c.j] {
+                let other = owner[atom];
+                if other == usize::MAX {
+                    owner[atom] = g;
+                } else if other != g {
+                    let a = root(&mut parent, other);
+                    let b = root(&mut parent, g);
+                    parent[a.max(b)] = a.min(b);
+                    shared = true;
+                }
+            }
+        }
+    }
+    if !shared {
+        return groups;
+    }
+    let mut merged = vec![Vec::new(); groups.len()];
+    for (g, mut bonds) in groups.into_iter().enumerate() {
+        merged[root(&mut parent, g)].append(&mut bonds);
+    }
+    merged.retain(|bonds| !bonds.is_empty());
+    merged
 }
 
 impl Shake {
@@ -228,7 +272,11 @@ impl Shake {
         let ndegf_solvent = ndegf - 3 * ns as i64 + solute_constraints;
         let ndegfree_solvent = 3 * (natom - ns as i64) - (constraints - solute_constraints);
         Shake {
-            molecules: compact,
+            molecules: if owners.strict {
+                coupled_groups(compact, top.nat_pro)
+            } else {
+                compact
+            },
             nmol,
             winv: masses.iter().map(|&m| (1.0 / m) as f32).collect(),
             removed_bonds,
@@ -398,8 +446,8 @@ impl Shake {
 }
 
 /// Q `dev`'s `shake` (`md.f90` at `74f4739c`, commit `8fd45975`) for one
-/// molecule: the single strict SHAKE of rustFEP, used by the dynamics under
-/// Q `dev`'s rules ([`Shake::shake`] with `strict`) and by FIRE
+/// group: the single strict SHAKE of rustFEP, used by the dynamics
+/// under either input dialect ([`Shake::shake`]) and by FIRE
 /// ([`shake_strict`]); docs/minimise-constraints.md (item D).
 ///
 /// A sweep corrects every constraint outside the tolerance (and skips the
@@ -518,6 +566,96 @@ pub fn shake_strict<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The first O-H bond starts exactly at its target. Correcting H-H
+    // moves H1, so that first check alone cannot certify convergence.
+    #[test]
+    fn legacy_water_rechecks_the_first_bond() {
+        let water = Shake {
+            nmol: 1,
+            molecules: vec![vec![
+                Constraint {
+                    i: 0,
+                    j: 1,
+                    dist2: 1.0,
+                },
+                Constraint {
+                    i: 0,
+                    j: 2,
+                    dist2: 1.0,
+                },
+                Constraint {
+                    i: 1,
+                    j: 2,
+                    dist2: 2.0,
+                },
+            ]],
+            winv: vec![1.0 / 16.0, 1.0, 1.0],
+            removed_bonds: Vec::new(),
+            cleared_angles: Vec::new(),
+            ndegf: 6,
+            ndegfree: 6,
+            ndegf_solute: 0,
+            ndegf_solvent: 6,
+            ndegfree_solute: 0,
+            ndegfree_solvent: 6,
+            strict: ShakeOwners::main().strict,
+        };
+        let old = [0., 0., 0., 1., 0., 0., 0., 1., 0.];
+        let mut trial = old;
+        trial[7] += 0.08;
+        let mut x = trial;
+        water.shake(&old, &mut x).unwrap();
+        for c in &water.molecules[0] {
+            let d2: f64 = (0..3)
+                .map(|k| (x[3 * c.i + k] - x[3 * c.j + k]).powi(2))
+                .sum();
+            let error = (d2 - c.dist2).abs() / c.dist2;
+            assert!(
+                error < 1e-4,
+                "{c:?} relative squared-distance error {error:e}"
+            );
+        }
+        for k in 0..3 {
+            let centre = |r: &[f64]| (16. * r[k] + r[k + 3] + r[k + 6]) / 18.;
+            assert!((centre(&x) - centre(&trial)).abs() < 1e-12);
+        }
+        trial[3] = 0.0;
+        let err = water.shake(&old, &mut trial).unwrap_err();
+        assert!(err.contains("invalid reference projection"), "{err}");
+    }
+
+    // Groups 0 and 1 are disjoint until the last constraint bridges
+    // them. Solving each group once would leave both outer bonds wrong.
+    #[test]
+    fn coupled_groups_converge_together() {
+        let bond = |i, j| Constraint { i, j, dist2: 1.0 };
+        let groups = vec![
+            vec![bond(0, 1)],
+            vec![bond(2, 3)],
+            vec![bond(4, 5)],
+            vec![bond(1, 2)],
+        ];
+        let mut old = [0.0; 18];
+        for i in 0..6 {
+            old[3 * i] = i as f64;
+        }
+        let mut x = old;
+        x[6] += 0.1;
+        x[9] += 0.1;
+        let groups = coupled_groups(groups, 6);
+        for group in &groups {
+            strict_molecule(group, &[1.0; 6], &old, &mut x, 0).unwrap();
+        }
+        for i in [0, 1, 2, 4] {
+            let err = ((x[3 * i + 3] - x[3 * i]).powi(2) - 1.).abs();
+            assert!(err < 1e-4, "{i}: error {err:e}");
+        }
+        assert_eq!(
+            groups,
+            [vec![bond(0, 1), bond(2, 3), bond(1, 2)], vec![bond(4, 5)]]
+        );
+    }
 
     /// Waters and five-atom chains (more molecules than the threading
     /// threshold) displaced at random: the molecule-parallel loop must give

@@ -208,4 +208,4 @@ under soft-core. Long-run ΔG statistics against independent Q replicas: the
 | Area | Status |
 | --- | --- |
 | Nonlinear soft-core with Q dev constraints (strict SHAKE, LINCS, SETTLE, LINCS+SETTLE), Q 998f7498 (contains dev 74f4739c) | done: energies, forces, `.en`/`.fhe`/`.dcd`/`.re` and BAR bit-identical, restarts with polarisation offsets, 1/4 threads; `docs/softcore-constraints.md` |
-| Nonlinear soft-core input read with Q main constraint rules | refused (needs `constraint_rules dev`), because the branch uses dev rules |
+| Nonlinear soft-core input read with Q main constraint rules | refused when constraints are active (needs `constraint_rules dev`); [#51](shake-convergence.md) changes convergence, not this solver-selection requirement |

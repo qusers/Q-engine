@@ -540,9 +540,15 @@ impl BondedTerms {
         for t in self.impropers[range].iter().rev() {
             let p = self.improper_params[t.cod as usize - 1];
             let algebraic = FAST && p.phase.matches(p.imp0) && p.fk.is_finite();
-            let g = Geometry::new(t, x, false, algebraic);
+            let mut g = Geometry::new(t, x, false, algebraic);
             let (fk, imp0) = (f64::from(p.fk), f64::from(p.imp0));
             let dv = if periodic {
+                // At a cosine gap ≤ ε^(1/4), 1/|sin φ| magnifies roundoff
+                // at least 64-fold. Use Q's same rounded φ for the phase
+                // and the gradient denominator (docs/fast-benzene.md).
+                if algebraic && 1.0 - g.scp.abs() <= f64::EPSILON.sqrt().sqrt() {
+                    g.azimuth = Azimuth::Libm(g.phi());
+                }
                 let (sin, cos) = g.periodic(2.0, imp0, &p.phase);
                 e += fk * (1.0 + cos);
                 let dv = -(f64::from(2.0 * p.fk) * sin);
@@ -833,3 +839,522 @@ pub(crate) fn sin_cos(x: f64) -> (f64, f64) {
 
 #[cfg(test)]
 mod trig_tests;
+
+#[cfg(test)]
+mod gpu_formula_tests {
+    use super::*;
+
+    const U: f64 = 1.0 / 16_777_216.0;
+
+    fn split_hilo(x: &[f64], origin: [f64; 3]) -> Vec<([f32; 3], [f32; 3])> {
+        x.as_chunks::<3>()
+            .0
+            .iter()
+            .map(|p| {
+                let mut hi = [0.0f32; 3];
+                let mut lo = [0.0f32; 3];
+                for c in 0..3 {
+                    let v = p[c] - origin[c];
+                    hi[c] = v as f32;
+                    lo[c] = (v - f64::from(hi[c])) as f32;
+                }
+                (hi, lo)
+            })
+            .collect()
+    }
+
+    fn disp(a: ([f32; 3], [f32; 3]), b: ([f32; 3], [f32; 3])) -> [f32; 3] {
+        [
+            (b.0[0] - a.0[0]) + (b.1[0] - a.1[0]),
+            (b.0[1] - a.0[1]) + (b.1[1] - a.1[1]),
+            (b.0[2] - a.0[2]) + (b.1[2] - a.1[2]),
+        ]
+    }
+
+    fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    }
+
+    fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    }
+
+    fn clamp_keep_nan(v: f32, lo: f32, hi: f32) -> f32 {
+        if v > hi {
+            hi
+        } else if v < lo {
+            lo
+        } else {
+            v
+        }
+    }
+
+    /// Mirrors `BONDED_SHADER` in `metal.rs` term-for-term in f32 so the
+    /// shader arithmetic can be checked against the f64 CPU kernels on all
+    /// platforms (including inside sandboxes without a live GPU).
+    fn eval_gpu_f32(b: &BondedTerms, x: &[f64], origin: [f64; 3]) -> Vec<f64> {
+        let atoms = split_hilo(x, origin);
+        let n = atoms.len();
+        let mut out = vec![0.0f64; 3 * n];
+        let mut add = |a: usize, f: [f32; 3]| {
+            for c in 0..3 {
+                out[3 * a + c] += f64::from(f[c]);
+            }
+        };
+
+        for t in &b.bonds[..b.nbonds_solute] {
+            let (fk64, bnd064) = b.bond_params[t.cod as usize - 1];
+            let (fk, bnd0) = (fk64 as f32, bnd064 as f32);
+            let r = disp(atoms[t.i], atoms[t.j]);
+            let len = dot3(r, r).sqrt();
+            let dv = fk * (len - bnd0) / len;
+            let fj = [r[0] * dv, r[1] * dv, r[2] * dv];
+            add(t.i, [-fj[0], -fj[1], -fj[2]]);
+            add(t.j, fj);
+        }
+
+        for t in &b.angles[..b.nangles_solute] {
+            let p = b.angle_params[t.cod as usize - 1];
+            let (fk, ang0) = (p.fk as f32, p.ang0 as f32);
+            let rji = disp(atoms[t.j], atoms[t.i]);
+            let rjk = disp(atoms[t.j], atoms[t.k]);
+            let bji2inv = 1.0f32 / dot3(rji, rji);
+            let bjk2inv = 1.0f32 / dot3(rjk, rjk);
+            let bjiinv = bji2inv.sqrt();
+            let bjkinv = bjk2inv.sqrt();
+            let mut scp = dot3(rji, rjk) * bjiinv * bjkinv;
+            let scp_force = scp;
+            let limit = if b.qgpu_singularity { 0.999f32 } else { 1.0f32 };
+            scp = clamp_keep_nan(scp, -limit, limit);
+            let angv = scp.acos();
+            let dv = fk * (angv - ang0);
+            let s = ((1.0f32 - scp) * (1.0f32 + scp)).sqrt();
+            let (f1, scp_use) = if b.qgpu_singularity {
+                (-1.0f32 / s, scp_force)
+            } else if s.abs() < 1.0e-12f32 {
+                (-1.0e12f32, scp)
+            } else {
+                (-1.0f32 / s, scp)
+            };
+            let mut di = [0.0f32; 3];
+            let mut dk = [0.0f32; 3];
+            for c in 0..3 {
+                di[c] = f1 * (rjk[c] * bjiinv * bjkinv - scp_use * rji[c] * bji2inv);
+                dk[c] = f1 * (rji[c] * bjiinv * bjkinv - scp_use * rjk[c] * bjk2inv);
+            }
+            let gi = [dv * di[0], dv * di[1], dv * di[2]];
+            let gk = [dv * dk[0], dv * dk[1], dv * dk[2]];
+            add(t.i, gi);
+            add(t.j, [-gi[0], -gi[1], -gi[2]]);
+            add(t.j, [-gk[0], -gk[1], -gk[2]]);
+            add(t.k, gk);
+            if b.ff_type == FF_CHARMM && p.ureyfk > 0.0 {
+                let (fk2, ur0) = ((2.0 * p.ureyfk) as f32, p.ureyr0 as f32);
+                let r = disp(atoms[t.i], atoms[t.k]);
+                let dik = dot3(r, r).sqrt();
+                let du = fk2 * (dik - ur0) / dik;
+                let ub = [du * r[0], du * r[1], du * r[2]];
+                add(t.i, [-ub[0], -ub[1], -ub[2]]);
+                add(t.k, ub);
+            }
+        }
+
+        let eval_dihedral = |i: usize, j: usize, k: usize, l: usize| {
+            let rji = disp(atoms[j], atoms[i]);
+            let rjk = disp(atoms[j], atoms[k]);
+            let rkl = disp(atoms[k], atoms[l]);
+            let rnj = cross3(rji, rjk);
+            let rnk = cross3(rkl, rjk);
+            let bj2inv = 1.0f32 / dot3(rnj, rnj);
+            let bk2inv = 1.0f32 / dot3(rnk, rnk);
+            let bb = bj2inv.sqrt() * bk2inv.sqrt();
+            let rjk2 = dot3(rjk, rjk);
+            let rjk2inv = 1.0f32 / rjk2;
+            let rjk_len = rjk2.sqrt();
+            let scp = dot3(rnj, rnk) * bb;
+            let sin_phi = dot3(rjk, cross3(rnj, rnk)) * bb * (1.0f32 / rjk_len);
+            (
+                rji, rjk, rkl, rnj, rnk, bj2inv, bk2inv, rjk2inv, rjk_len, scp, sin_phi,
+            )
+        };
+        let write_dihedral = |dv_eff: f32,
+                              rji: [f32; 3],
+                              rjk: [f32; 3],
+                              rkl: [f32; 3],
+                              rnj: [f32; 3],
+                              rnk: [f32; 3],
+                              bj2inv: f32,
+                              bk2inv: f32,
+                              rjk2inv: f32,
+                              rjk_len: f32| {
+            let s_i = dv_eff * rjk_len * bj2inv;
+            let s_l = -(dv_eff * rjk_len * bk2inv);
+            let fi = [s_i * rnj[0], s_i * rnj[1], s_i * rnj[2]];
+            let fl = [s_l * rnk[0], s_l * rnk[1], s_l * rnk[2]];
+            let ci = dot3(rji, rjk) * rjk2inv;
+            let cl = dot3(rkl, rjk) * rjk2inv;
+            let s = [
+                ci * fi[0] + cl * fl[0],
+                ci * fi[1] + cl * fl[1],
+                ci * fi[2] + cl * fl[2],
+            ];
+            (fi, s, fl)
+        };
+
+        for t in &b.torsions[..b.ntors_solute] {
+            let p = b.torsion_params[t.cod as usize - 1];
+            if p.fk == 0.0 {
+                continue;
+            }
+            let (rji, rjk, rkl, rnj, rnk, bj2inv, bk2inv, rjk2inv, rjk_len, scp, sin_phi) =
+                eval_dihedral(t.i, t.j, t.k, t.l);
+            let c = clamp_keep_nan(scp, -1.0f32, 1.0f32);
+            let rmult_int = if (1.0..=6.0).contains(&p.rmult) && p.rmult == p.rmult.round() {
+                p.rmult as u32
+            } else {
+                0
+            };
+            let (ps, pc) = sin_cos(f64::from(p.deltor));
+            let (ps, pc) = (ps as f32, pc as f32);
+            let (sin_arg, cos_arg) = if rmult_int != 0 {
+                let (mut sn, mut cn) = (sin_phi, c);
+                for _ in 1..rmult_int {
+                    (sn, cn) = (sn * c + cn * sin_phi, cn * c - sn * sin_phi);
+                }
+                (sn * pc - cn * ps, cn * pc + sn * ps)
+            } else {
+                let phi = sin_phi.atan2(c);
+                let arg = p.rmult * phi - p.deltor;
+                (arg.sin(), arg.cos())
+            };
+            let dv = -((p.rmult * p.fk) * sin_arg * p.paths);
+            let limit_k = p.fk * (p.rmult * p.rmult) * p.paths;
+            let dv_eff = if b.qgpu_singularity {
+                if sin_phi.abs() < 1.0e-6f32 {
+                    let c_sgn = if c < 0.0f32 { -1.0f32 } else { 1.0f32 };
+                    -(limit_k * cos_arg * c_sgn) * sin_phi
+                } else {
+                    dv
+                }
+            } else if sin_phi.abs() < 1.0e-12f32 {
+                dv * (sin_phi / 1.0e-12f32)
+            } else {
+                dv
+            };
+            let (fi, s, fl) = write_dihedral(
+                dv_eff, rji, rjk, rkl, rnj, rnk, bj2inv, bk2inv, rjk2inv, rjk_len,
+            );
+            add(t.i, fi);
+            add(t.j, [-fi[0], -fi[1], -fi[2]]);
+            add(t.j, s);
+            add(t.k, [-s[0], -s[1], -s[2]]);
+            add(t.k, [-fl[0], -fl[1], -fl[2]]);
+            add(t.l, fl);
+        }
+
+        let two_pi = (2.0 * f64::from(PI_F32)) as f32;
+        for t in &b.impropers[..b.nimps_solute] {
+            let p = b.improper_params[t.cod as usize - 1];
+            let (rji, rjk, rkl, rnj, rnk, bj2inv, bk2inv, rjk2inv, rjk_len, scp, sin_phi) =
+                eval_dihedral(t.i, t.j, t.k, t.l);
+            let c = clamp_keep_nan(scp, -1.0f32, 1.0f32);
+            let dv_eff = if b.ff_type == FF_AMBER {
+                let (ps, pc) = sin_cos(f64::from(p.imp0));
+                let (ps, pc) = (ps as f32, pc as f32);
+                let s2 = 2.0f32 * sin_phi * c;
+                let c2 = c * c - sin_phi * sin_phi;
+                let sin_arg = s2 * pc - c2 * ps;
+                let cos_arg = c2 * pc + s2 * ps;
+                let dv = -((2.0f32 * p.fk) * sin_arg);
+                if b.qgpu_singularity {
+                    if sin_phi.abs() < 1.0e-6f32 {
+                        let c_sgn = if c < 0.0f32 { -1.0f32 } else { 1.0f32 };
+                        -((4.0f32 * p.fk) * cos_arg * c_sgn) * sin_phi
+                    } else {
+                        dv
+                    }
+                } else if sin_phi.abs() < 1.0e-12f32 {
+                    dv * (sin_phi / 1.0e-12f32)
+                } else {
+                    dv
+                }
+            } else {
+                let phi = sin_phi.atan2(c);
+                let mut arg = phi - p.imp0;
+                arg -= two_pi * (arg / two_pi).round();
+                let dv = p.fk * arg;
+                if sin_phi.abs() < 1.0e-12f32 {
+                    dv * (sin_phi / 1.0e-12f32)
+                } else {
+                    dv
+                }
+            };
+            let (fi, s, fl) = write_dihedral(
+                dv_eff, rji, rjk, rkl, rnj, rnk, bj2inv, bk2inv, rjk2inv, rjk_len,
+            );
+            add(t.i, fi);
+            add(t.j, [-fi[0], -fi[1], -fi[2]]);
+            add(t.j, s);
+            add(t.k, [-s[0], -s[1], -s[2]]);
+            add(t.k, [-fl[0], -fl[1], -fl[2]]);
+            add(t.l, fl);
+        }
+        out
+    }
+
+    #[test]
+    fn gpu_bonded_f32_formulas_match_cpu_within_i4a_bound() {
+        let origin = [12.3, -4.5, 7.8];
+        // Test across all three force fields, both singularity modes, and
+        // challenging geometries including near-planar dihedrals (phi ~ 0,
+        // 1e-7, 2e-6, 1e-4, pi - 1e-4, pi - 1e-7) and near-linear angles.
+        let phis_all = [
+            1.0e-7,
+            5.0e-7,
+            2.0e-6,
+            1.0e-4,
+            1.0e-2,
+            0.73,
+            -1.42,
+            std::f64::consts::PI - 1.0e-4,
+            std::f64::consts::PI - 5.0e-7,
+            -std::f64::consts::PI + 1.0e-4,
+        ];
+        let mut worst_ratio = 0.0f64;
+        // Fixed 3D orthonormal rotation so bond vectors are not axis-aligned.
+        let rot = |p: [f64; 3]| -> [f64; 3] {
+            let (a, b) = (0.41f64, -0.67f64);
+            let (sa, ca) = a.sin_cos();
+            let (sb, cb) = b.sin_cos();
+            let q = [p[0] * ca - p[1] * sa, p[0] * sa + p[1] * ca, p[2]];
+            [q[0] * cb + q[2] * sb, q[1], -q[0] * sb + q[2] * cb]
+        };
+        for &ff_type in &[FF_GROMOS, FF_AMBER, FF_CHARMM] {
+            for &qgpu_singularity in &[false, true] {
+                for &phi in &phis_all {
+                    let near_sing = phi.sin().abs() < 1.0e-5;
+                    // Physical force fields have phase 0 or pi (sin(delta) = 0);
+                    // also test non-zero phase 0.5 away from the 1/sin(phi) singularity.
+                    let extra_phase = if near_sing { 0.0f32 } else { 0.5f32 };
+                    if near_sing && !qgpu_singularity {
+                        // Without qgpu_singularity, CPU f64's `1/sine_abs(scp)`
+                        // loses ~1% precision at |phi| ~ 1e-7 (1 - cos phi ~ 5e-15).
+                        continue;
+                    }
+                    // 4-atom chain with exact dihedral angle `phi`, rotated in 3D
+                    // and shifted away from `origin`.
+                    let shift = |p: [f64; 3]| -> [f64; 3] {
+                        let r = rot(p);
+                        [r[0] + 13.6, r[1] - 4.4, r[2] + 8.1]
+                    };
+                    let p0 = shift([-0.5, 1.2, 0.0]);
+                    let p1 = shift([0.0, 0.0, 0.0]);
+                    let p2 = shift([1.4, 0.0, 0.0]);
+                    let p3 = shift([2.0, 1.3 * phi.cos(), 1.3 * phi.sin()]);
+                    let mut x_all = Vec::with_capacity(21);
+                    for p in [p0, p1, p2, p3] {
+                        x_all.extend_from_slice(&p);
+                    }
+                    // Add a near-linear angle on atoms 4-5-6 when qgpu_singularity is on.
+                    let theta: f64 = if qgpu_singularity { 3.12 } else { 2.05 };
+                    for p in [
+                        shift([-1.5, 0.0, 2.0]),
+                        shift([0.0, 0.0, 2.0]),
+                        shift([-1.4 * theta.cos(), 1.4 * theta.sin(), 2.0]),
+                    ] {
+                        x_all.extend_from_slice(&p);
+                    }
+                    let b = BondedTerms {
+                        ff_type,
+                        qgpu_singularity,
+                        bonds: vec![
+                            BondTerm { i: 0, j: 1, cod: 1 },
+                            BondTerm { i: 1, j: 2, cod: 1 },
+                            BondTerm { i: 2, j: 3, cod: 1 },
+                        ],
+                        nbonds_solute: 3,
+                        bond_params: vec![(680.0, 1.52)],
+                        angles: vec![
+                            AngleTerm {
+                                i: 0,
+                                j: 1,
+                                k: 2,
+                                cod: 1,
+                            },
+                            AngleTerm {
+                                i: 1,
+                                j: 2,
+                                k: 3,
+                                cod: 1,
+                            },
+                            AngleTerm {
+                                i: 4,
+                                j: 5,
+                                k: 6,
+                                cod: 1,
+                            },
+                        ],
+                        nangles_solute: 3,
+                        angle_params: vec![AngleParams {
+                            fk: 120.0,
+                            ang0: 1.91,
+                            ureyfk: 45.0,
+                            ureyr0: 2.45,
+                        }],
+                        torsions: vec![
+                            DihedralTerm {
+                                i: 0,
+                                j: 1,
+                                k: 2,
+                                l: 3,
+                                cod: 1,
+                            },
+                            DihedralTerm {
+                                i: 0,
+                                j: 1,
+                                k: 2,
+                                l: 3,
+                                cod: 2,
+                            },
+                            DihedralTerm {
+                                i: 0,
+                                j: 1,
+                                k: 2,
+                                l: 3,
+                                cod: 3,
+                            },
+                            DihedralTerm {
+                                i: 0,
+                                j: 1,
+                                k: 2,
+                                l: 3,
+                                cod: 4,
+                            },
+                        ],
+                        ntors_solute: 4,
+                        torsion_params: vec![
+                            TorsionParams::new(3.2, 2.0, PI_F32, 0.5),
+                            TorsionParams::new(1.5, 3.0, 0.0, 1.0),
+                            TorsionParams::new(0.8, 7.0, extra_phase, 1.0),
+                            TorsionParams::new(0.0, 1.0, 0.0, 1.0),
+                        ],
+                        impropers: vec![DihedralTerm {
+                            i: 0,
+                            j: 1,
+                            k: 2,
+                            l: 3,
+                            cod: 1,
+                        }],
+                        nimps_solute: 1,
+                        improper_params: vec![ImproperParams::new(
+                            10.5,
+                            if ff_type == FF_AMBER { PI_F32 } else { 0.0 },
+                        )],
+                    };
+
+                    let gpu = eval_gpu_f32(&b, &x_all, origin);
+                    let mut cpu = vec![0.0; x_all.len()];
+                    b.bond(0..b.nbonds_solute, &x_all, &mut cpu);
+                    b.angle_mode::<true>(0..b.nangles_solute, &x_all, &mut cpu);
+                    if ff_type == FF_CHARMM {
+                        b.urey_bradley(0..b.nangles_solute, &x_all, &mut cpu);
+                    }
+                    b.torsion_mode::<true>(0..b.ntors_solute, &x_all, &mut cpu);
+                    b.improper_mode::<true>(0..b.nimps_solute, &x_all, &mut cpu);
+
+                    // Per-term I4.a bound from f64 kernels.
+                    let mut tmp = vec![0.0; x_all.len()];
+                    let mut ba_abs = vec![0.0; x_all.len()];
+                    let mut ba_norm = vec![0.0; x_all.len()];
+                    let mut di_abs = vec![0.0; x_all.len()];
+                    for idx in 0..b.nbonds_solute {
+                        let t = b.bonds[idx];
+                        b.bond(idx..idx + 1, &x_all, &mut tmp);
+                        for atom in [t.i, t.j] {
+                            let g = [tmp[3 * atom], tmp[3 * atom + 1], tmp[3 * atom + 2]];
+                            let norm = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
+                            for c in 0..3 {
+                                ba_abs[3 * atom + c] += g[c].abs();
+                                ba_norm[3 * atom + c] += norm;
+                                tmp[3 * atom + c] = 0.0;
+                            }
+                        }
+                    }
+                    for idx in 0..b.nangles_solute {
+                        let t = b.angles[idx];
+                        b.angle_mode::<true>(idx..idx + 1, &x_all, &mut tmp);
+                        for atom in [t.i, t.j, t.k] {
+                            let g = [tmp[3 * atom], tmp[3 * atom + 1], tmp[3 * atom + 2]];
+                            let norm = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
+                            for c in 0..3 {
+                                ba_abs[3 * atom + c] += g[c].abs();
+                                ba_norm[3 * atom + c] += norm;
+                                tmp[3 * atom + c] = 0.0;
+                            }
+                        }
+                        if ff_type == FF_CHARMM {
+                            b.urey_bradley(idx..idx + 1, &x_all, &mut tmp);
+                            for atom in [t.i, t.k] {
+                                let g = [tmp[3 * atom], tmp[3 * atom + 1], tmp[3 * atom + 2]];
+                                let norm = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
+                                for c in 0..3 {
+                                    ba_abs[3 * atom + c] += g[c].abs();
+                                    ba_norm[3 * atom + c] += norm;
+                                    tmp[3 * atom + c] = 0.0;
+                                }
+                            }
+                        }
+                    }
+                    for idx in 0..b.ntors_solute {
+                        let t = b.torsions[idx];
+                        b.torsion_mode::<true>(idx..idx + 1, &x_all, &mut tmp);
+                        for atom in [t.i, t.j, t.k, t.l] {
+                            for c in 0..3 {
+                                di_abs[3 * atom + c] += tmp[3 * atom + c].abs();
+                                tmp[3 * atom + c] = 0.0;
+                            }
+                        }
+                    }
+                    for idx in 0..b.nimps_solute {
+                        let t = b.impropers[idx];
+                        b.improper_mode::<true>(idx..idx + 1, &x_all, &mut tmp);
+                        for atom in [t.i, t.j, t.k, t.l] {
+                            for c in 0..3 {
+                                di_abs[3 * atom + c] += tmp[3 * atom + c].abs();
+                                tmp[3 * atom + c] = 0.0;
+                            }
+                        }
+                    }
+
+                    for k in 0..gpu.len() {
+                        let diff = (gpu[k] - cpu[k]).abs();
+                        let bound =
+                            400.0 * U * ba_abs[k] + 1e-6 * U * ba_norm[k] + 2000.0 * U * di_abs[k];
+                        if bound > 0.0 {
+                            worst_ratio = worst_ratio.max(diff / bound);
+                        }
+                        assert!(
+                            diff <= bound,
+                            "ff={ff_type} qgpu={qgpu_singularity} phi={phi:e} k={k}: \
+                             |{} - {}| = {diff:e} > {bound:e}",
+                            gpu[k],
+                            cpu[k]
+                        );
+                    }
+                    for c in 0..3 {
+                        let net: f64 = gpu.iter().skip(c).step_by(3).sum();
+                        assert!(
+                            net.abs() <= 1e-6,
+                            "ff={ff_type} qgpu={qgpu_singularity} phi={phi:e} net[{c}]={net:e}"
+                        );
+                    }
+                }
+            }
+        }
+        println!("gpu_bonded_f32_formulas worst ratio to I4.a bound: {worst_ratio:.5}");
+    }
+}

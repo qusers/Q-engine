@@ -26,8 +26,12 @@
 
 #[cfg(target_arch = "x86_64")]
 mod beutler_work;
+// Exercise the portable paths as well as AVX. These tests use no x86 intrinsics.
 pub(crate) mod exterior;
 mod fast;
+#[cfg(test)]
+#[path = "softcore/beutler_work/tests.rs"]
+mod work_tests;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use fast::qw_avx::linear as qw_linear_avx;
 pub(crate) mod qw_replay;
@@ -94,6 +98,29 @@ pub fn eval_beutler_coulomb(qq: f64, r_sc: f64, r2: f64) -> (f64, f64, bool) {
     }
     let energy = qq / denominator.sqrt();
     (energy, -energy / denominator, false)
+}
+
+#[inline(always)]
+fn beutler_lj_energy_r6(c12: f64, c6: f64, r6: f64, r_sc6: f64) -> f64 {
+    let denominator = r6 + r_sc6;
+    if denominator <= 0.0 {
+        return f64::MAX;
+    }
+    let va = c12 / (denominator * denominator);
+    let vb = c6 / denominator;
+    va - vb
+}
+
+#[inline(always)]
+fn beutler_coulomb_energy_r2(qq: f64, r2: f64, r_sc2: f64) -> f64 {
+    if qq == 0.0 {
+        return 0.0;
+    }
+    let denominator = r2 + r_sc2;
+    if denominator <= 0.0 {
+        return f64::MAX.copysign(qq);
+    }
+    qq / denominator.sqrt()
 }
 
 pub fn beutler_lj_energy_difference(c12: f64, c6: f64, source: f64, target: f64, r2: f64) -> f64 {
@@ -398,13 +425,13 @@ pub struct Nonlinear {
     lj_unit: Vec<f64>,
     /// The bits of the λ the radius tables (`lj_rsc`, `q_factor`,
     /// `fast_qp`) hold: the start-up λ, or the last NEQ λ.
-    table_lambdas: Vec<u64>,
+    pub(crate) table_lambdas: Vec<u64>,
     /// Weights used to construct the startup radii (including signed zero).
     source: Option<[u64; 2]>,
     /// `sqrt(coulomb_constant)`.
-    sqrt_cc: f64,
-    natyps: usize,
-    nstates: usize,
+    pub(crate) sqrt_cc: f64,
+    pub(crate) natyps: usize,
+    pub(crate) nstates: usize,
     geometric: bool,
     /// Per (q, topology type, state, LJ code 1 or 3): `(c12, c6, sigma)`
     /// (`ensure_softcore_pair_tables`).
@@ -422,6 +449,138 @@ pub struct Nonlinear {
     foreign_cache: std::sync::OnceLock<ForeignCache>,
 }
 
+/// NEQ: the Q–ordinary pairs and (water, Q atom) pairs that can lie inside a
+/// soft-core radius until the next pair-list update, so the per-step work
+/// increment ([`Nonlinear::correction_work`]) scans these instead of the whole
+/// Q lists. Built from the lists at coordinates `x0` with the largest radii
+/// (unit decoupling) plus `WORK_NEAR_SKIN`; valid while no watched atom
+/// (solute atoms and water oxygens: the atoms the scan's distance tests use)
+/// has moved more than half the skin from `x0`. The entries keep list order
+/// per block, and a pair left out fails the full scan's own radius test, so
+/// the result is the full scan's bit for bit.
+#[derive(Debug, Clone)]
+pub struct WorkNear {
+    x0: Vec<f64>,
+    /// The atoms whose displacement decides validity.
+    watch: Vec<u32>,
+    blocks: bool,
+    n_qp: usize,
+    n_qw: usize,
+    /// Per block (one block without `blocks`).
+    qp: Vec<Vec<crate::qnonbonded::QPPair>>,
+    /// Per block: (water oxygen, index among the soft-core Q atoms).
+    qw: Vec<Vec<(usize, u32)>>,
+    /// The largest soft radii (unit decoupling, per unit sigma / charge
+    /// factor) the lists were built for.
+    unit_lj: f64,
+    unit_q: f64,
+    /// The scan's tables at those radii. `any_enabled` and the water pair
+    /// parameters do not depend on λ, and `qp_bound2` bounds every λ's
+    /// per-state radius test, so a step with valid near lists reuses them
+    /// and computes only the water radii of its own λ (`water_core`).
+    stat: ForeignCache,
+    /// The enabled entries of the Q–Q list with their λ-independent pair
+    /// parameters, in the scan's order (state, then list order).
+    qq: Vec<QqStatic>,
+}
+
+/// `correction_work`'s Q–water radii for soft radii up to `max_lj`, `max_q` per
+/// state: per (Q atom, state, water site) the squared largest radius, and per
+/// Q atom the squared coarse bound on the oxygen distance (hydrogens lie within
+/// 2 Å of their oxygen).
+fn water_core(
+    params: &[[WaterSite; 2]],
+    ns: usize,
+    max_lj: &[f64],
+    max_q: &[f64],
+) -> (Vec<[f64; 2]>, Vec<f64>) {
+    let core2: Vec<[f64; 2]> = params
+        .iter()
+        .enumerate()
+        .map(|(k, w)| {
+            let s = k % ns;
+            std::array::from_fn(|site| {
+                let c = (max_lj[s] * w[site].sigma).max(max_q[s] * w[site].qfactor);
+                c * c
+            })
+        })
+        .collect();
+    let qw_bound2: Vec<f64> = (0..params.len() / ns)
+        .map(|iq| {
+            let (mut o, mut h) = (0.0f64, 0.0f64);
+            for s in 0..ns {
+                let c2 = core2[iq * ns + s];
+                o = o.max(c2[0].sqrt());
+                h = h.max(c2[1].sqrt());
+            }
+            let b = o.max(h + 2.0) * (1.0 + 1e-9);
+            b * b
+        })
+        .collect();
+    (core2, qw_bound2)
+}
+
+/// One enabled Q–Q list entry of one state: atoms and the pair parameters
+/// `foreign_shape_qq` derives from the FEP file (none depends on λ or x).
+#[derive(Debug, Clone, Copy)]
+struct QqStatic {
+    s: usize,
+    i: usize,
+    j: usize,
+    c12: f64,
+    c6: f64,
+    qq: f64,
+    sigma: f64,
+    qfactor: f64,
+}
+
+/// Å. A pair enters the NEQ near list if it is closer than its largest
+/// soft-core radius plus this.
+const WORK_NEAR_SKIN: f64 = 3.0;
+
+#[derive(Debug, Clone)]
+struct BeutlerQpEntry {
+    c12: f64,
+    c6: f64,
+    src_l6: f64,
+    has_lj: bool,
+    /// Offset into `BeutlerForeignTables::qp_tl6` / `qp_lj_diff` (stride `nt`).
+    t_off: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct BeutlerQwSite {
+    on: bool,
+    has_lj: bool,
+    c12: f64,
+    c6: f64,
+    qq: f64,
+    src_l6: f64,
+    /// Offset into `BeutlerForeignTables::qw_tl6` / `qw_lj_diff` (stride `nt`).
+    t_off: u32,
+}
+
+#[derive(Debug, Clone)]
+struct BeutlerForeignTables {
+    /// Per-state source Coulomb radius squared (`src_q[s]^2`).
+    src_q2: Vec<f64>,
+    /// Flat `[s * nt + k]` target weights (`1 - targets[k]` for s=0, `targets[k]` for s=1).
+    w: Vec<f64>,
+    /// Flat `[s * nt + k]` target Coulomb radius squared (`tgt_q[s][k]^2`).
+    tgt_q2: Vec<f64>,
+    /// Flat `[s * nt + k]` whether `src_q[s] != tgt_q[s][k]`.
+    q_diff: Vec<bool>,
+    /// Indexed by `((iq * natyps + jt) * ns + s) * 2 + code_idx`.
+    qp: Vec<BeutlerQpEntry>,
+    qp_tl6: Vec<f64>,
+    qp_lj_diff: Vec<bool>,
+    /// Indexed by `iq * ns + s`: `[O, H]`.
+    qw: Vec<[BeutlerQwSite; 2]>,
+    qw_tl6: Vec<f64>,
+    qw_lj_diff: Vec<bool>,
+    any_h_lj: bool,
+}
+
 #[derive(Debug, Clone)]
 struct ForeignCache {
     source: Vec<f64>,
@@ -432,6 +591,7 @@ struct ForeignCache {
     water_params: Vec<[WaterSite; 2]>,
     core2: Vec<[f64; 2]>,
     qw_bound2: Vec<f64>,
+    beutler: Option<BeutlerForeignTables>,
 }
 
 #[inline]
@@ -588,12 +748,20 @@ impl Nonlinear {
         self.table_lambdas = lambdas.iter().map(|l| l.to_bits()).collect();
     }
 
-    fn rsc_table(&self, iq: usize, col: usize, s: usize) -> f64 {
+    pub(crate) fn rsc_table(&self, iq: usize, col: usize, s: usize) -> f64 {
         let width = self.natyps + self.enabled.len();
         self.lj_rsc[(iq * width + col) * self.nstates + s]
     }
 
-    fn q_factor(&self, iq: usize, s: usize) -> f64 {
+    /// Unit-decoupling LJ soft radius (`lj_radius(sigma, 1.0)`) for Gapsys NEQ
+    /// rescaling (`r_sc(λ) = lj_unit * (1 - λ_s)^{1/6}`).
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn lj_unit_table(&self, iq: usize, col: usize, s: usize) -> f64 {
+        let width = self.natyps + self.enabled.len();
+        self.lj_unit[(iq * width + col) * self.nstates + s]
+    }
+
+    pub(crate) fn q_factor(&self, iq: usize, s: usize) -> f64 {
         self.q_factor[iq * self.nstates + s]
     }
 
@@ -715,7 +883,7 @@ impl Nonlinear {
         }
     }
 
-    fn qp_pair(&self, iq: usize, jt: usize, s: usize, code: u8) -> (f64, f64, f64) {
+    pub(crate) fn qp_pair(&self, iq: usize, jt: usize, s: usize, code: u8) -> (f64, f64, f64) {
         let slot = usize::from(code == 3);
         self.qp_pairs[((iq * self.natyps + jt) * self.nstates + s) * 2 + slot]
     }
@@ -827,7 +995,7 @@ impl Nonlinear {
     /// Per (q, state) and site (oxygen, hydrogen): `(c12, c6, sigma, qq,
     /// r_lj, r_q, enabled, qfactor)` of `nonbon2_qw_softcore` and
     /// `foreign_shape_qw`.
-    fn water_params(
+    pub(crate) fn water_params(
         &self,
         qp: &QPairs,
         sp: &SolutePairs,
@@ -950,6 +1118,341 @@ impl Nonlinear {
         eq
     }
 
+    /// The per-Q-atom scan bounds and water tables of `correction_work` for
+    /// soft radii up to `max_lj`, `max_q` per state.
+    #[allow(clippy::too_many_arguments)]
+    fn foreign_bounds(
+        &self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        sv: &crate::solvent::Solvent,
+        source: &[f64],
+        targets: &[f64],
+        max_lj: &[f64],
+        max_q: &[f64],
+    ) -> ForeignCache {
+        let ns = self.nstates;
+        let gapsys = !self.method.beutler();
+        let has_wat = sv.nwat > 0;
+        let any_enabled: Vec<bool> = (0..qp.iqseq.len())
+            .map(|iq| (0..ns).any(|s| self.enabled[iq][s]))
+            .collect();
+        let qp_bound2: Vec<f64> = if gapsys {
+            let qmax = sp.atoms[..sp.nat_solute]
+                .iter()
+                .map(|a| f64::from(a.crg).abs())
+                .fold(0.0, f64::max)
+                / self.sqrt_cc;
+            (0..qp.iqseq.len())
+                .map(|iq| {
+                    let mut b = 0.0f64;
+                    for s in 0..ns {
+                        let qfactor = self
+                            .method
+                            .charge_factor((f64::from(qp.qcrg[iq][s]) / self.sqrt_cc).abs(), qmax);
+                        for jt in 0..self.natyps {
+                            for code in [1, 3] {
+                                let sigma = self.qp_pair(iq, jt, s, code).2;
+                                b = b.max((max_lj[s] * sigma).max(max_q[s] * qfactor));
+                            }
+                        }
+                    }
+                    b * b
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (water_params, core2, qw_bound2) = if has_wat {
+            let params = self.water_params(qp, sp, sv, source);
+            let (core2, qw_bound2) = water_core(&params, ns, max_lj, max_q);
+            (params, core2, qw_bound2)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        ForeignCache {
+            source: source.to_vec(),
+            targets: targets.to_vec(),
+            has_wat,
+            any_enabled,
+            qp_bound2,
+            water_params,
+            core2,
+            qw_bound2,
+            beutler: None,
+        }
+    }
+
+    /// Source and target radii for the four-wide Beutler work kernels.
+    /// Unlike Gapsys, these tables belong only to one (source, targets)
+    /// combination and cannot be shared across switching steps.
+    #[allow(clippy::too_many_arguments)]
+    fn beutler_tables(
+        &self,
+        qp: &QPairs,
+        water_params: &[[WaterSite; 2]],
+        targets: &[f64],
+        src_lj: &[f64],
+        src_q: &[f64],
+        tgt_lj: &[Vec<f64>],
+        tgt_q: &[Vec<f64>],
+    ) -> BeutlerForeignTables {
+        let ns = self.nstates;
+        let nt = targets.len();
+        let nqat = qp.iqseq.len();
+        let natyps = self.natyps;
+        let src_q2: Vec<f64> = (0..ns).map(|s| src_q[s] * src_q[s]).collect();
+        let mut w_flat = vec![0.0; ns * nt];
+        let mut tgt_q2 = vec![0.0; ns * nt];
+        let mut q_diff = vec![false; ns * nt];
+        for s in 0..ns {
+            for k in 0..nt {
+                w_flat[s * nt + k] = if s == 0 { 1.0 - targets[k] } else { targets[k] };
+                tgt_q2[s * nt + k] = tgt_q[s][k] * tgt_q[s][k];
+                q_diff[s * nt + k] = src_q[s] != tgt_q[s][k];
+            }
+        }
+        let n_qp_entries = nqat * natyps * ns * 2;
+        let mut b_qp = Vec::with_capacity(n_qp_entries);
+        let mut qp_tl6 = Vec::with_capacity(n_qp_entries * nt);
+        let mut qp_lj_diff = Vec::with_capacity(n_qp_entries * nt);
+        for iq in 0..nqat {
+            for jt in 0..natyps {
+                for s in 0..ns {
+                    for &code in &[1u8, 3u8] {
+                        let (c12, c6, sigma) = self.qp_pair(iq, jt, s, code);
+                        let has_lj = c12 != 0.0 || c6 != 0.0;
+                        let src_l = src_lj[s] * sigma;
+                        let src_l6 = if has_lj { pow6(src_l) } else { 0.0 };
+                        let t_off = qp_tl6.len() as u32;
+                        for &t_lj in &tgt_lj[s] {
+                            let tl = t_lj * sigma;
+                            qp_tl6.push(if has_lj { pow6(tl) } else { 0.0 });
+                            qp_lj_diff.push(has_lj && src_l != tl);
+                        }
+                        b_qp.push(BeutlerQpEntry {
+                            c12,
+                            c6,
+                            src_l6,
+                            has_lj,
+                            t_off,
+                        });
+                    }
+                }
+            }
+        }
+        let mut b_qw = Vec::with_capacity(water_params.len());
+        let mut qw_tl6 = Vec::new();
+        let mut qw_lj_diff = Vec::new();
+        let mut any_h_lj = false;
+        if !water_params.is_empty() {
+            for iq in 0..nqat {
+                for s in 0..ns {
+                    let wp = &water_params[iq * ns + s];
+                    let mut pair = [BeutlerQwSite::default(); 2];
+                    for site in 0..2 {
+                        let ws = &wp[site];
+                        let has_lj = ws.c12 != 0.0 || ws.c6 != 0.0;
+                        if site == 1 && ws.on && has_lj {
+                            any_h_lj = true;
+                        }
+                        let src_l = src_lj[s] * ws.sigma;
+                        let src_l6 = if has_lj { pow6(src_l) } else { 0.0 };
+                        let t_off = qw_tl6.len() as u32;
+                        for &t_lj in &tgt_lj[s] {
+                            let tl = t_lj * ws.sigma;
+                            qw_tl6.push(if has_lj { pow6(tl) } else { 0.0 });
+                            qw_lj_diff.push(has_lj && src_l != tl);
+                        }
+                        pair[site] = BeutlerQwSite {
+                            on: ws.on,
+                            has_lj,
+                            c12: ws.c12,
+                            c6: ws.c6,
+                            qq: ws.qq,
+                            src_l6,
+                            t_off,
+                        };
+                    }
+                    b_qw.push(pair);
+                }
+            }
+        }
+        BeutlerForeignTables {
+            src_q2,
+            w: w_flat,
+            tgt_q2,
+            q_diff,
+            qp: b_qp,
+            qp_tl6,
+            qp_lj_diff,
+            qw: b_qw,
+            qw_tl6,
+            qw_lj_diff,
+            any_h_lj,
+        }
+    }
+
+    /// The enabled Q–Q list entries with their pair parameters, in
+    /// `foreign_shape_qq`'s order.
+    fn qq_static(&self, qp: &QPairs, sp: &SolutePairs) -> Vec<QqStatic> {
+        let mut out = Vec::new();
+        for s in 0..self.nstates {
+            for p in &qp.qq[s] {
+                let code = p.ljcod;
+                assert!(
+                    code != 2,
+                    "nonlinear softcore does not support exponential Q-Q nonbonded pairs"
+                );
+                let c = usize::from(code - 1);
+                let qi = f64::from(qp.qcrg[p.iq][s]);
+                let ti = qp.qiac[p.iq][s];
+                let (c12, c6, sigma, qj) = match p.jq {
+                    Some(jq) => {
+                        let tj = qp.qiac[jq][s];
+                        let (a, b, sg) = lj_pair(
+                            self.geometric,
+                            qp.qavdw[ti][c],
+                            qp.qbvdw[ti][c],
+                            qp.qavdw[tj][c],
+                            qp.qbvdw[tj][c],
+                        );
+                        (a, b, sg, f64::from(qp.qcrg[jq][s]))
+                    }
+                    None => {
+                        let tj = sp.iac[p.j];
+                        let (a, b, sg) = lj_pair(
+                            self.geometric,
+                            qp.qavdw[ti][c],
+                            qp.qbvdw[ti][c],
+                            sp.avdw[tj][c],
+                            sp.bvdw[tj][c],
+                        );
+                        (a, b, sg, f64::from(sp.atoms[p.j].crg))
+                    }
+                };
+                if !self.pair_enabled(p.iq, p.jq, s) {
+                    continue;
+                }
+                let mut qq = qi * qj * p.el_scale;
+                if code == 3 {
+                    qq *= sp.el14_scale;
+                }
+                let qfactor = self
+                    .method
+                    .charge_factor(qi / self.sqrt_cc, qj / self.sqrt_cc);
+                out.push(QqStatic {
+                    s,
+                    i: qp.iqseq[p.iq],
+                    j: p.j,
+                    c12,
+                    c6,
+                    qq,
+                    sigma,
+                    qfactor,
+                });
+            }
+        }
+        out
+    }
+
+    /// NEQ: the near lists of the per-step work increment for the current
+    /// pair lists at `x` (see [`WorkNear`]); `None` for Beutler, which has no
+    /// radius cut in the scan.
+    #[allow(clippy::too_many_arguments)]
+    pub fn work_near(
+        &self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        sv: &crate::solvent::Solvent,
+        qp_list: &[crate::qnonbonded::QPPair],
+        qw_list: &[usize],
+        x: &[f64],
+        blocks: bool,
+    ) -> Option<WorkNear> {
+        if self.method.beutler() {
+            return None;
+        }
+        let ns = self.nstates;
+        // The radii grow with the decoupling: unit decoupling bounds every lambda.
+        let max_lj = vec![self.method.lj_radius(1.0, 1.0); ns];
+        let max_q = vec![self.method.coulomb_radius(0.0, 0.0, 1.0); ns];
+        let mid = vec![1.0 / ns as f64; ns];
+        let c = self.foreign_bounds(qp, sp, sv, &mid, &[], &max_lj, &max_q);
+        // The scan's radii must not shrink when the soft radii grow (true for
+        // physical parameters): else the unit-decoupling tables bound nothing.
+        let monotone = self.method.charge_factor(1.0, 1.0) >= 1.0
+            && self.qp_pairs.iter().all(|p| p.2 >= 0.0)
+            && (c.water_params.iter().flatten()).all(|w| w.sigma >= 0.0 && w.qfactor >= 0.0);
+        if !monotone {
+            return None;
+        }
+        let x3 = x.as_chunks::<3>().0;
+        let reach2 = |b2: f64| {
+            let r = b2.sqrt() * (1.0 + 1e-9) + WORK_NEAR_SKIN;
+            r * r
+        };
+        let qp_reach2: Vec<f64> = c.qp_bound2.iter().map(|&b| reach2(b)).collect();
+        let q_atoms: Vec<([f64; 3], f64)> = (qp.iqseq.iter().enumerate())
+            .filter(|&(iq, _)| c.any_enabled[iq])
+            .map(|(iq, &i)| (x3[i], reach2(c.qw_bound2.get(iq).copied().unwrap_or(0.0))))
+            .collect();
+        let dist2 = |a: [f64; 3], b: [f64; 3]| {
+            let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+        };
+        let nb = if blocks { crate::par::blocks() } else { 1 };
+        let range = |n: usize, b: usize| b * n / nb..(b + 1) * n / nb;
+        let build = |b: usize| {
+            let pairs: Vec<_> = qp_list[range(qp_list.len(), b)]
+                .iter()
+                .filter(|p| {
+                    c.any_enabled[p.iq] && dist2(x3[qp.iqseq[p.iq]], x3[p.j]) < qp_reach2[p.iq]
+                })
+                .copied()
+                .collect();
+            let mut waters = Vec::new();
+            if c.has_wat {
+                for &j in &qw_list[range(qw_list.len(), b)] {
+                    for (k, &(xq, r2)) in q_atoms.iter().enumerate() {
+                        if dist2(xq, x3[j]) < r2 {
+                            waters.push((j, k as u32));
+                        }
+                    }
+                }
+            }
+            (pairs, waters)
+        };
+        let (qp_near, qw_near): (Vec<_>, Vec<_>) = if blocks {
+            use rayon::prelude::*;
+            (0..nb).into_par_iter().map(build).unzip()
+        } else {
+            (0..nb).map(build).unzip()
+        };
+        // The scan tests solute-atom and water-oxygen distances only (the
+        // hydrogens of an accepted water are read afterwards), so the fast
+        // water hydrogens need not be watched when the solvent is 3-site.
+        let natom = x3.len();
+        let three_site = natom - sv.nat_solute == 3 * sv.nwat;
+        let watch = (0..natom)
+            .filter(|&i| i < sv.nat_solute || !three_site || (i - sv.nat_solute).is_multiple_of(3))
+            .map(|i| i as u32)
+            .collect();
+        Some(WorkNear {
+            x0: x.to_vec(),
+            watch,
+            blocks,
+            n_qp: qp_list.len(),
+            n_qw: qw_list.len(),
+            qp: qp_near,
+            qw: qw_near,
+            unit_lj: max_lj[0],
+            unit_q: max_q[0],
+            stat: c,
+            qq: self.qq_static(qp, sp),
+        })
+    }
+
     /// `evaluate_foreign_correction_work`: the source→target work for every
     /// target state-2 weight in `targets`, from the source `EQ%total` values.
     /// `blocks` (fast mode): the Q–protein and Q–water parts run in the
@@ -968,6 +1471,50 @@ impl Nonlinear {
         targets: &[f64],
         x: &[f64],
         blocks: bool,
+        near: Option<&WorkNear>,
+    ) -> Vec<f64> {
+        self.correction_work_impl(
+            qp, sp, sv, qp_list, qw_list, source, totals, targets, x, blocks, true, near,
+        )
+    }
+
+    /// Identical to [`Self::correction_work`] with `blocks = true` (exact same
+    /// `0..par::blocks()` block boundaries and summation order, bit-identical),
+    /// but evaluates the blocks serially on the caller's thread so an outer
+    /// snapshot-parallel Rayon loop avoids nested Rayon contention.
+    #[allow(clippy::too_many_arguments)]
+    pub fn correction_work_serial_blocks(
+        &self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        sv: &crate::solvent::Solvent,
+        qp_list: &[crate::qnonbonded::QPPair],
+        qw_list: &[usize],
+        source: &[f64],
+        totals: &[f64],
+        targets: &[f64],
+        x: &[f64],
+    ) -> Vec<f64> {
+        self.correction_work_impl(
+            qp, sp, sv, qp_list, qw_list, source, totals, targets, x, true, false, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn correction_work_impl(
+        &self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        sv: &crate::solvent::Solvent,
+        qp_list: &[crate::qnonbonded::QPPair],
+        qw_list: &[usize],
+        source: &[f64],
+        totals: &[f64],
+        targets: &[f64],
+        x: &[f64],
+        blocks: bool,
+        parallel_blocks: bool,
+        near: Option<&WorkNear>,
     ) -> Vec<f64> {
         let ns = self.nstates;
         let nt = targets.len();
@@ -1071,154 +1618,160 @@ impl Nonlinear {
                 corr[k] += w * delta;
             }
         };
-        // foreign_shape_qq
-        for s in 0..ns {
-            for p in &qp.qq[s] {
-                let code = p.ljcod;
-                assert!(
-                    code != 2,
-                    "nonlinear softcore does not support exponential Q-Q nonbonded pairs"
-                );
-                let c = usize::from(code - 1);
-                let qi = f64::from(qp.qcrg[p.iq][s]);
-                let ti = qp.qiac[p.iq][s];
-                let (c12, c6, sigma, qj) = match p.jq {
-                    Some(jq) => {
-                        let tj = qp.qiac[jq][s];
-                        let (a, b, sg) = lj_pair(
-                            self.geometric,
-                            qp.qavdw[ti][c],
-                            qp.qbvdw[ti][c],
-                            qp.qavdw[tj][c],
-                            qp.qbvdw[tj][c],
-                        );
-                        (a, b, sg, f64::from(qp.qcrg[jq][s]))
+        let has_wat = sv.nwat > 0;
+        // NEQ near lists: only when they provably hold every pair the full
+        // scan would accept (same lists and mode, soft radii within those the
+        // lists were built for, no watched atom further than half the skin).
+        let near = near.filter(|n| {
+            gapsys
+                && n.blocks == blocks
+                && n.n_qp == qp_list.len()
+                && n.n_qw == qw_list.len()
+                && n.x0.len() == x.len()
+                && n.stat.has_wat == has_wat
+                && (0..ns).all(|s| max_lj[s] <= n.unit_lj && max_q[s] <= n.unit_q)
+                && {
+                    let x0 = n.x0.as_chunks::<3>().0;
+                    let moved2 = (n.watch.iter())
+                        .map(|&i| {
+                            let (a, b) = (x3[i as usize], x0[i as usize]);
+                            let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+                            d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+                        })
+                        .fold(0.0, f64::max);
+                    4.0 * moved2 <= WORK_NEAR_SKIN * WORK_NEAR_SKIN
+                }
+        });
+        // The scan's bounds and water tables. Without near lists: cached per
+        // (source, targets) (bit-identical in both modes; built once for the
+        // run's source/targets, per call when NEQ moves the source). With
+        // near lists: their λ-independent tables, whose Q–ordinary bound is at
+        // least this λ's (a pair it lets through still meets the per-state
+        // radius test below), and this call's water radii.
+        let mut built_cache;
+        let step_core;
+        let (cache, core2, qw_bound2): (&ForeignCache, &[[f64; 2]], &[f64]) = match near {
+            Some(n) => {
+                step_core = water_core(&n.stat.water_params, ns, &max_lj, &max_q);
+                (&n.stat, step_core.0.as_slice(), step_core.1.as_slice())
+            }
+            None => {
+                let cache = match self.foreign_cache.get() {
+                    Some(c)
+                        if c.source == source && c.targets == targets && c.has_wat == has_wat =>
+                    {
+                        c
                     }
-                    None => {
-                        let tj = sp.iac[p.j];
-                        let (a, b, sg) = lj_pair(
-                            self.geometric,
-                            qp.qavdw[ti][c],
-                            qp.qbvdw[ti][c],
-                            sp.avdw[tj][c],
-                            sp.bvdw[tj][c],
-                        );
-                        (a, b, sg, f64::from(sp.atoms[p.j].crg))
+                    _ => {
+                        built_cache =
+                            self.foreign_bounds(qp, sp, sv, source, targets, &max_lj, &max_q);
+                        if !gapsys {
+                            built_cache.beutler = Some(self.beutler_tables(
+                                qp,
+                                &built_cache.water_params,
+                                targets,
+                                &src_lj,
+                                &src_q,
+                                &tgt_lj,
+                                &tgt_q,
+                            ));
+                        }
+                        // Only the first (source, targets) is kept.
+                        if self.foreign_cache.get().is_none() {
+                            let _ = self.foreign_cache.set(built_cache.clone());
+                        }
+                        &built_cache
                     }
                 };
-                if !self.pair_enabled(p.iq, p.jq, s) {
-                    continue;
-                }
-                let r2 = dist2(qp.iqseq[p.iq], p.j);
-                let mut qq = qi * qj * p.el_scale;
-                if code == 3 {
-                    qq *= sp.el14_scale;
-                }
-                let qfactor = self
-                    .method
-                    .charge_factor(qi / self.sqrt_cc, qj / self.sqrt_cc);
-                let core = (max_lj[s] * sigma).max(max_q[s] * qfactor);
+                (cache, cache.core2.as_slice(), cache.qw_bound2.as_slice())
+            }
+        };
+
+        // foreign_shape_qq. With valid near lists the pair parameters come
+        // from their table (the same values, computed once per list update).
+        if let Some(n) = near {
+            for e in &n.qq {
+                let r2 = dist2(e.i, e.j);
+                let core = (max_lj[e.s] * e.sigma).max(max_q[e.s] * e.qfactor);
                 if gapsys && r2 >= core * core {
                     continue;
                 }
                 accumulate(
                     &mut corr,
-                    s,
-                    c12,
-                    c6,
-                    qq,
-                    sigma,
-                    qfactor,
+                    e.s,
+                    e.c12,
+                    e.c6,
+                    e.qq,
+                    e.sigma,
+                    e.qfactor,
                     &[r2],
                     "Q-Q/Q-solute",
                 );
             }
-        }
-        // Cached per-(source, targets) bounds and water tables (bit-identical
-        // in both modes; built once for the run's source/targets).
-        let has_wat = sv.nwat > 0;
-        let built_cache;
-        let cache = match self.foreign_cache.get() {
-            Some(c) if c.source == source && c.targets == targets && c.has_wat == has_wat => c,
-            _ => {
-                let any_enabled: Vec<bool> = (0..qp.iqseq.len())
-                    .map(|iq| (0..ns).any(|s| self.enabled[iq][s]))
-                    .collect();
-                let qp_bound2: Vec<f64> = if gapsys {
-                    let qmax = sp.atoms[..sp.nat_solute]
-                        .iter()
-                        .map(|a| f64::from(a.crg).abs())
-                        .fold(0.0, f64::max)
-                        / self.sqrt_cc;
-                    (0..qp.iqseq.len())
-                        .map(|iq| {
-                            let mut b = 0.0f64;
-                            for s in 0..ns {
-                                let qfactor = self.method.charge_factor(
-                                    (f64::from(qp.qcrg[iq][s]) / self.sqrt_cc).abs(),
-                                    qmax,
-                                );
-                                for jt in 0..self.natyps {
-                                    for code in [1, 3] {
-                                        let sigma = self.qp_pair(iq, jt, s, code).2;
-                                        b = b.max((max_lj[s] * sigma).max(max_q[s] * qfactor));
-                                    }
-                                }
-                            }
-                            b * b
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let (water_params, core2, qw_bound2) = if has_wat {
-                    let params = self.water_params(qp, sp, sv, source);
-                    let core2: Vec<[f64; 2]> = params
-                        .iter()
-                        .enumerate()
-                        .map(|(k, w)| {
-                            let s = k % ns;
-                            std::array::from_fn(|site| {
-                                let c = (max_lj[s] * w[site].sigma).max(max_q[s] * w[site].qfactor);
-                                c * c
-                            })
-                        })
-                        .collect();
-                    let qw_bound2: Vec<f64> = (0..qp.iqseq.len())
-                        .map(|iq| {
-                            let (mut o, mut h) = (0.0f64, 0.0f64);
-                            for s in 0..ns {
-                                let c2 = core2[iq * ns + s];
-                                o = o.max(c2[0].sqrt());
-                                h = h.max(c2[1].sqrt());
-                            }
-                            let b = o.max(h + 2.0) * (1.0 + 1e-9);
-                            b * b
-                        })
-                        .collect();
-                    (params, core2, qw_bound2)
-                } else {
-                    (Vec::new(), Vec::new(), Vec::new())
-                };
-                built_cache = ForeignCache {
-                    source: source.to_vec(),
-                    targets: targets.to_vec(),
-                    has_wat,
-                    any_enabled,
-                    qp_bound2,
-                    water_params,
-                    core2,
-                    qw_bound2,
-                };
-                // Only the first (source, targets) is kept; NEQ moves the
-                // source every step and rebuilds this (O(nqat·natyps)) per
-                // call without cloning it.
-                if self.foreign_cache.get().is_none() {
-                    let _ = self.foreign_cache.set(built_cache.clone());
+        } else {
+            for s in 0..ns {
+                for p in &qp.qq[s] {
+                    let code = p.ljcod;
+                    assert!(
+                        code != 2,
+                        "nonlinear softcore does not support exponential Q-Q nonbonded pairs"
+                    );
+                    let c = usize::from(code - 1);
+                    let qi = f64::from(qp.qcrg[p.iq][s]);
+                    let ti = qp.qiac[p.iq][s];
+                    let (c12, c6, sigma, qj) = match p.jq {
+                        Some(jq) => {
+                            let tj = qp.qiac[jq][s];
+                            let (a, b, sg) = lj_pair(
+                                self.geometric,
+                                qp.qavdw[ti][c],
+                                qp.qbvdw[ti][c],
+                                qp.qavdw[tj][c],
+                                qp.qbvdw[tj][c],
+                            );
+                            (a, b, sg, f64::from(qp.qcrg[jq][s]))
+                        }
+                        None => {
+                            let tj = sp.iac[p.j];
+                            let (a, b, sg) = lj_pair(
+                                self.geometric,
+                                qp.qavdw[ti][c],
+                                qp.qbvdw[ti][c],
+                                sp.avdw[tj][c],
+                                sp.bvdw[tj][c],
+                            );
+                            (a, b, sg, f64::from(sp.atoms[p.j].crg))
+                        }
+                    };
+                    if !self.pair_enabled(p.iq, p.jq, s) {
+                        continue;
+                    }
+                    let r2 = dist2(qp.iqseq[p.iq], p.j);
+                    let mut qq = qi * qj * p.el_scale;
+                    if code == 3 {
+                        qq *= sp.el14_scale;
+                    }
+                    let qfactor = self
+                        .method
+                        .charge_factor(qi / self.sqrt_cc, qj / self.sqrt_cc);
+                    let core = (max_lj[s] * sigma).max(max_q[s] * qfactor);
+                    if gapsys && r2 >= core * core {
+                        continue;
+                    }
+                    accumulate(
+                        &mut corr,
+                        s,
+                        c12,
+                        c6,
+                        qq,
+                        sigma,
+                        qfactor,
+                        &[r2],
+                        "Q-Q/Q-solute",
+                    );
                 }
-                &built_cache
             }
-        };
+        }
 
         // foreign_shape_qp
         let qp_part = |corr: &mut [f64], list: &[crate::qnonbonded::QPPair]| {
@@ -1267,29 +1820,456 @@ impl Nonlinear {
                 .iter()
                 .enumerate()
                 .filter(|&(iq, _)| cache.any_enabled[iq])
-                .map(|(iq, &i)| (iq, x3[i], cache.qw_bound2[iq]))
+                .map(|(iq, &i)| (iq, x3[i], qw_bound2[iq]))
                 .collect()
         } else {
             Vec::new()
         };
+        // One (water, Q atom) pair of foreign_shape_qw, expanded inside both
+        // scans' loops (the full scan stays one inlined loop nest).
+        macro_rules! qw_pair {
+            ($corr:expr, $j:expr, $atom:expr) => {{
+                let corr: &mut [f64] = $corr;
+                let j: usize = $j;
+                let (iq, xq, b2): (usize, [f64; 3], f64) = $atom;
+                let params = &cache.water_params;
+                let xwo = x3[j];
+                let dx = xwo[0] - xq[0];
+                let dy = xwo[1] - xq[1];
+                let dz = xwo[2] - xq[2];
+                let r2o = dx * dx + dy * dy + dz * dz;
+                if gapsys && r2o >= b2 {
+                    continue;
+                }
+                let xh1 = x3[j + 1];
+                let xh2 = x3[j + 2];
+                let r2h1 =
+                    (xh1[0] - xq[0]).powi(2) + (xh1[1] - xq[1]).powi(2) + (xh1[2] - xq[2]).powi(2);
+                let r2h2 =
+                    (xh2[0] - xq[0]).powi(2) + (xh2[1] - xq[1]).powi(2) + (xh2[2] - xq[2]).powi(2);
+                let r2 = [r2o, r2h1, r2h2];
+                for s in 0..ns {
+                    let w = &params[iq * ns + s];
+                    let c2 = &core2[iq * ns + s];
+                    if w[0].on && (!gapsys || r2[0] < c2[0]) {
+                        let o = &w[0];
+                        accumulate(
+                            corr,
+                            s,
+                            o.c12,
+                            o.c6,
+                            o.qq,
+                            o.sigma,
+                            o.qfactor,
+                            &r2[..1],
+                            "Q-water oxygen",
+                        );
+                    }
+                    if w[1].on && (!gapsys || r2[1] < c2[1] || r2[2] < c2[1]) {
+                        let h = &w[1];
+                        accumulate(
+                            corr,
+                            s,
+                            h.c12,
+                            h.c6,
+                            h.qq,
+                            h.sigma,
+                            h.qfactor,
+                            &r2[1..],
+                            "Q-water hydrogen",
+                        );
+                    }
+                }
+            }};
+        }
         let qw_part = |corr: &mut [f64], list: &[usize]| {
             if !has_wat || qw_atoms.is_empty() {
                 return;
             }
-            let params = &cache.water_params;
-            let core2 = &cache.core2;
+            for &j in list {
+                for &a in &qw_atoms {
+                    qw_pair!(corr, j, a);
+                }
+            }
+        };
+        // The near lists' (water, Q atom) pairs, in the full scan's order.
+        let qw_near = |corr: &mut [f64], list: &[(usize, u32)]| {
+            for &(j, k) in list {
+                qw_pair!(corr, j, qw_atoms[k as usize]);
+            }
+        };
+
+        // Bit-identical 4-wide pipelined Beutler `qp_part`: uses precomputed
+        // `BeutlerForeignTables`, evaluates 4 consecutive pairs independently so
+        // f64 `fdiv`/`fsqrt` latencies overlap, and accumulates `corr[k]` in the
+        // exact scalar `(pair, state)` order.
+        let qp_part_beutler = |corr: &mut [f64], list: &[crate::qnonbonded::QPPair]| {
+            let Some(bt) = cache.beutler.as_ref() else {
+                qp_part(corr, list);
+                return;
+            };
+            let natyps = self.natyps;
+            let (chunks, rem) = list.as_chunks::<4>();
+            for tile in chunks {
+                let any_en = [
+                    cache.any_enabled[tile[0].iq],
+                    cache.any_enabled[tile[1].iq],
+                    cache.any_enabled[tile[2].iq],
+                    cache.any_enabled[tile[3].iq],
+                ];
+                if !(any_en[0] || any_en[1] || any_en[2] || any_en[3]) {
+                    continue;
+                }
+                for m in 0..4 {
+                    if any_en[m] {
+                        assert!(
+                            tile[m].ljcod != 2,
+                            "nonlinear softcore does not support exponential Q-protein pairs"
+                        );
+                    }
+                }
+                let mut r2 = [0.0f64; 4];
+                let mut all_pos = true;
+                for m in 0..4 {
+                    if any_en[m] {
+                        let d = dist2(qp.iqseq[tile[m].iq], tile[m].j);
+                        r2[m] = d;
+                        if d <= 0.0 || d.is_nan() {
+                            all_pos = false;
+                        }
+                    }
+                }
+                if !all_pos {
+                    qp_part(corr, tile);
+                    continue;
+                }
+                let r6 = [
+                    (r2[0] * r2[0]) * r2[0],
+                    (r2[1] * r2[1]) * r2[1],
+                    (r2[2] * r2[2]) * r2[2],
+                    (r2[3] * r2[3]) * r2[3],
+                ];
+                let jt = [
+                    sp.iac[tile[0].j],
+                    sp.iac[tile[1].j],
+                    sp.iac[tile[2].j],
+                    sp.iac[tile[3].j],
+                ];
+                let crg_j = [
+                    sp.atoms[tile[0].j].crg,
+                    sp.atoms[tile[1].j].crg,
+                    sp.atoms[tile[2].j].crg,
+                    sp.atoms[tile[3].j].crg,
+                ];
+                let code_idx = [
+                    usize::from(tile[0].ljcod == 3),
+                    usize::from(tile[1].ljcod == 3),
+                    usize::from(tile[2].ljcod == 3),
+                    usize::from(tile[3].ljcod == 3),
+                ];
+                // Precompute per-(lane, state) source energies & entry indices.
+                // Max ns = 2 for Beutler; fallback to scalar if ns > 2.
+                if ns > 2 {
+                    qp_part(corr, tile);
+                    continue;
+                }
+                let mut s_en = [[false; 2]; 4];
+                let mut entry_idx = [[0usize; 2]; 4];
+                let mut qq_st = [[0.0f64; 2]; 4];
+                let mut src_lj_e = [[0.0f64; 2]; 4];
+                let mut src_el_e = [[0.0f64; 2]; 4];
+                for s in 0..ns {
+                    let sq2 = bt.src_q2[s];
+                    for m in 0..4 {
+                        if any_en[m] && self.enabled[tile[m].iq][s] {
+                            s_en[m][s] = true;
+                            let eidx = ((tile[m].iq * natyps + jt[m]) * ns + s) * 2 + code_idx[m];
+                            entry_idx[m][s] = eidx;
+                            let ent = &bt.qp[eidx];
+                            let mut qq = f64::from(qp.qcrg[tile[m].iq][s] * crg_j[m]);
+                            if code_idx[m] == 1 {
+                                qq *= sp.el14_scale;
+                            }
+                            qq_st[m][s] = qq;
+                            src_lj_e[m][s] = if ent.has_lj {
+                                beutler_lj_energy_r6(ent.c12, ent.c6, r6[m], ent.src_l6)
+                            } else {
+                                0.0
+                            };
+                            src_el_e[m][s] = beutler_coulomb_energy_r2(qq, r2[m], sq2);
+                        }
+                    }
+                }
+                // For each target k, compute all (m, s) deltas independently, then
+                // accumulate in exact scalar (m=0..4, s=0..ns) order.
+                for k in 0..nt {
+                    let mut d_ms = [[0.0f64; 2]; 4];
+                    for s in 0..ns {
+                        let sk = s * nt + k;
+                        let w = bt.w[sk];
+                        if w == 0.0 {
+                            continue;
+                        }
+                        let tq2 = bt.tgt_q2[sk];
+                        let qd = bt.q_diff[sk];
+                        for m in 0..4 {
+                            if !s_en[m][s] {
+                                continue;
+                            }
+                            let ent = &bt.qp[entry_idx[m][s]];
+                            let tk = ent.t_off as usize + k;
+                            let dl = if bt.qp_lj_diff[tk] {
+                                beutler_lj_energy_r6(ent.c12, ent.c6, r6[m], bt.qp_tl6[tk])
+                                    - src_lj_e[m][s]
+                            } else {
+                                0.0
+                            };
+                            let dq = if qd {
+                                beutler_coulomb_energy_r2(qq_st[m][s], r2[m], tq2) - src_el_e[m][s]
+                            } else {
+                                0.0
+                            };
+                            d_ms[m][s] = w * (dl + dq);
+                        }
+                    }
+                    let mut acc = corr[k];
+                    for m in 0..4 {
+                        for s in 0..ns {
+                            if s_en[m][s] && bt.w[s * nt + k] != 0.0 {
+                                acc += d_ms[m][s];
+                            }
+                        }
+                    }
+                    corr[k] = acc;
+                }
+            }
+            if !rem.is_empty() {
+                qp_part(corr, rem);
+            }
+        };
+
+        // Bit-identical 4-wide pipelined Beutler `qw_part`: for each water `j`,
+        // processes chunks of 4 Q atoms independently (overlapping f64 `fdiv`/`fsqrt`),
+        // and accumulates into `corr[k]` in exact `(j, iq, s, O then H)` scalar order.
+        let qw_part_beutler = |corr: &mut [f64], list: &[usize]| {
+            if !has_wat || qw_atoms.is_empty() {
+                return;
+            }
+            let Some(bt) = cache.beutler.as_ref() else {
+                qw_part(corr, list);
+                return;
+            };
+            if ns > 2 {
+                qw_part(corr, list);
+                return;
+            }
+            let (q_chunks, q_rem) = qw_atoms.as_chunks::<4>();
+            let any_h_lj = bt.any_h_lj;
             for &j in list {
                 let xwo = x3[j];
-                for &(iq, xq, b2) in &qw_atoms {
+                let xh1 = x3[j + 1];
+                let xh2 = x3[j + 2];
+                for qtile in q_chunks {
+                    let mut r2o = [0.0f64; 4];
+                    let mut r2h1 = [0.0f64; 4];
+                    let mut r2h2 = [0.0f64; 4];
+                    let mut all_pos = true;
+                    for m in 0..4 {
+                        let xq = qtile[m].1;
+                        let dx = xwo[0] - xq[0];
+                        let dy = xwo[1] - xq[1];
+                        let dz = xwo[2] - xq[2];
+                        let ro = dx * dx + dy * dy + dz * dz;
+                        let rh1 = (xh1[0] - xq[0]).powi(2)
+                            + (xh1[1] - xq[1]).powi(2)
+                            + (xh1[2] - xq[2]).powi(2);
+                        let rh2 = (xh2[0] - xq[0]).powi(2)
+                            + (xh2[1] - xq[1]).powi(2)
+                            + (xh2[2] - xq[2]).powi(2);
+                        r2o[m] = ro;
+                        r2h1[m] = rh1;
+                        r2h2[m] = rh2;
+                        if !(ro > 0.0 && rh1 > 0.0 && rh2 > 0.0) {
+                            all_pos = false;
+                        }
+                    }
+                    if !all_pos {
+                        for &(iq, _, _) in qtile {
+                            let r2 = [
+                                dist2(qp.iqseq[iq], j),
+                                dist2(qp.iqseq[iq], j + 1),
+                                dist2(qp.iqseq[iq], j + 2),
+                            ];
+                            for s in 0..ns {
+                                let w = &cache.water_params[iq * ns + s];
+                                if w[0].on {
+                                    let o = &w[0];
+                                    accumulate(
+                                        corr,
+                                        s,
+                                        o.c12,
+                                        o.c6,
+                                        o.qq,
+                                        o.sigma,
+                                        o.qfactor,
+                                        &r2[..1],
+                                        "Q-water oxygen",
+                                    );
+                                }
+                                if w[1].on {
+                                    let h = &w[1];
+                                    accumulate(
+                                        corr,
+                                        s,
+                                        h.c12,
+                                        h.c6,
+                                        h.qq,
+                                        h.sigma,
+                                        h.qfactor,
+                                        &r2[1..],
+                                        "Q-water hydrogen",
+                                    );
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    let r6o = [
+                        (r2o[0] * r2o[0]) * r2o[0],
+                        (r2o[1] * r2o[1]) * r2o[1],
+                        (r2o[2] * r2o[2]) * r2o[2],
+                        (r2o[3] * r2o[3]) * r2o[3],
+                    ];
+                    let (r6h1, r6h2) = if any_h_lj {
+                        (
+                            [
+                                (r2h1[0] * r2h1[0]) * r2h1[0],
+                                (r2h1[1] * r2h1[1]) * r2h1[1],
+                                (r2h1[2] * r2h1[2]) * r2h1[2],
+                                (r2h1[3] * r2h1[3]) * r2h1[3],
+                            ],
+                            [
+                                (r2h2[0] * r2h2[0]) * r2h2[0],
+                                (r2h2[1] * r2h2[1]) * r2h2[1],
+                                (r2h2[2] * r2h2[2]) * r2h2[2],
+                                (r2h2[3] * r2h2[3]) * r2h2[3],
+                            ],
+                        )
+                    } else {
+                        ([0.0; 4], [0.0; 4])
+                    };
+
+                    // Source-state energies for all 4 Q atoms × ns states.
+                    let mut src_o_lj = [[0.0f64; 2]; 4];
+                    let mut src_o_el = [[0.0f64; 2]; 4];
+                    let mut src_h1_lj = [[0.0f64; 2]; 4];
+                    let mut src_h2_lj = [[0.0f64; 2]; 4];
+                    let mut src_h1_el = [[0.0f64; 2]; 4];
+                    let mut src_h2_el = [[0.0f64; 2]; 4];
+                    for s in 0..ns {
+                        let sq2 = bt.src_q2[s];
+                        for m in 0..4 {
+                            let [ow, hw] = &bt.qw[qtile[m].0 * ns + s];
+                            if ow.on {
+                                if ow.has_lj {
+                                    src_o_lj[m][s] =
+                                        beutler_lj_energy_r6(ow.c12, ow.c6, r6o[m], ow.src_l6);
+                                }
+                                src_o_el[m][s] = beutler_coulomb_energy_r2(ow.qq, r2o[m], sq2);
+                            }
+                            if hw.on {
+                                if any_h_lj && hw.has_lj {
+                                    src_h1_lj[m][s] =
+                                        beutler_lj_energy_r6(hw.c12, hw.c6, r6h1[m], hw.src_l6);
+                                    src_h2_lj[m][s] =
+                                        beutler_lj_energy_r6(hw.c12, hw.c6, r6h2[m], hw.src_l6);
+                                }
+                                src_h1_el[m][s] = beutler_coulomb_energy_r2(hw.qq, r2h1[m], sq2);
+                                src_h2_el[m][s] = beutler_coulomb_energy_r2(hw.qq, r2h2[m], sq2);
+                            }
+                        }
+                    }
+
+                    for k in 0..nt {
+                        let mut do_ms = [[0.0f64; 2]; 4];
+                        let mut dh_ms = [[0.0f64; 2]; 4];
+                        for s in 0..ns {
+                            let sk = s * nt + k;
+                            let w = bt.w[sk];
+                            if w == 0.0 {
+                                continue;
+                            }
+                            let tq2 = bt.tgt_q2[sk];
+                            let qd = bt.q_diff[sk];
+                            for m in 0..4 {
+                                let [ow, hw] = &bt.qw[qtile[m].0 * ns + s];
+                                if ow.on {
+                                    let tk = ow.t_off as usize + k;
+                                    let dl = if bt.qw_lj_diff[tk] {
+                                        beutler_lj_energy_r6(ow.c12, ow.c6, r6o[m], bt.qw_tl6[tk])
+                                            - src_o_lj[m][s]
+                                    } else {
+                                        0.0
+                                    };
+                                    let dq = if qd {
+                                        beutler_coulomb_energy_r2(ow.qq, r2o[m], tq2)
+                                            - src_o_el[m][s]
+                                    } else {
+                                        0.0
+                                    };
+                                    do_ms[m][s] = w * (dl + dq);
+                                }
+                                if hw.on {
+                                    let tk = hw.t_off as usize + k;
+                                    let (dl1, dl2) = if any_h_lj && bt.qw_lj_diff[tk] {
+                                        let tl6 = bt.qw_tl6[tk];
+                                        (
+                                            beutler_lj_energy_r6(hw.c12, hw.c6, r6h1[m], tl6)
+                                                - src_h1_lj[m][s],
+                                            beutler_lj_energy_r6(hw.c12, hw.c6, r6h2[m], tl6)
+                                                - src_h2_lj[m][s],
+                                        )
+                                    } else {
+                                        (0.0, 0.0)
+                                    };
+                                    let (dq1, dq2) = if qd {
+                                        (
+                                            beutler_coulomb_energy_r2(hw.qq, r2h1[m], tq2)
+                                                - src_h1_el[m][s],
+                                            beutler_coulomb_energy_r2(hw.qq, r2h2[m], tq2)
+                                                - src_h2_el[m][s],
+                                        )
+                                    } else {
+                                        (0.0, 0.0)
+                                    };
+                                    let d0 = dl1 + dq1;
+                                    dh_ms[m][s] = w * ((d0 + dl2) + dq2);
+                                }
+                            }
+                        }
+                        let mut acc = corr[k];
+                        for m in 0..4 {
+                            for s in 0..ns {
+                                if bt.w[s * nt + k] == 0.0 {
+                                    continue;
+                                }
+                                let [ow, hw] = &bt.qw[qtile[m].0 * ns + s];
+                                if ow.on {
+                                    acc += do_ms[m][s];
+                                }
+                                if hw.on {
+                                    acc += dh_ms[m][s];
+                                }
+                            }
+                        }
+                        corr[k] = acc;
+                    }
+                }
+                for &(iq, xq, _) in q_rem {
                     let dx = xwo[0] - xq[0];
                     let dy = xwo[1] - xq[1];
                     let dz = xwo[2] - xq[2];
                     let r2o = dx * dx + dy * dy + dz * dz;
-                    if gapsys && r2o >= b2 {
-                        continue;
-                    }
-                    let xh1 = x3[j + 1];
-                    let xh2 = x3[j + 2];
                     let r2h1 = (xh1[0] - xq[0]).powi(2)
                         + (xh1[1] - xq[1]).powi(2)
                         + (xh1[2] - xq[2]).powi(2);
@@ -1298,9 +2278,8 @@ impl Nonlinear {
                         + (xh2[2] - xq[2]).powi(2);
                     let r2 = [r2o, r2h1, r2h2];
                     for s in 0..ns {
-                        let w = &params[iq * ns + s];
-                        let c2 = &core2[iq * ns + s];
-                        if w[0].on && (!gapsys || r2[0] < c2[0]) {
+                        let w = &cache.water_params[iq * ns + s];
+                        if w[0].on {
                             let o = &w[0];
                             accumulate(
                                 corr,
@@ -1314,7 +2293,7 @@ impl Nonlinear {
                                 "Q-water oxygen",
                             );
                         }
-                        if w[1].on && (!gapsys || r2[1] < c2[1] || r2[2] < c2[1]) {
+                        if w[1].on {
                             let h = &w[1];
                             accumulate(
                                 corr,
@@ -1333,51 +2312,87 @@ impl Nonlinear {
             }
         };
 
-        if !blocks {
-            qp_part(&mut corr, qp_list);
-            if has_wat {
-                qw_part(&mut corr, qw_list);
+        crate::par::profile::count(usize::from(near.is_none()));
+        if let Some(n) = near.filter(|_| !blocks) {
+            qp_part(&mut corr, &n.qp[0]);
+            qw_near(&mut corr, &n.qw[0]);
+        } else if !blocks {
+            if gapsys {
+                qp_part(&mut corr, qp_list);
+                if has_wat {
+                    qw_part(&mut corr, qw_list);
+                }
+            } else {
+                qp_part_beutler(&mut corr, qp_list);
+                if has_wat {
+                    qw_part_beutler(&mut corr, qw_list);
+                }
             }
         } else {
-            // Single parallel pass over the fixed blocks of `par::blocks` for
-            // both Q–protein and Q–water, summed in block order (thread-invariant).
-            use rayon::prelude::*;
+            // Fixed blocks of `par::blocks`, summed in block order (thread-invariant).
+            let nb = crate::par::blocks();
             #[cfg(target_arch = "x86_64")]
             let avx = (!gapsys && std::arch::is_x86_feature_detected!("avx"))
                 .then(|| beutler_work::states(targets, &src_lj, &src_q, &tgt_lj, &tgt_q));
-            let parts: Vec<Vec<f64>> = (0..crate::par::blocks())
-                .into_par_iter()
-                .map(|b| {
-                    let pairs = &qp_list[crate::par::block_range(qp_list.len(), b)];
-                    let waters = &qw_list[crate::par::block_range(qw_list.len(), b)];
-                    #[cfg(target_arch = "x86_64")]
-                    if let Some(states) = &avx {
-                        let (p4, pt) = pairs.as_chunks::<4>();
-                        let (w4, wt) = waters.as_chunks::<4>();
-                        // SAFETY: states is Some only after runtime AVX detection.
-                        #[allow(unsafe_code)]
-                        let packed = unsafe {
-                            beutler_work::block(
-                                self, qp, sp, cache, x3, states, &qw_atoms, p4, w4, nt,
-                            )
-                        };
-                        if let Some(mut c) = packed {
-                            qp_part(&mut c, pt);
-                            qw_part(&mut c, wt);
-                            return c;
-                        }
+            let eval_block = |b: usize, c: &mut [f64]| {
+                if let Some(n) = near {
+                    qp_part(c, &n.qp[b]);
+                    qw_near(c, &n.qw[b]);
+                    return;
+                }
+                let pairs = &qp_list[crate::par::block_range(qp_list.len(), b)];
+                let waters = &qw_list[crate::par::block_range(qw_list.len(), b)];
+                #[cfg(target_arch = "x86_64")]
+                if let Some(states) = &avx {
+                    let (p4, pt) = pairs.as_chunks::<4>();
+                    let (w4, wt) = waters.as_chunks::<4>();
+                    // SAFETY: states is Some only after runtime AVX detection.
+                    #[allow(unsafe_code)]
+                    let packed = unsafe {
+                        beutler_work::block(self, qp, sp, cache, x3, states, &qw_atoms, p4, w4, nt)
+                    };
+                    if let Some(mut v) = packed {
+                        qp_part(&mut v, pt);
+                        qw_part(&mut v, wt);
+                        c.copy_from_slice(&v);
+                        return;
                     }
-                    let mut c = vec![0.0; nt];
-                    qp_part(&mut c, pairs);
+                }
+                if gapsys {
+                    qp_part(c, pairs);
                     if has_wat {
-                        qw_part(&mut c, waters);
+                        qw_part(c, waters);
                     }
-                    c
-                })
-                .collect();
-            for c in parts {
-                for (a, v) in corr.iter_mut().zip(c) {
-                    *a += v;
+                } else {
+                    qp_part_beutler(c, pairs);
+                    if has_wat {
+                        qw_part_beutler(c, waters);
+                    }
+                }
+            };
+            if parallel_blocks {
+                use rayon::prelude::*;
+                let parts: Vec<Vec<f64>> = (0..nb)
+                    .into_par_iter()
+                    .map(|b| {
+                        let mut c = vec![0.0; nt];
+                        eval_block(b, &mut c);
+                        c
+                    })
+                    .collect();
+                for c in parts {
+                    for (a, v) in corr.iter_mut().zip(c) {
+                        *a += v;
+                    }
+                }
+            } else {
+                let mut c = vec![0.0; nt];
+                for b in 0..nb {
+                    c.fill(0.0);
+                    eval_block(b, &mut c);
+                    for (a, &v) in corr.iter_mut().zip(&c) {
+                        *a += v;
+                    }
                 }
             }
         }
@@ -1392,15 +2407,15 @@ impl Nonlinear {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct WaterSite {
-    c12: f64,
-    c6: f64,
-    sigma: f64,
-    qq: f64,
-    rlj: f64,
-    rq: f64,
-    on: bool,
-    qfactor: f64,
+pub(crate) struct WaterSite {
+    pub(crate) c12: f64,
+    pub(crate) c6: f64,
+    pub(crate) sigma: f64,
+    pub(crate) qq: f64,
+    pub(crate) rlj: f64,
+    pub(crate) rq: f64,
+    pub(crate) on: bool,
+    pub(crate) qfactor: f64,
 }
 
 #[cfg(test)]

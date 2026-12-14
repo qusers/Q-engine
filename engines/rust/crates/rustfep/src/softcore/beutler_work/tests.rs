@@ -1,10 +1,18 @@
-use super::super::*;
+use super::*;
 use crate::solvent::Solvent;
 use crate::topology::{AtomType, Boundary, MAX_NBR_RANGE, Topology};
 
 // Two Q atoms with opposite activation flags, two ordinary partners, four
 // waters. No generated Q fixtures or run-time configuration are needed.
 fn system(geom: bool) -> (Nonlinear, QPairs, SolutePairs, Solvent, Vec<f64>) {
+    system_with(geom, "beutler", false)
+}
+
+fn system_with(
+    geom: bool,
+    method: &str,
+    keep_qq: bool,
+) -> (Nonlinear, QPairs, SolutePairs, Solvent, Vec<f64>) {
     let _ = crate::par::threads();
     let (a, b) = if geom { (450.0, 17.0) } else { (1.6, 0.12) };
     let atom_type = |name: &str, a: f64, b: f64| AtomType {
@@ -93,15 +101,17 @@ fn system(geom: bool) -> (Nonlinear, QPairs, SolutePairs, Solvent, Vec<f64>) {
         },
     };
     let text = format!(
-        "[FEP]\nstates 2\nsoftcore_method beutler\n[atoms]\n1 1\n2 2\n\
+        "[FEP]\nstates 2\nsoftcore_method {method}\n[atoms]\n1 1\n2 2\n\
          [atom_types]\nC {a} {b} 0 0 {a} {b} 12\n[change_atoms]\n1 C C\n2 C C\n\
          [change_charges]\n1 0.11 0.36\n2 -0.37 -0.08\n[softcore]\n1 0 1\n2 1 0\n"
     );
     let fep = crate::fep::load(&text, &top).unwrap();
     let sp = SolutePairs::new(&top, &[0, 1]);
     let mut qp = QPairs::new(&top, &fep, &sp);
-    // Isolate foreign_shape_qp and foreign_shape_qw from the unchanged QQ term.
-    qp.qq.iter_mut().for_each(Vec::clear);
+    if !keep_qq {
+        // Isolate foreign_shape_qp and foreign_shape_qw from the unchanged QQ term.
+        qp.qq.iter_mut().for_each(Vec::clear);
+    }
     let sv = Solvent::new(&top);
     let nl = Nonlinear::new(&fep, &qp, &sp, &SOURCE, top.coulomb_constant);
     (nl, qp, sp, sv, top.xtop)
@@ -140,6 +150,7 @@ fn beutler_work_matches_exact() {
                     &targets,
                     &x,
                     blocks,
+                    None,
                 )
             };
             let slow = work(false);
@@ -151,6 +162,75 @@ fn beutler_work_matches_exact() {
             for (a, b) in fast.iter().zip(slow) {
                 // O(1000) signed f64 contributions, reordered by lane and block.
                 assert!((a - b).abs() <= 2e-12 * (1.0 + b.abs()), "{a} vs {b}");
+            }
+        }
+    }
+}
+
+// NEQ near lists (Gapsys): the work from the lists equals the full scan bit for
+// bit, with the lists valid (unmoved, moved within half the skin) and stale
+// (moved far: full-scan fallback), serial and in blocks.
+#[test]
+fn gapsys_near_lists_match_full_scan() {
+    let targets = [0.0, SOURCE[1], 0.43, 1.0];
+    let n = 3 * crate::par::blocks() + 1;
+    let pairs: Vec<_> = (0..n).map(pair).collect();
+    let waters: Vec<_> = (0..n).map(|i| 4 + 3 * ((3 * i) % 4)).collect();
+    for geom in [false, true] {
+        let (nl, qp, sp, sv, x) = system_with(geom, "gapsys", true);
+        let mut inside = false;
+        for blocks in [false, true] {
+            let near = nl
+                .work_near(&qp, &sp, &sv, &pairs, &waters, &x, blocks)
+                .expect("Gapsys near lists");
+            for shift in [0.0, 0.4, 6.0] {
+                let mut y = x.clone();
+                y[6] += shift;
+                let work = |near: Option<&WorkNear>| {
+                    nl.correction_work(
+                        &qp, &sp, &sv, &pairs, &waters, &SOURCE, &[0.0; 2], &targets, &y, blocks,
+                        near,
+                    )
+                };
+                let bits = |w: &[f64]| w.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                let (full, listed) = (work(None), work(Some(&near)));
+                assert_eq!(bits(&full), bits(&listed));
+                inside |= full.iter().any(|&v| v != 0.0);
+            }
+        }
+        // Else the comparison would be vacuous.
+        assert!(inside, "no pair inside a soft-core radius");
+    }
+}
+
+// Snapshot workers evaluate the same blocks serially instead of spawning
+// an inner parallel loop. Change the targets after populating the cache.
+#[test]
+fn serial_blocks_match_parallel_work() {
+    let n = 5 * crate::par::blocks() + 1;
+    let pairs: Vec<_> = (0..n).map(pair).collect();
+    let waters: Vec<_> = (0..n).map(|i| 4 + 3 * (i % 4)).collect();
+    for geom in [false, true] {
+        for method in ["gapsys", "beutler"] {
+            let (nl, qp, sp, sv, x) = system_with(geom, method, true);
+            let fresh = nl.clone();
+            for targets in [&[0.0, 0.3, 1.0][..], &[0.2, 0.6, 0.9], &[0.6]] {
+                let serial = nl.correction_work_serial_blocks(
+                    &qp, &sp, &sv, &pairs, &waters, &SOURCE, &[0.0; 2], targets, &x,
+                );
+                for engine in [&nl, &fresh.clone()] {
+                    let parallel = engine.correction_work(
+                        &qp, &sp, &sv, &pairs, &waters, &SOURCE, &[0.0; 2], targets, &x, true, None,
+                    );
+                    assert_eq!(serial.len(), targets.len());
+                    assert!(serial.iter().all(|w| w.is_finite()));
+                    assert!(serial.iter().any(|&w| w != 0.0));
+                    assert_eq!(
+                        serial.iter().map(|w| w.to_bits()).collect::<Vec<_>>(),
+                        parallel.iter().map(|w| w.to_bits()).collect::<Vec<_>>(),
+                        "{method}, geom={geom}, targets={targets:?}"
+                    );
+                }
             }
         }
     }
@@ -177,6 +257,7 @@ fn beutler_work_overlap_threshold() {
                 &[t],
                 &x,
                 blocks,
+                None,
             )[0]
         };
         for t in [0.0, 1e-12] {

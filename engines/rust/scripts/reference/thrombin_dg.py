@@ -42,7 +42,10 @@ SOLVATED = ROOT / "reference/system/solvated"
 WORK = ROOT / "build/t76"
 QDYN = ROOT / "build/qdyn/src/q6/qdyn"
 QFEP = ROOT / "build/qdyn/src/q6/qfep"
-RUSTFEP = ROOT / "target/release/rustfep"
+RUSTFEP = Path(os.environ.get("P6_EXE", ROOT / "target/release/rustfep"))
+# P6_SOURCE: commit an executable kept under build/ was built from
+# (docs/metal-12x.md); the checkout may have moved on since.
+SOURCE = os.environ.get("P6_SOURCE")
 RESULT = ROOT / "docs/results/thrombin_dg.json"
 
 WINDOWS = [1.0, 0.75, 0.5, 0.25, 0.0]
@@ -62,6 +65,7 @@ FAST_RESULT = ROOT / "docs/results/thrombin_dg_fast.json"
 # recorded Q replicas and the recorded fast-mode replicas of the same seeds.
 METAL_SEEDS = list(range(2001, 2013))
 METAL_RESULT = ROOT / "docs/results/thrombin_dg_metal.json"
+METAL_VS_FAST_RESULT = ROOT / "docs/results/thrombin_dg_metal_vs_fast.json"
 FAST12_RESULT = ROOT / "docs/results/thrombin_dg_fast_12.json"
 HPC_RESULT = ROOT / "docs/results/thrombin_dg_hpc.json"
 METAL_HPC_SEEDS = list(range(3001, 3041))
@@ -99,7 +103,7 @@ def provenance(engine, seed):
     inputs = {name: sha256(SOLVATED / name) for name in ("thrombin.top", "thrombin_mid.fep", "thrombin_relaxed.re")}
     protocol = hashlib.sha256("\0".join(window_input(k, seed) for k in range(len(WINDOWS))).encode()).hexdigest()
     return {"executable": str(exe), "executable_sha256": sha256(exe),
-            "source": REVISION if engine == "q" else git("describe", "--always", "--dirty", "--abbrev=12"),
+            "source": REVISION if engine == "q" else (SOURCE or git("describe", "--always", "--dirty", "--abbrev=12")),
             "protocol_sha256": protocol, "inputs_sha256": inputs}
 
 
@@ -342,6 +346,50 @@ def metal_report(hpc=False):
     return met
 
 
+def metal_vs_fast_report():
+    """Same-build 12-seed BAR gate on linear: rustfep_metal against rustfep_fast
+    (seeds 2001-2012) from the same executable in WORK."""
+    seeds = METAL_SEEDS
+    rows, producers = {}, {}
+    for eng in ("rustfep_metal", "rustfep_fast"):
+        rows[eng], producers[eng] = [], set()
+        for seed in seeds:
+            done = WORK / f"{eng}_{seed}" / "done.json"
+            if not done.exists():
+                raise SystemExit(f"replica {eng}_{seed} is not finished")
+            info = checked_manifest(eng, seed)
+            p = info["provenance"]
+            producers[eng].add((p["source"], p["executable_sha256"]))
+            rows[eng].append({"engine": eng, "seed": seed, **qfep(eng, seed),
+                              "minutes": info["seconds"] / 60, "source": p["source"]})
+        if len(producers[eng]) != 1:
+            raise SystemExit(f"{eng} replicas come from {len(producers[eng])} executables: {sorted(producers[eng])}")
+    if producers["rustfep_metal"] != producers["rustfep_fast"]:
+        raise SystemExit(f"metal and fast replicas come from different executables: {producers}")
+    (source, digest), = producers["rustfep_metal"]
+    sd_range = (1 / 3, 3)
+    stats = {key: compare([r[key] for r in rows["rustfep_metal"]], [r[key] for r in rows["rustfep_fast"]], sd_range)
+             for key in ("bar", "zwanzig", "ti", "os")}
+    met = all(stats[key]["mean_ok"] and stats[key]["sd_ok"] for key in ("bar", "zwanzig"))
+    summary = {"criterion": "Tier B linear 12-seed BAR: Metal against same-build CPU fast (docs/metal-precision.md)",
+               "q_revision": REVISION, "platform": platform.platform(),
+               "rustfep_commit": source, "executable_sha256": digest,
+               "qfep_sha256": sha256(QFEP),
+               "windows": WINDOWS, "steps_per_window": STEPS, "energy_interval": ENERGY, "kT": KT, "skip": SKIP,
+               "metal_replicas": rows["rustfep_metal"], "fast_replicas": rows["rustfep_fast"],
+               "statistics": stats, "met": met}
+    METAL_VS_FAST_RESULT.write_text(json.dumps(summary, indent=1) + "\n")
+    for eng in ("rustfep_metal", "rustfep_fast"):
+        for r in rows[eng]:
+            print(f"{r['engine']:13s} {r['seed']}: BAR {r['bar']:8.3f}  Zwanzig {r['zwanzig']:8.3f}  "
+                  f"TI {r['ti']:8.3f}  OS {r['os']:8.3f}  ({r['minutes']:.1f} min)")
+    for key, s in stats.items():
+        print(f"{key:8s} Metal {s['metal_mean']:.3f} ± {s['metal_sd']:.3f}  fast {s['ref_mean']:.3f} ± {s['ref_sd']:.3f}"
+              f"  |diff| {abs(s['difference']):.3f} <= {s['bound']:.3f}: {s['mean_ok']}  sd ratio {s['sd_ratio']:.2f}: {s['sd_ok']}")
+    print(f"Tier B linear (Metal vs same-build fast) met: {met}")
+    return met
+
+
 def seed_list(text, default):
     if not text:
         return default
@@ -352,15 +400,17 @@ def seed_list(text, default):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["run", "report", "cross", "cross-report", "fast", "fast-report",
-                                            "metal", "metal-report", "metal-hpc-report"])
+                                            "metal", "metal-report", "metal-vs-fast-report", "metal-hpc-report"])
     parser.add_argument("--jobs", type=int, default=8)
-    parser.add_argument("--seeds", help="metal: seed range, e.g. 2001-2012 (default) or 3001-3040")
+    parser.add_argument("--seeds", help="metal/fast: seed range, e.g. 2001-2012 (default for metal) or 3001-3040")
     a = parser.parse_args()
     if a.command == "metal":
         return run(1, [("rustfep_metal", s) for s in seed_list(a.seeds, METAL_SEEDS)])
     # A failed comparison is a failed command.
     if a.command == "metal-report":
         sys.exit(0 if metal_report() else 1)
+    if a.command == "metal-vs-fast-report":
+        sys.exit(0 if metal_vs_fast_report() else 1)
     if a.command == "metal-hpc-report":
         sys.exit(0 if metal_report(hpc=True) else 1)
     if a.command == "run":
@@ -368,7 +418,7 @@ def main():
     elif a.command == "cross":
         run(a.jobs, CROSS)
     elif a.command == "fast":
-        run(1, FAST)
+        run(a.jobs if a.seeds else 1, [("rustfep_fast", s) for s in seed_list(a.seeds, R_SEEDS)])
     elif a.command == "fast-report":
         report(fast=True)
     elif a.command == "cross-report":

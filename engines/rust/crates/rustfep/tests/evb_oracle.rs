@@ -1,6 +1,6 @@
-//! Criterion T7.2 (docs/overnight-plan.md): EVB in qdyn against Q main
-//! (scripts/reference/evb_md_cases.py): Morse-coupled angles, torsions and
-//! an improper, and off-diagonal elements in the energy file.
+//! T7.2: EVB against Q ebb00769 with the flag-1 Morse and Q-dihedral
+//! corrections (scripts/reference/evb_md_cases.py). Check coupled
+//! angles, torsions, an improper and the off-diagonal energy records.
 
 use rustfep::md::System;
 use rustfep::reference::fixture;

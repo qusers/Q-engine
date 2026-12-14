@@ -89,7 +89,7 @@ impl Case {
             qj_abs: f64::from(CJ).abs() / CC_ROOT,
             sigma_q: SIGMA_Q,
         };
-        qp_row::<B>(
+        qp_row::<B, true>(
             &self.method,
             &q,
             &lj,
