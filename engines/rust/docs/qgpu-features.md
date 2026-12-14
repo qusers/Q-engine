@@ -526,6 +526,23 @@ G1 amendment 2; it should be reported upstream).
 
 (Recorded per item as it is evaluated: job IDs, commits and numbers.)
 
+- **G7 N0 and I3 on `land/43` (`a2043ac`, pre-#61/#68 merge; local macOS M4,
+  Q `ebb00769`, QGPU `cd32f09f`):**
+  - **N0** (`scripts/qgpu/n0.py origin/main HEAD`, `7a489d8` vs `a2043ac`,
+    4 threads): **pass** — all 12/12 CPU outputs byte-identical (`exact` +
+    `fast` × `vacuum_seed` + `thrombin_seed`: `run.en`, `run.dcd`, `final.re`).
+  - **I3** (`scripts/qgpu/run_qgpu_hrex_t15.py` on `1.water/FEP_6e_1b`,
+    16 λ + REST2 `(0.8, 0.64)` = 20 windows, 20 settle + 100 production cycles
+    × 500 steps, replicate 1 seed 2924, 8 threads, `--fast`, Berendsen,
+    50.4 min / 3026 s): **fails** `|z| ≤ 3.0`. Acceptance passes (`mean 0.300`,
+    `min 0.120` > `0.100`, all 19 pairs); round trips `0`; BAR ΔG =
+    `12.3683 ± 0.1883 kcal/mol` (first half `12.3707`, second half `12.3659`;
+    5-block dGs `12.275, 12.082, 12.858, 12.739, 11.877`) against T15
+    equilibrium reference `13.4773 ± 0.2377 kcal/mol` (combined SE `0.3033`,
+    `z = -3.66`). Note: `a2043ac` ran before merging `origin/main` `ffd16e6`
+    (which adds PR #61 LINCS continuation fix and PR #68 Issue #65
+    `Start::State` provenance), so every HREX block restart ran LINCS
+    `project_initial`; re-evaluating after merging `origin/main` `ffd16e6`.
 - **Baseline** `90cf501` (contract only, code as `main`), job 35646152
   (`gate`): fmt, clippy and the fixture-free roster pass (91 tests pass;
   every other test fails only on its missing Q fixture).
