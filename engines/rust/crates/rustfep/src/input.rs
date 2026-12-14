@@ -703,9 +703,6 @@ pub fn parse(text: &str) -> R<QdynInput> {
                 .and_then(|v| v.first().and_then(|f| fortran::real8(f).ok()))
                 .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
                 .ok_or_else(|| InputError(format!("invalid [foreign_lambdas] entry {i}")))?;
-            if q.foreign_lambdas.iter().any(|&f| (f - v).abs() < 1.0e-12) {
-                return err(format!("duplicate [foreign_lambdas] entry {i}"));
-            }
             q.foreign_lambdas.push(v);
         }
     }
@@ -723,6 +720,15 @@ pub fn parse(text: &str) -> R<QdynInput> {
                 .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
                 .ok_or_else(|| InputError(format!("invalid [foreign_rest] entry {i}")))?;
             q.foreign_rest.push(v);
+        }
+    }
+    for (i, &lam) in q.foreign_lambdas.iter().enumerate() {
+        let rest = q.foreign_rest.get(i).copied().unwrap_or(1.0);
+        if (0..i).any(|j| {
+            (q.foreign_lambdas[j] - lam).abs() < 1.0e-12
+                && (q.foreign_rest.get(j).copied().unwrap_or(1.0) - rest).abs() < 1.0e-12
+        }) {
+            return err(format!("duplicate [foreign_lambdas] entry {}", i + 1));
         }
     }
 
@@ -969,6 +975,11 @@ impl QdynInput {
     /// REST2 scale of the Q atoms (`1.0` when unset).
     pub fn rest_scale_value(&self) -> f64 {
         self.rest_scale.unwrap_or(1.0)
+    }
+
+    /// Whether the source or any foreign target uses nonunit REST2 scaling.
+    pub fn uses_rest2(&self) -> bool {
+        self.rest_scale_value() != 1.0 || self.foreign_rest.iter().any(|&v| v != 1.0)
     }
 
     /// Canonical dump, identical in form to `rustfep-input.patch`.

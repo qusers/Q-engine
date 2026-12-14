@@ -7,6 +7,12 @@ the single appendable energy table ([energy-table.md](energy-table.md)).
 Q's habit of writing many files per window is a weakness rustFEP does not
 need to copy. Kernels and numerical results must not change.
 
+For linear FEP with foreign targets, the table uses `softcore_method=none`.
+If the source or any target has a nonunit REST2 scale, use the
+[REST2 table layout and analysis guidance](qgpu-rest-output.md). These
+rows include the source and target scales, use `rest_W_k` instead of `W_k`,
+and are unsuitable for `rustfep bar` or qfep.
+
 ## Decisions (agent, 2026-11-24)
 
 1. **Columns.** A run with `[foreign_lambdas]` adds, after the per-state

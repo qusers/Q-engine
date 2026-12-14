@@ -150,11 +150,7 @@ impl QBonded {
         if self.charmm {
             a = self.qurey_bradley(state, lambda, x, d, morse, a);
         }
-        let t = if rest_full == 1.0 {
-            self.qtorsion(state, lambda, x, d, morse)
-        } else {
-            self.qtorsion_rest(state, lambda, rest_full, x, d, morse)
-        };
+        let t = self.qtorsion(state, lambda, rest_full, x, d, morse);
         let i = self.qimproper(state, lambda, x, d, morse);
         [b, a, t, i]
     }
@@ -326,35 +322,7 @@ impl QBonded {
         e
     }
 
-    fn qtorsion(&self, s: usize, lambda: f64, x: &[f64], d: &mut [f64], m: &MorseState) -> f64 {
-        let mut e = 0.0;
-        for (ip, t) in self.torsions.iter().enumerate() {
-            let ic = t.cod[s];
-            if ic <= 0 {
-                continue;
-            }
-            let p = self.torsion_types[ic as usize - 1];
-            let (gamma, bond) = Self::coupling(&self.torsion_couplings, ip, false, m);
-            let g = Dihedral::new(&t.atoms, x);
-            let arg = p.rmult * g.phi - p.deltor;
-            let (sin, cos) = crate::bonded::sin_cos(arg);
-            let pe = p.fk * (1.0 + cos);
-            e += pe * gamma;
-            let dv = -(p.rmult * p.fk * sin * gamma * lambda);
-            if g.near_plane() {
-                g.apply_planar(&t.atoms, dv, d);
-            } else if self.qgpu_singularity {
-                // Keep Q dev's grouping away from the plane.
-                g.apply_unit(&t.atoms, -dv / g.phi.sin(), d);
-            } else {
-                g.apply(&t.atoms, dv, d);
-            }
-            self.add_morse(bond, pe, d, m);
-        }
-        e
-    }
-
-    fn qtorsion_rest(
+    fn qtorsion(
         &self,
         s: usize,
         lambda: f64,
@@ -364,7 +332,7 @@ impl QBonded {
         m: &MorseState,
     ) -> f64 {
         let mut e = 0.0;
-        let w = lambda * rest_full;
+        let weight = lambda * rest_full;
         for (ip, t) in self.torsions.iter().enumerate() {
             let ic = t.cod[s];
             if ic <= 0 {
@@ -377,19 +345,16 @@ impl QBonded {
             let (sin, cos) = crate::bonded::sin_cos(arg);
             let pe = p.fk * (1.0 + cos);
             e += pe * gamma;
-            let dv = -(p.rmult * p.fk * sin * gamma * w);
-            if self.qgpu_singularity {
-                let sp = g.phi.sin();
-                let dv = if sp.abs() < 1.0e-6 {
-                    let c = if g.scp < 0.0 { -1.0 } else { 1.0 };
-                    p.fk * (p.rmult * p.rmult) * gamma * w * cos / c
-                } else {
-                    -dv / sp
-                };
-                g.apply_unit(&t.atoms, dv, d);
+            let dv = -(p.rmult * p.fk * sin * gamma * weight);
+            if g.near_plane() {
+                g.apply_planar(&t.atoms, dv, d);
+            } else if self.qgpu_singularity {
+                // Keep Q dev's grouping away from the plane.
+                g.apply_unit(&t.atoms, -dv / g.phi.sin(), d);
             } else {
                 g.apply(&t.atoms, dv, d);
             }
+            // The Morse derivative already contains lambda, not the REST2 scale.
             self.add_morse(bond, pe * rest_full, d, m);
         }
         e

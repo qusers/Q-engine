@@ -9,6 +9,9 @@ use rustfep::qnonbonded::QEnergies;
 use rustfep::reference::fixture;
 use rustfep::{fep, input, topology};
 
+#[path = "support/foreign_table.rs"]
+mod foreign_table;
+
 fn near(a: f64, b: f64) {
     assert!((a - b).abs() <= 1e-12 * (1.0 + b.abs()), "{a} != {b}");
 }
@@ -39,7 +42,7 @@ fn state_records_use_the_source_scale_once() {
             states: vec![2.5, 0.25],
         },
         born: vec![3.25, -5.],
-        rest_tor: 10.,
+        rest_tor: Some(10.),
         torsion: 4.9,
         ..Energies::default()
     };
@@ -205,4 +208,142 @@ fn volume_step_logs_and_works_use_one_force_call() {
             assert!(log.lines().any(|l| l == line), "{line}");
         }
     }
+}
+
+#[test]
+fn rest_output_never_falls_back_to_an_unlabelled_energy_file() {
+    let (mut inp, _) = window();
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rest_output");
+    std::fs::create_dir_all(&dir).unwrap();
+    inp.top_file = fixture("benzene_arithmetic_synthetic.top")
+        .display()
+        .to_string();
+    inp.fep_file = fixture("fep/benzene_fep_arithmetic_synthetic.fep")
+        .display()
+        .to_string();
+    inp.foreign_rest.clear();
+    inp.foreign_lambdas.clear();
+    let mut log = vec![];
+    let result = qdyn::run_input(&inp, &dir, &mut log).unwrap();
+    assert_eq!(result.energy_table.len(), 2);
+    let row = &result.energy_table[0];
+    assert_eq!(row.rest.as_ref().unwrap().source, 0.64);
+    assert!(row.foreign.is_none());
+    assert!(!String::from_utf8(log).unwrap().contains("foreign works"));
+    foreign_table::assert_no_energy_files("REST2", &dir);
+
+    inp.foreign_lambdas = vec![0.4, 0.7]; // no foreign_rest means both at scale one
+    let path = dir.join("rest.csv");
+    let opts = qdyn::Options {
+        table: Some(qdyn::TableOutput {
+            path: path.clone(),
+            run: "sample".into(),
+            if_exists: energy_table::IfExists::Replace,
+        }),
+        energy_table: true,
+    };
+    let result = qdyn::run_input_with(&inp, &dir, &mut vec![], opts).unwrap();
+    let frames = result.energy_table;
+    assert_eq!(frames[0].rest.as_ref().unwrap().targets, [1.0, 1.0]);
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        energy_table::header_with_rest(2, 2, false, true)
+            + &energy_table::rows("sample", 1, &frames)
+    );
+    foreign_table::assert_no_energy_files("REST2 with targets", &dir);
+}
+
+#[test]
+fn unit_scales_preserve_foreign_work_and_record_bytes() {
+    // Same Q 998f7498a4 driver and edits as softcore_oracle::c6_c7.
+    let name = "softcore/drv_gapsys_arithmetic_correction";
+    let text = |ext| std::fs::read_to_string(fixture(&format!("{name}.{ext}"))).unwrap();
+    let mut inp = input::parse(&text("inp")).unwrap();
+    let top = topology::read(&fixture("softcore/na_benzene_water_arithmetic.top")).unwrap();
+    let fep = fep::load(&text("fep"), &top).unwrap();
+    let loaded = Loaded {
+        top,
+        fep: Some(fep),
+    };
+    let rows = |inp: &input::QdynInput| {
+        let mut frames = vec![];
+        qdyn::run_loaded(
+            inp,
+            &loaded,
+            Start::Topology,
+            &Outputs::default(),
+            |f| frames.push(qdyn::table_frame(inp, &f)),
+            &mut vec![],
+        )
+        .unwrap();
+        assert!(!frames.is_empty());
+        assert!(frames.iter().all(|f| f.rest.is_none()));
+        if !rustfep::par::fast() {
+            foreign_table::check(
+                name,
+                &frames,
+                &std::fs::read(fixture(&format!("{name}.en"))).unwrap(),
+                &text("en.fhe"),
+            );
+        }
+        energy_table::rows("sample", 1, &frames)
+    };
+    let base = rows(&inp);
+    inp.rest_scale = Some(1.0);
+    inp.foreign_rest = vec![1.0; inp.foreign_lambdas.len()];
+    assert_eq!(base, rows(&inp));
+}
+
+#[test]
+fn pure_rest_targets_allow_repeated_lambda_with_distinct_scales() {
+    let data: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture("windows/benzene_fep_arithmetic_synthetic.json")).unwrap(),
+    )
+    .unwrap();
+    let base_text = data["input"].as_str().unwrap();
+    let pure_rest_text =
+        format!("{base_text}\n[foreign_lambdas]\n0.4\n0.4\n[foreign_rest]\n1.0\n0.64\n");
+    let parsed = input::parse(&pure_rest_text).unwrap();
+    assert_eq!(parsed.foreign_lambdas, [0.4, 0.4]);
+    assert_eq!(parsed.foreign_rest, [1.0, 0.64]);
+
+    let dup_pair_text =
+        format!("{base_text}\n[foreign_lambdas]\n0.4\n0.4\n[foreign_rest]\n0.64\n0.64\n");
+    assert!(input::parse(&dup_pair_text).is_err());
+
+    let (mut inp, loaded) = window();
+    inp.nsteps = 0;
+    inp.rest_scale = Some(0.64);
+    inp.foreign_lambdas = vec![0.4, 0.4];
+    inp.foreign_rest = vec![1.0, 0.64];
+    let fin = qdyn::run_loaded(
+        &inp,
+        &loaded,
+        Start::Topology,
+        &Outputs::default(),
+        |_| {},
+        &mut vec![],
+    )
+    .unwrap();
+    let work = fin.energies.foreign.as_ref().unwrap().work.clone();
+    near(work[1], 0.0);
+
+    let mut target_inp = inp.clone();
+    target_inp.rest_scale = Some(1.0);
+    target_inp.foreign_lambdas.clear();
+    target_inp.foreign_rest.clear();
+    let target_fin = qdyn::run_loaded(
+        &target_inp,
+        &loaded,
+        Start::Topology,
+        &Outputs::default(),
+        |_| {},
+        &mut vec![],
+    )
+    .unwrap();
+    near(
+        work[0],
+        target_fin.energies.totals(&target_inp.lambdas).potential
+            - fin.energies.totals(&inp.lambdas).potential,
+    );
 }

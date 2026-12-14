@@ -251,6 +251,14 @@ fn pair_general(
     (vel, va, (dv_lj + dv_el) * lam)
 }
 
+// The fast inner kernels use a single weight for both forces and exact
+// overlap checks. If REST2 would move an active state across the overlap
+// threshold, keep the physical lambda and the force scale separate in the
+// general kernel. This only happens at near-zero state weights.
+fn needs_unscaled_overlap_check(lambdas: &[f64], rest_half: f64) -> bool {
+    rest_half != 1.0 && lambdas.iter().any(|&l| l > 1e-12 && l * rest_half <= 1e-12)
+}
+
 impl Nonlinear {
     /// Whether the fast Q–ordinary kernel takes partner type `jt`.
     pub(crate) fn fast_qp_type_ok(&self, jt: usize) -> bool {
@@ -292,6 +300,9 @@ impl Nonlinear {
         d: &mut [f64],
         eq: &mut [QEnergies],
     ) {
+        if needs_unscaled_overlap_check(lambdas, rest_half) {
+            return self.qp_energy_rest(qp, sp, list, lambdas, rest_half, x, d, eq);
+        }
         if self.method.beutler() {
             self.qp_fast_impl::<true, true>(qp, sp, list, has_q14, lambdas, rest_half, x, d, eq);
         } else {
@@ -1332,6 +1343,9 @@ impl Nonlinear {
         x: &[f64],
         d: &mut [f64],
     ) -> Vec<(f64, f64)> {
+        if needs_unscaled_overlap_check(lambdas, rest_half) {
+            return self.qw_energy_rest(qp, sp, sv, list, lambdas, rest_half, x, d);
+        }
         let built;
         let tables = match self.fast_qw.get() {
             Some(t) if t.lambdas == lambdas => t,

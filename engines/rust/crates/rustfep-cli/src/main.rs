@@ -3,8 +3,8 @@
 //! `rustfep qdyn input.inp` runs one MD run from a Q input file (see
 //! `rustfep::qdyn`); `rustfep qfep < input > output` runs Q's qfep analysis
 //! (see `rustfep::qfep`): the same interactive input, energy files and
-//! report. `rustfep bar` runs the foreign-work BAR of nonlinear soft-core
-//! runs on energy tables (see `rustfep::foreign_bar`).
+//! report. `rustfep bar` runs foreign-work BAR on energy tables without
+//! REST2 scaling (see `rustfep::foreign_bar`).
 
 use std::io::{Read, Write};
 use std::process::ExitCode;
@@ -18,13 +18,13 @@ usage:
   rustfep qfep [--no-energies-csv] < inputfile.inp > outputfile.out
   rustfep bar TABLE... [-T KELVIN] [--skip N] [--stride N] [-o PREFIX]
 
-qdyn: --energy-table writes every energy frame to one CSV as the run goes. Nonlinear
-soft-core runs ([foreign_lambdas]) write no .en file and always use the table (default
+qdyn: --energy-table writes every energy frame to one CSV as the run goes. Runs with
+[foreign_lambdas] or nonunit REST2 scales write no .en file and use the table (default
 energy_table.csv). Rows are labelled with the energy file's stem (--run overrides); a label
 already in the table is refused unless --continue-run (more sampling, the next part) or
 --replace-run.
 qfep writes energies.csv (Q dev) unless --no-energies-csv (Q main output).
-bar: BAR on the foreign works of energy tables (default -T 298 --skip 100 --stride 1
+bar: BAR on foreign works without REST2 (default -T 298 --skip 100 --stride 1
 -o foreign_bar; writes PREFIX.json and PREFIX.csv).",
         env!("CARGO_PKG_VERSION"),
         rustfep::Q_REVISION
@@ -78,7 +78,7 @@ fn qfep(args: &[String]) -> ExitCode {
     }
 }
 
-/// The energy table of nonlinear soft-core runs without `--energy-table`.
+/// The energy table of foreign-work and REST2 runs without `--energy-table`.
 const DEFAULT_TABLE: &str = "energy_table.csv";
 
 /// `rustfep qdyn input.inp [--energy-table FILE] [--run LABEL]`.
@@ -125,14 +125,14 @@ fn qdyn(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // Nonlinear soft-core runs: the table is their energy output.
+    // Foreign-work and REST2 runs: the table is their energy output.
     if table.is_none() && rustfep::qdyn::writes_table_only(&inp) {
         table = Some(DEFAULT_TABLE.to_string());
     }
     if table.is_none() && (label.is_some() || if_exists != rustfep::energy_table::IfExists::Error) {
         eprintln!(
             "qdyn: --run, --continue-run and --replace-run need --energy-table \
-             (or a nonlinear soft-core run)"
+             (or a foreign-work or REST2 run)"
         );
         return ExitCode::FAILURE;
     }

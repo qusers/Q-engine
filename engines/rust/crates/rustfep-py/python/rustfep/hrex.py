@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 import re
+import warnings
 
 import numpy as np
 
@@ -240,7 +241,13 @@ def free_energy(
     temperature: float,
     skip: int = 0,
 ) -> tuple[float, np.ndarray]:
-    """Total ΔG (kcal/mol) and per-pair BAR ΔG array over adjacent HREX windows."""
+    """BAR ΔG from the first to last window, including any endpoint scaling."""
+    if result.scales[0] != 1.0 or result.scales[-1] != 1.0:
+        warnings.warn(
+            "BAR uses scaled endpoints; this is not the physical state-to-state ΔG",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     beta = 1.0 / (K_B * float(temperature))
     pairs = np.array(
         [bar(*neighbour_work(result, k, skip=skip), beta=beta) for k in range(result.n_windows - 1)],
@@ -289,6 +296,21 @@ def block_free_energy(
     return dg, se, pairs
 
 
+def _validate_windows(windows, scales):
+    n = len(windows)
+    if n < 2:
+        raise ValueError("need at least two windows")
+    if len(scales) != n or any(not (np.isfinite(s) and 0.0 < s <= 1.0) for s in scales):
+        raise ValueError("need one REST2 scale in (0, 1] per window")
+    for k, weights in enumerate(windows):
+        if (len(weights) != 2
+                or not all(np.isfinite(v) and 0.0 <= v <= 1.0 for v in weights)
+                or abs(sum(weights) - 1.0) > 1e-12):
+            raise ValueError(f"window {k} needs two-state lambda weights in [0, 1] summing to one")
+    if len(set(zip(windows, scales))) != n:
+        raise ValueError("replica exchange needs distinct (lambdas, scale) windows")
+
+
 def prepare(engine, windows, steps: int = 5000, scales=None) -> list[Start]:
     """Equilibrate each window briefly outward from the midpoint window.
 
@@ -296,14 +318,10 @@ def prepare(engine, windows, steps: int = 5000, scales=None) -> list[Start]:
     """
     windows = [tuple(float(v) for v in w) for w in windows]
     n = len(windows)
-    if n < 2:
-        raise ValueError("need at least two windows")
     scales = [1.0] * n if scales is None else [float(s) for s in scales]
-    if len(scales) != n:
-        raise ValueError(f"expected {n} scales, got {len(scales)}")
+    _validate_windows(windows, scales)
 
     middle = min(range(n), key=lambda k: abs(windows[k][0] - windows[k][1]))
-    origin = engine.get_state()
     engine.update_config(
         energy=0,
         energy_file="",
@@ -313,7 +331,8 @@ def prepare(engine, windows, steps: int = 5000, scales=None) -> list[Start]:
     )
     starts = {}
     for order in (range(middle, n), range(middle - 1, -1, -1)):
-        engine.set_state(starts[middle].state if middle in starts else origin)
+        if order and middle in starts:
+            engine.set_state(starts[middle].state)
         for k in order:
             engine.update_config(steps=int(steps), lambdas=windows[k], rest_scale=scales[k])
             engine.run()
@@ -330,7 +349,7 @@ def _engine_temperature(eng) -> float:
     raise ValueError("cannot determine temperature from engine; pass temperature=...")
 
 
-def _block_samples(result, expected_frames: int) -> tuple[np.ndarray, np.ndarray]:
+def _block_samples(result, expected_frames: int, n_targets: int) -> tuple[np.ndarray, np.ndarray]:
     """Extract (q_energy, foreign_work) of one block, appending the final frame when
     qdyn sampled steps 1..block-1 inside the loop and step `block` in final_*.
     """
@@ -343,13 +362,18 @@ def _block_samples(result, expected_frames: int) -> tuple[np.ndarray, np.ndarray
     ffw = np.asarray(result.final_foreign_work, dtype=np.float64)
     q = result.q_energy
     fq = np.asarray(result.final_q, dtype=np.float64)
+    if ffw.shape != (n_targets,) or not np.isfinite(ffw).all():
+        raise ValueError("invalid final foreign work for HREX")
     if fw is None or len(fw) == 0:
-        return fq[None, :], ffw[None, :]
-    fw = np.asarray(fw, dtype=np.float64)
-    q = np.asarray(q, dtype=np.float64)
-    if len(fw) == expected_frames - 1:
-        fw = np.vstack([fw, ffw[None, :]])
-        q = np.vstack([q, fq[None, :]])
+        fw, q = ffw[None, :], fq[None, :]
+    else:
+        fw = np.asarray(fw, dtype=np.float64)
+        q = np.asarray(q, dtype=np.float64)
+        if len(fw) == expected_frames - 1:
+            fw = np.vstack([fw, ffw[None, :]])
+            q = np.vstack([q, fq[None, :]])
+    if fw.shape != (expected_frames, n_targets) or not np.isfinite(fw).all():
+        raise ValueError("incomplete or nonfinite HREX foreign work")
     return q, fw
 
 
@@ -386,13 +410,9 @@ def hrex(
 
     windows = list(windows)
     n = len(windows)
-    if n < 2:
-        raise ValueError("replica exchange needs at least two windows")
-
     lambdas = [tuple(float(v) for v in w.lambdas) for w in windows]
     scales = [float(getattr(w, "scale", 1.0)) for w in windows]
-    if len(set(zip(lambdas, scales))) != n:
-        raise ValueError("replica exchange needs distinct (lambdas, scale) windows")
+    _validate_windows(lambdas, scales)
 
     states = [w.state for w in windows]
     target_indices = [tuple(j for j in (k - 1, k, k + 1) if 0 <= j < n) for k in range(n)]
@@ -403,6 +423,8 @@ def hrex(
         if len(engine) != n:
             raise ValueError(f"expected {n} engines, got {len(engine)}")
         engines = list(engine)
+        if len({id(e) for e in engines}) != n:
+            raise ValueError("each HREX window needs a distinct engine")
         per_window = True
     elif hasattr(engine, "copy"):
         engines = [engine.copy() for _ in range(n)]
@@ -462,7 +484,7 @@ def hrex(
                 )
             res = eng.run()
             states[k] = eng.get_state()
-            q_blk, fw_blk = _block_samples(res, expected_frames)
+            q_blk, fw_blk = _block_samples(res, expected_frames, len(target_indices[k]))
             parts[k].append(q_blk)
             works[k].append(fw_blk)
             final_works[k] = np.asarray(res.final_foreign_work, dtype=np.float64)
@@ -476,6 +498,10 @@ def hrex(
                 col_fwd = target_indices[k].index(k + 1)
                 col_rev = target_indices[k + 1].index(k)
                 du = swap_energy(final_works[k][col_fwd], final_works[k + 1][col_rev])
+                if not np.isfinite(du):
+                    raise RuntimeError(
+                        f"non-finite HREX swap energy between windows {k} and {k + 1}: {du}"
+                    )
                 tried[k] += 1
                 if du <= 0.0 or rng.random() < swap_probability(du, beta):
                     accepted[k] += 1

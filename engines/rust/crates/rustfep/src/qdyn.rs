@@ -251,6 +251,8 @@ pub fn run_input_with(
         restart: Some(path(&inp.xfin_file)),
     };
     let mut table = Vec::new();
+    // A REST2 run cannot fall back to a scale-blind .en file.
+    let collect = opts.energy_table || (opts.table.is_none() && inp.uses_rest2());
     let (nstates, ntargets) = (inp.lambdas.len(), table_targets(inp));
     let neq = inp.lambda_scaling.is_some();
     if let Some(t) = &opts.table {
@@ -280,7 +282,7 @@ pub fn run_input_with(
                 Err(e) => table_error = Some(e),
             }
         }
-        if opts.energy_table {
+        if collect {
             table.push(frame);
         }
     };
@@ -292,16 +294,14 @@ pub fn run_input_with(
     Ok(summary)
 }
 
-/// Whether the run's energies go only to the energy table: nonlinear
-/// soft-core runs with energy output (these need `[foreign_lambdas]`)
-/// write no `.en` file (docs/foreign-work-table.md, decision 2).
+/// Q's `.en` has no slots for foreign work or REST2 scales. Only the
+/// energy table can identify these Hamiltonians (docs/qgpu-rest-output.md).
 pub fn writes_table_only(inp: &QdynInput) -> bool {
-    inp.iene_cycle > 0 && !inp.foreign_lambdas.is_empty()
+    inp.iene_cycle > 0 && (inp.uses_rest2() || !inp.foreign_lambdas.is_empty())
 }
 
 /// The energy-table record of an energy frame (docs/energy-table.md),
-/// with the foreign works of nonlinear soft-core runs and the switching
-/// state of NEQ runs.
+/// with foreign works, REST2 scales or the switching state of NEQ runs.
 pub fn table_frame(inp: &QdynInput, f: &Frame<'_>) -> crate::energy_table::Frame {
     let time_ps = f.istep as f64 * (inp.dt / input::time_unit()) / 1000.0;
     let mut frame = crate::energy_table::Frame::new(
@@ -341,6 +341,12 @@ pub fn table_frame(inp: &QdynInput, f: &Frame<'_>) -> crate::energy_table::Frame
             }
             _ => ("none", Vec::new()),
         };
+        if frame.rest.is_some() || fw.rest.iter().any(|r| r.is_scaled()) {
+            frame.rest = Some(crate::energy_table::RestScales {
+                source: f.energies.rest_scale.full,
+                targets: fw.rest.iter().map(|r| r.full).collect(),
+            });
+        }
         frame.foreign = Some(crate::energy_table::ForeignWork {
             method: method.into(),
             parameters,
@@ -561,9 +567,8 @@ pub fn run_loaded_configured(
     } else {
         None
     };
-    // Nonlinear soft-core runs: the energy table (built by `on_frame`) is
-    // the only energy output; no `.en` and no Q branch `.fhe` sidecar
-    // (docs/foreign-work-table.md).
+    // REST2 or foreign work: the energy table (built by `on_frame`) is
+    // the only energy output; no `.en` and no Q branch `.fhe` sidecar.
     let table_only = writes_table_only(inp);
     let mut ene = match (inp.iene_cycle > 0 && !table_only, &outputs.energy) {
         (true, Some(file)) => Some(create(file)?),
@@ -579,9 +584,16 @@ pub fn run_loaded_configured(
         } else {
             "Linear FEP"
         };
+        let data = if inp.foreign_lambdas.is_empty() {
+            "REST2 energies"
+        } else if inp.uses_rest2() {
+            "REST2 energies and foreign works"
+        } else {
+            "energies and foreign works"
+        };
         writeln!(
             log,
-            "{method}: energies and foreign works go to the energy table; \
+            "{method}: {data} go to the energy table; \
              no energy file {} is written",
             inp.ene_file.as_deref().unwrap_or_default()
         )
@@ -936,7 +948,7 @@ pub fn run_loaded_configured(
         qgpu_log::temperature(log, &sys, &v, &t).map_err(logerr)?;
         let frame = if let Some(mut e) = observed {
             let mut eq = q_state_energies(&e, &sys.lambdas);
-            if volume && (sys.rest_scale.is_scaled() || sys.foreign.is_some()) {
+            if volume && (sys.rest_scale().is_scaled() || sys.foreign.is_some()) {
                 // Use the same pre-integration force call for every column,
                 // including the foreign work. MC still updates x and the box.
                 summary

@@ -99,6 +99,15 @@ impl Frames {
         }
         d.set_item("n_states", self.nstates)?;
         let fw = self.frames.first().and_then(|f| f.foreign.as_ref());
+        // The scale list and target order are fixed for the run, including
+        // the final frame when there are no intermediate energy samples.
+        let rest = self.frames.first().and_then(|f| f.rest.as_ref());
+        d.set_item("rest_scale", rest.map_or(1.0, |r| r.source))?;
+        let scales = rest.map_or_else(
+            || vec![1.0; fw.map_or(0, |w| w.targets.len())],
+            |r| r.targets.clone(),
+        );
+        d.set_item("foreign_rest", PyBytes::new(py, &le_bytes(&scales)))?;
         d.set_item("softcore_method", fw.map(|f| f.method.clone()))?;
         d.set_item("softcore_parameters", fw.map(|f| f.parameters.clone()))?;
         d.set_item(
@@ -230,6 +239,11 @@ impl NativeEngine {
     #[getter]
     fn n_states(&self) -> usize {
         self.nstates
+    }
+
+    #[getter]
+    fn has_rest(&self) -> bool {
+        self.inp.uses_rest2()
     }
 
     #[getter]
@@ -424,7 +438,7 @@ impl NativeEngine {
                 let mut sys = qdyn::system_at(&self.inp, &self.loaded, &self.state)?;
                 sys.make_pair_lists(&self.state.x);
                 let (mut e, d) = sys.pot_energy(istep, &self.state.x);
-                if sys.foreign.is_some() {
+                if sys.foreign().is_some() {
                     e.foreign = Some(sys.foreign_row(istep, &self.state.x, &e)?);
                 }
                 let eq = q_state_energies(&e, &sys.lambdas);
@@ -628,11 +642,11 @@ fn read_energy_file<'py>(
 }
 
 /// The energy table's header line for `n_states` states and `n_targets`
-/// foreign targets, with the NEQ columns if `neq` (with newline).
+/// foreign targets, with NEQ or REST2 columns when requested (with newline).
 #[pyfunction]
-#[pyo3(signature = (n_states, n_targets = 0, neq = false))]
-fn table_header(n_states: usize, n_targets: usize, neq: bool) -> String {
-    energy_table::header_with(n_states, n_targets, neq)
+#[pyo3(signature = (n_states, n_targets = 0, neq = false, rest = false))]
+fn table_header(n_states: usize, n_targets: usize, neq: bool, rest: bool) -> String {
+    energy_table::header_with_rest(n_states, n_targets, neq, rest)
 }
 
 /// `rustfep::foreign_bar` on energy tables `(name, text)`: the result as
@@ -771,8 +785,10 @@ fn parse_inp<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("trajectory_file", q.trj_file.as_deref().unwrap_or(""))?;
     d.set_item("final_file", q.xfin_file.as_str())?;
     d.set_item("trajectory_atoms", q.trajectory_mask.join("\n"))?;
+    d.set_item("rest_scale", q.rest_scale_value())?;
     d.set_item("lambdas", q.lambdas)?;
     d.set_item("foreign_lambdas", q.foreign_lambdas)?;
+    d.set_item("foreign_rest", q.foreign_rest)?;
     let seq: Vec<_> = q
         .sequence_restraints
         .iter()

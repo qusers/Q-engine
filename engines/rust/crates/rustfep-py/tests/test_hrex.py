@@ -449,6 +449,26 @@ def test_round_trips_counting():
     assert int(trips.sum()) == 4
 
 
+def test_nonfinite_swap_energy_raises():
+    class _NanEngine(_HarmonicToyEngine):
+        def run(self):
+            res = super().run()
+            res.final_foreign_work = np.full_like(res.final_foreign_work, np.nan)
+            return res
+
+    eng = _NanEngine()
+    starts = [
+        hrex.Start((1.0, 0.0), eng.get_state(), 1.0),
+        hrex.Start((0.0, 1.0), eng.get_state(), 1.0),
+    ]
+    try:
+        hrex.hrex(eng, starts, cycles=1, block=1, energy=1, seed=0)
+    except (ValueError, RuntimeError):
+        pass
+    else:
+        raise AssertionError("expected error on non-finite foreign work")
+
+
 def main():
     try:
         import pytest

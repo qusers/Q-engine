@@ -1623,7 +1623,7 @@ impl Nonlinear {
     /// `H(targets[k], target_rest[k], x) - H(source, source_rest, x)` from the
     /// raw per-state energies and `e.rest_tor` of the current evaluation.
     #[allow(clippy::too_many_arguments)]
-    pub fn correction_work_rest(
+    pub(crate) fn correction_work_rest(
         &self,
         qp: &QPairs,
         sp: &SolutePairs,
@@ -1633,6 +1633,7 @@ impl Nonlinear {
         source: &[f64],
         source_rest: RestScale,
         e: &Energies,
+        rest_tor: f64,
         targets: &[f64],
         target_rest: &[RestScale],
         x: &[f64],
@@ -1657,7 +1658,7 @@ impl Nonlinear {
         (0..targets.len())
             .map(|k| {
                 let tr = target_rest[k];
-                let lin = (tr.full - source_rest.full) * e.rest_tor
+                let lin = (tr.full - source_rest.full) * rest_tor
                     + ((1.0 - targets[k]) * e.state_energy(0, tr) - source[0] * s0)
                     + (targets[k] * e.state_energy(1, tr) - source[1] * s1);
                 lin + corr[k]

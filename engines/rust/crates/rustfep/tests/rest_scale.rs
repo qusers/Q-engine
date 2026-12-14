@@ -24,7 +24,7 @@ use rustfep::topology::{
 /// - atoms 1..=5 (0-based 0..5): Q chain 0-1-2-3-4
 /// - atom 6 (0-based 5): extra unbonded Q atom (non-1-4 Q–Q pairs with 0..4)
 /// - atoms 7..=10 (0-based 6..10): ordinary solute chain 4-6-7-8-9 (6, 7, 8 are
-///   1..3 bonds from Q4 -> near-Q in `QPairs::qq`; 9 is 4 bonds from Q4 -> in `qp_list`)
+///   6 and 7 are in `QPairs::qq`; 8 (1–4) and 9 are in `qp_list`)
 /// - atoms 11..=16 (0-based 10..16): 2 SPC water molecules
 fn build_topology(geometric: bool) -> Topology {
     let (a_c, b_c) = if geometric {
@@ -617,7 +617,7 @@ fn r2_scaled_components_match_s_and_sqrt_s() {
 
                 // Ensure scaled components are nonzero so checks are non-vacuous.
                 assert!(
-                    es.rest_tor.abs() > 1e-3,
+                    es.rest_tor.unwrap().abs() > 1e-3,
                     "expected nonzero 4-Q topology torsion"
                 );
                 assert!(t1.q[2].abs() > 1e-3, "expected nonzero Q torsion");
@@ -636,11 +636,11 @@ fn r2_scaled_components_match_s_and_sqrt_s() {
                 );
 
                 // 4-Q topology torsion scales by s; mixed and P torsions stay unscaled.
-                let non_rest_tor = e1.torsion - es.rest_tor;
+                let non_rest_tor = e1.torsion - es.rest_tor.unwrap();
                 check_rel(
                     "topology torsion",
                     es.torsion,
-                    non_rest_tor + s * es.rest_tor,
+                    non_rest_tor + s * es.rest_tor.unwrap(),
                 );
 
                 // Q bonded: bond/angle/improper unscaled, torsion scaled by s.
@@ -682,7 +682,6 @@ fn r2_scaled_components_match_s_and_sqrt_s() {
 
 #[test]
 fn r2_forces_match_central_finite_differences() {
-    let h = 1.0e-6;
     let s = 0.36; // sqrt(s) = 0.6 exact
     for (mode, geometric) in [
         (Mode::Linear, false),
@@ -708,34 +707,83 @@ fn r2_forces_match_central_finite_differences() {
                 "correction",
                 fast,
             );
-            // Q's frozen-field LRF is non-conservative by design (E_lrf = ½ Σ q_i φ_i
-            // while F_i = -q_i ∇φ_i, missing the frozen reciprocal ½ Σ_{j≠i} q_j ∂φ_j/∂x_i),
-            // and LRF skips Q atoms so it is untouched by REST2 (verified separately in
-            // r2_scaled_components_match_s_and_sqrt_s). Turn LRF off for finite differences.
-            sys.rc_lrf = None;
-            let mut x = top.xtop.clone();
-            sys.make_pair_lists(&x);
-            let (_, grad) = sys.pot_energy(0, &x);
-            for k in 0..x.len() {
-                let x0 = x[k];
-                x[k] = x0 + h;
-                let up = sys.pot_energy(0, &x).0.totals(&sys.lambdas).potential;
-                x[k] = x0 - h;
-                let um = sys.pot_energy(0, &x).0.totals(&sys.lambdas).potential;
-                x[k] = x0;
-                let fd = (up - um) / (2.0 * h);
-                let tol = 1.0e-7 * (1.0 + grad[k].abs());
-                assert!(
-                    (grad[k] - fd).abs() <= tol,
-                    "mode={mode:?} geometric={geometric} fast={fast} coord {k} \
-                     (atom {} axis {}): analytic {:e}, fd {:e}, diff {:e}",
-                    k / 3,
-                    k % 3,
-                    grad[k],
-                    fd,
-                    (grad[k] - fd).abs()
-                );
+            check_cartesian_gradient(&mut sys, &top, mode, geometric, fast);
+        }
+    }
+}
+
+fn check_cartesian_gradient(
+    sys: &mut System,
+    top: &Topology,
+    mode: Mode,
+    geometric: bool,
+    fast: bool,
+) {
+    let h = 1.0e-6;
+    // Q's frozen-field LRF is non-conservative by design (E_lrf = ½ Σ q_i φ_i
+    // while F_i = -q_i ∇φ_i, missing the frozen reciprocal ½ Σ_{j≠i} q_j ∂φ_j/∂x_i),
+    // and LRF skips Q atoms so it is untouched by REST2 (verified separately in
+    // r2_scaled_components_match_s_and_sqrt_s). Turn LRF off for finite differences.
+    sys.rc_lrf = None;
+    let mut x = top.xtop.clone();
+    sys.make_pair_lists(&x);
+    let (_, grad) = sys.pot_energy(0, &x);
+    for k in 0..x.len() {
+        let x0 = x[k];
+        x[k] = x0 + h;
+        let up = sys.pot_energy(0, &x).0.totals(&sys.lambdas).potential;
+        x[k] = x0 - h;
+        let um = sys.pot_energy(0, &x).0.totals(&sys.lambdas).potential;
+        x[k] = x0;
+        let fd = (up - um) / (2.0 * h);
+        let tol = 1.0e-7 * (1.0 + grad[k].abs());
+        assert!(
+            (grad[k] - fd).abs() <= tol,
+            "mode={mode:?} geometric={geometric} fast={fast} coord {k} \
+             (atom {} axis {}): analytic {:e}, fd {:e}, diff {:e}",
+            k / 3,
+            k % 3,
+            grad[k],
+            fd,
+            (grad[k] - fd).abs()
+        );
+    }
+}
+
+#[test]
+fn r2_mixed_changed_torsion_and_foreign_morse_state() {
+    // QGPU cd32f09f cpu_bonded_force.cpp: state-indexed terms scale by s,
+    // even when one atom (7) of the changed torsion is outside the Q set.
+    let top = build_topology(false);
+    let text = build_fep(Mode::Gapsys, false, false).replace("2 3 4 5 1 2", "3 4 5 7 1 2");
+    let f = fep::load(&text, &top).unwrap();
+    let scales = [1.0, 0.36, 0.49];
+    for fast in [false, true] {
+        let mut reference = 0.0;
+        for s in [1.0, 0.36] {
+            let input = build_input([0.6, 0.4], Some(s), &[0.0, 0.4, 1.0], &scales, "validate");
+            let inp = input::parse(&input).unwrap();
+            let mut sys = System::try_new(&top, Some(&f), &inp).unwrap();
+            sys.set_fast(fast);
+            let x = &top.xtop;
+            sys.make_pair_lists(x);
+            let (e, _) = sys.pot_energy(1, x);
+            let tor = e.totals(&sys.lambdas).q[2];
+            if s == 1.0 {
+                assert!(tor.abs() > 1e-3);
+                reference = tor;
+                continue;
             }
+            assert!((tor - s * reference).abs() < 1e-12);
+            let before = sys.morse.clone();
+            assert!(before.d_morse_i[0].iter().any(|g| g.abs() > 1e-5));
+            let h = sys.hamiltonian_at_rest(1, x, 0.0, 0.64).unwrap();
+            assert!(h.is_finite());
+            assert_eq!(before, sys.morse);
+            let row = sys.foreign_row(1, x, &e).unwrap();
+            assert!(row.max_difference.unwrap() < 1e-8);
+            assert_eq!(before, sys.morse);
+            check_cartesian_gradient(&mut sys, &top, Mode::Gapsys, false, fast);
         }
     }
 }
@@ -778,7 +826,9 @@ fn r2_foreign_work_matches_energy_difference() {
                 let direct_diffs: Vec<f64> = targets
                     .iter()
                     .zip(&target_rest)
-                    .map(|(&t, &tr)| sys.hamiltonian_at_rest(1, &x_before, t, tr) - source_h)
+                    .map(|(&t, &tr)| {
+                        sys.hamiltonian_at_rest(1, &x_before, t, tr).unwrap() - source_h
+                    })
                     .collect();
                 // Step 1 with energy=1 computes foreign_row in Validate mode
                 // (checking correction vs direct internally) at x_before.
@@ -808,6 +858,116 @@ fn r2_foreign_work_matches_energy_difference() {
             }
         }
     }
+}
+
+#[test]
+fn r2_untracked_torsions_and_invalid_probes() {
+    for fast in [false, true] {
+        let build = |scales: &[f64]| {
+            make_system(
+                Mode::Gapsys,
+                false,
+                [0.6, 0.4],
+                None,
+                &[0.4, 0.7],
+                scales,
+                "correction",
+                fast,
+            )
+        };
+        let (top, mut unit) = build(&[]);
+        let x = &top.xtop;
+        unit.make_pair_lists(x);
+        let (untracked, _) = unit.pot_energy(1, x);
+        assert!(untracked.rest_tor.is_none());
+        let (_, mut sys) = build(&[1., 0.5]);
+        sys.make_pair_lists(x);
+        let err = sys.foreign_row(1, x, &untracked).unwrap_err();
+        assert!(err.contains("all-Q torsion"), "{err}");
+
+        let (e, _) = sys.pot_energy(1, x);
+        assert!(e.rest_tor.unwrap().abs() > 1e-3);
+        let before = (sys.lambdas.clone(), sys.rest_scale(), sys.morse.clone());
+        let work = sys.foreign_row(1, x, &e).unwrap().work[1];
+        let direct = sys.hamiltonian_at_rest(1, x, 0.7, 0.5).unwrap();
+        assert!((work - (direct - e.totals(&sys.lambdas).potential)).abs() < 1e-8);
+        for (t, s) in [
+            (-0.1, 1.),
+            (1.01, 1.),
+            (f64::NAN, 1.),
+            (0., 0.),
+            (0., 1.01),
+            (0., f64::NAN),
+        ] {
+            assert!(sys.hamiltonian_at_rest(1, x, t, s).is_err());
+        }
+        assert!(sys.hamiltonian_at_rest(1, &x[1..], 0., 0.5).is_err());
+        assert!(sys.foreign_row(1, &x[1..], &e).is_err());
+        let mut bad = x.clone();
+        bad[1] = f64::INFINITY;
+        assert!(sys.foreign_row(1, &bad, &e).is_err());
+        assert!(sys.hamiltonian_at_rest(1, &bad, 0., 0.5).is_err());
+        sys.q.as_mut().unwrap().0.nstates = 3;
+        assert!(sys.foreign_row(1, x, &e).is_err());
+        assert!(sys.hamiltonian_at_rest(1, x, 0., 0.5).is_err());
+        sys.q.as_mut().unwrap().0.nstates = 2;
+        sys.lambdas.clear();
+        assert!(sys.foreign_row(1, x, &e).is_err());
+        sys.lambdas = before.0.clone();
+        assert_eq!(
+            (sys.lambdas.clone(), sys.rest_scale(), sys.morse.clone()),
+            before
+        );
+    }
+}
+
+#[test]
+fn r2_reject_metal_before_device_setup() {
+    for (mode, source, target, msg) in [
+        (Mode::Gapsys, 0.5, 1., "REST2"),
+        (Mode::Beutler, 1., 0.5, "REST2"),
+        (Mode::Linear, 1., 1., "linear foreign"),
+    ] {
+        let (_, mut sys) = make_system(
+            mode,
+            false,
+            [0.6, 0.4],
+            Some(source),
+            &[0.4],
+            &[target],
+            "correction",
+            false,
+        );
+        let err = sys.set_metal(true).unwrap_err();
+        assert!(err.contains(msg), "{err}");
+        assert!(!sys.metal());
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn r2_metal_rejects_direct_scaled_probe() {
+    let (top, mut sys) = make_system(
+        Mode::Gapsys,
+        false,
+        [0.6, 0.4],
+        None,
+        &[],
+        &[],
+        "correction",
+        true,
+    );
+    sys.set_metal(true).unwrap();
+    let x = &top.xtop;
+    sys.make_pair_lists(x);
+    let before = (sys.lambdas.clone(), sys.rest_scale(), sys.morse.clone());
+    let err = sys.hamiltonian_at_rest(0, x, 0.7, 0.5).unwrap_err();
+    assert!(err.contains("Metal"), "{err}");
+    assert!(sys.metal());
+    assert_eq!(
+        (sys.lambdas.clone(), sys.rest_scale(), sys.morse.clone()),
+        before
+    );
 }
 
 #[test]
@@ -914,4 +1074,195 @@ fn r2_input_validation_and_rejections() {
         System::try_new(&top, Some(&f_ok), &inp).is_err(),
         "expected REST2 + NEQ rejection"
     );
+}
+
+// Add two 8x8 layers each of ordinary atoms and waters. The original Q
+// atoms, bonds and exclusions keep their indices. All added sites lie in
+// the Q cutoff; each default fast block contains several full Q–P runs
+// and at least four waters.
+fn dense_sphere() -> Topology {
+    let mut t = build_topology(false);
+    t.xtop.truncate(30);
+    t.iac.truncate(10);
+    t.crg.truncate(10);
+    t.charge_groups.truncate(10);
+    t.residues.truncate(1);
+    t.istart_mol.truncate(1);
+    for z in [-9.0, -6.0, 7.0, 10.0] {
+        let water = z > 0.0;
+        for i in 0..64 {
+            let x = 3.0 * (f64::from(i % 8) - 3.5);
+            let y = 3.0 * (f64::from(i / 8) - 3.5);
+            let first = t.iac.len() as i32 + 1;
+            t.xtop.extend([x, y, z]);
+            if water {
+                t.xtop.extend([x + 1.0, y, z, x - 0.333, y + 0.943, z]);
+                t.iac.extend([2, 3, 3]);
+                t.crg.extend([-0.82, 0.41, 0.41]);
+                t.istart_mol.push(first);
+                t.residues.push(Residue {
+                    start: first,
+                    name: "SPC".into(),
+                });
+            } else {
+                t.iac.push(1);
+                t.crg.push(if i % 2 == 0 { 0.1 } else { -0.1 });
+                t.nat_solute += 1;
+                t.ncgp_solute += 1;
+            }
+            t.charge_groups.push(ChargeGroup {
+                iswitch: first,
+                first,
+                last: t.iac.len() as i32,
+            });
+        }
+    }
+    t.nat_pro = t.iac.len();
+    t.heavy = t.iac.iter().map(|&kind| kind != 3).collect();
+    t.cgpatom = (1..=t.nat_pro as i32).collect();
+    t.listex.resize(t.nat_pro, [false; MAX_NBR_RANGE]);
+    t.list14.resize(t.nat_pro, [false; MAX_NBR_RANGE]);
+    if let Boundary::Sphere { excl, .. } = &mut t.boundary {
+        excl.resize(t.nat_pro, false);
+    }
+    t
+}
+
+#[test]
+fn k1_full_blocks_match_exact() {
+    let top = dense_sphere();
+    let x = &top.xtop;
+    let text = build_input(
+        [0.6, 0.4],
+        Some(0.49),
+        &[0.0, 0.4, 1.0],
+        &[1.0, 0.49, 0.81],
+        "validate",
+    )
+    .replace("q_atom 18.0", "q_atom 99.0");
+    let inp = input::parse(&text).unwrap();
+    for mode in [Mode::Linear, Mode::Gapsys, Mode::Beutler] {
+        let f = fep::load(&build_fep(mode, false, false), &top).unwrap();
+        let mut sys = System::try_new(&top, Some(&f), &inp).unwrap();
+        sys.set_fast(false);
+        sys.make_pair_lists(x);
+        let (e, d) = sys.pot_energy(1, x);
+        let exact = sys.foreign_row(1, x, &e).unwrap();
+        sys.set_fast(true);
+        sys.make_pair_lists(x);
+        let kernels = sys.fast_kernels().unwrap();
+        assert!(
+            kernels.qp_runs.is_some_and(|(fast, _)| fast >= 128),
+            "{mode:?} {kernels:?}"
+        );
+        assert!(kernels.qw_fast, "{mode:?} {kernels:?}");
+        let [.., qp, qw] = sys.list_sizes();
+        assert!(qp >= 128 * 6 && qw >= 128, "{mode:?}: {qp} {qw}");
+        let (ef, df) = sys.pot_energy(1, x);
+        let fast = sys.foreign_row(1, x, &ef).unwrap();
+        let pe = e.totals(&sys.lambdas).potential;
+        let pf = ef.totals(&sys.lambdas).potential;
+        assert!(
+            (pf - pe).abs() <= 1e-10 * (1.0 + pe.abs()),
+            "{mode:?}: {pf} vs {pe}"
+        );
+        assert_eq!(d.len(), df.len());
+        for (i, (a, b)) in d.iter().zip(df).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-10 * (1.0 + a.abs()),
+                "{mode:?} d[{i}]: {a} vs {b}"
+            );
+        }
+        for row in [&exact, &fast] {
+            assert!(row.max_difference.unwrap() < 1e-8, "{mode:?}: {row:?}");
+        }
+        for (a, b) in exact.work.iter().zip(fast.work) {
+            assert!((a - b).abs() < 1e-8, "{mode:?}: {a} vs {b}");
+        }
+    }
+}
+
+#[test]
+fn k2_rest_does_not_mask_active_overlaps() {
+    use rustfep::qnonbonded::{QEnergies, QPPair};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let top = build_topology(false);
+    // Atom six is uncharged and has LJ only in the low-weight state.
+    let fep_text = build_fep(Mode::Gapsys, false, false)
+        .replace("[change_atoms]", "DUM 0 0 0 0 0 0 12.0\n[change_atoms]")
+        .replace("6 QA QB", "6 DUM QB")
+        .replace("6 1 1\n", "6 0 1\n");
+    let f = fep::load(&fep_text, &top).unwrap();
+    let lambda = [1.0 - 1.5e-12, 1.5e-12];
+    let inp = input::parse(&build_input(lambda, Some(0.25), &[], &[], "correction")).unwrap();
+    let sys = System::try_new(&top, Some(&f), &inp).unwrap();
+    let qp = &sys.q.as_ref().unwrap().0;
+    let nl = qp.nonlinear.as_ref().unwrap();
+    let p: Vec<_> = (0..6)
+        .map(|iq| QPPair {
+            iq,
+            j: 9,
+            ljcod: 1,
+            qljcod: 1,
+            cgp: 9,
+        })
+        .collect();
+    for fast in [false, true] {
+        for (j, label) in [(9, "Q-protein"), (10, "Q-water")] {
+            let mut x = top.xtop.clone();
+            x.copy_within(15..18, 3 * j);
+            let mut d = vec![0.0; x.len()];
+            let mut eq = [QEnergies::default(); 2];
+            let failure = catch_unwind(AssertUnwindSafe(|| match (j, fast) {
+                (9, false) => nl.qp_energy_rest(qp, &sys.sp, &p, &lambda, 0.5, &x, &mut d, &mut eq),
+                (9, true) => nl.qp_energy_fast_rest(
+                    qp,
+                    &sys.sp,
+                    &p,
+                    &[false; 10],
+                    &lambda,
+                    0.5,
+                    &x,
+                    &mut d,
+                    &mut eq,
+                ),
+                (_, false) => {
+                    nl.qw_energy_rest(qp, &sys.sp, &sys.sv, &[j], &lambda, 0.5, &x, &mut d);
+                }
+                (_, true) => {
+                    nl.qw_energy_fast_rest(qp, &sys.sp, &sys.sv, &[j], &lambda, 0.5, &x, &mut d);
+                }
+            }))
+            .expect_err("REST2 masked an active overlap");
+            let message = failure.downcast_ref::<String>().unwrap();
+            assert!(
+                message.contains(&format!("exact overlap in an active {label}")),
+                "{message}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unsupported_metal_options_fail_before_device_setup() {
+    // Exercise the runtime switch, not just RUSTFEP_METAL at construction:
+    // library clients can enable Metal after creating a CPU System.
+    let top = build_topology(false);
+    let linear = fep::load(&build_fep(Mode::Linear, false, false), &top).unwrap();
+    let gapsys = fep::load(&build_fep(Mode::Gapsys, false, false), &top).unwrap();
+    for (f, options, targets, scales) in [
+        (&linear, "hmr on", &[][..], &[][..]),
+        (&linear, "rest_scale 0.8", &[], &[]),
+        (&linear, "", &[0.4, 0.6], &[]),
+        (&gapsys, "", &[0.4, 0.6], &[1.0, 0.8]),
+    ] {
+        let text = build_input([0.6, 0.4], None, targets, scales, "correction")
+            .replace("[MD]", &format!("[MD]\n{options}"));
+        let inp = input::parse(&text).unwrap();
+        let mut sys = System::try_new(&top, Some(f), &inp).unwrap();
+        let err = sys.set_metal(true).unwrap_err();
+        assert!(err.contains("Metal") && err.contains("CPU"), "{err}");
+        assert!(!sys.metal());
+    }
 }

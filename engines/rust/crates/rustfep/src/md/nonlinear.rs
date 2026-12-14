@@ -52,17 +52,11 @@ pub(super) fn check(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> Resul
             "rest_scale must be finite and in (0, 1], got {rest_val}"
         ));
     }
-    for (i, &v) in inp.foreign_lambdas.iter().enumerate() {
+    for &v in &inp.foreign_lambdas {
         if !(0.0..=1.0).contains(&v) {
             return Err(format!(
                 "[foreign_lambdas] value {v} must be finite and in [0, 1]"
             ));
-        }
-        if inp.foreign_lambdas[..i]
-            .iter()
-            .any(|&t| (t - v).abs() < 1.0e-12)
-        {
-            return Err(format!("duplicate [foreign_lambdas] value {v}"));
         }
     }
     if !inp.foreign_rest.is_empty() && inp.foreign_rest.len() != inp.foreign_lambdas.len() {
@@ -81,8 +75,16 @@ pub(super) fn check(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> Resul
             "[foreign_rest] value {bad} must be finite and in (0, 1]"
         ));
     }
-    let rest_scaled = rest_val != 1.0 || inp.foreign_rest.iter().any(|&v| v != 1.0);
-    if rest_scaled {
+    for (i, &v) in inp.foreign_lambdas.iter().enumerate() {
+        let r = inp.foreign_rest.get(i).copied().unwrap_or(1.0);
+        if (0..i).any(|j| {
+            (inp.foreign_lambdas[j] - v).abs() < 1.0e-12
+                && (inp.foreign_rest.get(j).copied().unwrap_or(1.0) - r).abs() < 1.0e-12
+        }) {
+            return Err(format!("duplicate foreign target (lambda={v}, rest={r})"));
+        }
+    }
+    if inp.uses_rest2() {
         let Some(f) = fep else {
             return Err("REST2 scaling requires a FEP file".into());
         };
@@ -327,6 +329,17 @@ pub(super) fn born(
 }
 
 impl System {
+    /// The targets validated at construction. Changing them requires
+    /// rebuilding the system and its cached lists and torsion selection.
+    pub fn foreign(&self) -> Option<&Foreign> {
+        self.foreign.as_ref()
+    }
+
+    /// The active REST2 scale (one for unscaled dynamics).
+    pub fn rest_scale(&self) -> RestScale {
+        self.rest_scale
+    }
+
     /// Foreign-Hamiltonian works for `istep`, `x` and `e`, when
     /// `[foreign_lambdas]` is active. Leaves the system state unchanged.
     pub fn foreign_work(
@@ -348,6 +361,28 @@ impl System {
             .is_some_and(|fw| fw.rest.iter().any(|r| r.is_scaled()))
     }
 
+    pub(super) fn linear_foreign(&self) -> bool {
+        self.foreign.is_some() && self.q.as_ref().is_none_or(|(qp, _)| qp.nonlinear.is_none())
+    }
+
+    /// Check once per row, not once per target. GPU-resident correction
+    /// uses Q lists only; a direct energy needs the full host lists.
+    fn check_probe(&self, x: &[f64], scaled: bool, direct: bool) -> Result<(), String> {
+        if self.lambdas.len() != 2 || self.q.as_ref().is_none_or(|(qp, _)| qp.nstates != 2) {
+            return Err("Hamiltonian probe requires two Q states and two lambda weights".into());
+        }
+        if x.len() != 3 * self.natom || !x.iter().all(|v| v.is_finite()) {
+            return Err("Hamiltonian probe requires finite coordinates for every atom".into());
+        }
+        if self.metal() && (scaled || (direct && self.gpu_lists_dirty)) {
+            return Err("Metal cannot probe REST2 or use stale host lists; use the CPU".into());
+        }
+        if scaled && (self.neq.is_some() || !self.off_diagonals.is_empty()) {
+            return Err("REST2 probes do not support NEQ or EVB off-diagonals".into());
+        }
+        Ok(())
+    }
+
     /// `write_foreign_hamiltonians` at an energy step: the source→target
     /// works from the positions and energies of this step's `pot_energy`.
     pub fn foreign_row(
@@ -356,10 +391,31 @@ impl System {
         x: &[f64],
         e: &Energies,
     ) -> Result<ForeignRow, String> {
-        let fw = self.foreign.clone().expect("foreign targets");
+        let Some(fw) = self.foreign.clone() else {
+            return Err("foreign work requires configured targets".into());
+        };
+        if e.rest_scale != self.rest_scale {
+            return Err("foreign work requires energies at the source REST2 scale".into());
+        }
+        let has_rest = self.rest_scale.is_scaled() || self.has_foreign_rest();
+        self.check_probe(x, has_rest, fw.mode != ForeignMode::Correction)?;
+        if self.metal() && self.linear_foreign() {
+            return Err("the Metal path does not support linear foreign work; use the CPU".into());
+        }
         let source = [self.lambdas[0], self.lambdas[1]];
+        if !source.iter().all(|v| (0.0..=1.0).contains(v))
+            || (source[0] + source[1] - 1.0).abs() > 1e-12
+        {
+            return Err("foreign work requires lambda weights in [0,1] summing to one".into());
+        }
         let source_h = e.totals(&self.lambdas).potential;
-        let has_rest = self.rest_scale.is_scaled() || fw.rest.iter().any(|r| r.is_scaled());
+        let rest_tor = if has_rest {
+            e.rest_tor
+                .ok_or("foreign work requires the recorded all-Q torsion energy")?
+        } else {
+            // The coefficient of this subtotal is zero for every target.
+            0.0
+        };
         let correction = || -> Vec<f64> {
             let (qp, _) = self.q.as_ref().expect("Q atoms");
             if let Some(nl) = qp.nonlinear.as_ref() {
@@ -391,6 +447,7 @@ impl System {
                         &self.lambdas,
                         self.rest_scale,
                         e,
+                        rest_tor,
                         &fw.targets,
                         &fw.rest,
                         x,
@@ -406,7 +463,7 @@ impl System {
                     .iter()
                     .zip(&fw.rest)
                     .map(|(&t, &tr)| {
-                        (tr.full - sr.full) * e.rest_tor
+                        (tr.full - sr.full) * rest_tor
                             + ((1.0 - t) * e.state_energy(0, tr) - source[0] * s0)
                             + (t * e.state_energy(1, tr) - source[1] * s1)
                     })
@@ -462,23 +519,11 @@ impl System {
         targets: &[f64],
         target_rest: &[RestScale],
     ) -> Vec<f64> {
-        let saved_lam = self.lambdas.clone();
-        let saved_rest = self.rest_scale;
-        self.set_foreign_evaluation(true);
-        let work = targets
+        targets
             .iter()
             .zip(target_rest)
-            .map(|(&t, &r)| {
-                self.lambdas = vec![1.0 - t, t];
-                self.rest_scale = r;
-                let (e, _) = self.pot_energy_at(istep, x, false);
-                e.totals(&self.lambdas).potential - source_h
-            })
-            .collect();
-        self.set_foreign_evaluation(false);
-        self.lambdas = saved_lam;
-        self.rest_scale = saved_rest;
-        work
+            .map(|(&t, &r)| self.probe_energy(istep, x, t, r) - source_h)
+            .collect()
     }
 
     /// Validation: the potential `H(λ, x)` at state-2 weight `target`
@@ -486,8 +531,14 @@ impl System {
     /// general radius path, frozen polarisation statistics), with the
     /// current lists. λ, the NEQ schedule and the radius tables are left
     /// as they were.
+    ///
+    /// # Panics
+    ///
+    /// Requires a two-state system, current host lists and a valid target.
+    /// Use [`Self::hamiltonian_at_rest`] for a checked request.
     pub fn hamiltonian_at(&mut self, istep: usize, x: &[f64], target: f64) -> f64 {
         self.hamiltonian_at_rest(istep, x, target, self.rest_scale.full)
+            .expect("valid two-state Hamiltonian probe")
     }
 
     /// Validation: [`Self::hamiltonian_at`] at both target state-2 weight
@@ -498,17 +549,32 @@ impl System {
         x: &[f64],
         target: f64,
         rest_scale: f64,
-    ) -> f64 {
+    ) -> Result<f64, String> {
+        if !(0.0..=1.0).contains(&target) {
+            return Err("target lambda must be in [0, 1]".into());
+        }
+        if !(rest_scale > 0.0 && rest_scale <= 1.0) {
+            return Err("rest_scale must be in (0, 1]".into());
+        }
+        self.check_probe(x, rest_scale != 1.0, true)?;
+        Ok(self.probe_energy(istep, x, target, RestScale::new(rest_scale)))
+    }
+
+    /// Evaluate a checked target without leaking its lambda-weighted
+    /// coupling gradients to the source state or the next target.
+    fn probe_energy(&mut self, istep: usize, x: &[f64], target: f64, rest: RestScale) -> f64 {
         let saved_lam = self.lambdas.clone();
         let saved_rest = self.rest_scale;
+        let saved_morse = self.morse.clone();
         self.set_foreign_evaluation(true);
         self.lambdas = vec![1.0 - target, target];
-        self.rest_scale = RestScale::new(rest_scale);
+        self.rest_scale = rest;
         let (e, _) = self.pot_energy_at(istep, x, false);
         let h = e.totals(&self.lambdas).potential;
         self.set_foreign_evaluation(false);
         self.lambdas = saved_lam;
         self.rest_scale = saved_rest;
+        self.morse = saved_morse;
         h
     }
 

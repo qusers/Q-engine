@@ -58,6 +58,16 @@ pub fn read_table(text: &str, name: &str) -> Result<Vec<RunSamples>, String> {
     let Some((head, rows)) = records.split_first() else {
         return Err(format!("{name}: empty energy table"));
     };
+    // RunSamples identifies windows by λ alone. Neither a source nor a
+    // target scale may be discarded, even when the self work is zero.
+    if head
+        .iter()
+        .any(|c| c == "rest_scale" || c.starts_with("foreign_rest_") || c.starts_with("rest_W_"))
+    {
+        return Err(format!(
+            "{name}: BAR groups by lambda only; REST2 work requires matching both lambda and scale"
+        ));
+    }
     let col = |c: &str| head.iter().position(|h| h == c);
     let (Some(run), Some(part), Some(step), Some(l1), Some(l2)) = (
         col("run"),

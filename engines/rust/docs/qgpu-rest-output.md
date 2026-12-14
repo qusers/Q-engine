@@ -19,9 +19,41 @@ scales belong in the table, not a sidecar.
 
 See [G5 and N0](qgpu-features.md) and [Foreign work in the energy table](foreign-work-table.md).
 
-## Acceptance criteria
+## Using the outputs
 
-Commit these criteria before evaluating the changes.
+If the source or any target has a scale other than one, `rustfep qdyn`
+writes energy samples to `--energy-table FILE` (default: `energy_table.csv`),
+not to the `.en` name in the input. That name still supplies the default
+run label. The Rust `qdyn::run_input` interface returns the table in
+`Summary.energy_table` when you don't supply a writer. The Python engine
+keeps it in `RunResult`; use `result.append_csv(path, run)` to save it.
+
+- The table records the source's `rest_scale`. Target `k` has state-2 weight
+  `foreign_lambda_k`, scale `foreign_rest_k`, and work `rest_W_k` in kcal/mol.
+  An omitted target scale defaults to **one**, not the source scale.
+- The first scaled run promotes an ordinary table. Existing rows get unit
+  scales for the source and each populated target. Unused target, scale
+  and work cells stay empty. The table keeps this layout on later appends,
+  including unit-scale runs. The usual restrictions on state counts and
+  mixing runs with and without foreign work still apply.
+- In Python, `result.rest_scale` and `result.foreign_rest` describe the
+  Hamiltonians in both the sampled and final work arrays. With no targets,
+  `foreign_rest` is `None`. `Engine.compute()` exposes the same scales.
+- For REST2 or foreign work on a constant-pressure volume step, all energy
+  terms and works come from the force calculation before integration.
+  Unlike Q's ordinary output, the row never mixes these contributions
+  with post-move terms. The move and the integrator are unchanged.
+
+Use the scale-aware in-memory HREX analysis for replica exchange. The
+λ-only BAR reader refuses the entire promoted table. Python qfep and
+`RunResult.write_energy_file` refuse scaled results. The binary records
+from `energy_file_bytes()` are for inspection only on these runs: they
+hold scaled energies but **cannot identify the scales**. Don't pass
+these bytes to qfep. Likewise, don't reuse experimental REST2 tables
+that lack scale columns. They cannot be distinguished from unit-scale
+data.
+
+## Acceptance criteria
 
 - **O1 — State energies.** For a nonunit source scale `s`, Q torsion and
   Q–Q terms scale by `s`, Q–P and Q–W by `sqrt(s)`. Other state terms,

@@ -555,7 +555,8 @@ pub struct Energies {
     pub foreign: Option<ForeignRow>,
     /// Unscaled energy of topology torsions whose four atoms are all Q atoms
     /// (REST2, QGPU PR #144). Included in `torsion` scaled by `rest_scale.full`.
-    pub rest_tor: f64,
+    /// Absent if this run tracked no scaled source or foreign Hamiltonian.
+    pub rest_tor: Option<f64>,
     /// Active REST2 scale of this evaluation (`1.0` when unscaled).
     pub rest_scale: RestScale,
 }
@@ -779,9 +780,9 @@ pub struct System {
     /// Q branch per-state exterior Born energies (empty when off).
     pub born: Vec<f64>,
     /// Q branch foreign-Hamiltonian targets (`[foreign_lambdas]`).
-    pub foreign: Option<Foreign>,
+    pub(crate) foreign: Option<Foreign>,
     /// REST2 Hamiltonian scaling factor (`[MD] rest_scale`, default 1.0).
-    pub rest_scale: RestScale,
+    rest_scale: RestScale,
     /// The opt-in Metal path (`docs/metal.md`): the solute–solute,
     /// solute–water and water–water kernels of the fast mode on the GPU.
     gpu: Option<MetalPairs>,
@@ -2477,8 +2478,20 @@ impl System {
         inp: &QdynInput,
     ) -> Result<(), String> {
         nonlinear::check(top, fep, inp)?;
-        if inp.hmr && !inp.periodic && crate::par::metal() {
-            return Err("the Metal path does not support HMR; use the CPU".into());
+        if !inp.periodic && crate::par::metal() {
+            if inp.hmr {
+                return Err("the Metal path does not support HMR; use the CPU".into());
+            }
+            if inp.uses_rest2() {
+                return Err("the Metal path does not support REST2; use the CPU".into());
+            }
+            if !inp.foreign_lambdas.is_empty()
+                && fep.is_some_and(|f| !f.softcore_method.nonlinear())
+            {
+                return Err(
+                    "the Metal path does not support linear foreign work; use the CPU".into(),
+                );
+            }
         }
         let (masses, _) = crate::hmr::atom_masses(top, fep, inp)?;
         InputRestraints::validate(top, inp)?;

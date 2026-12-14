@@ -13,6 +13,7 @@ runs that pass restart files (docs/python-api.md).
 
 from collections.abc import Sequence
 import os
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -173,30 +174,29 @@ class Engine:
 
     @property
     def temperature(self):
-        return float(_inp.get(self._text, "MD", "temperature") or 0.0)
+        return float(_native.parse_inp(self._text)["temperature"])
 
     @property
     def rest_scale(self):
-        v = _inp.get(self._text, "MD", "rest_scale")
-        return 1.0 if v is None else float(v)
+        return float(_native.parse_inp(self._text)["rest_scale"])
 
     @property
     def foreign_lambdas(self):
-        rows = _inp.section_lines(self._text, "foreign_lambdas") or []
-        return np.array([float(x) for x in " ".join(rows).split()], dtype=np.float64)
+        return np.array(_native.parse_inp(self._text)["foreign_lambdas"], dtype=np.float64)
 
     @property
     def foreign_rest(self):
-        rows = _inp.section_lines(self._text, "foreign_rest") or []
-        return np.array([float(x) for x in " ".join(rows).split()], dtype=np.float64)
+        return np.array(_native.parse_inp(self._text)["foreign_rest"], dtype=np.float64)
 
     def copy(self):
         """An independent Engine sharing the same loaded system, input and current state."""
         eng = object.__new__(type(self))
+        eng._precision = self._precision
         eng._workdir = self._workdir
         eng._native = self._native.clone_engine()
         eng._text = self._text
         eng._write = dict(self._write)
+        eng._memory_restart = self._memory_restart
         eng._runs = self._runs
         eng.last_result = None
         return eng
@@ -390,6 +390,12 @@ class Engine:
             and _inp.get(text, "files", "trajectory") not in (None, _PLACEHOLDER["trajectory"]),
             "final": self._write["final"],
         }
+        if write["energy"] and _interval(text, "energy") > 0 and self._native.has_rest:
+            warnings.warn(
+                "REST2 scales cannot be stored in .en files. No energy file will be written; "
+                "use RunResult.append_csv() to save the energy table.",
+                RuntimeWarning, stacklevel=2,
+            )
         try:
             d = self._native.run(write["energy"], write["trajectory"], write["final"])
         except ValueError as e:

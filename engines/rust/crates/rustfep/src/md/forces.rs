@@ -238,6 +238,8 @@ impl System {
                     rc,
                     Some(&b),
                 ));
+            } else {
+                self.lrf = None;
             }
             return;
         }
@@ -467,6 +469,8 @@ impl System {
         (self.par.pw, self.par.ww) = solvent_rows;
         if self.rc_lrf.is_some() {
             self.lrf = lrf;
+            self.par.lrf_gen += 1;
+        } else if self.lrf.take().is_some() {
             self.par.lrf_gen += 1;
         }
         if let Some(gpu) = &mut self.gpu {
@@ -1033,7 +1037,7 @@ impl System {
             e.improper,
             e.w_improper,
         ] = be;
-        e.rest_tor = rest_tor;
+        e.rest_tor = track_rest_tor.then_some(rest_tor);
         crate::par::profile::add(3, t);
         self.pot_energy_rest(istep, x, &mut d, &mut e);
         (e, d)
@@ -1057,6 +1061,7 @@ impl System {
     ) -> bool {
         if self.gpu.is_none()
             || self.pbc.is_some()
+            || self.linear_foreign()
             || !(self.metal_full_forces && self.metal_q && self.metal_bonded)
             || (!allow_c1 && self.neq.is_some())
             || self.min_bonded_only
@@ -3414,11 +3419,12 @@ impl System {
         }
         self.par.fast_bufs = bufs;
         let mut bonded = [0.0f64; 8];
+        let mut rest_tor = 0.0f64;
         for o in &outs[..nb] {
             for (a, v) in bonded.iter_mut().zip(o.bonded) {
                 *a += v;
             }
-            e.rest_tor += o.rest_tor;
+            rest_tor += o.rest_tor;
             let o = &o.e;
             e.lrf += o.lrf;
             e.pp_el += o.pp_el;
@@ -3436,6 +3442,7 @@ impl System {
                 a.1 += v.1;
             }
         }
+        e.rest_tor = track_rest_tor.then_some(rest_tor);
         [
             e.bond,
             e.w_bond,
@@ -4006,6 +4013,12 @@ impl System {
         // with repartitioned masses. Reject before constructing the GPU.
         if self.hmr_report.is_some() {
             return Err("the Metal path does not support HMR; use the CPU".into());
+        }
+        if self.rest_scale.is_scaled() || self.has_foreign_rest() {
+            return Err("the Metal path does not support REST2; use the CPU".into());
+        }
+        if self.linear_foreign() {
+            return Err("the Metal path does not support linear foreign work; use the CPU".into());
         }
         if self.pbc.is_some() {
             return Err("the Metal path covers sphere runs only".into());
