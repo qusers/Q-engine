@@ -2323,6 +2323,265 @@ impl Solvent {
         eq
     }
 
+    /// Energy-only fast-mode linear Q–water evaluation across all `nb` parallel
+    /// blocks: hoists 2-wide Q-atom packing once per step and skips all gradient
+    /// calculations and writes while preserving exact bit-identical per-block
+    /// summation order with [`Self::qw_energy_fast`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn qw_energies_only_fast_blocks(
+        &self,
+        sp: &SolutePairs,
+        qp: &QPairs,
+        full_list: &[usize],
+        nb: usize,
+        lambdas: &[f64],
+        x: &[f64],
+    ) -> Vec<(f64, f64)> {
+        let ns = lambdas.len();
+        let mut tot = vec![(0.0, 0.0); ns];
+        if full_list.is_empty() {
+            return tot;
+        }
+        #[cfg(target_arch = "x86_64")]
+        let avx = std::arch::is_x86_feature_detected!("avx");
+        #[cfg(not(target_arch = "x86_64"))]
+        let avx = false;
+        if avx || qp.nonlinear.is_some() || sp.geometric || !qp.fast_qw_spc {
+            let mut scratch_d = vec![0.0; x.len()];
+            for k in 0..nb {
+                let range = crate::par::block_range(full_list.len(), k);
+                let o_qw =
+                    self.qw_energy_fast(sp, qp, &full_list[range], lambdas, x, &mut scratch_d);
+                for s in 0..ns {
+                    tot[s].0 += o_qw[s].0;
+                    tot[s].1 += o_qw[s].1;
+                }
+            }
+            return tot;
+        }
+        let x = x.as_chunks::<3>().0;
+        let (ow, hw) = (self.crg_ow, self.crg_hw);
+
+        struct QwHcE2 {
+            qx: [f64; 2],
+            qy: [f64; 2],
+            qz: [f64; 2],
+            co: [f64; 2],
+            ch: [f64; 2],
+            ao: [f64; 2],
+            bo: [f64; 2],
+        }
+        struct QwScE2 {
+            qx: [f64; 2],
+            qy: [f64; 2],
+            qz: [f64; 2],
+            co: [f64; 2],
+            ch: [f64; 2],
+            ao: [f64; 2],
+            bo: [f64; 2],
+            so: [f64; 2],
+        }
+        struct QwTailE {
+            qx: f64,
+            qy: f64,
+            qz: f64,
+            co: f64,
+            ch: f64,
+            ao: f64,
+            bo: f64,
+            so: f64,
+        }
+
+        let mut hc_pairs: Vec<Vec<QwHcE2>> = Vec::with_capacity(ns);
+        let mut hc_tail: Vec<Option<QwTailE>> = Vec::with_capacity(ns);
+        let mut sc_pairs: Vec<Vec<QwScE2>> = Vec::with_capacity(ns);
+        let mut sc_tail: Vec<Option<QwTailE>> = Vec::with_capacity(ns);
+
+        for s in 0..ns {
+            let (chunks, rem) = qp.fast_qw_hc[s].as_chunks::<2>();
+            let mut ps = Vec::with_capacity(chunks.len());
+            for [a, b] in chunks {
+                let (xa, xb) = (x[a.i], x[b.i]);
+                ps.push(QwHcE2 {
+                    qx: [xa[0], xb[0]],
+                    qy: [xa[1], xb[1]],
+                    qz: [xa[2], xb[2]],
+                    co: [f64::from(ow * a.crg), f64::from(ow * b.crg)],
+                    ch: [f64::from(hw * a.crg), f64::from(hw * b.crg)],
+                    ao: [a.a_o, b.a_o],
+                    bo: [a.b_o, b.b_o],
+                });
+            }
+            hc_pairs.push(ps);
+            hc_tail.push(rem.first().map(|q| {
+                let xq = x[q.i];
+                QwTailE {
+                    qx: xq[0],
+                    qy: xq[1],
+                    qz: xq[2],
+                    co: f64::from(ow * q.crg),
+                    ch: f64::from(hw * q.crg),
+                    ao: q.a_o,
+                    bo: q.b_o,
+                    so: 0.0,
+                }
+            }));
+
+            let (chunks, rem) = qp.fast_qw_sc[s].as_chunks::<2>();
+            let mut ps = Vec::with_capacity(chunks.len());
+            for [a, b] in chunks {
+                let (xa, xb) = (x[a.i], x[b.i]);
+                ps.push(QwScE2 {
+                    qx: [xa[0], xb[0]],
+                    qy: [xa[1], xb[1]],
+                    qz: [xa[2], xb[2]],
+                    co: [f64::from(ow * a.crg), f64::from(ow * b.crg)],
+                    ch: [f64::from(hw * a.crg), f64::from(hw * b.crg)],
+                    ao: [a.a_o, b.a_o],
+                    bo: [a.b_o, b.b_o],
+                    so: [a.sc_o, b.sc_o],
+                });
+            }
+            sc_pairs.push(ps);
+            sc_tail.push(rem.first().map(|q| {
+                let xq = x[q.i];
+                QwTailE {
+                    qx: xq[0],
+                    qy: xq[1],
+                    qz: xq[2],
+                    co: f64::from(ow * q.crg),
+                    ch: f64::from(hw * q.crg),
+                    ao: q.a_o,
+                    bo: q.b_o,
+                    so: q.sc_o,
+                }
+            }));
+        }
+
+        for k in 0..nb {
+            let list = &full_list[crate::par::block_range(full_list.len(), k)];
+            if list.is_empty() {
+                continue;
+            }
+            let mut el2 = vec![[0.0; 2]; ns];
+            let mut vdw2 = vec![[0.0; 2]; ns];
+            let mut el_rem = vec![0.0; ns];
+            let mut vdw_rem = vec![0.0; ns];
+
+            for &j in list {
+                let xw0 = x[j];
+                let xw1 = x[j + 1];
+                let xw2 = x[j + 2];
+                for s in 0..ns {
+                    let mut els = el2[s];
+                    let mut vdws = vdw2[s];
+
+                    for q in &hc_pairs[s] {
+                        for m in 0..2 {
+                            let dx = xw0[0] - q.qx[m];
+                            let dy = xw0[1] - q.qy[m];
+                            let dz = xw0[2] - q.qz[m];
+                            let r2 = 1.0 / (dx * dx + dy * dy + dz * dz);
+                            let r = r2.sqrt();
+                            let vel = q.co[m] * r;
+                            let r6 = r2 * r2 * r2;
+                            let va = q.ao[m] * r6 * r6;
+                            let vb = q.bo[m] * r6;
+                            els[m] += vel;
+                            vdws[m] += va - vb;
+                        }
+                        for m in 0..2 {
+                            let dx = xw1[0] - q.qx[m];
+                            let dy = xw1[1] - q.qy[m];
+                            let dz = xw1[2] - q.qz[m];
+                            let r2 = 1.0 / (dx * dx + dy * dy + dz * dz);
+                            els[m] += q.ch[m] * r2.sqrt();
+                        }
+                        for m in 0..2 {
+                            let dx = xw2[0] - q.qx[m];
+                            let dy = xw2[1] - q.qy[m];
+                            let dz = xw2[2] - q.qz[m];
+                            let r2 = 1.0 / (dx * dx + dy * dy + dz * dz);
+                            els[m] += q.ch[m] * r2.sqrt();
+                        }
+                    }
+                    if let Some(q) = &hc_tail[s] {
+                        let (dx0, dy0, dz0) = (xw0[0] - q.qx, xw0[1] - q.qy, xw0[2] - q.qz);
+                        let (dx1, dy1, dz1) = (xw1[0] - q.qx, xw1[1] - q.qy, xw1[2] - q.qz);
+                        let (dx2, dy2, dz2) = (xw2[0] - q.qx, xw2[1] - q.qy, xw2[2] - q.qz);
+                        let r2_0 = 1.0 / (dx0 * dx0 + dy0 * dy0 + dz0 * dz0);
+                        let r_0 = r2_0.sqrt();
+                        let r_1 = (1.0 / (dx1 * dx1 + dy1 * dy1 + dz1 * dz1)).sqrt();
+                        let r_2 = (1.0 / (dx2 * dx2 + dy2 * dy2 + dz2 * dz2)).sqrt();
+                        let vel0 = q.co * r_0;
+                        let r6 = r2_0 * r2_0 * r2_0;
+                        let va = q.ao * r6 * r6;
+                        let vb = q.bo * r6;
+                        el_rem[s] += vel0 + q.ch * (r_1 + r_2);
+                        vdw_rem[s] += va - vb;
+                    }
+
+                    for q in &sc_pairs[s] {
+                        for m in 0..2 {
+                            let dx = xw0[0] - q.qx[m];
+                            let dy = xw0[1] - q.qy[m];
+                            let dz = xw0[2] - q.qz[m];
+                            let rr = dx * dx + dy * dy + dz * dz;
+                            let r2 = 1.0 / rr;
+                            let r = r2.sqrt();
+                            let rr3 = rr * rr * rr;
+                            let r6 = 1.0 / (rr3 + q.so[m]);
+                            let vel = q.co[m] * r;
+                            let va = q.ao[m] * r6 * r6;
+                            let vb = q.bo[m] * r6;
+                            els[m] += vel;
+                            vdws[m] += va - vb;
+                        }
+                        for m in 0..2 {
+                            let dx = xw1[0] - q.qx[m];
+                            let dy = xw1[1] - q.qy[m];
+                            let dz = xw1[2] - q.qz[m];
+                            let r2 = 1.0 / (dx * dx + dy * dy + dz * dz);
+                            els[m] += q.ch[m] * r2.sqrt();
+                        }
+                        for m in 0..2 {
+                            let dx = xw2[0] - q.qx[m];
+                            let dy = xw2[1] - q.qy[m];
+                            let dz = xw2[2] - q.qz[m];
+                            let r2 = 1.0 / (dx * dx + dy * dy + dz * dz);
+                            els[m] += q.ch[m] * r2.sqrt();
+                        }
+                    }
+                    if let Some(q) = &sc_tail[s] {
+                        let (dx0, dy0, dz0) = (xw0[0] - q.qx, xw0[1] - q.qy, xw0[2] - q.qz);
+                        let (dx1, dy1, dz1) = (xw1[0] - q.qx, xw1[1] - q.qy, xw1[2] - q.qz);
+                        let (dx2, dy2, dz2) = (xw2[0] - q.qx, xw2[1] - q.qy, xw2[2] - q.qz);
+                        let rr0 = dx0 * dx0 + dy0 * dy0 + dz0 * dz0;
+                        let r_0 = (1.0 / rr0).sqrt();
+                        let r_1 = (1.0 / (dx1 * dx1 + dy1 * dy1 + dz1 * dz1)).sqrt();
+                        let r_2 = (1.0 / (dx2 * dx2 + dy2 * dy2 + dz2 * dz2)).sqrt();
+                        let rr3 = rr0 * rr0 * rr0;
+                        let r6 = 1.0 / (rr3 + q.so);
+                        let vel0 = q.co * r_0;
+                        let va = q.ao * r6 * r6;
+                        let vb = q.bo * r6;
+                        el_rem[s] += vel0 + q.ch * (r_1 + r_2);
+                        vdw_rem[s] += va - vb;
+                    }
+
+                    el2[s] = els;
+                    vdw2[s] = vdws;
+                }
+            }
+
+            for s in 0..ns {
+                tot[s].0 += el2[s][0] + el2[s][1] + el_rem[s];
+                tot[s].1 += vdw2[s][0] + vdw2[s][1] + vdw_rem[s];
+            }
+        }
+        tot
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn qw_energy(
         &self,
