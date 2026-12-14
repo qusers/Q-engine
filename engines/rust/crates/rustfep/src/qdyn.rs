@@ -23,8 +23,9 @@
 //! `inv_boxl`, which stays the topology's until a volume move. With
 //! `constant_pressure`, `MC_volume` runs after the update of every step
 //! with `mod(istep, volume_change) == 0`, `istep > 0`, before the outputs;
-//! that step's energy frame holds the Q-state energies of the kept
-//! `new_potential`, with `total` and the Q bonded terms from `pot_energy`.
+//! Q keeps `new_potential` energies except for `total` and the Q bonded
+//! terms from `pot_energy`. REST2 and foreign-work runs instead report the
+//! entire `pot_energy` frame to keep the energy and work coordinates equal.
 //! `control_box` with put-back is refused (Q main's qdyn crashes on it).
 //!
 //! With `force_rms`, Q's `SUM` line (energies and RMS force) follows each
@@ -338,7 +339,7 @@ pub fn table_frame(inp: &QdynInput, f: &Frame<'_>) -> crate::energy_table::Frame
             Some(fep::SoftcoreMethod::Beutler { alpha_lj, alpha_c }) => {
                 ("beutler", vec![alpha_lj, alpha_c])
             }
-            _ => ("", Vec::new()),
+            _ => ("none", Vec::new()),
         };
         frame.foreign = Some(crate::energy_table::ForeignWork {
             method: method.into(),
@@ -569,9 +570,18 @@ pub fn run_loaded_configured(
         _ => None,
     };
     if table_only && outputs.energy.is_some() {
+        let method = if loaded
+            .fep
+            .as_ref()
+            .is_some_and(|f| f.softcore_method.nonlinear())
+        {
+            "Nonlinear soft-core"
+        } else {
+            "Linear FEP"
+        };
         writeln!(
             log,
-            "Nonlinear soft-core: energies and foreign works go to the energy table; \
+            "{method}: energies and foreign works go to the energy table; \
              no energy file {} is written",
             inp.ene_file.as_deref().unwrap_or_default()
         )
@@ -926,7 +936,13 @@ pub fn run_loaded_configured(
         qgpu_log::temperature(log, &sys, &v, &t).map_err(logerr)?;
         let frame = if let Some(mut e) = observed {
             let mut eq = q_state_energies(&e, &sys.lambdas);
-            if volume {
+            if volume && (sys.rest_scale.is_scaled() || sys.foreign.is_some()) {
+                // Use the same pre-integration force call for every column,
+                // including the foreign work. MC still updates x and the box.
+                summary
+                    .volume_moves
+                    .push(sys.mc_volume(&mut x, &mut e.clone())?);
+            } else if volume {
                 let stale = eq;
                 summary.volume_moves.push(sys.mc_volume(&mut x, &mut e)?);
                 eq = q_state_energies(&e, &sys.lambdas);
@@ -1029,7 +1045,10 @@ pub fn run_loaded_configured(
     }
     qgpu_log::md_loop(log, start.elapsed().as_secs_f64() * 1000.0, nsteps).map_err(logerr)?;
     sys.make_pair_lists(&x);
-    let (e, d) = sys.pot_energy(nsteps, &x);
+    let (mut e, d) = sys.pot_energy(nsteps, &x);
+    if sys.foreign.is_some() {
+        e.foreign = Some(sys.foreign_row(nsteps, &x, &e)?);
+    }
     let eq = q_state_energies(&e, &sys.lambdas);
     qgpu_log::energies(log, Block::Final, &e, &eq, &sys.lambdas, &sys, &t).map_err(logerr)?;
     work_line(log, nsteps, &sys).map_err(logerr)?;

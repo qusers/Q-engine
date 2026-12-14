@@ -197,6 +197,11 @@ pub struct QdynInput {
     /// state-2 weights) of the same branch.
     pub foreign_mode: ForeignMode,
     pub foreign_lambdas: Vec<f64>,
+    /// QGPU PR #144 REST2 scaling of the Q atoms (`[MD] rest_scale` in (0, 1],
+    /// `None` = 1.0 off) and `[foreign_rest]` (one scale per `[foreign_lambdas]`
+    /// entry; empty = all 1.0).
+    pub rest_scale: Option<f64>,
+    pub foreign_rest: Vec<f64>,
     pub nb_cycle: i32,
     pub iout_cycle: i32,
     pub itemp_cycle: i32,
@@ -436,6 +441,15 @@ pub fn parse(text: &str) -> R<QdynInput> {
             "VALIDATE" => ForeignMode::Validate,
             m => return err(format!("unknown foreign_hamiltonian_mode: {m}")),
         };
+    }
+    if let Some(line) = line_by_key(&mut prm, "rest_scale") {
+        let s = Records::single(&fstr(&line, 80))
+            .list_upto(1)
+            .ok()
+            .and_then(|v| v.first().and_then(|f| fortran::real8(f).ok()))
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
+            .ok_or_else(|| InputError("rest_scale must be in (0, 1]".into()))?;
+        q.rest_scale = Some(s);
     }
     q.iseed = prm.integer_by_key("random_seed").map_or(1, |v| v as i32);
     match prm.real8_by_key("initial_temperature") {
@@ -695,6 +709,22 @@ pub fn parse(text: &str) -> R<QdynInput> {
             q.foreign_lambdas.push(v);
         }
     }
+    let n_foreign_rest = prm.count("foreign_rest");
+    if n_foreign_rest > 0 {
+        if n_foreign_rest != q.foreign_lambdas.len() {
+            return err("foreign_rest must have one value per [foreign_lambdas] entry");
+        }
+        for i in 1..=n_foreign_rest {
+            let line = fstr(&prm.get_line().unwrap_or_default(), 200);
+            let v = Records::single(&line)
+                .list_upto(1)
+                .ok()
+                .and_then(|v| v.first().and_then(|f| fortran::real8(f).ok()))
+                .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
+                .ok_or_else(|| InputError(format!("invalid [foreign_rest] entry {i}")))?;
+            q.foreign_rest.push(v);
+        }
+    }
 
     for _ in 0..prm.count("sequence_restraints") {
         // `read(text, *, end=, err=) rstseq(i)` with to_center preset to 0:
@@ -936,6 +966,11 @@ const SENTINEL_INT: i64 = -1_234_567_891;
 const SENTINEL_STR: &str = "<unset>";
 
 impl QdynInput {
+    /// REST2 scale of the Q atoms (`1.0` when unset).
+    pub fn rest_scale_value(&self) -> f64 {
+        self.rest_scale.unwrap_or(1.0)
+    }
+
     /// Canonical dump, identical in form to `rustfep-input.patch`.
     pub fn canonical_dump(&self) -> String {
         let mut o = String::new();

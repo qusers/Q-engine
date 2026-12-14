@@ -86,17 +86,18 @@ class RunResult:
     final_tfree_solvent: float
     final_q_terms: np.ndarray    # (n_states, n_q_terms)
     final_system_terms: np.ndarray  # (n_sys_terms,)
-    # nonlinear soft-core runs with [foreign_lambdas] (else None):
+    # runs with [foreign_lambdas] (else None):
     foreign_lambdas: object      # (n_targets,) target state-2 weights
     foreign_work: object         # (n_frames, n_targets) H(target) - H(source), kcal/mol
     final_foreign_work: object   # (n_targets,) H(target) - H(source) of the final state, kcal/mol
-    softcore_method: object      # "gapsys" or "beutler"
-    softcore_parameters: object  # Gapsys (alpha_lj, alpha_q, sigma_q); Beutler (alpha_lj, alpha_c)
+    softcore_method: object      # "gapsys", "beutler", or "none" (linear FEP)
+    softcore_parameters: object  # Gapsys (alpha_lj, alpha_q, sigma_q); Beutler (alpha_lj, alpha_c); ()
     n_steps: int
     stepsize: float              # fs
     log: str = field(repr=False)
     _energy_file: bytes = field(repr=False)
     _frames: object = field(repr=False)
+    final_foreign_work: object = None  # (n_targets,) H(target) - H(source) at final coordinates
     neq_work: object = None      # NEQ ([lambda_scaling]) runs: accumulated work, kcal/mol
     # NEQ runs, per frame (the table's neq_* columns; else None):
     neq_lambda: object = None       # (n_frames,) switched lambda of state 1 at the step
@@ -268,6 +269,8 @@ class FrameEnergies:
     q_terms: np.ndarray          # (n_states, n_q_terms)
     system_terms: np.ndarray     # (n_sys_terms,)
     forces: np.ndarray           # (n_atoms, 3) kcal/(mol Å): minus the gradient
+    foreign_lambdas: object = None  # (n_targets,) target state-2 weights, if configured
+    foreign_work: object = None     # (n_targets,) H(target) - H(source), kcal/mol
     q_term_names: tuple = Q_TERM_NAMES
     system_term_names: tuple = SYSTEM_TERM_NAMES
 
@@ -286,6 +289,8 @@ class FrameEnergies:
             q_terms=f["q"][0],
             system_terms=f["system"][0],
             forces=-grad,
+            foreign_lambdas=(f["foreign_lambdas"][0] if f["n_targets"] else None),
+            foreign_work=(f["foreign_work"][0] if f["n_targets"] else None),
         )
 
 

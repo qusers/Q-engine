@@ -37,6 +37,7 @@ pub(crate) use fast::qw_avx::linear as qw_linear_avx;
 pub(crate) mod qw_replay;
 
 use crate::fep::{Fep, SoftcoreMethod};
+use crate::md::{Energies, RestScale};
 use crate::nonbonded::SolutePairs;
 use crate::qnonbonded::{QEnergies, QPPair, QPairs};
 
@@ -529,6 +530,8 @@ fn water_core(
 #[derive(Debug, Clone, Copy)]
 struct QqStatic {
     s: usize,
+    /// Q atoms in the pair (REST2 factor).
+    n_q: u8,
     i: usize,
     j: usize,
     c12: f64,
@@ -834,8 +837,25 @@ impl Nonlinear {
         d: &mut [f64],
         eq: &mut [crate::qnonbonded::QEnergies],
     ) {
+        self.qq_energy_rest(qp, sp, lambdas, RestScale::default(), x, d, eq);
+    }
+
+    /// REST2-aware [`Self::qq_energy`]: Q–Q pairs scale forces by `rest.full`;
+    /// near-Q–ordinary pairs scale forces by `rest.half`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qq_energy_rest(
+        &self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        lambdas: &[f64],
+        rest: RestScale,
+        x: &[f64],
+        d: &mut [f64],
+        eq: &mut [crate::qnonbonded::QEnergies],
+    ) {
         let x = x.as_chunks::<3>().0;
         let d = d.as_chunks_mut::<3>().0;
+        let scaled = rest.is_scaled();
         for s in 0..self.nstates {
             for p in &qp.qq[s] {
                 let i = qp.iqseq[p.iq];
@@ -890,7 +910,10 @@ impl Nonlinear {
                 {
                     overlap_die("Q-Q/Q-solute");
                 }
-                let dv = (dv_lj + dv_el) * lambdas[s];
+                let mut dv = (dv_lj + dv_el) * lambdas[s];
+                if scaled {
+                    dv *= if p.jq.is_some() { rest.full } else { rest.half };
+                }
                 for k in 0..3 {
                     d[i][k] -= dv * dx[k];
                 }
@@ -914,6 +937,7 @@ impl Nonlinear {
         self.qp_pairs[((iq * self.natyps + jt) * self.nstates + s) * 2 + slot]
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     fn qp_terms(
         &self,
@@ -921,6 +945,7 @@ impl Nonlinear {
         sp: &SolutePairs,
         p: &QPPair,
         lambdas: &[f64],
+        rest_half: f64,
         dx: [f64; 3],
         mut emit: impl FnMut(usize, [f64; 3]),
     ) {
@@ -950,7 +975,10 @@ impl Nonlinear {
             if (ov_lj || ov_q) && lambda > 1.0e-12 && (c12 != 0.0 || c6 != 0.0 || qq != 0.0) {
                 overlap_die("Q-protein");
             }
-            let dv = (dv_lj + dv_el) * lambda;
+            let mut dv = (dv_lj + dv_el) * lambda;
+            if rest_half != 1.0 {
+                dv *= rest_half;
+            }
             emit(s, [dv, vel, va]);
         }
     }
@@ -970,12 +998,29 @@ impl Nonlinear {
         d: &mut [f64],
         eq: &mut [QEnergies],
     ) {
+        self.qp_energy_rest(qp, sp, list, lambdas, 1.0, x, d, eq);
+    }
+
+    /// REST2-aware [`Self::qp_energy`]: scales forces by `rest_half`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn qp_energy_rest(
+        &self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        list: &[QPPair],
+        lambdas: &[f64],
+        rest_half: f64,
+        x: &[f64],
+        d: &mut [f64],
+        eq: &mut [QEnergies],
+    ) {
         let x = x.as_chunks::<3>().0;
         let d = d.as_chunks_mut::<3>().0;
         for p in list {
             let i = qp.iqseq[p.iq];
             let dx = qp_delta(x, i, p.j);
-            self.qp_terms(qp, sp, p, lambdas, dx, |s, t| {
+            self.qp_terms(qp, sp, p, lambdas, rest_half, dx, |s, t| {
                 add_qp_state(t, dx, i, p.j, d, &mut eq[s]);
             });
         }
@@ -984,6 +1029,7 @@ impl Nonlinear {
     /// Evaluate independent pairs on the pool, then replay the pair/state
     /// rows in serial order. In particular the Q atom gets a subtraction,
     /// not an addition with reversed displacement (signed zero matters).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn qp_energy_parallel(
         &self,
@@ -991,6 +1037,23 @@ impl Nonlinear {
         sp: &SolutePairs,
         list: &[QPPair],
         lambdas: &[f64],
+        x: &[f64],
+        d: &mut [f64],
+        eq: &mut [QEnergies],
+        terms: &mut Vec<[f64; 3]>,
+    ) {
+        self.qp_energy_parallel_rest(qp, sp, list, lambdas, 1.0, x, d, eq, terms);
+    }
+
+    /// REST2-aware [`Self::qp_energy_parallel`]: scales forces by `rest_half`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qp_energy_parallel_rest(
+        &self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        list: &[QPPair],
+        lambdas: &[f64],
+        rest_half: f64,
         x: &[f64],
         d: &mut [f64],
         eq: &mut [QEnergies],
@@ -1006,7 +1069,7 @@ impl Nonlinear {
             .with_min_len(128)
             .for_each(|(row, p)| {
                 let dx = qp_delta(x, qp.iqseq[p.iq], p.j);
-                self.qp_terms(qp, sp, p, lambdas, dx, |s, t| row[s] = t);
+                self.qp_terms(qp, sp, p, lambdas, rest_half, dx, |s, t| row[s] = t);
             });
         let d = d.as_chunks_mut::<3>().0;
         for (row, p) in terms.chunks_exact(ns).zip(list) {
@@ -1088,6 +1151,23 @@ impl Nonlinear {
         x: &[f64],
         d: &mut [f64],
     ) -> Vec<(f64, f64)> {
+        self.qw_energy_rest(qp, sp, sv, list, lambdas, 1.0, x, d)
+    }
+
+    /// REST2-aware [`Self::qw_energy`]: scales forces by `rest_half`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn qw_energy_rest(
+        &self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        sv: &crate::solvent::Solvent,
+        list: &[usize],
+        lambdas: &[f64],
+        rest_half: f64,
+        x: &[f64],
+        d: &mut [f64],
+    ) -> Vec<(f64, f64)> {
         let ns = self.nstates;
         let mut eq = vec![(0.0, 0.0); ns];
         let params = self.water_params(qp, sp, sv, lambdas);
@@ -1108,6 +1188,11 @@ impl Nonlinear {
                 for s in 0..ns {
                     let mut vel = [0.0; 3];
                     let mut vlj = [0.0; 3];
+                    let w_force = if rest_half == 1.0 {
+                        lambdas[s]
+                    } else {
+                        lambdas[s] * rest_half
+                    };
                     for site in 0..3 {
                         let w = &params[iq * ns + s][usize::from(site > 0)];
                         let (e_lj, dv_lj, ov_lj) =
@@ -1125,7 +1210,7 @@ impl Nonlinear {
                         }
                         vlj[site] = e_lj;
                         vel[site] = e_el;
-                        dvs[site] += (dv_lj + dv_el) * lambdas[s];
+                        dvs[site] += (dv_lj + dv_el) * w_force;
                     }
                     eq[s].0 = eq[s].0 + vel[0] + vel[1] + vel[2];
                     eq[s].1 = eq[s].1 + vlj[0] + vlj[1] + vlj[2];
@@ -1362,6 +1447,7 @@ impl Nonlinear {
                     .charge_factor(qi / self.sqrt_cc, qj / self.sqrt_cc);
                 out.push(QqStatic {
                     s,
+                    n_q: if p.jq.is_some() { 2 } else { 1 },
                     i: qp.iqseq[p.iq],
                     j: p.j,
                     c12,
@@ -1492,9 +1578,10 @@ impl Nonlinear {
         blocks: bool,
         near: Option<&WorkNear>,
     ) -> Vec<f64> {
-        self.correction_work_impl(
-            qp, sp, sv, qp_list, qw_list, source, totals, targets, x, blocks, true, near,
-        )
+        let corr = self.correction_shape(
+            qp, sp, sv, qp_list, qw_list, source, targets, None, x, blocks, true, near,
+        );
+        Self::combine_work(source, totals, targets, &corr)
     }
 
     /// Identical to [`Self::correction_work`] with `blocks = true` (exact same
@@ -1514,13 +1601,29 @@ impl Nonlinear {
         targets: &[f64],
         x: &[f64],
     ) -> Vec<f64> {
-        self.correction_work_impl(
-            qp, sp, sv, qp_list, qw_list, source, totals, targets, x, true, false, None,
-        )
+        let corr = self.correction_shape(
+            qp, sp, sv, qp_list, qw_list, source, targets, None, x, true, false, None,
+        );
+        Self::combine_work(source, totals, targets, &corr)
     }
 
+    /// The linear part of the work from the source `EQ%total` values plus the
+    /// soft-core radius correction `corr` (Q's expression order).
+    fn combine_work(source: &[f64], totals: &[f64], targets: &[f64], corr: &[f64]) -> Vec<f64> {
+        (0..targets.len())
+            .map(|k| {
+                ((1.0 - targets[k]) - source[0]) * totals[0]
+                    + (targets[k] - source[1]) * totals[1]
+                    + corr[k]
+            })
+            .collect()
+    }
+
+    /// REST2-aware [`Self::correction_work`]: computes
+    /// `H(targets[k], target_rest[k], x) - H(source, source_rest, x)` from the
+    /// raw per-state energies and `e.rest_tor` of the current evaluation.
     #[allow(clippy::too_many_arguments)]
-    fn correction_work_impl(
+    pub fn correction_work_rest(
         &self,
         qp: &QPairs,
         sp: &SolutePairs,
@@ -1528,8 +1631,55 @@ impl Nonlinear {
         qp_list: &[crate::qnonbonded::QPPair],
         qw_list: &[usize],
         source: &[f64],
-        totals: &[f64],
+        source_rest: RestScale,
+        e: &Energies,
         targets: &[f64],
+        target_rest: &[RestScale],
+        x: &[f64],
+        blocks: bool,
+    ) -> Vec<f64> {
+        let corr = self.correction_shape(
+            qp,
+            sp,
+            sv,
+            qp_list,
+            qw_list,
+            source,
+            targets,
+            Some(target_rest),
+            x,
+            blocks,
+            true,
+            None,
+        );
+        let s0 = e.state_energy(0, source_rest);
+        let s1 = e.state_energy(1, source_rest);
+        (0..targets.len())
+            .map(|k| {
+                let tr = target_rest[k];
+                let lin = (tr.full - source_rest.full) * e.rest_tor
+                    + ((1.0 - targets[k]) * e.state_energy(0, tr) - source[0] * s0)
+                    + (targets[k] * e.state_energy(1, tr) - source[1] * s1);
+                lin + corr[k]
+            })
+            .collect()
+    }
+
+    /// The soft-core radius part of the source→target work, per target. With
+    /// `target_rest`, each target's pair weight carries its REST2 factor
+    /// (scaling changes energies, not distances, so every radius and bound
+    /// test below is the unscaled one).
+    #[allow(clippy::too_many_arguments)]
+    fn correction_shape(
+        &self,
+        qp: &QPairs,
+        sp: &SolutePairs,
+        sv: &crate::solvent::Solvent,
+        qp_list: &[crate::qnonbonded::QPPair],
+        qw_list: &[usize],
+        source: &[f64],
+        targets: &[f64],
+        target_rest: Option<&[RestScale]>,
         x: &[f64],
         blocks: bool,
         parallel_blocks: bool,
@@ -1558,6 +1708,11 @@ impl Nonlinear {
         let max_lj: Vec<f64> = (0..ns).map(|s| src_lj[s].max(maxval(&tgt_lj[s]))).collect();
         let max_q: Vec<f64> = (0..ns).map(|s| src_q[s].max(maxval(&tgt_q[s]))).collect();
         let gapsys = !self.method.beutler();
+        // REST2 factor of a one-Q-atom pair (Q–ordinary, Q–water) per target;
+        // exactly 1 (a bitwise no-op) without REST2 targets.
+        let rest_qp: Vec<f64> = (0..nt)
+            .map(|k| target_rest.map_or(1.0, |tr| tr[k].pair(1)))
+            .collect();
         let mut corr = vec![0.0; nt];
         let x3 = x.as_chunks::<3>().0;
         let dist2 = |i: usize, j: usize| {
@@ -1569,6 +1724,7 @@ impl Nonlinear {
         #[allow(clippy::too_many_arguments)]
         let accumulate = |corr: &mut [f64],
                           s: usize,
+                          n_q: u8,
                           c12: f64,
                           c6: f64,
                           qq: f64,
@@ -1597,16 +1753,20 @@ impl Nonlinear {
                 })
             };
             for k in 0..nt {
-                let w = if s == 0 { 1.0 - targets[k] } else { targets[k] };
+                let lam_t = if s == 0 { 1.0 - targets[k] } else { targets[k] };
                 if r2s.iter().any(|&r2| r2 <= 0.0)
-                    && w > 1.0e-12
+                    && lam_t > 1.0e-12
                     && (c12 != 0.0 || c6 != 0.0 || qq != 0.0)
                 {
                     panic!("nonlinear softcore foreign work encountered exact {what} overlap");
                 }
-                if w == 0.0 {
+                if lam_t == 0.0 {
                     continue;
                 }
+                let w = match target_rest {
+                    Some(tr) => lam_t * tr[k].pair(n_q),
+                    None => lam_t,
+                };
                 let (tl, tc) = (tgt_lj[s][k] * sigma, tgt_q[s][k] * qfactor);
                 let mut delta = 0.0;
                 for (n, &r2) in r2s.iter().enumerate() {
@@ -1718,6 +1878,7 @@ impl Nonlinear {
                 accumulate(
                     &mut corr,
                     e.s,
+                    e.n_q,
                     e.c12,
                     e.c6,
                     e.qq,
@@ -1777,9 +1938,11 @@ impl Nonlinear {
                     if gapsys && r2 >= core * core {
                         continue;
                     }
+                    let n_q = if p.jq.is_some() { 2 } else { 1 };
                     accumulate(
                         &mut corr,
                         s,
+                        n_q,
                         c12,
                         c6,
                         qq,
@@ -1875,7 +2038,7 @@ impl Nonlinear {
                     if gapsys && r2 >= core * core {
                         continue;
                     }
-                    accumulate(corr, s, c12, c6, qq, sigma, qfactor, &[r2], "Q-protein");
+                    accumulate(corr, s, 1, c12, c6, qq, sigma, qfactor, &[r2], "Q-protein");
                 }
             }
         };
@@ -1923,6 +2086,7 @@ impl Nonlinear {
                         accumulate(
                             corr,
                             s,
+                            1,
                             o.c12,
                             o.c6,
                             o.qq,
@@ -1937,6 +2101,7 @@ impl Nonlinear {
                         accumulate(
                             corr,
                             s,
+                            1,
                             h.c12,
                             h.c6,
                             h.qq,
@@ -2080,6 +2245,7 @@ impl Nonlinear {
                         if w == 0.0 {
                             continue;
                         }
+                        let w = w * rest_qp[k];
                         let tq2 = bt.tgt_q2[sk];
                         let qd = bt.q_diff[sk];
                         for m in 0..4 {
@@ -2177,6 +2343,7 @@ impl Nonlinear {
                                     accumulate(
                                         corr,
                                         s,
+                                        1,
                                         o.c12,
                                         o.c6,
                                         o.qq,
@@ -2191,6 +2358,7 @@ impl Nonlinear {
                                     accumulate(
                                         corr,
                                         s,
+                                        1,
                                         h.c12,
                                         h.c6,
                                         h.qq,
@@ -2269,6 +2437,7 @@ impl Nonlinear {
                             if w == 0.0 {
                                 continue;
                             }
+                            let w = w * rest_qp[k];
                             let tq2 = bt.tgt_q2[sk];
                             let qd = bt.q_diff[sk];
                             for m in 0..4 {
@@ -2354,6 +2523,7 @@ impl Nonlinear {
                             accumulate(
                                 corr,
                                 s,
+                                1,
                                 o.c12,
                                 o.c6,
                                 o.qq,
@@ -2368,6 +2538,7 @@ impl Nonlinear {
                             accumulate(
                                 corr,
                                 s,
+                                1,
                                 h.c12,
                                 h.c6,
                                 h.qq,
@@ -2403,7 +2574,9 @@ impl Nonlinear {
             let nb = crate::par::blocks();
             #[cfg(target_arch = "x86_64")]
             let avx = (!gapsys && std::arch::is_x86_feature_detected!("avx"))
-                .then(|| beutler_work::states(targets, &src_lj, &src_q, &tgt_lj, &tgt_q));
+                .then(|| {
+                    beutler_work::states(targets, target_rest, &src_lj, &src_q, &tgt_lj, &tgt_q)
+                });
             let eval_block = |b: usize, c: &mut [f64]| {
                 if let Some(n) = near {
                     qp_part(c, &n.qp[b]);
@@ -2466,13 +2639,7 @@ impl Nonlinear {
                 }
             }
         }
-        (0..nt)
-            .map(|k| {
-                ((1.0 - targets[k]) - source[0]) * totals[0]
-                    + (targets[k] - source[1]) * totals[1]
-                    + corr[k]
-            })
-            .collect()
+        corr
     }
 }
 

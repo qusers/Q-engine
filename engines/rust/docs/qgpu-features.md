@@ -353,6 +353,27 @@ criteria are unchanged: acceptance > 0.1 for every pair, and ΔG within
 (`thrombin_qligfep/campaign_t15_result.json`, 5 replicates). The T14
 runs stay recorded as failed for acceptance.
 
+**Design note (G5).**
+- Input keys: `[MD] rest_scale` (default `1.0`, finite in `(0, 1]`) and
+  `[foreign_rest]` (one value per `[foreign_lambdas]` target, finite in `(0, 1]`;
+  default all `1.0`). Rejected with `[lambda_scaling]` (NEQ) or EVB
+  `[off_diagonals]`.
+- Scaled terms (matching QGPU `rest_scale.h`): Q–Q nonbonded pairs (`p.jq.is_some()`),
+  Q torsions (including coupled Morse gradients), and topology torsions whose four
+  atoms are all Q atoms scale by `s`; Q–P (including near-Q Q–P pairs in
+  `QPairs::qq`) and Q–W nonbonded pairs scale by `√s`. All other terms stay at `1.0`.
+  At `s = 1`, the existing unscaled kernels and summation orders run unchanged (N0).
+- Foreign work: `[foreign_lambdas]` and `[foreign_rest]` work for both nonlinear
+  soft-core (Gapsys, Beutler; shape correction weights each pair by target REST
+  scale) and linear FEP (`softcore_method standard`, exact algebraic recombination,
+  method label `"none"` in the energy table). `Engine.run()` also populates
+  `RunResult.final_foreign_work` at the post-step coordinates for HREX swaps.
+- Python HREX (`rustfep.hrex`, `python -m rustfep.run_hrex`): runs one in-memory
+  `Engine` per window (via `Engine.copy()`) with file outputs off — no per-window
+  `.en` or `.fhe` sidecars are written; `write_summary_tsv` writes a single
+  summary TSV. Differs from QGPU #144 by avoiding per-window `.en`/`.fhe` files
+  and using count-corrected log-space BAR in pure numpy.
+
 ### G6 Python API parity (#139 and its follow-ups)
 
 - **A1.** A table in `docs/python-api.md` lists every public name and
