@@ -882,6 +882,14 @@ old T16 `s4` — is now `8.86 ± 0.49` vs Fortran `8.05 ± 0.45`, `z +1.22`.)*
 | T15 Fortran (`q_t15`) | 1.31 | 1.00 | 0.30 |
 | T15 CPU (`cpu_t15`) | 1.28 | 0.99 | 0.36 |
 
+Figures, in the style of the T11–T15 campaigns (QligFEP's
+`create_ddG_plot`, bootstrap intervals; `scripts/hpc/thrombin_qligfep_plots.py t16p`):
+[T15 Fortran vs experiment](results/thrombin_t16p_ddG_q_vs_exp.png),
+[Metal T16-P vs experiment](results/thrombin_t16p_ddG_rustfep_vs_exp.png),
+[Metal T16-P vs T15 Fortran](results/thrombin_t16p_ddG_rustfep_vs_q.png)
+(RMS difference 0.95 kcal/mol, Kendall τ 0.58). The Fortran values are the
+T15 replicates, not a same-source rerun.
+
 - Poor-overlap windows per replicate: median `2.0`, range `0–3`.
 - Wall time per replicate (3 concurrent workers): water median `10.0 min`
   (range `7.9–10.2`), protein median `12.2 min` (range `8.7–12.5`).
