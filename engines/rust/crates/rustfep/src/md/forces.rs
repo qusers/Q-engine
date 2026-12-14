@@ -1985,9 +1985,18 @@ impl System {
         if any_rebuild {
             self.gpu_lists_dirty = true;
             if let Some(last_reb) = specs.iter().rposition(|sp| sp.rebuild_lists) {
-                self.last_gpu_rebuild_x = outcome.steps[last_reb]
+                let step_res = &outcome.steps[last_reb];
+                self.last_gpu_rebuild_x = step_res
                     .obs_x
                     .clone()
+                    .or_else(|| {
+                        (step_res.obs_slot >= 0).then(|| {
+                            self.gpu
+                                .as_ref()
+                                .expect("Metal active")
+                                .download_snap_x_from(outcome.snap_buf, step_res.obs_slot as usize)
+                        })
+                    })
                     .or_else(|| (last_reb == 0).then(|| saved_x.clone()));
             }
         }
@@ -2274,8 +2283,39 @@ impl System {
         let t_obs = std::time::Instant::now();
         let base_lam0 = self.lambdas[0];
         let nsteps = specs.len();
-        let n_coords = 3 * self.natom;
+        let natom = self.natom;
+        let n_coords = 3 * natom;
+        let snap_buf = outcome.snap_buf;
         let steps = outcome.steps;
+        let any_deferred = steps.iter().any(|st| st.obs_x.is_none());
+        let snap_raw = if any_deferred {
+            Some(
+                self.gpu
+                    .as_ref()
+                    .expect("Metal active")
+                    .snap_x_slices(snap_buf),
+            )
+        } else {
+            None
+        };
+        let unpack_step = |s: usize, dst: &mut [f64]| {
+            if let Some(sx) = steps[s].obs_x.as_deref() {
+                dst.copy_from_slice(sx);
+            } else {
+                let (sh, sl, origin) = snap_raw.expect("NEQ GPU snap_x slices");
+                let slot = steps[s].obs_slot as usize;
+                let base = slot * natom;
+                for ((h, l), out) in sh[base..base + natom]
+                    .iter()
+                    .zip(&sl[base..base + natom])
+                    .zip(dst.as_chunks_mut::<3>().0)
+                {
+                    for c in 0..3 {
+                        out[c] = f64::from(h[c]) + f64::from(l[c]) + origin[c];
+                    }
+                }
+            }
+        };
 
         // 1. Evaluate the Q-bonded terms in step order, reusing scratch.
         // Each qb.state writes its own Morse factors before consuming them.
@@ -2287,9 +2327,15 @@ impl System {
                 || !qb.impropers.is_empty();
             if qb_non_empty {
                 let mut scratch_d = vec![0.0; n_coords];
+                let mut snap_buf_x = vec![0.0; n_coords];
                 for s in 0..nsteps {
                     let lam = neq.schedule(start_step + s, base_lam0);
-                    let snap_x = steps[s].obs_x.as_deref().expect("NEQ snapshot coords");
+                    let snap_x: &[f64] = if let Some(sx) = steps[s].obs_x.as_deref() {
+                        sx
+                    } else {
+                        unpack_step(s, &mut snap_buf_x);
+                        &snap_buf_x
+                    };
                     for st in 0..2 {
                         qb_all[s][st] =
                             qb.state(st, lam[st], snap_x, &mut scratch_d, &mut self.morse);
@@ -2309,7 +2355,6 @@ impl System {
             nl_dwork: Option<f64>,
         }
         let nb = crate::par::blocks();
-        let block = crate::par::block_range;
         let (sp, sv, bonded, qp_list, qw_list, input_restraints, born, off_diagonals) = (
             &self.sp,
             &self.sv,
@@ -2323,163 +2368,155 @@ impl System {
         let (qp, _) = self.q.as_ref().expect("NEQ requires Q atoms");
         let base_nl = qp.nonlinear.as_deref();
 
-        let eval_one =
-            |s: usize, local_nl: &mut Option<Nonlinear>, scratch_d: &mut [f64]| -> NeqSnapEval {
-                let istep = start_step + s;
-                let lam = neq.schedule(istep, base_lam0);
-                let next = neq.schedule(istep + 1, base_lam0);
-                let snap_x = steps[s].obs_x.as_deref().expect("NEQ snapshot coords");
-                let mut q = [QEnergies::default(); 2];
-                let mut qw = [(0.0, 0.0); 2];
-                let restraints = input_restraints.energy(&lam, snap_x, scratch_d);
-                let nl_dwork = if let Some(nl) = local_nl.as_mut() {
-                    nl.set_lambdas(&lam);
-                    nl.prepare_fast_qw(qp, sp, sv, &lam);
-                    for k in 0..nb {
-                        let mut o_q = [QEnergies::default(); 2];
-                        nl.qp_energies_only_fast(
-                            qp,
-                            sp,
-                            &qp_list[block(qp_list.len(), k)],
-                            &qp.has_q14,
-                            &lam,
-                            snap_x,
-                            &mut o_q,
-                        );
-                        let o_qw = if sv.nwat > 0 {
-                            nl.qw_energies_only_fast(
-                                qp,
-                                sp,
-                                sv,
-                                &qw_list[block(qw_list.len(), k)],
-                                &lam,
-                                snap_x,
-                            )
-                        } else {
-                            vec![(0.0, 0.0); 2]
-                        };
-                        for st in 0..2 {
-                            q[st].qp_el += o_q[st].qp_el;
-                            q[st].qp_vdw += o_q[st].qp_vdw;
-                            qw[st].0 += o_qw[st].0;
-                            qw[st].1 += o_qw[st].1;
-                        }
-                    }
-                    let mut er_q = [QEnergies::default(); 2];
-                    nl.qq_energy(qp, sp, &lam, snap_x, scratch_d, &mut er_q);
-                    for st in 0..2 {
-                        (q[st].qq_el, q[st].qq_vdw) = (er_q[st].qq_el, er_q[st].qq_vdw);
-                        q[st].qp_el += er_q[st].qp_el;
-                        q[st].qp_vdw += er_q[st].qp_vdw;
-                    }
-                    let totals: [f64; 2] = std::array::from_fn(|st| {
-                        let qb = qb_all[s][st];
-                        let qx_el = q[st].qq_el + q[st].qp_el + qw[st].0;
-                        let qx_vdw = q[st].qq_vdw + q[st].qp_vdw + qw[st].1;
-                        let r = restraints.states.get(st).copied().unwrap_or(0.0);
-                        let mut tot = qb[0] + qb[1] + qb[2] + qb[3] + qx_el + qx_vdw + r;
-                        if let Some(&b) = born.get(st) {
-                            tot += b;
-                        }
-                        tot
-                    });
-                    let w = nl.correction_work_serial_blocks(
-                        qp,
-                        sp,
-                        sv,
-                        qp_list,
-                        qw_list,
-                        &lam,
-                        &totals,
-                        &[next[1]],
-                        snap_x,
-                    );
-                    Some(w[0])
-                } else {
-                    for k in 0..nb {
-                        let mut o_q = [QEnergies::default(); 2];
-                        qp.qp_energy_fast(
-                            sp,
-                            &qp_list[block(qp_list.len(), k)],
-                            &lam,
-                            snap_x,
-                            scratch_d,
-                            &mut o_q,
-                        );
-                        let o_qw = if sv.nwat > 0 {
-                            sv.qw_energy_fast(
-                                sp,
-                                qp,
-                                &qw_list[block(qw_list.len(), k)],
-                                &lam,
-                                snap_x,
-                                scratch_d,
-                            )
-                        } else {
-                            vec![(0.0, 0.0); 2]
-                        };
-                        for st in 0..2 {
-                            q[st].qp_el += o_q[st].qp_el;
-                            q[st].qp_vdw += o_q[st].qp_vdw;
-                            qw[st].0 += o_qw[st].0;
-                            qw[st].1 += o_qw[st].1;
-                        }
-                    }
-                    let mut er_q = [QEnergies::default(); 2];
-                    qp.qq_energy(sp, &lam, snap_x, scratch_d, &mut er_q);
-                    for st in 0..2 {
-                        (q[st].qq_el, q[st].qq_vdw) = (er_q[st].qq_el, er_q[st].qq_vdw);
-                        q[st].qp_el += er_q[st].qp_el;
-                        q[st].qp_vdw += er_q[st].qp_vdw;
-                    }
-                    None
-                };
-                let w_bonded = if specs[s].observed && Self::has_water_bonded(bonded) {
-                    Self::eval_solvent_bonded_fast(bonded, snap_x, scratch_d)
-                } else {
-                    [0.0; 4]
-                };
-                let offd = if specs[s].observed {
-                    off_diagonals
-                        .iter()
-                        .map(|&(i, j, k, l, a, mu)| {
-                            let d = |c: usize| snap_x[3 * l + c] - snap_x[3 * k + c];
-                            let r = (d(0) * d(0) + d(1) * d(1) + d(2) * d(2)).sqrt();
-                            crate::energy_file::OffDiagonal {
-                                i,
-                                j,
-                                hij: a * (-mu * r).exp(),
-                                rkl: r,
-                            }
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                NeqSnapEval {
-                    q,
-                    qw,
-                    restraints,
-                    w_bonded,
-                    offd,
-                    nl_dwork,
-                }
+        let eval_one = |s: usize,
+                        local_nl: &mut Option<Nonlinear>,
+                        scratch_d: &mut [f64],
+                        snap_buf_x: &mut [f64]|
+         -> NeqSnapEval {
+            let istep = start_step + s;
+            let lam = neq.schedule(istep, base_lam0);
+            let next = neq.schedule(istep + 1, base_lam0);
+            let snap_x: &[f64] = if let Some(sx) = steps[s].obs_x.as_deref() {
+                sx
+            } else {
+                unpack_step(s, snap_buf_x);
+                snap_buf_x
             };
+            let mut q = [QEnergies::default(); 2];
+            let mut qw = [(0.0, 0.0); 2];
+            let restraints = input_restraints.energy(&lam, snap_x, scratch_d);
+            let nl_dwork = if let Some(nl) = local_nl.as_mut() {
+                nl.set_lambdas(&lam);
+                nl.prepare_fast_qw(qp, sp, sv, &lam);
+                nl.qp_energies_only_fast_blocks(
+                    qp,
+                    sp,
+                    qp_list,
+                    nb,
+                    &qp.has_q14,
+                    &lam,
+                    snap_x,
+                    &mut q,
+                );
+                if sv.nwat > 0 {
+                    let o_qw =
+                        nl.qw_energies_only_fast_blocks(qp, sp, sv, qw_list, nb, &lam, snap_x);
+                    for st in 0..2 {
+                        qw[st].0 += o_qw[st].0;
+                        qw[st].1 += o_qw[st].1;
+                    }
+                }
+                let mut er_q = [QEnergies::default(); 2];
+                nl.qq_energy(qp, sp, &lam, snap_x, scratch_d, &mut er_q);
+                for st in 0..2 {
+                    (q[st].qq_el, q[st].qq_vdw) = (er_q[st].qq_el, er_q[st].qq_vdw);
+                    q[st].qp_el += er_q[st].qp_el;
+                    q[st].qp_vdw += er_q[st].qp_vdw;
+                }
+                let totals: [f64; 2] = std::array::from_fn(|st| {
+                    let qb = qb_all[s][st];
+                    let qx_el = q[st].qq_el + q[st].qp_el + qw[st].0;
+                    let qx_vdw = q[st].qq_vdw + q[st].qp_vdw + qw[st].1;
+                    let r = restraints.states.get(st).copied().unwrap_or(0.0);
+                    let mut tot = qb[0] + qb[1] + qb[2] + qb[3] + qx_el + qx_vdw + r;
+                    if let Some(&b) = born.get(st) {
+                        tot += b;
+                    }
+                    tot
+                });
+                let w = nl.correction_work_serial_blocks(
+                    qp,
+                    sp,
+                    sv,
+                    qp_list,
+                    qw_list,
+                    &lam,
+                    &totals,
+                    &[next[1]],
+                    snap_x,
+                );
+                Some(w[0])
+            } else {
+                qp.qp_energies_only_fast_blocks(sp, qp_list, nb, &lam, snap_x, &mut q);
+                if sv.nwat > 0 {
+                    let o_qw = sv.qw_energies_only_fast_blocks(sp, qp, qw_list, nb, &lam, snap_x);
+                    for st in 0..2 {
+                        qw[st].0 += o_qw[st].0;
+                        qw[st].1 += o_qw[st].1;
+                    }
+                }
+                let mut er_q = [QEnergies::default(); 2];
+                qp.qq_energy(sp, &lam, snap_x, scratch_d, &mut er_q);
+                for st in 0..2 {
+                    (q[st].qq_el, q[st].qq_vdw) = (er_q[st].qq_el, er_q[st].qq_vdw);
+                    q[st].qp_el += er_q[st].qp_el;
+                    q[st].qp_vdw += er_q[st].qp_vdw;
+                }
+                None
+            };
+            let w_bonded = if specs[s].observed && Self::has_water_bonded(bonded) {
+                Self::eval_solvent_bonded_fast(bonded, snap_x, scratch_d)
+            } else {
+                [0.0; 4]
+            };
+            let offd = if specs[s].observed {
+                off_diagonals
+                    .iter()
+                    .map(|&(i, j, k, l, a, mu)| {
+                        let d = |c: usize| snap_x[3 * l + c] - snap_x[3 * k + c];
+                        let r = (d(0) * d(0) + d(1) * d(1) + d(2) * d(2)).sqrt();
+                        crate::energy_file::OffDiagonal {
+                            i,
+                            j,
+                            hij: a * (-mu * r).exp(),
+                            rkl: r,
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            NeqSnapEval {
+                q,
+                qw,
+                restraints,
+                w_bonded,
+                offd,
+                nl_dwork,
+            }
+        };
 
         let evals: Vec<NeqSnapEval> = if nsteps > 1 && crate::par::threads() > 1 {
             use rayon::prelude::*;
             (0..nsteps)
                 .into_par_iter()
                 .map_init(
-                    || (base_nl.cloned(), vec![0.0; n_coords]),
-                    |(local_nl, scratch_d), s| eval_one(s, local_nl, scratch_d),
+                    || {
+                        (
+                            base_nl.cloned(),
+                            vec![0.0; n_coords],
+                            if any_deferred {
+                                vec![0.0; n_coords]
+                            } else {
+                                Vec::new()
+                            },
+                        )
+                    },
+                    |(local_nl, scratch_d, snap_buf_x), s| {
+                        eval_one(s, local_nl, scratch_d, snap_buf_x)
+                    },
                 )
                 .collect()
         } else {
             let mut local_nl = base_nl.cloned();
             let mut scratch_d = vec![0.0; n_coords];
+            let mut snap_buf_x = if any_deferred {
+                vec![0.0; n_coords]
+            } else {
+                Vec::new()
+            };
             (0..nsteps)
-                .map(|s| eval_one(s, &mut local_nl, &mut scratch_d))
+                .map(|s| eval_one(s, &mut local_nl, &mut scratch_d, &mut snap_buf_x))
                 .collect()
         };
         profile::add(4, t_obs);

@@ -436,6 +436,10 @@ pub struct Nonlinear {
     /// Per (q, topology type, state, LJ code 1 or 3): `(c12, c6, sigma)`
     /// (`ensure_softcore_pair_tables`).
     qp_pairs: Vec<(f64, f64, f64)>,
+    /// Precomputed per-`(iq, state)` maximum `sigma` across all partner types and LJ codes 1/3,
+    /// and maximum Gapsys Coulomb `charge_factor` against the largest solute charge.
+    max_sigma_qp: Vec<f64>,
+    max_qfactor_qp: Vec<f64>,
     /// `foreign_hamiltonian_evaluation`: the general radius path for every
     /// pair (direct foreign-Hamiltonian evaluation).
     pub general: bool,
@@ -678,6 +682,26 @@ impl Nonlinear {
                 }
             }
         }
+        let sqrt_cc = cc.sqrt();
+        let qmax = sp.atoms[..sp.nat_solute]
+            .iter()
+            .map(|a| f64::from(a.crg).abs())
+            .fold(0.0, f64::max)
+            / sqrt_cc;
+        let mut max_sigma_qp = vec![0.0; nqat * nstates];
+        let mut max_qfactor_qp = vec![0.0; nqat * nstates];
+        for iq in 0..nqat {
+            for s in 0..nstates {
+                let mut ms = 0.0f64;
+                for jt in 0..natyps {
+                    let base = ((iq * natyps + jt) * nstates + s) * 2;
+                    ms = ms.max(qp_pairs[base].2).max(qp_pairs[base + 1].2);
+                }
+                max_sigma_qp[iq * nstates + s] = ms;
+                max_qfactor_qp[iq * nstates + s] =
+                    method.charge_factor((f64::from(qp.qcrg[iq][s]) / sqrt_cc).abs(), qmax);
+            }
+        }
         let mut nl = Nonlinear {
             method,
             enabled,
@@ -689,11 +713,13 @@ impl Nonlinear {
                 &[a, b] => Some([a.to_bits(), b.to_bits()]),
                 _ => None,
             },
-            sqrt_cc: cc.sqrt(),
+            sqrt_cc,
             natyps,
             nstates,
             geometric,
             qp_pairs,
+            max_sigma_qp,
+            max_qfactor_qp,
             general: false,
             fast_qp: fast::FastQp::default(),
             fast_qw: std::sync::OnceLock::new(),
@@ -1138,24 +1164,17 @@ impl Nonlinear {
             .map(|iq| (0..ns).any(|s| self.enabled[iq][s]))
             .collect();
         let qp_bound2: Vec<f64> = if gapsys {
-            let qmax = sp.atoms[..sp.nat_solute]
-                .iter()
-                .map(|a| f64::from(a.crg).abs())
-                .fold(0.0, f64::max)
-                / self.sqrt_cc;
+            // max over partners of max(lj * sigma, q * qfactor) equals this
+            // (rounding is monotone), from the per-(iq, state) maxima.
             (0..qp.iqseq.len())
                 .map(|iq| {
                     let mut b = 0.0f64;
                     for s in 0..ns {
-                        let qfactor = self
-                            .method
-                            .charge_factor((f64::from(qp.qcrg[iq][s]) / self.sqrt_cc).abs(), qmax);
-                        for jt in 0..self.natyps {
-                            for code in [1, 3] {
-                                let sigma = self.qp_pair(iq, jt, s, code).2;
-                                b = b.max((max_lj[s] * sigma).max(max_q[s] * qfactor));
-                            }
-                        }
+                        let k = iq * ns + s;
+                        b = b.max(
+                            (max_lj[s] * self.max_sigma_qp[k])
+                                .max(max_q[s] * self.max_qfactor_qp[k]),
+                        );
                     }
                     b * b
                 })
@@ -1773,9 +1792,57 @@ impl Nonlinear {
             }
         }
 
+        // Enabled Q-atom AABB coarse filter for Gapsys: any solute partner or
+        // water oxygen whose squared distance to the Q-region box exceeds the
+        // largest scan bound squared (with safety margin) cannot pass any Q
+        // atom's bound test below; skipping it preserves exact bit-identity.
+        let mut q_min = [f64::INFINITY; 3];
+        let mut q_max = [f64::NEG_INFINITY; 3];
+        let mut max_qp_b2 = 0.0f64;
+        let mut max_qw_b2 = 0.0f64;
+        if gapsys {
+            for (iq, &atom) in qp.iqseq.iter().enumerate() {
+                if cache.any_enabled[iq] {
+                    let p = x3[atom];
+                    for c in 0..3 {
+                        q_min[c] = q_min[c].min(p[c]);
+                        q_max[c] = q_max[c].max(p[c]);
+                    }
+                    max_qp_b2 = max_qp_b2.max(cache.qp_bound2[iq]);
+                    if has_wat {
+                        max_qw_b2 = max_qw_b2.max(qw_bound2[iq]);
+                    }
+                }
+            }
+        }
+        let aabb_dist2 = |p: [f64; 3]| -> f64 {
+            let dx = (q_min[0] - p[0]).max(0.0).max(p[0] - q_max[0]);
+            let dy = (q_min[1] - p[1]).max(0.0).max(p[1] - q_max[1]);
+            let dz = (q_min[2] - p[2]).max(0.0).max(p[2] - q_max[2]);
+            dx * dx + dy * dy + dz * dz
+        };
+        let max_qp_b2_safe = max_qp_b2 * (1.0 + 1.0e-6);
+        let max_qw_b2_safe = max_qw_b2 * (1.0 + 1.0e-6);
+
         // foreign_shape_qp
         let qp_part = |corr: &mut [f64], list: &[crate::qnonbonded::QPPair]| {
-            for p in list {
+            let nqat = qp.iqseq.len();
+            let mut idx = 0usize;
+            while idx < list.len() {
+                let p = &list[idx];
+                if gapsys
+                    && nqat > 0
+                    && idx + nqat <= list.len()
+                    && p.iq == 0
+                    && list[idx + nqat - 1].j == p.j
+                    && list[idx + nqat - 1].iq == nqat - 1
+                    && self.fast_qp_type_ok(sp.iac[p.j])
+                    && aabb_dist2(x3[p.j]) >= max_qp_b2_safe
+                {
+                    idx += nqat;
+                    continue;
+                }
+                idx += 1;
                 if !cache.any_enabled[p.iq] {
                     continue;
                 }
@@ -1887,6 +1954,9 @@ impl Nonlinear {
                 return;
             }
             for &j in list {
+                if gapsys && aabb_dist2(x3[j]) >= max_qw_b2_safe {
+                    continue;
+                }
                 for &a in &qw_atoms {
                     qw_pair!(corr, j, a);
                 }
