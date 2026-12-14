@@ -210,6 +210,8 @@ class Config:
     shell_force: float | None = None
     lambdas: tuple | None = None
     foreign_lambdas: tuple = ()
+    rest_scale: float = 1.0
+    foreign_rest: tuple = ()
     seq_restraints: tuple = ()
     dist_restraints: tuple = ()
     ang_restraints: tuple = ()
@@ -249,11 +251,12 @@ class Config:
                 object.__setattr__(self, name, int(_inp.integer(value)))
             elif kind is float:
                 object.__setattr__(self, name, float(_inp.real(value)))
+        object.__setattr__(self, "rest_scale", float(_inp.real(self.rest_scale)))
         for name in _ALGORITHMS:
             value = getattr(self, name)
             if value is not None:
                 object.__setattr__(self, name, str(value).strip().lower())
-        for name in ("lambdas", "foreign_lambdas"):
+        for name in ("lambdas", "foreign_lambdas", "foreign_rest"):
             values = getattr(self, name)
             if values is not None:
                 object.__setattr__(self, name, _inp.real_vector(values, name))
@@ -391,6 +394,12 @@ class Config:
             if val is not None:
                 text = _inp.set_key(text, section, key, _fmt(val, kind))
 
+        text = _inp.set_key(text, "MD", "rest-scale", None)
+        if self.rest_scale != 1.0:
+            text = _inp.set_key(text, "MD", "rest_scale", _fmt(self.rest_scale, float))
+        else:
+            text = _inp.set_key(text, "MD", "rest_scale", None)
+
         if use_dev and self.solute_constraint_algorithm is not None:
             text = _inp.set_key(
                 text, "MD", "constraint_algorithm",
@@ -491,6 +500,15 @@ class Config:
         else:
             text = _inp.remove_section(text, "foreign_lambdas")
 
+        # [foreign_rest]
+        text = _inp.remove_section(text, "foreign-rest")
+        if self.foreign_rest:
+            text = _inp.set_section(
+                text, "foreign_rest", [_inp.real(float(x)) for x in self.foreign_rest]
+            )
+        else:
+            text = _inp.remove_section(text, "foreign_rest")
+
         # Restraint sections.
         for name, (section, _) in RESTRAINT_SECTIONS.items():
             items = getattr(self, name)
@@ -551,6 +569,7 @@ class Config:
             values[name] = tuple(rcls(*row) for row in values[name])
         values["lambdas"] = tuple(values["lambdas"])
         values["foreign_lambdas"] = tuple(values["foreign_lambdas"])
+        values["foreign_rest"] = tuple(values["foreign_rest"])
         if overrides:
             if "energy" in overrides and overrides["energy"] == 0 and "energy_file" not in overrides:
                 values["energy_file"] = ""
@@ -560,6 +579,8 @@ class Config:
                 and "trajectory_file" not in overrides
             ):
                 values["trajectory_file"] = ""
+            if "foreign_lambdas" in overrides and "foreign_rest" not in overrides:
+                values["foreign_rest"] = ()
             if ("polarisation" in overrides and "charge_correction" not in overrides
                     and all(_inp.get(text, section, key) is None
                             for section in ("solvent", "water")

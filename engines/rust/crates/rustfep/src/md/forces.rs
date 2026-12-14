@@ -81,6 +81,7 @@ struct PairKernels<'a> {
     sv: &'a Solvent,
     qp: Option<&'a QPairs>,
     lambdas: &'a [f64],
+    rest_scale: RestScale,
 }
 
 impl PairKernels<'_> {
@@ -119,6 +120,17 @@ impl PairKernels<'_> {
                 if let Some(qp) = self.qp {
                     if let Some(nl) = exterior {
                         nl.exterior_qp(qp, sp, w.qp, lambdas, x, d, &mut e.q);
+                    } else if self.rest_scale.is_scaled() {
+                        qp.qp_energy_rest(
+                            sp,
+                            w.qp,
+                            shift(2),
+                            lambdas,
+                            self.rest_scale.half,
+                            x,
+                            d,
+                            &mut e.q,
+                        );
                     } else {
                         qp.qp_energy(sp, w.qp, shift(2), lambdas, x, d, &mut e.q);
                     }
@@ -130,7 +142,20 @@ impl PairKernels<'_> {
                         nl.exterior_qw(qp, sp, sv, w.qw, lambdas, x, d)
                     } else {
                         let qbox = w.pbc.map(|b| (b, w.qswitch));
-                        sv.qw_energy(sp, qp, w.qw, qbox, lambdas, x, d)
+                        if self.rest_scale.is_scaled() {
+                            sv.qw_energy_rest(
+                                sp,
+                                qp,
+                                w.qw,
+                                qbox,
+                                lambdas,
+                                self.rest_scale.half,
+                                x,
+                                d,
+                            )
+                        } else {
+                            sv.qw_energy(sp, qp, w.qw, qbox, lambdas, x, d)
+                        }
                     };
                 }
             }
@@ -213,6 +238,8 @@ impl System {
                     rc,
                     Some(&b),
                 ));
+            } else {
+                self.lrf = None;
             }
             return;
         }
@@ -443,6 +470,8 @@ impl System {
         if self.rc_lrf.is_some() {
             self.lrf = lrf;
             self.par.lrf_gen += 1;
+        } else if self.lrf.take().is_some() {
+            self.par.lrf_gen += 1;
         }
         if let Some(gpu) = &mut self.gpu {
             let _ = gpu.sync_lrf(self.lrf.as_ref(), &self.sp, self.par.lrf_gen);
@@ -519,7 +548,12 @@ impl System {
     // direct work (even at the source), fast block fallbacks and NEQ must
     // continue to use their existing kernels.
     pub(super) fn exterior_source(&self) -> Option<&Nonlinear> {
-        if self.par.fast || self.pbc.is_some() || self.neq.is_some() || self.gpu.is_some() {
+        if self.par.fast
+            || self.pbc.is_some()
+            || self.neq.is_some()
+            || self.gpu.is_some()
+            || self.rest_scale.is_scaled()
+        {
             return None;
         }
         let (qp, _) = self.q.as_ref()?;
@@ -607,6 +641,7 @@ impl System {
             || self.pbc.is_some()
             || self.gpu.is_some()
             || self.neq.is_some()
+            || self.rest_scale.is_scaled()
             || self.sv.nwat == 0
         {
             return None;
@@ -635,6 +670,7 @@ impl System {
             sv: &self.sv,
             qp: self.q.as_ref().map(|(qp, _)| qp),
             lambdas: &self.lambdas,
+            rest_scale: self.rest_scale,
         }
     }
 
@@ -675,11 +711,12 @@ impl System {
                     && !par.fast
                     && let Some(nl) = &qp.nonlinear =>
             {
-                nl.qp_energy_parallel(
+                nl.qp_energy_parallel_rest(
                     qp,
                     sp,
                     &self.qp_list,
                     &self.lambdas,
+                    self.rest_scale.half,
                     x,
                     d,
                     &mut e.q,
@@ -688,20 +725,47 @@ impl System {
             }
             (PairKernel::Qp, Some(qp)) if let Some(rows) = &par.qp => {
                 let mut buf = par.qp_buf.borrow_mut();
-                qp.qp_forces_with::<RECORD>(sp, &self.qp_list, rows, &mut buf, &self.lambdas, x, d);
+                if self.rest_scale.is_scaled() {
+                    let eff: Vec<f64> = self
+                        .lambdas
+                        .iter()
+                        .map(|&l| l * self.rest_scale.half)
+                        .collect();
+                    qp.qp_forces_with::<RECORD>(sp, &self.qp_list, rows, &mut buf, &eff, x, d);
+                } else {
+                    qp.qp_forces_with::<RECORD>(
+                        sp,
+                        &self.qp_list,
+                        rows,
+                        &mut buf,
+                        &self.lambdas,
+                        x,
+                        d,
+                    );
+                }
                 deferred.qp = RECORD;
             }
             (PairKernel::Qw, Some(qp)) if let Some(rows) = &par.qw => {
                 let mut buf = par.qw_buf.borrow_mut();
-                self.sv.qw_forces_with::<RECORD>(
-                    qp,
-                    &self.qw_list,
-                    rows,
-                    &mut buf,
-                    &self.lambdas,
-                    x,
-                    d,
-                );
+                let sv = &self.sv;
+                if self.rest_scale.is_scaled() {
+                    let eff: Vec<f64> = self
+                        .lambdas
+                        .iter()
+                        .map(|&l| l * self.rest_scale.half)
+                        .collect();
+                    sv.qw_forces_with::<RECORD>(qp, &self.qw_list, rows, &mut buf, &eff, x, d);
+                } else {
+                    sv.qw_forces_with::<RECORD>(
+                        qp,
+                        &self.qw_list,
+                        rows,
+                        &mut buf,
+                        &self.lambdas,
+                        x,
+                        d,
+                    );
+                }
                 deferred.qw = RECORD;
             }
             _ => return false,
@@ -907,6 +971,7 @@ impl System {
             q: vec![QEnergies::default(); ns],
             qw: vec![(0.0, 0.0); ns],
             born: self.born.clone(),
+            rest_scale: self.rest_scale,
             ..Energies::default()
         };
         // Q main: bonded-only minimisation skips nonbonds, restraints and Q-Q.
@@ -934,8 +999,11 @@ impl System {
         // The ordinary bonded terms (Q's order, after the nonbonded
         // gradient) run while the threaded kernels' energy sums are replayed.
         let mut be = [0.0f64; 8];
+        let mut rest_tor = 0.0f64;
+        let rest_full = self.rest_scale.full;
+        let track_rest_tor = self.rest_scale.is_scaled() || self.has_foreign_rest();
         {
-            let (b, dd, out) = (&self.bonded, &mut d, &mut be);
+            let (b, dd, out, rtor) = (&self.bonded, &mut d, &mut be, &mut rest_tor);
             self.deferred_energies(&deferred, &mut e, move || {
                 let (ps, pw) = (0..b.nbonds_solute, b.nbonds_solute..b.bonds.len());
                 out[0] = b.bond(ps, x, dd);
@@ -947,7 +1015,13 @@ impl System {
                     out[2] += b.urey_bradley(ps, x, dd);
                     out[3] += b.urey_bradley(pw, x, dd);
                 }
-                out[4] = b.torsion(0..b.ntors_solute, x, dd);
+                (out[4], *rtor) = b.torsion_mode_rest::<false>(
+                    0..b.ntors_solute,
+                    x,
+                    dd,
+                    rest_full,
+                    track_rest_tor,
+                );
                 out[5] = b.torsion(b.ntors_solute..b.torsions.len(), x, dd);
                 out[6] = b.improper(0..b.nimps_solute, x, dd);
                 out[7] = b.improper(b.nimps_solute..b.impropers.len(), x, dd);
@@ -963,6 +1037,7 @@ impl System {
             e.improper,
             e.w_improper,
         ] = be;
+        e.rest_tor = track_rest_tor.then_some(rest_tor);
         crate::par::profile::add(3, t);
         self.pot_energy_rest(istep, x, &mut d, &mut e);
         (e, d)
@@ -986,6 +1061,7 @@ impl System {
     ) -> bool {
         if self.gpu.is_none()
             || self.pbc.is_some()
+            || self.linear_foreign()
             || !(self.metal_full_forces && self.metal_q && self.metal_bonded)
             || (!allow_c1 && self.neq.is_some())
             || self.min_bonded_only
@@ -3010,6 +3086,7 @@ impl System {
             /// Pair-kernel energies and LRF.
             e: Energies,
             bonded: [f64; 8],
+            rest_tor: f64,
         }
         let nb = crate::par::blocks();
         let mut bufs = std::mem::take(&mut self.par.fast_bufs);
@@ -3019,10 +3096,14 @@ impl System {
         // linear, or `set_metal_q(false)`).
         let on_gpu = self.gpu.is_some();
         let (mut gpu_quiet_schedule, mut bonded_on_gpu, mut q_on_gpu) = (false, false, false);
+        // REST2 scales the Q-atom pairs and the solute torsions; the Metal
+        // Q-atom and bonded kernels do not, so a scaled (or foreign-REST2)
+        // run keeps them on the CPU. At unit scale this is the old schedule.
+        let rest_on_cpu = self.rest_scale.is_scaled() || self.has_foreign_rest();
         if let Some(gpu) = &mut self.gpu {
             gpu.sync(&self.sp, &self.sv)
                 .unwrap_or_else(|e| panic!("{e}"));
-            if !need_energies {
+            if !need_energies && !rest_on_cpu {
                 let q_covered = if self.metal_q {
                     if let Some((qp, _)) = &self.q {
                         gpu.sync_q(&self.sp, &self.sv, Some(qp), &self.lambdas)
@@ -3074,12 +3155,15 @@ impl System {
             }
         }
         let (sp, sv, b, lambdas) = (&self.sp, &self.sv, &self.bonded, &self.lambdas);
+        let rest_scale = self.rest_scale;
+        let track_rest_tor = rest_scale.is_scaled() || self.has_foreign_rest();
         // Field by field: the restraints below borrow other fields mutably.
         let kernels = PairKernels {
             sp,
             sv,
             qp: self.q.as_ref().map(|(qp, _)| qp),
             lambdas,
+            rest_scale,
         };
         let (pairs, pw, ww, wwb) = (&self.pairs, &self.pw, &self.ww, &self.par.ww_blocks);
         let (fast_pp, fast_pw, fast_pw_pairs, fast_ww) = (
@@ -3115,7 +3199,7 @@ impl System {
             }
             if let Some((qp, qb)) = qall {
                 let tq = profile::start();
-                qp.qq_energy(sp, lambdas, x, dd, &mut e.q);
+                qp.qq_energy_rest(sp, lambdas, rest_scale, x, dd, &mut e.q);
                 profile::lap(profile::QQ_KERNEL, tq);
                 // When the GPU evaluates the dense Gapsys Q-atom pairs, the few
                 // pairs it does not take (1-4, non-code-1, partial runs) stay in
@@ -3130,7 +3214,8 @@ impl System {
                     }
                 }
                 for (s, &l) in lambdas.iter().enumerate() {
-                    e.q_bonded.push(qb.state(s, l, x, dd, morse));
+                    e.q_bonded
+                        .push(qb.state_rest(s, l, rest_scale.full, x, dd, morse));
                 }
             }
             profile::lap(profile::REST, t);
@@ -3163,7 +3248,13 @@ impl System {
                 }
                 let tt = profile::start();
                 if !bonded_on_gpu {
-                    o.bonded[4] = b.torsion_mode::<true>(piece(0..b.ntors_solute), x, dd);
+                    (o.bonded[4], o.rest_tor) = b.torsion_mode_rest::<true>(
+                        piece(0..b.ntors_solute),
+                        x,
+                        dd,
+                        rest_scale.full,
+                        track_rest_tor,
+                    );
                 }
                 o.bonded[5] =
                     b.torsion_mode::<true>(piece(b.ntors_solute..b.torsions.len()), x, dd);
@@ -3228,17 +3319,23 @@ impl System {
                                 };
                             }
                             PairKernel::Qp => {
-                                kernels
-                                    .qp
-                                    .unwrap()
-                                    .qp_energy_fast(sp, work.qp, lambdas, x, dd, &mut o.e.q);
+                                kernels.qp.unwrap().qp_energy_fast_rest(
+                                    sp,
+                                    work.qp,
+                                    lambdas,
+                                    rest_scale.half,
+                                    x,
+                                    dd,
+                                    &mut o.e.q,
+                                );
                             }
                             PairKernel::Qw => {
-                                o.e.qw = sv.qw_energy_fast(
+                                o.e.qw = sv.qw_energy_fast_rest(
                                     sp,
                                     kernels.qp.unwrap(),
                                     work.qw,
                                     lambdas,
+                                    rest_scale.half,
                                     x,
                                     dd,
                                 );
@@ -3322,10 +3419,12 @@ impl System {
         }
         self.par.fast_bufs = bufs;
         let mut bonded = [0.0f64; 8];
+        let mut rest_tor = 0.0f64;
         for o in &outs[..nb] {
             for (a, v) in bonded.iter_mut().zip(o.bonded) {
                 *a += v;
             }
+            rest_tor += o.rest_tor;
             let o = &o.e;
             e.lrf += o.lrf;
             e.pp_el += o.pp_el;
@@ -3343,6 +3442,7 @@ impl System {
                 a.1 += v.1;
             }
         }
+        e.rest_tor = track_rest_tor.then_some(rest_tor);
         [
             e.bond,
             e.w_bond,
@@ -3402,10 +3502,12 @@ impl System {
         }
         if let Some((qp, qb)) = &self.q {
             if full {
-                qp.qq_energy(&self.sp, &self.lambdas, x, d, &mut e.q);
+                qp.qq_energy_rest(&self.sp, &self.lambdas, self.rest_scale, x, d, &mut e.q);
             }
+            let rest_full = self.rest_scale.full;
             for (s, &l) in self.lambdas.iter().enumerate() {
-                e.q_bonded.push(qb.state(s, l, x, d, &mut self.morse));
+                e.q_bonded
+                    .push(qb.state_rest(s, l, rest_full, x, d, &mut self.morse));
             }
         }
         crate::par::profile::add(4, t);
@@ -3911,6 +4013,12 @@ impl System {
         // with repartitioned masses. Reject before constructing the GPU.
         if self.hmr_report.is_some() {
             return Err("the Metal path does not support HMR; use the CPU".into());
+        }
+        if self.rest_scale.is_scaled() || self.has_foreign_rest() {
+            return Err("the Metal path does not support REST2; use the CPU".into());
+        }
+        if self.linear_foreign() {
+            return Err("the Metal path does not support linear foreign work; use the CPU".into());
         }
         if self.pbc.is_some() {
             return Err("the Metal path covers sphere runs only".into());

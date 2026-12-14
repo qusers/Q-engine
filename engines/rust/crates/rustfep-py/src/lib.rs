@@ -99,6 +99,15 @@ impl Frames {
         }
         d.set_item("n_states", self.nstates)?;
         let fw = self.frames.first().and_then(|f| f.foreign.as_ref());
+        // The scale list and target order are fixed for the run, including
+        // the final frame when there are no intermediate energy samples.
+        let rest = self.frames.first().and_then(|f| f.rest.as_ref());
+        d.set_item("rest_scale", rest.map_or(1.0, |r| r.source))?;
+        let scales = rest.map_or_else(
+            || vec![1.0; fw.map_or(0, |w| w.targets.len())],
+            |r| r.targets.clone(),
+        );
+        d.set_item("foreign_rest", PyBytes::new(py, &le_bytes(&scales)))?;
         d.set_item("softcore_method", fw.map(|f| f.method.clone()))?;
         d.set_item("softcore_parameters", fw.map(|f| f.parameters.clone()))?;
         d.set_item(
@@ -210,6 +219,18 @@ impl NativeEngine {
         Ok(())
     }
 
+    /// Clones this engine in memory without re-reading topology or FEP files.
+    fn clone_engine(&self) -> Self {
+        NativeEngine {
+            inp: self.inp.clone(),
+            dir: self.dir.clone(),
+            loaded: self.loaded.clone(),
+            state: self.state.clone(),
+            nstates: self.nstates,
+            nshells: self.nshells,
+        }
+    }
+
     #[getter]
     fn n_atoms(&self) -> usize {
         self.loaded.top.nat_pro
@@ -218,6 +239,11 @@ impl NativeEngine {
     #[getter]
     fn n_states(&self) -> usize {
         self.nstates
+    }
+
+    #[getter]
+    fn has_rest(&self) -> bool {
+        self.inp.uses_rest2()
     }
 
     #[getter]
@@ -357,10 +383,10 @@ impl NativeEngine {
         let qdyn::Finished {
             summary,
             state,
-            mut energies,
+            energies,
             q,
             temperatures,
-            mut system,
+            system,
         } = py
             .detach(|| {
                 qdyn::run_loaded(
@@ -378,12 +404,8 @@ impl NativeEngine {
             })
             .map_err(runtime)?;
         let n = summary.steps;
-        if system.foreign.is_some() {
-            energies.foreign = py
-                .detach(|| system.foreign_work(n, &state.x, &energies))
-                .map_err(runtime)?;
-        }
-        // The final values (qdyn's FINAL block), not a table row.
+        // The final values (qdyn's FINAL block, which carries the final
+        // foreign work when `[foreign_lambdas]` is configured), not a table row.
         let last = qdyn::table_frame(
             inp,
             &Frame {
@@ -411,18 +433,31 @@ impl NativeEngine {
     /// be (step `istep`).
     #[pyo3(signature = (istep = 0))]
     fn compute<'py>(&self, py: Python<'py>, istep: usize) -> PyResult<Bound<'py, PyDict>> {
-        let (e, eq, grad, lambdas) = py
+        let (frame, grad) = py
             .detach(|| -> Result<_, String> {
                 let mut sys = qdyn::system_at(&self.inp, &self.loaded, &self.state)?;
                 sys.make_pair_lists(&self.state.x);
-                let (e, d) = sys.pot_energy(istep, &self.state.x);
+                let (mut e, d) = sys.pot_energy(istep, &self.state.x);
+                if sys.foreign().is_some() {
+                    e.foreign = Some(sys.foreign_row(istep, &self.state.x, &e)?);
+                }
                 let eq = q_state_energies(&e, &sys.lambdas);
-                Ok((e, eq, d, sys.lambdas.clone()))
+                let t = Temperatures::default();
+                let mut frame = qdyn::table_frame(
+                    &self.inp,
+                    &Frame {
+                        istep,
+                        energies: &e,
+                        q: &eq,
+                        temperatures: &t,
+                        system: &sys,
+                    },
+                );
+                frame.time_ps = 0.0;
+                Ok((frame, d))
             })
             .map_err(runtime)?;
         let d = PyDict::new(py);
-        let t = Temperatures::default();
-        let frame = Table::new(istep, 0.0, &lambdas, &e, &eq, &t);
         d.set_item("frame", Frames::new(vec![frame], self.nstates))?;
         d.set_item("gradient", PyBytes::new(py, &le_bytes(&grad)))?;
         Ok(d)
@@ -607,11 +642,11 @@ fn read_energy_file<'py>(
 }
 
 /// The energy table's header line for `n_states` states and `n_targets`
-/// foreign targets, with the NEQ columns if `neq` (with newline).
+/// foreign targets, with NEQ or REST2 columns when requested (with newline).
 #[pyfunction]
-#[pyo3(signature = (n_states, n_targets = 0, neq = false))]
-fn table_header(n_states: usize, n_targets: usize, neq: bool) -> String {
-    energy_table::header_with(n_states, n_targets, neq)
+#[pyo3(signature = (n_states, n_targets = 0, neq = false, rest = false))]
+fn table_header(n_states: usize, n_targets: usize, neq: bool, rest: bool) -> String {
+    energy_table::header_with_rest(n_states, n_targets, neq, rest)
 }
 
 /// `rustfep::foreign_bar` on energy tables `(name, text)`: the result as
@@ -750,8 +785,10 @@ fn parse_inp<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("trajectory_file", q.trj_file.as_deref().unwrap_or(""))?;
     d.set_item("final_file", q.xfin_file.as_str())?;
     d.set_item("trajectory_atoms", q.trajectory_mask.join("\n"))?;
+    d.set_item("rest_scale", q.rest_scale_value())?;
     d.set_item("lambdas", q.lambdas)?;
     d.set_item("foreign_lambdas", q.foreign_lambdas)?;
+    d.set_item("foreign_rest", q.foreign_rest)?;
     let seq: Vec<_> = q
         .sequence_restraints
         .iter()

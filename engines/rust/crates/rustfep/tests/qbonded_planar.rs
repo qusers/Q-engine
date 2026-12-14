@@ -140,6 +140,40 @@ fn planar_improper() {
 }
 
 #[test]
+fn rest_planar_torsion_gradient() {
+    let scale = 0.5;
+    let h = 1e-4;
+    for nonlinear in [false, true] {
+        let q = term(true, 0.4, nonlinear);
+        for trans in [false, true] {
+            for offset in [0., 1e-8, -1e-8] {
+                let x = chain(trans, offset);
+                let (raw, unit) = evaluate(&q, &x);
+                let mut d = [0.; 12];
+                let e = q.state_rest(0, LAMBDA, scale, &x, &mut d, &mut MorseState::new(0));
+                assert_eq!(e[2], raw);
+                assert!(d[2].abs() > 0.5);
+                for (i, &g) in d.iter().enumerate() {
+                    let scaled = scale * unit[i];
+                    assert!((g - scaled).abs() <= 1e-12 * (1. + scaled.abs()));
+                    let energy = |step: f64| {
+                        let mut y = x;
+                        y[i] += step * h;
+                        LAMBDA * scale * evaluate(&q, &y).0
+                    };
+                    let fd =
+                        (energy(-2.) - 8. * energy(-1.) + 8. * energy(1.) - energy(2.)) / (12. * h);
+                    assert!(
+                        (fd - g).abs() <= 1e-6 * (1. + g.abs()),
+                        "nonlinear={nonlinear} trans={trans} offset={offset:e}: {i} FD {fd} vs {g}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn planar_cartesian_derivatives() {
     for nonlinear in [false, true] {
         for torsion in [true, false] {

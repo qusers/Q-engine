@@ -24,6 +24,7 @@
 use std::cell::RefCell;
 
 use crate::fep::Fep;
+use crate::md::RestScale;
 use crate::nonbonded::{AtomParams, SolutePairs, mixed_lj};
 use crate::par::{Buffers, Rows, Update};
 use crate::pbc::PbcBox;
@@ -1034,6 +1035,34 @@ impl QPairs {
         });
     }
 
+    /// REST2-aware [`Self::qp_energy_fast`]: scales Q–P forces by `rest_half`
+    /// while leaving per-state energies raw.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qp_energy_fast_rest(
+        &self,
+        sp: &SolutePairs,
+        list: &[QPPair],
+        lambdas: &[f64],
+        rest_half: f64,
+        x: &[f64],
+        d: &mut [f64],
+        eq: &mut [QEnergies],
+    ) {
+        if rest_half == 1.0 {
+            return self.qp_energy_fast(sp, list, lambdas, x, d, eq);
+        }
+        if let Some(nl) = &self.nonlinear {
+            if !nl.general && eq.len() >= self.nstates {
+                nl.qp_energy_fast_rest(self, sp, list, &self.has_q14, lambdas, rest_half, x, d, eq);
+            } else {
+                nl.qp_energy_rest(self, sp, list, lambdas, rest_half, x, d, eq);
+            }
+            return;
+        }
+        let eff: Vec<f64> = lambdas.iter().map(|&l| l * rest_half).collect();
+        self.qp_energy_fast(sp, list, &eff, x, d, eq);
+    }
+
     /// Q–ordinary kernel for the topology's rule (`nonbond_qp`,
     /// `nonbond_qp_qvdw` or `nonbon2_qp`), accumulating into `eq`.
     #[allow(clippy::too_many_arguments)]
@@ -1070,6 +1099,31 @@ impl QPairs {
             (_, None) => self.qp_at::<ARITH, false>(sp, list, &[], lambdas, x, d, eq),
             (_, Some(sh)) => self.qp_at::<ARITH, true>(sp, list, sh, lambdas, x, d, eq),
         }
+    }
+
+    /// REST2-aware [`Self::qp_energy`]: scales Q–P forces by `rest_half`
+    /// while keeping returned per-state energies raw.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qp_energy_rest(
+        &self,
+        sp: &SolutePairs,
+        list: &[QPPair],
+        shifts: Option<&[[f64; 3]]>,
+        lambdas: &[f64],
+        rest_half: f64,
+        x: &[f64],
+        d: &mut [f64],
+        eq: &mut [QEnergies],
+    ) {
+        if rest_half == 1.0 {
+            return self.qp_energy(sp, list, shifts, lambdas, x, d, eq);
+        }
+        if let Some(nl) = &self.nonlinear {
+            assert!(shifts.is_none(), "nonlinear softcore is sphere-only");
+            return nl.qp_energy_rest(self, sp, list, lambdas, rest_half, x, d, eq);
+        }
+        let eff: Vec<f64> = lambdas.iter().map(|&l| l * rest_half).collect();
+        self.qp_energy(sp, list, shifts, &eff, x, d, eq);
     }
 
     /// One Q-ordinary pair in state `s` (`nonbond_qp`, `nonbond_qp_qvdw`
@@ -1334,11 +1388,27 @@ impl QPairs {
         d: &mut [f64],
         eq: &mut [QEnergies],
     ) {
+        self.qq_energy_rest(sp, lambdas, RestScale::default(), x, d, eq);
+    }
+
+    /// REST2-aware [`Self::qq_energy`]: Q–Q pairs (`p.jq.is_some()`) scale
+    /// forces by `rest.full`; near-Q–ordinary pairs (`p.jq.is_none()`) scale
+    /// forces by `rest.half`. Returned per-state energies remain raw.
+    pub fn qq_energy_rest(
+        &self,
+        sp: &SolutePairs,
+        lambdas: &[f64],
+        rest: RestScale,
+        x: &[f64],
+        d: &mut [f64],
+        eq: &mut [QEnergies],
+    ) {
         if let Some(nl) = &self.nonlinear {
-            return nl.qq_energy(self, sp, lambdas, x, d, eq);
+            return nl.qq_energy_rest(self, sp, lambdas, rest, x, d, eq);
         }
         let x = x.as_chunks::<3>().0;
         let d = d.as_chunks_mut::<3>().0;
+        let scaled = rest.is_scaled();
         for s in 0..self.nstates {
             for p in &self.qq[s] {
                 let i = self.iqseq[p.iq];
@@ -1382,7 +1452,7 @@ impl QPairs {
                 if p.ljcod == 3 {
                     vel *= sp.el14_scale;
                 }
-                let (va, vb, dv);
+                let (va, vb, mut dv);
                 if let Some(qu) = qj
                     && self.qvdw_flag
                     && p.ljcod == 2
@@ -1403,6 +1473,9 @@ impl QPairs {
                     va = a * r12;
                     vb = b * r6;
                     dv = r2 * (-vel - (12.0 * va - 6.0 * vb) * r6 * r6_hc) * lambdas[s];
+                }
+                if scaled {
+                    dv *= if p.jq.is_some() { rest.full } else { rest.half };
                 }
                 for c in 0..3 {
                     d[i][c] -= dv * dx[c];

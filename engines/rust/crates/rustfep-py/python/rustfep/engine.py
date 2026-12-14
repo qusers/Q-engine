@@ -13,6 +13,7 @@ runs that pass restart files (docs/python-api.md).
 
 from collections.abc import Sequence
 import os
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -42,6 +43,7 @@ _SETTINGS = {
     "bath_coupling": ("MD", "bath_coupling", _inp.real),
     "seed": ("MD", "random_seed", _inp.integer),
     "initial_temperature": ("MD", "initial_temperature", _inp.real),
+    "rest_scale": ("MD", "rest_scale", _inp.real),
     "shake_solvent": ("MD", "shake_solvent", _inp.onoff),
     "shake_solute": ("MD", "shake_solute", _inp.onoff),
     "shake_hydrogens": ("MD", "shake_hydrogens", _inp.onoff),
@@ -170,6 +172,35 @@ class Engine:
         step = _inp.get(self._text, "MD", "stepsize") or "0"
         return float(step.split()[0].replace("d", "e").replace("D", "E"))
 
+    @property
+    def temperature(self):
+        return float(_native.parse_inp(self._text)["temperature"])
+
+    @property
+    def rest_scale(self):
+        return float(_native.parse_inp(self._text)["rest_scale"])
+
+    @property
+    def foreign_lambdas(self):
+        return np.array(_native.parse_inp(self._text)["foreign_lambdas"], dtype=np.float64)
+
+    @property
+    def foreign_rest(self):
+        return np.array(_native.parse_inp(self._text)["foreign_rest"], dtype=np.float64)
+
+    def copy(self):
+        """An independent Engine sharing the same loaded system, input and current state."""
+        eng = object.__new__(type(self))
+        eng._precision = self._precision
+        eng._workdir = self._workdir
+        eng._native = self._native.clone_engine()
+        eng._text = self._text
+        eng._write = dict(self._write)
+        eng._memory_restart = self._memory_restart
+        eng._runs = self._runs
+        eng.last_result = None
+        return eng
+
     def get_setting(self, section, key):
         """The value of `key` in `[section]` of input_text (None if absent)."""
         return _inp.get(self._text, section, key)
@@ -179,6 +210,7 @@ class Engine:
         *,
         lambdas: Sequence[float] = _KEEP,
         foreign_lambdas: Sequence[float] = _KEEP,
+        foreign_rest: Sequence[float] = _KEEP,
         trajectory_atoms=_KEEP,
         seq_restraints=_KEEP,
         dist_restraints=_KEEP,
@@ -193,13 +225,16 @@ class Engine:
         """Change settings for the next run(); those not passed keep their value.
 
         Settings: steps, stepsize, temperature, bath_coupling, seed, initial_temperature,
-        shake_solvent, shake_solute, shake_hydrogens, constrain_solvent, constrain_solute,
-        constrain_hydrogens, separate_scaling, shell_force, hmr, hmr_target_mass, output, non_bond, energy,
-        trajectory, lambdas, foreign_lambdas, trajectory_atoms, seq_restraints,
-        dist_restraints, ang_restraints, wall_restraints, pos_restraints, and the output
-        files energy_file, trajectory_file, final_file ("" or None: not written; energies
-        are kept in memory whenever energy > 0). seed=None / initial_temperature=None
-        / hmr=None / hmr_target_mass=None remove the key. Everything is checked (the input is parsed) before the engine
+        rest_scale, shake_solvent, shake_solute, shake_hydrogens, constrain_solvent,
+        constrain_solute, constrain_hydrogens, separate_scaling, shell_force, hmr,
+        hmr_target_mass, output, non_bond, energy, trajectory, lambdas, foreign_lambdas,
+        foreign_rest, trajectory_atoms, seq_restraints, dist_restraints, ang_restraints,
+        wall_restraints, pos_restraints, and the output files energy_file, trajectory_file,
+        final_file ("" or None: not written; energies are kept in memory whenever
+        energy > 0). seed=None / initial_temperature=None / rest_scale=None / hmr=None /
+        hmr_target_mass=None remove the key; empty or None foreign_lambdas/foreign_rest
+        remove the section (setting foreign_lambdas without foreign_rest clears
+        [foreign_rest]). Everything is checked (the input is parsed) before the engine
         changes. For any other qdyn setting use set_input().
         """
         unknown = set(settings) - set(_SETTINGS)
@@ -208,7 +243,7 @@ class Engine:
                 set(_SETTINGS)
                 | set(_FILES)
                 | set(RESTRAINT_SECTIONS)
-                | {"lambdas", "foreign_lambdas", "trajectory_atoms"}
+                | {"lambdas", "foreign_lambdas", "foreign_rest", "trajectory_atoms"}
             )
             raise TypeError(f"unknown settings {sorted(unknown)}; known: {known}")
         for part in _CONSTRAINT_PARTS:
@@ -250,12 +285,23 @@ class Engine:
                 raise InputError(f"expected {self.n_states} lambdas, got {len(values)}")
             text = _inp.set_section(text, "lambdas", [" ".join(_inp.real(x) for x in values)])
         if foreign_lambdas is not _KEEP:
-            foreign_lambdas = _inp.real_vector(foreign_lambdas, "foreign_lambdas")
+            if foreign_lambdas is not None:
+                foreign_lambdas = _inp.real_vector(foreign_lambdas, "foreign_lambdas")
             if not foreign_lambdas:
                 text = _inp.remove_section(text, "foreign_lambdas")
             else:
                 lines = [_inp.real(float(x)) for x in foreign_lambdas]
                 text = _inp.set_section(text, "foreign_lambdas", lines)
+            if foreign_rest is _KEEP:
+                text = _inp.remove_section(text, "foreign_rest")
+        if foreign_rest is not _KEEP:
+            if foreign_rest is not None:
+                foreign_rest = _inp.real_vector(foreign_rest, "foreign_rest")
+            if not foreign_rest:
+                text = _inp.remove_section(text, "foreign_rest")
+            else:
+                lines = [_inp.real(float(x)) for x in foreign_rest]
+                text = _inp.set_section(text, "foreign_rest", lines)
         if trajectory_atoms is not _KEEP:
             lines = _inp.mask_rows(trajectory_atoms)
             text = (
@@ -344,6 +390,12 @@ class Engine:
             and _inp.get(text, "files", "trajectory") not in (None, _PLACEHOLDER["trajectory"]),
             "final": self._write["final"],
         }
+        if write["energy"] and _interval(text, "energy") > 0 and self._native.has_rest:
+            warnings.warn(
+                "REST2 scales cannot be stored in .en files. No energy file will be written; "
+                "use RunResult.append_csv() to save the energy table.",
+                RuntimeWarning, stacklevel=2,
+            )
         try:
             d = self._native.run(write["energy"], write["trajectory"], write["final"])
         except ValueError as e:

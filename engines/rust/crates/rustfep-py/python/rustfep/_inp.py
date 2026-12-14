@@ -108,14 +108,18 @@ def set_section(text, section, body_lines):
 
 
 def remove_section(text, section):
-    """Removes `section` and its body if present."""
+    """Removes `[section]` and its body if present."""
     lines = text.splitlines()
     found = _find(lines, section)
     if found is None:
         return text
     i, end = found
-    new = lines[:i] + lines[end:]
-    return ("\n".join(new).rstrip("\n") + "\n") if new else ""
+    before = lines[:i]
+    while before and not before[-1].strip():
+        before.pop()
+    after = lines[end:]
+    new = before + ([""] if before and after else []) + after
+    return ("\n".join(new) + "\n") if new else ""
 
 
 def integer(value):

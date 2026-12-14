@@ -30,6 +30,7 @@ fn terms(rmult: f32, delta: f32) -> BondedTerms {
         }],
         torsions: vec![TERM],
         ntors_solute: 1,
+        rest_torsions: vec![false],
         torsion_params: vec![TorsionParams::new(0.75, rmult, delta, 0.5)],
         impropers: vec![TERM],
         nimps_solute: 1,

@@ -145,6 +145,9 @@ pub struct BondedTerms {
     pub angle_params: Vec<AngleParams>,
     pub torsions: Vec<DihedralTerm>,
     pub ntors_solute: usize,
+    /// True for each torsion in `torsions` whose four atoms are all Q atoms
+    /// (REST2 scales these by `rest_scale`, QGPU PR #144).
+    pub rest_torsions: Vec<bool>,
     pub torsion_params: Vec<TorsionParams>,
     pub impropers: Vec<DihedralTerm>,
     pub nimps_solute: usize,
@@ -310,6 +313,18 @@ impl BondedTerms {
         shrink(&mut impropers, &mut nimps_solute, |t| {
             all_excluded(t) || t.cod == 0
         });
+        let mut is_q = vec![false; top.nat_pro];
+        if let Some(f) = fep {
+            for &a in &f.iqseq {
+                if let Some(slot) = is_q.get_mut(a as usize - 1) {
+                    *slot = true;
+                }
+            }
+        }
+        let rest_torsions = torsions
+            .iter()
+            .map(|t| is_q[t.i] && is_q[t.j] && is_q[t.k] && is_q[t.l])
+            .collect();
 
         BondedTerms {
             ff_type: top.ff_type,
@@ -331,6 +346,7 @@ impl BondedTerms {
                 .collect(),
             torsions,
             ntors_solute,
+            rest_torsions,
             torsion_params: top
                 .torsion_types
                 .iter()
@@ -521,6 +537,87 @@ impl BondedTerms {
             }
         }
         e
+    }
+
+    /// REST2-aware [`Self::torsion_mode`]: returns `(torsion_energy, raw_rest_tor)`.
+    ///
+    /// At `rest == 1.0 && !track_rest_tor` this delegates straight to
+    /// [`Self::torsion_mode`] with zero extra arithmetic (N0 bit-identity).
+    /// When `rest == 1.0 && track_rest_tor`, `torsion_energy` keeps the exact
+    /// unscaled summation order while `raw_rest_tor` records the 4-Q subset for
+    /// foreign REST work. When `rest != 1.0`, 4-Q torsions scale their gradient
+    /// by `rest` and contribute `rest * raw_rest_tor` to `torsion_energy`.
+    pub(crate) fn torsion_mode_rest<const FAST: bool>(
+        &self,
+        range: Range<usize>,
+        x: &[f64],
+        d: &mut [f64],
+        rest: f64,
+        track_rest_tor: bool,
+    ) -> (f64, f64) {
+        if rest == 1.0 && !track_rest_tor {
+            return (self.torsion_mode::<FAST>(range, x, d), 0.0);
+        }
+        let mut e_other = 0.0;
+        let mut e_rest = 0.0;
+        let mut e_all = 0.0;
+        let mut last = None::<(DihedralKey, Geometry, [f64; 12])>;
+        for idx in range.rev() {
+            let t = &self.torsions[idx];
+            let p = self.torsion_params[t.cod as usize - 1];
+            if p.fk == 0.0 {
+                continue;
+            }
+            let algebraic = FAST
+                && (1.0..=6.0).contains(&p.rmult)
+                && p.rmult == p.rmult.round()
+                && p.phase.matches(p.deltor)
+                && p.fk.is_finite()
+                && p.paths.is_finite();
+            let key = ([t.i, t.j, t.k, t.l], algebraic);
+            if last.as_ref().is_none_or(|(a, _, _)| *a != key) {
+                let g = Geometry::new(t, x, true, algebraic);
+                let dp = if self.qgpu_singularity {
+                    [0.0; 12]
+                } else {
+                    g.factors(true)
+                };
+                last = Some((key, g, dp));
+            }
+            let (_, g, dp) = last.as_ref().unwrap();
+            let (rmult, fk, deltor, paths) = (
+                f64::from(p.rmult),
+                f64::from(p.fk),
+                f64::from(p.deltor),
+                f64::from(p.paths),
+            );
+            let (sin, cos) = g.periodic(rmult, deltor, &p.phase);
+            let term_e = fk * (1.0 + cos) * paths;
+            let is_rest = self.rest_torsions.get(idx).copied().unwrap_or(false);
+            if rest == 1.0 {
+                e_all += term_e;
+                if is_rest {
+                    e_rest += term_e;
+                }
+            } else if is_rest {
+                e_rest += term_e;
+            } else {
+                e_other += term_e;
+            }
+            let scale = if is_rest { rest } else { 1.0 };
+            let dv = -(f64::from(p.rmult * p.fk) * sin * paths) * scale;
+            if self.qgpu_singularity {
+                let k = f64::from(p.fk * (p.rmult * p.rmult) * p.paths) * scale;
+                g.apply_limit(t, dv, |c| k * cos / c, d, true);
+            } else {
+                Geometry::add_factors(t, dv, dp, d);
+            }
+        }
+        if rest == 1.0 {
+            (e_all, e_rest)
+        } else {
+            (e_other + rest * e_rest, e_rest)
+        }
     }
 
     /// `improper` (harmonic) or `improper2` (periodic) over `range`, chosen
@@ -1236,6 +1333,7 @@ mod gpu_formula_tests {
                             },
                         ],
                         ntors_solute: 4,
+                        rest_torsions: vec![false; 4],
                         torsion_params: vec![
                             TorsionParams::new(3.2, 2.0, PI_F32, 0.5),
                             TorsionParams::new(1.5, 3.0, 0.0, 1.0),

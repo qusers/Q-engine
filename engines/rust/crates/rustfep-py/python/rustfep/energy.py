@@ -37,6 +37,8 @@ def _arrays(frames):
         "neq_lambda": neq[:, 0].copy() if neq is not None else None,
         "neq_dudl": neq[:, 1].copy() if neq is not None else None,
         "neq_work": neq[:, 2].copy() if neq is not None else None,
+        "rest_scale": d["rest_scale"],
+        "foreign_rest": np.frombuffer(d["foreign_rest"], dtype="<f8") if m else None,
         "softcore_method": d["softcore_method"],
         "softcore_parameters": d["softcore_parameters"],
         "foreign_lambdas": _f64(d["foreign_lambdas"], (n, m)) if m else None,
@@ -54,9 +56,9 @@ def _arrays(frames):
 class RunResult:
     """Energies of one Engine.run().
 
-    q_energy[f, s] is the Q energy of state s at frame f, unweighted (as in the .en
-    file). Frames are the energy-file steps: step > 0 and step % energy == 0; they are
-    the rows `rustfep qdyn --energy-table` writes (rustfep::energy_table::Frame).
+    q_energy[f, s] is the Q energy of state s at frame f, unweighted by lambda
+    but at the source REST2 scale. Frames are the rows of the energy table,
+    sampled when step > 0 and step % energy == 0.
     The final_* values are Q's energies after the last step (qdyn's FINAL block); they
     are not a table row.
     """
@@ -86,12 +88,12 @@ class RunResult:
     final_tfree_solvent: float
     final_q_terms: np.ndarray    # (n_states, n_q_terms)
     final_system_terms: np.ndarray  # (n_sys_terms,)
-    # nonlinear soft-core runs with [foreign_lambdas] (else None):
+    # runs with [foreign_lambdas] (else None):
     foreign_lambdas: object      # (n_targets,) target state-2 weights
     foreign_work: object         # (n_frames, n_targets) H(target) - H(source), kcal/mol
     final_foreign_work: object   # (n_targets,) H(target) - H(source) of the final state, kcal/mol
-    softcore_method: object      # "gapsys" or "beutler"
-    softcore_parameters: object  # Gapsys (alpha_lj, alpha_q, sigma_q); Beutler (alpha_lj, alpha_c)
+    softcore_method: object      # "gapsys", "beutler", or "none" (linear FEP)
+    softcore_parameters: object  # Gapsys (alpha_lj, alpha_q, sigma_q); Beutler (alpha_lj, alpha_c); ()
     n_steps: int
     stepsize: float              # fs
     log: str = field(repr=False)
@@ -104,6 +106,15 @@ class RunResult:
     neq_work_frames: object = None  # (n_frames,) work accumulated after the step, kcal/mol
     q_term_names: tuple = Q_TERM_NAMES
     system_term_names: tuple = SYSTEM_TERM_NAMES
+    rest_scale: float = 1.0       # effective source scale
+    foreign_rest: object = None   # (n_targets,) effective target scales, else None
+
+    @property
+    def has_rest(self):
+        """Whether the source or any foreign target uses nonunit REST2 scaling."""
+        return self.rest_scale != 1.0 or (
+            self.foreign_rest is not None and bool(np.any(self.foreign_rest != 1.0))
+        )
 
     @property
     def n_frames(self):
@@ -114,10 +125,16 @@ class RunResult:
         return len(self.lambdas)
 
     def energy_file_bytes(self):
-        """The run's Q energy file (.en) as bytes, also when no file was written."""
+        """Q records for inspection, even when no file was written.
+
+        These bytes cannot encode REST2 scales. Never pass REST2 bytes to qfep;
+        use append_csv() to keep the Hamiltonian metadata with the energies.
+        """
         return self._energy_file
 
     def write_energy_file(self, path):
+        if self.has_rest:
+            raise ValueError("Q energy files cannot store REST2 scales; use append_csv()")
         with open(path, "wb") as f:
             f.write(self._energy_file)
 
@@ -175,6 +192,8 @@ class RunResult:
             final_foreign_work=final_foreign_work,
             softcore_method=softcore_method,
             softcore_parameters=softcore_parameters,
+            rest_scale=f["rest_scale"],
+            foreign_rest=f["foreign_rest"],
             n_steps=int(d["n_steps"]),
             neq_work=(float(d["neq_work"]) if d.get("neq_work") is not None else None),
             neq_lambda=a["neq_lambda"],
@@ -193,8 +212,9 @@ class RunResult:
         return 0 if self.foreign_work is None else self.foreign_work.shape[1]
 
     def table_columns(self):
-        """The energy table's column names (rustfep::energy_table::header)."""
-        return table_columns(self.n_states, self.n_targets, neq=self.neq_lambda is not None)
+        """Column names for this run alone, before widening a shared table."""
+        return table_columns(self.n_states, self.n_targets, neq=self.neq_lambda is not None,
+                             rest=self.has_rest)
 
     def append_csv(self, path, run, if_exists="error"):
         """Appends this run's frames to the energy table at `path`, with the library's
@@ -221,7 +241,7 @@ class RunResult:
                 return int(v)
             return float(v) if v != "" else float("nan")
 
-        return [{c: value(c, v) for c, v in zip(cols, row)}
+        return [{c: value(c, v) for c, v in zip(cols, row, strict=True)}
                 for row in csv.reader(io.StringIO(self._frames.rows(str(run), int(part))))]
 
     def to_dataframe(self, run, part=1):
@@ -230,15 +250,19 @@ class RunResult:
         return pd.DataFrame.from_records(self.to_records(run, part), columns=self.table_columns())
 
 
-def table_columns(n_states, n_targets=0, neq=False):
-    """The energy table's columns for n_states states and n_targets foreign targets,
-    with neq_lambda, neq_dUdl, neq_work last for NEQ ([lambda_scaling]) runs."""
-    return _native.table_header(n_states, n_targets, bool(neq)).rstrip("\n").split(",")
+def table_columns(n_states, n_targets=0, neq=False, rest=False):
+    """Energy table columns for n_states states and n_targets foreign targets.
+
+    rest=True adds source and target scales and names work columns rest_W_k.
+    neq=True adds neq_lambda, neq_dUdl and neq_work for switching runs.
+    """
+    return _native.table_header(n_states, n_targets, bool(neq), bool(rest)).rstrip("\n").split(",")
 
 
 def foreign_bar(tables, temperature=298.0, skip=None, stride=1):
     """BAR on the foreign works of energy tables (rustfep::foreign_bar, `rustfep bar`):
     QligFEP's analyze_fhe estimator and diagnostics, one run label per window run.
+    REST2 tables are refused because lambda alone cannot identify the Hamiltonian.
 
     `tables`: a path or a list of paths. `skip` (default 100) discards the first
     records of every run, then every `stride`-th is kept. Returns the result dict
@@ -263,13 +287,17 @@ class FrameEnergies:
     """Energies and forces of one set of coordinates (Engine.compute())."""
 
     lambdas: np.ndarray          # (n_states,)
-    q_energy: np.ndarray         # (n_states,) unweighted Q energies (the .en totals)
+    q_energy: np.ndarray         # (n_states,) source-scaled, lambda-unweighted Q totals
     upot: float                  # the lambda-weighted potential energy
     q_terms: np.ndarray          # (n_states, n_q_terms)
     system_terms: np.ndarray     # (n_sys_terms,)
     forces: np.ndarray           # (n_atoms, 3) kcal/(mol Å): minus the gradient
+    foreign_lambdas: object = None  # (n_targets,) target state-2 weights, if configured
+    foreign_work: object = None     # (n_targets,) H(target) - H(source), kcal/mol
     q_term_names: tuple = Q_TERM_NAMES
     system_term_names: tuple = SYSTEM_TERM_NAMES
+    rest_scale: float = 1.0       # effective source scale
+    foreign_rest: object = None   # (n_targets,) effective target scales, else None
 
     @property
     def gradient(self):
@@ -286,6 +314,10 @@ class FrameEnergies:
             q_terms=f["q"][0],
             system_terms=f["system"][0],
             forces=-grad,
+            rest_scale=f["rest_scale"],
+            foreign_rest=f["foreign_rest"],
+            foreign_lambdas=(f["foreign_lambdas"][0] if f["n_targets"] else None),
+            foreign_work=(f["foreign_work"][0] if f["n_targets"] else None),
         )
 
 

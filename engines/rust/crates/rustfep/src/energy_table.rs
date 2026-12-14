@@ -3,8 +3,9 @@
 //! One row per energy frame (the `.en` steps), identified by a run label,
 //! the step and the λ vector, with the system terms of QGPU's run log, Q's
 //! temperatures and every per-state Q-atom term unweighted as in the `.en`
-//! file. Runs of the nonlinear soft-core methods with `[foreign_lambdas]`
-//! add the foreign targets and works (docs/foreign-work-table.md); runs
+//! file. Runs with `[foreign_lambdas]` add the foreign targets and works
+//! (docs/foreign-work-table.md). REST2 runs identify the source and target
+//! scales and use separate work names (docs/qgpu-rest-output.md). Runs
 //! with `[lambda_scaling]` (NEQ switching) add the switched λ, dU/dλ and
 //! the accumulated work (docs/energy-table.md). Many runs append to one
 //! file; reals use Rust's shortest round-trip form, so each value reads
@@ -63,12 +64,12 @@ pub const ENERGY_AND_TEMPERATURE: [&str; 7] = [
     "Tfree_solvent",
 ];
 
-/// The foreign-Hamiltonian works of a frame: the nonlinear soft-core
+/// The foreign-Hamiltonian works of a frame: the soft-core
 /// method and its parameters, the target state-2 weights
 /// (`[foreign_lambdas]`) and `W_k = H(target_k) - H(source)` (kcal/mol).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ForeignWork {
-    /// `gapsys` or `beutler` (the Q branch's `# method` line).
+    /// `gapsys`, `beutler` or `none` (linear FEP).
     pub method: String,
     /// Gapsys: α_LJ, α_Q, σ_Q; Beutler: α_LJ, α_C.
     pub parameters: Vec<f64>,
@@ -95,6 +96,13 @@ pub struct NeqFrame {
     pub work: f64,
 }
 
+/// Effective REST2 factors, in the same order as the foreign targets.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RestScales {
+    pub source: f64,
+    pub targets: Vec<f64>,
+}
+
 /// One energy frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Frame {
@@ -109,6 +117,8 @@ pub struct Frame {
     pub q: Vec<[f64; 14]>,
     /// Foreign works (runs with `[foreign_lambdas]` only).
     pub foreign: Option<ForeignWork>,
+    /// Omitted when both the source and all targets have scale one.
+    pub rest: Option<RestScales>,
     /// NEQ switching (runs with `[lambda_scaling]` only).
     pub neq: Option<NeqFrame>,
 }
@@ -192,6 +202,10 @@ impl Frame {
             system,
             q,
             foreign: None,
+            rest: e.rest_scale.is_scaled().then(|| RestScales {
+                source: e.rest_scale.full,
+                targets: Vec::new(),
+            }),
             neq: None,
         }
     }
@@ -210,6 +224,12 @@ pub fn header(nstates: usize, ntargets: usize) -> String {
 
 /// [`header`], with the [`NEQ_COLUMNS`] at the end when `neq`.
 pub fn header_with(nstates: usize, ntargets: usize, neq: bool) -> String {
+    header_with_rest(nstates, ntargets, neq, false)
+}
+
+/// A REST2 table identifies each Hamiltonian by both λ and scale. Use
+/// distinct work column names so older λ-only BAR readers fail closed.
+pub fn header_with_rest(nstates: usize, ntargets: usize, neq: bool, rest: bool) -> String {
     let mut cols: Vec<String> = ["run", "part", "step", "time_ps"]
         .map(String::from)
         .to_vec();
@@ -224,7 +244,12 @@ pub fn header_with(nstates: usize, ntargets: usize, neq: bool) -> String {
         cols.extend((1..=SOFTCORE_PARAMETERS).map(|k| format!("softcore_param_{k}")));
     }
     cols.extend((1..=ntargets).map(|k| format!("foreign_lambda_{k}")));
-    cols.extend((1..=ntargets).map(|k| format!("W_{k}")));
+    if rest {
+        cols.push("rest_scale".into());
+        cols.extend((1..=ntargets).map(|k| format!("foreign_rest_{k}")));
+    }
+    let work = if rest { "rest_W" } else { "W" };
+    cols.extend((1..=ntargets).map(|k| format!("{work}_{k}")));
     if neq {
         cols.extend(NEQ_COLUMNS.map(String::from));
     }
@@ -287,12 +312,12 @@ pub fn records(text: &str) -> Result<Vec<Vec<String>>, String> {
 /// `part`.
 pub fn rows(run: &str, part: usize, frames: &[Frame]) -> String {
     let width = frames.first().map_or(0, Frame::ntargets);
-    rows_in(run, part, frames, width)
+    let rest = frames.iter().any(|f| f.rest.is_some());
+    rows_in(run, part, frames, width, rest)
 }
 
-/// [`rows`] for a table with `width` foreign target columns: a frame with
-/// fewer targets leaves the surplus `foreign_lambda_k` and `W_k` empty.
-fn rows_in(run: &str, part: usize, frames: &[Frame], width: usize) -> String {
+/// Leave surplus target, scale and work cells empty on narrower runs.
+fn rows_in(run: &str, part: usize, frames: &[Frame], width: usize, rest: bool) -> String {
     let run = field(run);
     let mut out = String::new();
     let num = |out: &mut String, v: f64| {
@@ -311,6 +336,7 @@ fn rows_in(run: &str, part: usize, frames: &[Frame], width: usize) -> String {
         {
             num(&mut out, v);
         }
+        let pad = ",".repeat(width.saturating_sub(f.ntargets()));
         if let Some(fw) = &f.foreign {
             out.push(',');
             out.push_str(&field(&fw.method));
@@ -320,15 +346,29 @@ fn rows_in(run: &str, part: usize, frames: &[Frame], width: usize) -> String {
                     None => out.push(','),
                 }
             }
-            let pad = width.saturating_sub(fw.targets.len());
             for &v in &fw.targets {
                 num(&mut out, v);
             }
-            out.push_str(&",".repeat(pad));
+            out.push_str(&pad);
+        }
+        if rest {
+            if let Some(scales) = &f.rest {
+                num(&mut out, scales.source);
+                for &v in &scales.targets {
+                    num(&mut out, v);
+                }
+            } else {
+                for _ in 0..=f.ntargets() {
+                    num(&mut out, 1.0);
+                }
+            }
+            out.push_str(&pad);
+        }
+        if let Some(fw) = &f.foreign {
             for &v in &fw.work {
                 num(&mut out, v);
             }
-            out.push_str(&",".repeat(pad));
+            out.push_str(&pad);
         }
         if let Some(n) = &f.neq {
             for v in [n.lambda, n.du_dlambda, n.work] {
@@ -366,6 +406,21 @@ impl IfExists {
     }
 }
 
+/// The table can grow to hold more targets or to describe REST2 scales.
+#[derive(Debug, Clone, Copy)]
+struct Layout {
+    nstates: usize,
+    width: usize,
+    neq: bool,
+    rest: bool,
+}
+
+impl Layout {
+    fn header(self) -> String {
+        header_with_rest(self.nstates, self.width, self.neq, self.rest)
+    }
+}
+
 /// An energy table opened for one run: header and label checked, rows
 /// written and flushed one call at a time (docs/foreign-work-table.md).
 #[derive(Debug)]
@@ -374,12 +429,8 @@ pub struct Writer {
     path: std::path::PathBuf,
     run: String,
     part: usize,
-    nstates: usize,
     ntargets: usize,
-    /// The table's foreign target columns (at least `ntargets`).
-    width: usize,
-    /// Whether the rows carry the NEQ columns.
-    neq: bool,
+    layout: Layout,
 }
 
 fn io_err(path: &Path, e: impl std::fmt::Display) -> String {
@@ -389,9 +440,9 @@ fn io_err(path: &Path, e: impl std::fmt::Display) -> String {
 impl Writer {
     /// Opens the table at `path` for run `run` with `nstates` states,
     /// `ntargets` foreign targets and NEQ columns if `neq`: writes the
-    /// header to a new or empty file, refuses a file whose header differs
-    /// (NEQ and non-NEQ runs do not mix, as foreign-work and linear runs
-    /// do not), and handles rows that already carry the label as
+    /// header to a new or empty file, refuses incompatible headers (NEQ
+    /// and non-NEQ, or runs with and without foreign work), and handles
+    /// rows that already carry the label as
     /// `if_exists` says. On an error the file is unchanged.
     pub fn open(
         path: &Path,
@@ -442,24 +493,30 @@ impl Writer {
         // amendment 1).
         let first = text.split_inclusive('\n').next().unwrap_or("");
         let names = || first.trim_end_matches(['\n', '\r']).split(',');
-        let have = names().filter(|c| c.starts_with("W_")).count();
-        let have_neq = names().any(|c| c == NEQ_COLUMNS[2]);
-        let head = header_with(nstates, have, have_neq);
+        let old = Layout {
+            nstates,
+            width: names().filter(|c| c.starts_with("foreign_lambda_")).count(),
+            neq: names().any(|c| c == NEQ_COLUMNS[2]),
+            rest: names().any(|c| c == "rest_scale"),
+        };
+        let layout = Layout {
+            width: old.width.max(ntargets),
+            neq,
+            ..old
+        };
+        let head = old.header();
         let mut part = 1;
         let mut rewrite = None;
-        let width;
         if text.is_empty() {
-            width = ntargets;
-            rewrite = Some(header_with(nstates, ntargets, neq));
+            rewrite = Some(layout.header());
         } else {
-            if first != head || (have == 0) != (ntargets == 0) || have_neq != neq {
+            if first != head || (old.width == 0) != (ntargets == 0) || old.neq != neq {
                 return Err(io_err(
                     path,
                     "its header differs (other columns, number of states, or foreign \
                      work or NEQ switching in one run and not the other)",
                 ));
             }
-            width = have.max(ntargets);
             if !text.ends_with('\n') {
                 return Err(io_err(
                     path,
@@ -504,33 +561,18 @@ impl Writer {
         if check_only {
             return Ok(None);
         }
-        if width > have && !text.is_empty() {
+        if layout.width > old.width && !text.is_empty() {
             let base = rewrite.take().unwrap_or(text);
-            rewrite = Some(widen(&base, nstates, have, width, neq).map_err(|e| io_err(path, e))?);
+            rewrite = Some(widen(&base, old, layout).map_err(|e| io_err(path, e))?);
         }
-        if let Some(content) = rewrite {
-            // Write beside the table, then rename over it: the table is
-            // never left half-written.
-            let mut tmp = path.as_os_str().to_owned();
-            tmp.push(".tmp");
-            let tmp = std::path::PathBuf::from(tmp);
-            std::fs::write(&tmp, content)
-                .and_then(|()| std::fs::rename(&tmp, path))
-                .map_err(|e| io_err(path, e))?;
-        }
-        let file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(path)
-            .map_err(|e| io_err(path, e))?;
+        let file = append_file(path, rewrite)?;
         Ok(Some(Writer {
             file,
             path: path.to_path_buf(),
             run: run.to_string(),
             part,
-            nstates,
             ntargets,
-            width,
-            neq,
+            layout,
         }))
     }
 
@@ -543,7 +585,7 @@ impl Writer {
     pub fn write(&mut self, frames: &[Frame]) -> Result<(), String> {
         if frames
             .iter()
-            .any(|f| f.lambdas.len() != self.nstates || f.q.len() != self.nstates)
+            .any(|f| f.lambdas.len() != self.layout.nstates || f.q.len() != self.layout.nstates)
         {
             return Err(io_err(&self.path, "a frame with another number of states"));
         }
@@ -555,37 +597,81 @@ impl Writer {
         }) {
             return Err(io_err(&self.path, "a frame with other foreign targets"));
         }
-        if frames.iter().any(|f| f.neq.is_some() != self.neq) {
+        if frames.iter().any(|f| f.neq.is_some() != self.layout.neq) {
             return Err(io_err(
                 &self.path,
-                if self.neq {
+                if self.layout.neq {
                     "a frame without NEQ switching in a run with it"
                 } else {
                     "a frame with NEQ switching in a run without it"
                 },
             ));
         }
+        // The public streaming writer learns the scales at the first
+        // scaled frame. Promote once, including rows of any previous runs.
+        if validate_rest(&self.path, frames)? && !self.layout.rest {
+            let text = std::fs::read_to_string(&self.path).map_err(|e| io_err(&self.path, e))?;
+            let layout = Layout {
+                rest: true,
+                ..self.layout
+            };
+            let promoted = widen(&text, self.layout, layout).map_err(|e| io_err(&self.path, e))?;
+            self.file = append_file(&self.path, Some(promoted))?;
+            self.layout = layout;
+        }
+        let layout = self.layout;
+        let text = rows_in(&self.run, self.part, frames, layout.width, layout.rest);
         self.file
-            .write_all(rows_in(&self.run, self.part, frames, self.width).as_bytes())
+            .write_all(text.as_bytes())
             .and_then(|()| self.file.flush())
             .map_err(|e| io_err(&self.path, e))
     }
 }
 
-/// `text` (a table with `have` foreign target columns, and the NEQ columns
-/// if `neq`) with `width` columns: the wider header, and each row with
-/// empty cells after its `foreign_lambda_k` and after its `W_k` cells.
-fn widen(
-    text: &str,
-    nstates: usize,
-    have: usize,
-    width: usize,
-    neq: bool,
-) -> Result<String, String> {
-    let mut out = header_with(nstates, width, neq);
-    let ncols = header_with(nstates, have, neq).split(',').count();
-    let tail = if neq { NEQ_COLUMNS.len() } else { 0 };
-    let pad = width - have;
+/// Return whether the run needs REST2 columns. Check the metadata before
+/// appending, and before replacing previous samples under an existing label.
+fn validate_rest(path: &Path, frames: &[Frame]) -> Result<bool, String> {
+    let mut rest = false;
+    for frame in frames {
+        if let Some(scales) = &frame.rest {
+            if scales.targets.len() != frame.ntargets()
+                || !std::iter::once(&scales.source)
+                    .chain(&scales.targets)
+                    .all(|&s| s > 0.0 && s <= 1.0)
+            {
+                return Err(io_err(path, "invalid source or target REST2 scales"));
+            }
+            rest = true;
+        }
+    }
+    Ok(rest)
+}
+
+fn append_file(path: &Path, rewrite: Option<String>) -> Result<std::fs::File, String> {
+    if let Some(content) = rewrite {
+        // Write beside the table, then rename over it: the table is
+        // never left half-written.
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = std::path::PathBuf::from(tmp);
+        std::fs::write(&tmp, content)
+            .and_then(|()| std::fs::rename(&tmp, path))
+            .map_err(|e| io_err(path, e))?;
+    }
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .map_err(|e| io_err(path, e))
+}
+
+/// Widen each target group in lockstep. Rows written without REST2 have
+/// unit scales for their populated targets, not for unused columns.
+fn widen(text: &str, old: Layout, new: Layout) -> Result<String, String> {
+    let mut out = new.header();
+    let ncols = old.header().split(',').count();
+    let tail = if old.neq { NEQ_COLUMNS.len() } else { 0 };
+    let nscales = if old.rest { 1 + old.width } else { 0 };
+    let pad = || std::iter::repeat_n(String::new(), new.width - old.width);
     for (i, rec) in records(text)?.into_iter().enumerate().skip(1) {
         if rec.len() != ncols {
             return Err(format!(
@@ -594,12 +680,24 @@ fn widen(
                 rec.len()
             ));
         }
-        let (front, rest) = rec.split_at(ncols - have - tail);
-        let (works, neq_cells) = rest.split_at(have);
+        let (front, rest) = rec.split_at(ncols - old.width - nscales - tail);
+        let (scales, rest) = rest.split_at(nscales);
+        let (works, neq_cells) = rest.split_at(old.width);
         let mut fields: Vec<String> = front.iter().map(|f| field(f)).collect();
-        fields.extend(std::iter::repeat_n(String::new(), pad));
+        fields.extend(pad());
+        if new.rest {
+            if old.rest {
+                fields.extend(scales.iter().map(|f| field(f)));
+            } else {
+                fields.push("1.0".into());
+                for lambda in &front[front.len() - old.width..] {
+                    fields.push(if lambda.is_empty() { "" } else { "1.0" }.into());
+                }
+            }
+            fields.extend(pad());
+        }
         fields.extend(works.iter().map(|f| field(f)));
-        fields.extend(std::iter::repeat_n(String::new(), pad));
+        fields.extend(pad());
         fields.extend(neq_cells.iter().map(|f| field(f)));
         out.push_str(&fields.join(","));
         out.push('\n');
@@ -615,6 +713,7 @@ pub fn append(path: &Path, run: &str, frames: &[Frame], if_exists: IfExists) -> 
     let Some(first) = frames.first() else {
         return Ok(());
     };
+    validate_rest(path, frames)?;
     Writer::open(
         path,
         run,
@@ -662,6 +761,7 @@ mod tests {
             energy_and_temperature: [step as f64; 7],
             system: [0.25; 27],
             q: vec![[1.5; 14]; 2],
+            rest: None,
             foreign: (!targets.is_empty()).then(|| ForeignWork {
                 method: "gapsys".into(),
                 parameters: vec![0.85, 0.3, 1.0],
@@ -804,11 +904,11 @@ mod tests {
         append(&path, "end2", &two, IfExists::Error).unwrap();
         let text2 = std::fs::read_to_string(&path).unwrap();
         assert!(text2.starts_with(&text));
-        assert_eq!(&text2[text.len()..], rows_in("end2", 1, &two, 3));
+        assert_eq!(&text2[text.len()..], rows_in("end2", 1, &two, 3, false));
         // --continue-run and --replace-run on the widened table.
         append(&path, "end", &two, IfExists::Continue).unwrap();
         let text3 = std::fs::read_to_string(&path).unwrap();
-        assert!(text3.ends_with(&rows_in("end", 2, &two, 3)));
+        assert!(text3.ends_with(&rows_in("end", 2, &two, 3, false)));
         append(&path, "end", &two, IfExists::Replace).unwrap();
         let text4 = std::fs::read_to_string(&path).unwrap();
         assert_eq!(
@@ -853,6 +953,95 @@ mod tests {
         let bad = text4.replace(last, &f.join(","));
         let err = crate::foreign_bar::read_table(&bad, "t").unwrap_err();
         assert!(err.contains("both be empty"), "{err}");
+    }
+
+    #[test]
+    fn rest_scales_follow_their_targets_when_a_table_grows() {
+        let path = scratch("rest");
+        let two = frame(5, &[0.0, 0.5]);
+        let three = frame(5, &[0.0, 0.5, 1.0]);
+        let write = |name, f: &Frame, mode| {
+            append(&path, name, std::slice::from_ref(f), mode).unwrap();
+        };
+        write("unit,end", &two, IfExists::Error);
+        write("unit,mid", &three, IfExists::Error);
+        let plain = std::fs::read_to_string(&path).unwrap();
+        assert!(plain.starts_with(&header(2, 3)));
+        assert!(crate::foreign_bar::read_table(&plain, "plain").is_ok());
+
+        // Even a unit source can have a nonunit target, and zero self
+        // work is not enough to distinguish this from a unit-scale table.
+        let mut scaled = two.clone();
+        scaled.rest = Some(RestScales {
+            source: 1.0,
+            targets: vec![1.0, 0.75],
+        });
+        write("scaled", &scaled, IfExists::Error);
+        let mut wider = frame(5, &[0.0, 0.25, 0.5, 1.0]);
+        wider.rest = Some(RestScales {
+            source: 0.8,
+            targets: vec![0.8, 0.7, 0.6, 1.0],
+        });
+        write("wider", &wider, IfExists::Error);
+        write("unit,end", &two, IfExists::Continue);
+        write("scaled", &scaled, IfExists::Replace);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with(&header_with_rest(2, 4, false, true)));
+        let rows = records(&text).unwrap();
+        let n = rows[0].len();
+        assert_eq!(rows.len(), 6);
+        assert!(rows.iter().all(|r| r.len() == n));
+        assert_eq!(
+            &rows[0][n - 9..],
+            [
+                "rest_scale",
+                "foreign_rest_1",
+                "foreign_rest_2",
+                "foreign_rest_3",
+                "foreign_rest_4",
+                "rest_W_1",
+                "rest_W_2",
+                "rest_W_3",
+                "rest_W_4"
+            ]
+        );
+        assert!(!rows[0].iter().any(|c| c.starts_with("W_")));
+        assert_eq!(rows[1][0], "unit,end");
+        assert_eq!(
+            &rows[1][n - 13..],
+            [
+                "0.0", "0.5", "", "", "1.0", "1.0", "1.0", "", "", "0.0", "7.5", "", ""
+            ]
+        );
+        assert_eq!(&rows[2][n - 9..n - 4], ["1.0", "1.0", "1.0", "1.0", ""]);
+        assert_eq!(&rows[3][n - 9..n - 4], ["0.8", "0.8", "0.7", "0.6", "1.0"]);
+        assert_eq!(rows[4][1], "2");
+        assert_eq!(rows[4][2..], rows[1][2..]);
+        assert_eq!(
+            &rows[5][n - 9..],
+            ["1.0", "1.0", "0.75", "", "", "0.0", "7.5", "", ""]
+        );
+        for t in [&text, &text.replace("rest_W_", "W_")] {
+            assert!(
+                crate::foreign_bar::read_table(t, "scaled")
+                    .unwrap_err()
+                    .contains("REST2")
+            );
+        }
+        scaled.rest.as_mut().unwrap().targets.pop();
+        assert!(append(&path, "scaled", &[scaled.clone()], IfExists::Replace).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        // Invalid REST2 metadata must not create a new file or widen an existing one
+        // under IfExists::Error or IfExists::Continue.
+        let fresh = scratch("never_created");
+        assert!(append(&fresh, "bad", &[scaled.clone()], IfExists::Error).is_err());
+        assert!(!fresh.exists());
+        let narrow_path = scratch("narrow_unchanged");
+        append(&narrow_path, "base", &[two], IfExists::Replace).unwrap();
+        let before = std::fs::read_to_string(&narrow_path).unwrap();
+        assert!(append(&narrow_path, "bad", &[scaled], IfExists::Error).is_err());
+        assert_eq!(std::fs::read_to_string(&narrow_path).unwrap(), before);
     }
 
     #[test]

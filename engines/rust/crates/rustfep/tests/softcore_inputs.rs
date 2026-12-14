@@ -203,13 +203,13 @@ fn get_fep_refusals() {
         &with(&|i| i.lambdas = vec![1.5, -0.5]),
         "must be in [0,1] and sum to one",
     );
-    // Linear (STANDARD) soft-core with foreign targets.
+    // Linear (STANDARD) soft-core with foreign targets is allowed since G5
+    // (exact algebraic recombination for HREX/REST2); verify it is accepted.
     let standard = fep.replace("softcore_method gapsys", "softcore_method STANDARD");
-    sys_err(
-        top,
-        &standard,
-        &with(&|i| i.foreign_lambdas = vec![0.5]),
-        "[foreign_lambdas] currently requires nonlinear softcore",
+    let f_std = fep::load(&standard, top).unwrap();
+    assert!(
+        System::try_new(top, Some(&f_std), &with(&|i| i.foreign_lambdas = vec![0.5])).is_ok(),
+        "STANDARD FEP with [foreign_lambdas] should be accepted (G5)"
     );
     // No [change_atoms] (and no [softcore], which needs it).
     let cut = |t: &str, from: &str, to: &str| {
