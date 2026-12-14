@@ -387,13 +387,14 @@ Evaluation: `scripts/neq/t14_eval.py` (`1cb62f2`), output verbatim below.
 2. **Schedule precision.** Q forms step/nsteps and the sigmoid in default
    REAL (f32): for 50 000 steps each Δλ carries ≈ 1e-7 relative rounding
    and the endpoints are hit only to f32. The default is binary64.
-3. **Quantities fixed at the input λ.** (a) SHAKE/LINCS target lengths of
-   [change_bonds] constraints; (b) `crg_q_tot` of the water-polarisation
-   charge correction. Neither occurs in T14/T15 (no [change_bonds] in the
-   56 FEP files; charge-conserving edges). Interpolating them per step
-   would change the Hamiltonian's λ-dependence and the work; until that is
-   implemented with its own dU/dλ term, NEQ **refuses** these inputs
-   (`qdyn.rs`) instead of silently holding them at the start.
+3. **Quantities fixed at the input λ.** NEQ refuses state-dependent
+   target lengths in FEP `[shake_constraints]` and changes to `crg_q_tot`
+   in the water-polarisation charge correction (subject to the tolerance
+   below). The constraint check applies to SHAKE and LINCS. It doesn't
+   check `[change_bonds]`, which specifies bond types, not constraint
+   lengths. Changing either quantity at each step would require a
+   corresponding contribution to the work. See `qdyn.rs`.
+
    Amendment (screen 5, array 35195698): T14's library charges are
    rounded, so its edges change the net charge by up to 0.005 e, and a
    1e-6 tolerance refused 60 of 90 tasks (1a_1c, 3a_5). Edges with

@@ -18,7 +18,10 @@ from pathlib import Path
 import numpy as np
 
 from . import _inp, _native
+from .config import Config, format_inp_path
 from .energy import FrameEnergies, RunResult
+from .errors import InputError, _wrap_runtime
+from .restraints import RESTRAINT_SECTIONS, validate_restraints
 
 _PLACEHOLDER = {"energy": "rustfep_memory.en", "trajectory": "rustfep_memory.dcd"}
 _STATE_FILE = "rustfep_state.re"
@@ -42,6 +45,11 @@ _SETTINGS = {
     "shake_solvent": ("MD", "shake_solvent", _inp.onoff),
     "shake_solute": ("MD", "shake_solute", _inp.onoff),
     "shake_hydrogens": ("MD", "shake_hydrogens", _inp.onoff),
+    "constrain_solvent": ("MD", "constrain_solvent", _inp.onoff),
+    "constrain_solute": ("MD", "constrain_solute", _inp.onoff),
+    "constrain_hydrogens": ("MD", "constrain_hydrogens", _inp.onoff),
+    "separate_scaling": ("MD", "separate_scaling", _inp.onoff),
+    "shell_force": ("sphere", "shell_force", _inp.real),
     "hmr": ("MD", "hmr", _inp.onoff),
     "hmr_target_mass": ("MD", "hmr_target_mass", _inp.real),
     "output": ("intervals", "output", lambda v: str(int(v))),
@@ -49,6 +57,7 @@ _SETTINGS = {
     "energy": ("intervals", "energy", lambda v: str(int(v))),
     "trajectory": ("intervals", "trajectory", lambda v: str(int(v))),
 }
+_CONSTRAINT_PARTS = ("solvent", "solute", "hydrogens")
 _FILES = {"energy_file": "energy", "trajectory_file": "trajectory", "final_file": "final"}
 
 
@@ -63,32 +72,66 @@ def _interval(text, key):
 class Engine:
     """A Q system in memory and the state of its dynamics.
 
-    inp:     a qdyn input file (path), or its text (a string with a newline).
-    workdir: where file names in the input resolve and output files go;
-             default: the input file's folder (text: the current folder).
+    inp:       a `Config`, a qdyn input file (path), or its text (a string with a newline).
+    workdir:   where file names in the input resolve and output files go;
+               default: the input file's folder (text: the current folder).
+    device:    accepted for QGPU API compatibility (ignored on CPU/Metal).
+    precision: must be `"double"` (rustFEP computes in f64).
     """
 
-    def __init__(self, inp, workdir=None):
-        if isinstance(inp, os.PathLike) or (isinstance(inp, str) and "\n" not in inp):
+    def __init__(self, inp, workdir=None, *, device=0, precision="double"):
+        if precision != "double":
+            raise InputError(
+                f"unsupported precision {precision!r}: rustFEP computes in f64 ('double') only"
+            )
+        self._precision = "double"
+        _ = device
+        if isinstance(inp, Config):
+            default_dir = inp._effective_workdir()
+            self._workdir = Path(workdir).expanduser().resolve() if workdir else default_dir
+            text = inp._to_inp_text(workdir=self._workdir)
+            write = {
+                "energy": bool(inp.energy_file),
+                "trajectory": bool(inp.trajectory_file),
+                "final": bool(inp.final_file),
+            }
+        elif isinstance(inp, os.PathLike) or (isinstance(inp, str) and "\n" not in inp):
             path = Path(inp).expanduser()
+            if not path.is_file():
+                raise InputError(f"Input file does not exist: {path}")
             text = path.read_text()
             default_dir = path.resolve().parent
+            self._workdir = Path(workdir).expanduser().resolve() if workdir else default_dir
+            write = {"energy": True, "trajectory": True, "final": True}
         else:
             text = str(inp)
             default_dir = Path.cwd()
-        self._workdir = Path(workdir).expanduser().resolve() if workdir else default_dir
-        self._native = _native.NativeEngine(text, str(self._workdir))
+            self._workdir = Path(workdir).expanduser().resolve() if workdir else default_dir
+            write = {"energy": True, "trajectory": True, "final": True}
+        try:
+            self._native = _native.NativeEngine(text, str(self._workdir))
+        except ValueError as e:
+            raise InputError(str(e)) from None
         self._text = text if text.endswith("\n") else text + "\n"
         # Which output files the input names are written (update_config(energy_file="") etc.)
-        self._write = {"energy": True, "trajectory": True, "final": True}
+        self._write = write
         self._runs = 0
         self.last_result = None
 
     @classmethod
-    def from_inp(cls, path, workdir=None):
-        return cls(Path(path), workdir)
+    def from_inp(cls, path, workdir=None, *, device=0, precision="double"):
+        return cls(Path(path), workdir, device=device, precision=precision)
 
     # ---- settings
+
+    @property
+    def config(self) -> Config:
+        """Current settings as a frozen `Config` (QGPU-compatible snapshot)."""
+        return Config._from_text(self._text, self._workdir, write=self._write)
+
+    @property
+    def precision(self) -> str:
+        return self._precision
 
     @property
     def input_text(self):
@@ -125,35 +168,101 @@ class Engine:
         """The value of `key` in `[section]` of input_text (None if absent)."""
         return _inp.get(self._text, section, key)
 
-    def update_config(self, *, lambdas: Sequence[float] = _KEEP, energy_file=_KEEP,
-                      trajectory_file=_KEEP, final_file=_KEEP, **settings):
+    def update_config(
+        self,
+        *,
+        lambdas: Sequence[float] = _KEEP,
+        foreign_lambdas: Sequence[float] = _KEEP,
+        trajectory_atoms=_KEEP,
+        seq_restraints=_KEEP,
+        dist_restraints=_KEEP,
+        ang_restraints=_KEEP,
+        wall_restraints=_KEEP,
+        pos_restraints=_KEEP,
+        energy_file=_KEEP,
+        trajectory_file=_KEEP,
+        final_file=_KEEP,
+        **settings,
+    ):
         """Change settings for the next run(); those not passed keep their value.
 
         Settings: steps, stepsize, temperature, bath_coupling, seed, initial_temperature,
-        shake_solvent, shake_solute, shake_hydrogens, hmr, hmr_target_mass, output,
-        non_bond, energy, trajectory (qdyn's [MD] and [intervals] keys), lambdas, and the
-        output files energy_file, trajectory_file, final_file ("" or None: not written;
-        energies are kept in memory whenever energy > 0). seed=None /
-        initial_temperature=None / hmr=None / hmr_target_mass=None remove the key.
-        Everything is checked (the input is parsed) before the engine changes.
-        For any other qdyn setting use set_input().
+        shake_solvent, shake_solute, shake_hydrogens, constrain_solvent, constrain_solute,
+        constrain_hydrogens, separate_scaling, shell_force, hmr, hmr_target_mass, output, non_bond, energy,
+        trajectory, lambdas, foreign_lambdas, trajectory_atoms, seq_restraints,
+        dist_restraints, ang_restraints, wall_restraints, pos_restraints, and the output
+        files energy_file, trajectory_file, final_file ("" or None: not written; energies
+        are kept in memory whenever energy > 0). seed=None / initial_temperature=None
+        / hmr=None / hmr_target_mass=None remove the key. Everything is checked (the input is parsed) before the engine
+        changes. For any other qdyn setting use set_input().
         """
         unknown = set(settings) - set(_SETTINGS)
         if unknown:
-            raise TypeError(f"unknown settings {sorted(unknown)}; known: "
-                            f"{sorted(_SETTINGS) + ['lambdas'] + sorted(_FILES)}")
+            known = sorted(
+                set(_SETTINGS)
+                | set(_FILES)
+                | set(RESTRAINT_SECTIONS)
+                | {"lambdas", "foreign_lambdas", "trajectory_atoms"}
+            )
+            raise TypeError(f"unknown settings {sorted(unknown)}; known: {known}")
+        for part in _CONSTRAINT_PARTS:
+            if f"constrain_{part}" in settings and f"shake_{part}" in settings:
+                raise InputError(f"specify only constrain_{part}, not also shake_{part}")
         text = self._text
         write = dict(self._write)
         for name, value in settings.items():
             section, key, fmt = _SETTINGS[name]
-            if name == "hmr_target_mass":
+            if name.startswith("constrain_"):
+                text = _inp.set_key(text, "MD", f"shake_{name.split('_', 1)[1]}", None)
+            elif name.startswith("shake_"):
+                text = _inp.set_key(text, "MD", f"constrain_{name.split('_', 1)[1]}", None)
+            elif name == "hmr_target_mass":
                 text = _inp.set_key(text, section, "hmr-target-mass", None)
             text = _inp.set_key(text, section, key, None if value is None else fmt(value))
         if lambdas is not _KEEP:
             values = [float(x) for x in lambdas]
             if len(values) != self.n_states:
-                raise ValueError(f"expected {self.n_states} lambdas, got {len(values)}")
+                raise InputError(f"expected {self.n_states} lambdas, got {len(values)}")
             text = _inp.set_section(text, "lambdas", [" ".join(_inp.real(x) for x in values)])
+        if foreign_lambdas is not _KEEP:
+            if not foreign_lambdas:
+                text = _inp.remove_section(text, "foreign_lambdas")
+            else:
+                lines = [_inp.real(float(x)) for x in foreign_lambdas]
+                text = _inp.set_section(text, "foreign_lambdas", lines)
+        if trajectory_atoms is not _KEEP:
+            if not trajectory_atoms:
+                text = _inp.remove_section(text, "trajectory_atoms")
+            elif isinstance(trajectory_atoms, str):
+                lines = [ln.strip() for ln in trajectory_atoms.splitlines() if ln.strip()]
+                text = (
+                    _inp.set_section(text, "trajectory_atoms", lines)
+                    if lines
+                    else _inp.remove_section(text, "trajectory_atoms")
+                )
+            else:
+                lines = [str(ln).strip() for ln in trajectory_atoms if str(ln).strip()]
+                text = (
+                    _inp.set_section(text, "trajectory_atoms", lines)
+                    if lines
+                    else _inp.remove_section(text, "trajectory_atoms")
+                )
+        restraint_updates = (
+            ("seq_restraints", seq_restraints),
+            ("dist_restraints", dist_restraints),
+            ("ang_restraints", ang_restraints),
+            ("wall_restraints", wall_restraints),
+            ("pos_restraints", pos_restraints),
+        )
+        for name, value in restraint_updates:
+            if value is _KEEP:
+                continue
+            section, _ = RESTRAINT_SECTIONS[name]
+            if not value:
+                text = _inp.remove_section(text, section)
+            else:
+                items = validate_restraints(name, value)
+                text = _inp.set_section(text, section, [r._inp_line() for r in items])
         for name, value in (("energy_file", energy_file), ("trajectory_file", trajectory_file),
                             ("final_file", final_file)):
             if value is _KEEP:
@@ -161,17 +270,27 @@ class Engine:
             key = _FILES[name]
             write[key] = bool(value)
             if value:
-                text = _inp.set_key(text, "files", key, str(value))
+                formatted = format_inp_path(os.fspath(value), self._workdir, key)
+                text = _inp.set_key(text, "files", key, formatted)
         text = self._normalise(text)
-        self._native.set_input(text)  # parses: raises before anything changes
+        try:
+            self._native.set_input(text)  # parses: raises before anything changes
+        except ValueError as e:
+            raise InputError(str(e)) from None
         self._text, self._write = text, write
 
     def set_input(self, inp):
         """Replace the whole qdyn input (path or text); topology, FEP file and box stay."""
         if isinstance(inp, os.PathLike) or (isinstance(inp, str) and "\n" not in inp):
-            inp = Path(inp).read_text()
+            p = Path(inp).expanduser()
+            if not p.is_file():
+                raise InputError(f"Input file does not exist: {p}")
+            inp = p.read_text()
         text = self._normalise(inp if inp.endswith("\n") else inp + "\n")
-        self._native.set_input(text)
+        try:
+            self._native.set_input(text)
+        except ValueError as e:
+            raise InputError(str(e)) from None
         self._text = text
         self._write = {"energy": True, "trajectory": True, "final": True}
 
@@ -204,7 +323,12 @@ class Engine:
             and _inp.get(text, "files", "trajectory") not in (None, _PLACEHOLDER["trajectory"]),
             "final": self._write["final"],
         }
-        d = self._native.run(write["energy"], write["trajectory"], write["final"])
+        try:
+            d = self._native.run(write["energy"], write["trajectory"], write["final"])
+        except ValueError as e:
+            raise InputError(str(e)) from None
+        except RuntimeError as e:
+            raise _wrap_runtime(e) from None
         result = RunResult._from_native(d, self.stepsize)
         self._runs += 1
         self.last_result = result
@@ -218,13 +342,22 @@ class Engine:
         text = _inp.set_key(text, "files", "restart", final or _STATE_FILE)
         text = _inp.set_key(text, "MD", "random_seed", None)
         text = _inp.set_key(text, "MD", "initial_temperature", None)
-        self._native.set_input(text)
+        try:
+            self._native.set_input(text)
+        except ValueError as e:
+            raise InputError(str(e)) from None
         self._text = text
 
     def compute(self, istep=0) -> FrameEnergies:
         """Energies and forces of the current coordinates (Q's pot_energy at step istep),
         on the system the next run() would build. The state does not change."""
-        return FrameEnergies._from_native(self._native.compute(istep), self.n_atoms)
+        try:
+            d = self._native.compute(istep)
+        except ValueError as e:
+            raise InputError(str(e)) from None
+        except RuntimeError as e:
+            raise _wrap_runtime(e) from None
+        return FrameEnergies._from_native(d, self.n_atoms)
 
     def inspect_system(self):
         """Read-only inspection of masses, HMR report, atoms and active constraints."""
@@ -275,13 +408,13 @@ class Engine:
         cur.update({k: v for k, v in state.items()})
         unknown = set(state) - {"coords", "velocities", "box", "theta_corr"}
         if unknown:
-            raise ValueError(f"unknown state keys {sorted(unknown)}")
+            raise InputError(f"unknown state keys {sorted(unknown)}")
         n = self.n_atoms
 
         def arr(a, what):
             a = np.asarray(a, dtype=np.float64)
             if a.shape not in ((n, 3), (3 * n,)):
-                raise ValueError(f"{what} must have shape ({n}, 3), not {a.shape}")
+                raise InputError(f"{what} must have shape ({n}, 3), not {a.shape}")
             return np.ascontiguousarray(a, dtype="<f8").tobytes()
 
         box = cur["box"]
@@ -290,8 +423,17 @@ class Engine:
         theta = cur["theta_corr"]
         if theta is not None:
             theta = [float(x) for x in np.asarray(theta, dtype=np.float64).ravel()]
-        self._native.set_state(arr(cur["coords"], "coords"), arr(cur["velocities"], "velocities"),
-                               box, theta)
+            if not theta and self._native.n_shells == 0:
+                theta = None
+        try:
+            self._native.set_state(
+                arr(cur["coords"], "coords"),
+                arr(cur["velocities"], "velocities"),
+                box,
+                theta,
+            )
+        except ValueError as e:
+            raise InputError(str(e)) from None
 
     @property
     def positions(self):
@@ -339,4 +481,9 @@ class Engine:
     def load_restart(self, path):
         """Replace the state with a Q restart file's (relative paths: workdir)."""
         path = self._workdir / Path(path).expanduser()
-        self._native.load_restart(path.read_bytes())
+        if not path.is_file():
+            raise InputError(f"restart file does not exist: {path}")
+        try:
+            self._native.load_restart(path.read_bytes())
+        except ValueError as e:
+            raise InputError(str(e)) from None

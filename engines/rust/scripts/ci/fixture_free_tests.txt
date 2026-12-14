@@ -20,6 +20,8 @@ qbonded_planar::planar_cartesian_derivatives
 qbonded_planar::planar_improper
 qbonded_planar::planar_torsion_linear
 qbonded_planar::planar_torsion_nonlinear
+qgpu_audit::fep_shake_constraints_parsing_offset_and_overwrite
+qgpu_audit::improper_form_follows_ff_type_and_q_impropers_are_harmonic
 qgpu_log_oracle::split_masks_numbers_only
 rustfep::bonded::gpu_formula_tests::gpu_bonded_f32_formulas_match_cpu_within_i4a_bound
 rustfep::bonded::trig_tests::mixed_multiplicities_and_torsion_finite_difference

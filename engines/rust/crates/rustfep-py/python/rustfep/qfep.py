@@ -6,9 +6,10 @@ from pathlib import Path
 
 from . import _native
 from .energy import RunResult
+from .errors import QgpuError
 
 
-class QfepError(RuntimeError):
+class QfepError(QgpuError):
     """qfep stopped (as `rustfep qfep` terminates abnormally); .output has its report so far."""
 
     def __init__(self, message, output):
