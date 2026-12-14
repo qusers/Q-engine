@@ -2573,10 +2573,9 @@ impl Nonlinear {
             // Fixed blocks of `par::blocks`, summed in block order (thread-invariant).
             let nb = crate::par::blocks();
             #[cfg(target_arch = "x86_64")]
-            let avx = (!gapsys && std::arch::is_x86_feature_detected!("avx"))
-                .then(|| {
-                    beutler_work::states(targets, target_rest, &src_lj, &src_q, &tgt_lj, &tgt_q)
-                });
+            let avx = (!gapsys && std::arch::is_x86_feature_detected!("avx")).then(|| {
+                beutler_work::states(targets, target_rest, &src_lj, &src_q, &tgt_lj, &tgt_q)
+            });
             let eval_block = |b: usize, c: &mut [f64]| {
                 if let Some(n) = near {
                     qp_part(c, &n.qp[b]);

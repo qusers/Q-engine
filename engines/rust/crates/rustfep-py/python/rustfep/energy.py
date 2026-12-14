@@ -97,7 +97,6 @@ class RunResult:
     log: str = field(repr=False)
     _energy_file: bytes = field(repr=False)
     _frames: object = field(repr=False)
-    final_foreign_work: object = None  # (n_targets,) H(target) - H(source) at final coordinates
     neq_work: object = None      # NEQ ([lambda_scaling]) runs: accumulated work, kcal/mol
     # NEQ runs, per frame (the table's neq_* columns; else None):
     neq_lambda: object = None       # (n_frames,) switched lambda of state 1 at the step
