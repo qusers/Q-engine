@@ -1247,14 +1247,17 @@ kernel void combine_forces(const device Atom *atoms [[buffer(0)]],
                           + p[17] * dy2 + p[18] * dyz + p[19] * dz2;
                 sum3(gh, gl, -ai.q * float3(df0, df1, df2));
 #if WANT_ENERGIES
-                float vij_rest = p[1] * dr.x + p[2] * dr.y + p[3] * dr.z
-                               + 0.5f * r2_0 * dr.x + 0.5f * r2_1 * dr.y + 0.5f * r2_2 * dr.z;
-                float qh = 0.5f * ai.q;
-                Ds e0 = two_prod(qh, lc.phi0_hi);
-                e0.lo += qh * lc.phi0_lo;
-                e0 = two_sum(e0.hi, e0.lo);
-                Ds er = two_prod(qh, vij_rest);
-                Ds et = ds_add(e0, er);
+                Ds drx = ds_sub(Ds{lc.hi[0], lc.lo[0]}, Ds{x_hi.x, x_lo.x});
+                Ds dry = ds_sub(Ds{lc.hi[1], lc.lo[1]}, Ds{x_hi.y, x_lo.y});
+                Ds drz = ds_sub(Ds{lc.hi[2], lc.lo[2]}, Ds{x_hi.z, x_lo.z});
+                Ds t1 = ds_add(ds_add(ds_mul(Ds{p[1], 0.0f}, drx),
+                                      ds_mul(Ds{p[2], 0.0f}, dry)),
+                               ds_mul(Ds{p[3], 0.0f}, drz));
+                Ds t2 = ds_add(ds_add(two_prod(0.5f * r2_0, dr.x),
+                                      two_prod(0.5f * r2_1, dr.y)),
+                               two_prod(0.5f * r2_2, dr.z));
+                Ds vij = ds_add(Ds{lc.phi0_hi, lc.phi0_lo}, ds_add(t1, t2));
+                Ds et = ds_mul(Ds{0.5f * ai.q, 0.0f}, vij);
                 e_h[6] = et.hi;
                 e_l[6] = et.lo;
 #endif

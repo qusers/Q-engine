@@ -1423,8 +1423,14 @@ impl System {
         } else {
             ([0.0, 0.0], [0.0, 0.0])
         };
+        let lam0_hi = lam[0] as f32;
+        let lam1_hi = lam[1] as f32;
         Some(NeqStepParams {
-            lam: [lam[0] as f32, lam[1] as f32],
+            lam: [lam0_hi, lam1_hi],
+            lam_lo: [
+                (lam[0] - f64::from(lam0_hi)) as f32,
+                (lam[1] - f64::from(lam1_hi)) as f32,
+            ],
             lj_scale,
             q_factor,
         })

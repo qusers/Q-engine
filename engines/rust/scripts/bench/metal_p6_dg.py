@@ -30,6 +30,7 @@ mode is unchanged (the report names both executables). The summary goes to
 docs/results/metal_p6_dg.json.
 """
 import argparse
+import concurrent.futures as cf
 import hashlib
 import json
 import math
@@ -178,6 +179,7 @@ def main():
     a.add_argument("command", choices=["run", "report", "inputs"])
     a.add_argument("--engine", choices=["metal", "fast"])
     a.add_argument("--seeds")
+    a.add_argument("--jobs", type=int, default=1)
     args = a.parse_args()
     seeds = SEEDS
     if args.seeds:
@@ -191,8 +193,15 @@ def main():
         sys.exit(0 if report() else 1)
     if not args.engine:
         raise SystemExit("run needs --engine")
-    for seed in seeds:
-        run_replica(args.engine, seed)
+    if args.jobs > 1:
+        os.environ["RUSTFEP_HEAVY_LOCK_HELD"] = "1"
+        with cf.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            futs = [pool.submit(run_replica, args.engine, seed) for seed in seeds]
+            for f in futs:
+                f.result()
+    else:
+        for seed in seeds:
+            run_replica(args.engine, seed)
 
 
 if __name__ == "__main__":

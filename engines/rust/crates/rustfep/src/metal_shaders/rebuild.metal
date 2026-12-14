@@ -136,6 +136,21 @@ static inline float d2_hi_lo(float3 a_hi, float3 a_lo, float3 b_hi, float3 b_lo)
     return d.x * d.x + d.y * d.y + d.z * d.z;
 }
 
+static inline Ds d2_ds(float3 a_hi, float3 a_lo, float3 b_hi, float3 b_lo) {
+    Ds dx = ds_sub(Ds{a_hi.x, a_lo.x}, Ds{b_hi.x, b_lo.x});
+    Ds dy = ds_sub(Ds{a_hi.y, a_lo.y}, Ds{b_hi.y, b_lo.y});
+    Ds dz = ds_sub(Ds{a_hi.z, a_lo.z}, Ds{b_hi.z, b_lo.z});
+    return ds_add(ds_add(ds_sqr(dx), ds_sqr(dy)), ds_sqr(dz));
+}
+
+static inline bool ds_le_f(Ds v, float c) {
+    return (v.hi < c) || (v.hi == c && v.lo <= 0.0f);
+}
+
+static inline bool ds_gt_f(Ds v, float c) {
+    return (v.hi > c) || (v.hi == c && v.lo > 0.0f);
+}
+
 static inline bool aabb_beyond_f3(float3 p, GpuGroupBound b, float rc2) {
     if (!(isfinite(p.x) && isfinite(p.y) && isfinite(p.z))) {
         return false;
@@ -332,10 +347,10 @@ kernel void rebuild_ww_shells(const device Atom *atoms [[buffer(0)]],
                 loaded_exact_i = true;
             }
             Atom aj = atoms[ob];
-            float r2_ex = d2_hi_lo(hi_ex, lo_ex, float3(aj.hi), float3(aj.lo));
-            if (r2_ex <= u.rcww2) {
+            Ds r2_ex = d2_ds(hi_ex, lo_ex, float3(aj.hi), float3(aj.lo));
+            if (ds_le_f(r2_ex, u.rcww2)) {
                 near_m |= (1u << b);
-            } else if (u.has_lrf != 0u && !(r2_ex > u.rclrf2 || isnan(r2_ex))) {
+            } else if (u.has_lrf != 0u && !(ds_gt_f(r2_ex, u.rclrf2) || isnan(r2_ex.hi))) {
                 field_m |= (1u << b);
             }
         }
@@ -352,7 +367,7 @@ static bool pp_exact_near_check(const device Atom *atoms,
                                 float rc2) {
     Atom a = atoms[sol_group_atoms[idx_i]];
     Atom b = atoms[sol_group_atoms[idx_j]];
-    return d2_hi_lo(float3(a.hi), float3(a.lo), float3(b.hi), float3(b.lo)) <= rc2;
+    return ds_le_f(d2_ds(float3(a.hi), float3(a.lo), float3(b.hi), float3(b.lo)), rc2);
 }
 
 __attribute__((noinline))
@@ -363,7 +378,7 @@ static bool pw_exact_near_check(const device Atom *atoms,
                                 float rc2) {
     Atom a = atoms[sol_group_atoms[idx_i]];
     Atom ao = atoms[ow];
-    return d2_hi_lo(float3(a.hi), float3(a.lo), float3(ao.hi), float3(ao.lo)) <= rc2;
+    return ds_le_f(d2_ds(float3(a.hi), float3(a.lo), float3(ao.hi), float3(ao.lo)), rc2);
 }
 
 // 3. Solute-solute charge-group near and LRF-field bitmasks (symmetric, simd_ballot,
@@ -417,9 +432,9 @@ kernel void rebuild_pp_shells(const device Atom *atoms [[buffer(0)]],
                     is_near = true;
                 } else if (u.switch_atoms != 0u) {
                     Atom a_sj = atoms[gj.switch_atom];
-                    float r2 = d2_hi_lo(si_hi, si_lo, float3(a_sj.hi), float3(a_sj.lo));
-                    is_near = (r2 <= u.rcpp2) || isnan(r2);
-                    is_field = (u.has_lrf != 0u) && !is_near && !(r2 > u.rclrf2 || isnan(r2));
+                    Ds r2 = d2_ds(si_hi, si_lo, float3(a_sj.hi), float3(a_sj.lo));
+                    is_near = ds_le_f(r2, u.rcpp2) || isnan(r2.hi);
+                    is_field = (u.has_lrf != 0u) && !is_near && !(ds_gt_f(r2, u.rclrf2) || isnan(r2.hi));
                 } else {
                     GpuGroupBound bj = sol_bounds[jg];
                     float sum_rad = bi.rad + bj.rad;
@@ -468,8 +483,8 @@ kernel void rebuild_pp_shells(const device Atom *atoms [[buffer(0)]],
                             is_field = false;
                         } else {
                             Atom a_last_j = atoms[gj.last_atom];
-                            float r2 = d2_hi_lo(li_hi, li_lo, float3(a_last_j.hi), float3(a_last_j.lo));
-                            is_field = !(r2 <= u.rcpp2 || r2 > u.rclrf2 || isnan(r2));
+                            Ds r2 = d2_ds(li_hi, li_lo, float3(a_last_j.hi), float3(a_last_j.lo));
+                            is_field = !(ds_le_f(r2, u.rcpp2) || ds_gt_f(r2, u.rclrf2) || isnan(r2.hi));
                         }
                     }
                 }
@@ -535,9 +550,9 @@ kernel void rebuild_pw_shells(const device Atom *atoms [[buffer(0)]],
             uint ow = u.nat_solute + 3u * w;
             if (u.switch_atoms != 0u) {
                 Atom ao = atoms[ow];
-                float r2 = d2_hi_lo(si_hi, si_lo, float3(ao.hi), float3(ao.lo));
-                is_near = (r2 <= u.rcpw2) || isnan(r2);
-                is_field = (u.has_lrf != 0u) && !is_near && !(r2 > u.rclrf2 || isnan(r2));
+                Ds r2 = d2_ds(si_hi, si_lo, float3(ao.hi), float3(ao.lo));
+                is_near = ds_le_f(r2, u.rcpw2) || isnan(r2.hi);
+                is_field = (u.has_lrf != 0u) && !is_near && !(ds_gt_f(r2, u.rclrf2) || isnan(r2.hi));
             } else {
                 float3 po = atoms_f4[ow].xyz;
                 if (!aabb_beyond_f3(po, bi, u.rcpw2)) {
@@ -569,8 +584,8 @@ kernel void rebuild_pw_shells(const device Atom *atoms [[buffer(0)]],
                         is_field = (r2 > u.rcpw2) && !(r2 > u.rclrf2);
                     } else {
                         Atom ao = atoms[ow];
-                        float r2_ex = d2_hi_lo(li_hi, li_lo, float3(ao.hi), float3(ao.lo));
-                        is_field = !(r2_ex <= u.rcpw2 || r2_ex > u.rclrf2 || isnan(r2_ex));
+                        Ds r2_ex = d2_ds(li_hi, li_lo, float3(ao.hi), float3(ao.lo));
+                        is_field = !(ds_le_f(r2_ex, u.rcpw2) || ds_gt_f(r2_ex, u.rclrf2) || isnan(r2_ex.hi));
                     }
                 }
             }

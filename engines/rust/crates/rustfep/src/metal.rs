@@ -382,8 +382,10 @@ struct QUniforms {
 struct GpuBond {
     i: u32,
     j: u32,
-    fk: f32,
-    bnd0: f32,
+    fk_hi: f32,
+    fk_lo: f32,
+    bnd0_hi: f32,
+    bnd0_lo: f32,
 }
 
 #[repr(C)]
@@ -392,8 +394,11 @@ struct GpuAngle {
     i: u32,
     j: u32,
     k: u32,
-    fk: f32,
-    ang0: f32,
+    fk_hi: f32,
+    fk_lo: f32,
+    ang0_hi: f32,
+    ang0_lo: f32,
+    _pad: u32,
 }
 
 #[repr(C)]
@@ -1225,7 +1230,7 @@ struct GpuQBond {
     pad1: u32,
 }
 
-/// Per-(bond, state) record for `q_bonded_bonds` (32 bytes).
+/// Per-(bond, state) record for `q_bonded_bonds` (48 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 struct GpuQBondState {
@@ -1233,13 +1238,17 @@ struct GpuQBondState {
     slot_i: u32,
     slot_j: u32,
     pad: u32,
-    dmz: f32,
-    amz: f32,
-    r0: f32,
-    fk: f32,
+    dmz_hi: f32,
+    dmz_lo: f32,
+    amz_hi: f32,
+    amz_lo: f32,
+    r0_hi: f32,
+    r0_lo: f32,
+    fk_hi: f32,
+    fk_lo: f32,
 }
 
-/// Active (angle, state) record for `q_bonded_rest` (64 bytes).
+/// Active (angle, state) record for `q_bonded_rest` (80 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 struct GpuQAngle {
@@ -1255,13 +1264,17 @@ struct GpuQAngle {
     bi: u32,
     bj: u32,
     pad: u32,
-    fk: f32,
-    ang0: f32,
-    lam: f32,
+    fk_hi: f32,
+    fk_lo: f32,
+    ang0_hi: f32,
+    ang0_lo: f32,
+    lam_hi: f32,
+    lam_lo: f32,
     pad2: f32,
+    pad3: f32,
 }
 
-/// CHARMM Urey-Bradley record for `q_bonded_rest` (32 bytes).
+/// CHARMM Urey-Bradley record for `q_bonded_rest` (48 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 struct GpuQUrey {
@@ -1271,8 +1284,12 @@ struct GpuQUrey {
     couple_bond: i32,
     bi: u32,
     bj: u32,
-    ureyfk: f32,
-    ureyr0: f32,
+    pad0: u32,
+    pad1: u32,
+    ureyfk_hi: f32,
+    ureyfk_lo: f32,
+    ureyr0_hi: f32,
+    ureyr0_lo: f32,
 }
 
 /// Active (torsion, state) record for `q_bonded_rest` (80 bytes).
@@ -1323,7 +1340,7 @@ struct GpuQImproper {
     pad2: f32,
 }
 
-/// Uniforms for `q_bonded_bonds` and `q_bonded_rest` (112 bytes).
+/// Uniforms for `q_bonded_bonds` and `q_bonded_rest` (176 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 struct QBondedUniforms {
@@ -1340,7 +1357,13 @@ struct QBondedUniforms {
     qgpu_singularity: u32,
     two_pi: f32,
     lambdas: [f32; 16],
+    lambdas_lo: [f32; 16],
 }
+
+const _: () = assert!(size_of::<GpuQBondState>() == 48);
+const _: () = assert!(size_of::<GpuQAngle>() == 80);
+const _: () = assert!(size_of::<GpuQUrey>() == 48);
+const _: () = assert!(size_of::<QBondedUniforms>() == 176);
 
 const _: () = assert!(size_of::<QpQStateBeutler>() == 32);
 const _: () = assert!(size_of::<QpLjBeutler>() == 16);
@@ -1361,6 +1384,7 @@ const _: () = assert!(size_of::<ShakeUniforms>() == 32);
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NeqStepParams {
     pub lam: [f32; 2],
+    pub lam_lo: [f32; 2],
     pub lj_scale: [f32; 2],
     pub q_factor: [f32; 2],
 }
@@ -1371,7 +1395,8 @@ struct NeqStepSlot {
     lam: [f32; 2],
     lj_scale: [f32; 2],
     q_factor: [f32; 2],
-    pad: [u32; 58],
+    lam_lo: [f32; 2],
+    pad: [u32; 56],
 }
 
 impl Default for NeqStepSlot {
@@ -1380,7 +1405,8 @@ impl Default for NeqStepSlot {
             lam: [0.0; 2],
             lj_scale: [0.0; 2],
             q_factor: [0.0; 2],
-            pad: [0; 58],
+            lam_lo: [0.0; 2],
+            pad: [0; 56],
         }
     }
 }
@@ -1973,6 +1999,12 @@ impl GpuBonded {
             true
         };
 
+        let split_ds = |v: f64| -> Option<(f32, f32)> {
+            let hi = v as f32;
+            let lo = (v - f64::from(hi)) as f32;
+            (hi.is_finite() && lo.is_finite()).then_some((hi, lo))
+        };
+
         let mut bonds = Vec::with_capacity(b.nbonds_solute);
         for t in &b.bonds[..b.nbonds_solute] {
             if !touch(t.i) || !touch(t.j) || t.cod < 1 {
@@ -1981,15 +2013,18 @@ impl GpuBonded {
             let Some(&(fk64, bnd064)) = b.bond_params.get(t.cod as usize - 1) else {
                 return Ok(None);
             };
-            let (fk, bnd0) = (fk64 as f32, bnd064 as f32);
-            if !fk.is_finite() || !bnd0.is_finite() {
+            let (Some((fk_hi, fk_lo)), Some((bnd0_hi, bnd0_lo))) =
+                (split_ds(fk64), split_ds(bnd064))
+            else {
                 return Ok(None);
-            }
+            };
             bonds.push(GpuBond {
                 i: t.i as u32,
                 j: t.j as u32,
-                fk,
-                bnd0,
+                fk_hi,
+                fk_lo,
+                bnd0_hi,
+                bnd0_lo,
             });
         }
 
@@ -2002,26 +2037,30 @@ impl GpuBonded {
             let Some(&p) = b.angle_params.get(t.cod as usize - 1) else {
                 return Ok(None);
             };
-            let (fk, ang0) = (p.fk as f32, p.ang0 as f32);
-            if !fk.is_finite() || !ang0.is_finite() {
+            let (Some((fk_hi, fk_lo)), Some((ang0_hi, ang0_lo))) =
+                (split_ds(p.fk), split_ds(p.ang0))
+            else {
                 return Ok(None);
-            }
+            };
             if b.ff_type == FF_CHARMM {
                 if !p.ureyfk.is_finite() {
                     return Ok(None);
                 }
                 if p.ureyfk > 0.0 {
-                    let (fk2, ur0) = ((2.0 * p.ureyfk) as f32, p.ureyr0 as f32);
-                    if !fk2.is_finite() || !ur0.is_finite() {
+                    let (Some((fk2_hi, fk2_lo)), Some((ur0_hi, ur0_lo))) =
+                        (split_ds(2.0 * p.ureyfk), split_ds(p.ureyr0))
+                    else {
                         return Ok(None);
-                    }
+                    };
                     // CHARMM Urey-Bradley `du = 2 * ureyfk * (dik - ureyr0) / dik`
                     // is identical to a harmonic bond between `i` and `k` with `fk = 2*ureyfk`.
                     bonds.push(GpuBond {
                         i: t.i as u32,
                         j: t.k as u32,
-                        fk: fk2,
-                        bnd0: ur0,
+                        fk_hi: fk2_hi,
+                        fk_lo: fk2_lo,
+                        bnd0_hi: ur0_hi,
+                        bnd0_lo: ur0_lo,
                     });
                 }
             }
@@ -2029,8 +2068,11 @@ impl GpuBonded {
                 i: t.i as u32,
                 j: t.j as u32,
                 k: t.k as u32,
-                fk,
-                ang0,
+                fk_hi,
+                fk_lo,
+                ang0_hi,
+                ang0_lo,
+                _pad: 0,
             });
         }
 
@@ -2426,8 +2468,8 @@ struct AuxState {
     qb_ureys: Shared<GpuQUrey>,
     qb_torsions: Shared<GpuQTorsion>,
     qb_impropers: Shared<GpuQImproper>,
-    qb_morse_persist: Shared<[f32; 4]>,
-    qb_morse_by_state: Shared<[f32; 4]>,
+    qb_morse_persist: Shared<[f32; 8]>,
+    qb_morse_by_state: Shared<[f32; 8]>,
     qb_uniforms: Shared<QBondedUniforms>,
     qb_uni: QBondedUniforms,
     poses: Shared<AuxPos>,
@@ -2522,6 +2564,25 @@ pub enum C2Term {
     WaterBonded,
     QqExp,
     SeqCenter,
+}
+
+/// Which solute bonded term class to evaluate in isolation in
+/// [`MetalPairs::check_bonded_class_isolated`] (P0 diagnostic).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BondedClass {
+    Bonds,
+    Angles,
+    Torsions,
+    Impropers,
+}
+
+/// Which 1-pass Q-pair sub-class to evaluate in isolation in
+/// [`MetalPairs::check_q_batch_part`] (P0 diagnostic).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QPairPart {
+    Qp,
+    Qw,
+    All,
 }
 
 fn split_hi_lo(v: f64) -> (f32, f32) {
@@ -6573,7 +6634,7 @@ impl MetalPairs {
         if qu.n_qp_q > 0 && qu.n_qp_partners > 0 {
             let (atoms_buf, qp_pipe, qp_q_pipe, qs_buf, lj_buf) = if is_gapsys {
                 (
-                    &self.atoms_f4.buf,
+                    &self.atoms.buf,
                     &self.q.qp_gapsys_neq_pipe,
                     &self.q.qp_q_gapsys_neq_pipe,
                     &self.q.qp_qstates_gapsys_neq.buf,
@@ -6645,7 +6706,7 @@ impl MetalPairs {
         if qu.n_qw_q > 0 && qu.n_qw_sg > 0 {
             let (atoms_buf, qw_pipe, qw_q_pipe, qs_buf, h_lj_buf) = if is_gapsys {
                 (
-                    &self.atoms_f4.buf,
+                    &self.atoms.buf,
                     &self.q.qw_gapsys_neq_pipe,
                     &self.q.qw_q_gapsys_neq_pipe,
                     &self.q.qw_qstates_gapsys_neq.buf,
@@ -6731,7 +6792,7 @@ impl MetalPairs {
                 if qu.n_qp_q > 0 && qu.n_qp_partners > 0 {
                     encoder.setComputePipelineState(&self.q.qp_1pass_pipe);
                     for (index, buffer) in [
-                        &self.atoms_f4.buf,
+                        &self.atoms.buf,
                         &self.q.qp_qstates.buf,
                         &self.q.qp_lj2.buf,
                         &self.q.qp_rsoft2.buf,
@@ -6762,7 +6823,7 @@ impl MetalPairs {
                 if qu.n_qw_q > 0 && qu.n_qw_waters > 0 {
                     encoder.setComputePipelineState(&self.q.qw_1pass_pipe);
                     for (index, buffer) in [
-                        &self.atoms_f4.buf,
+                        &self.atoms.buf,
                         &self.q.qw_qstates.buf,
                         &self.q.qw_h_lj.buf,
                         &self.q.qw_h_soft.buf,
@@ -9282,7 +9343,7 @@ impl MetalPairs {
         };
         encoder.setComputePipelineState(&self.lists.lrf_pipe);
         for (index, buffer) in [
-            &self.atoms_f4.buf,
+            &self.atoms.buf,
             &self.lists.sol_groups.buf,
             &self.lists.sol_group_nonq.buf,
             &self.lists.water_excl.buf,
@@ -10504,11 +10565,17 @@ impl MetalPairs {
                     self.full.aux.key = None;
                     return Ok(false);
                 };
+                let fk_hi = f32_chk(fk64);
+                let fk_lo = f32_chk(fk64 - f64::from(fk_hi));
+                let bnd0_hi = f32_chk(bnd064);
+                let bnd0_lo = f32_chk(bnd064 - f64::from(bnd0_hi));
                 wb_bonds.push(GpuBond {
                     i: t.i as u32,
                     j: t.j as u32,
-                    fk: f32_chk(fk64),
-                    bnd0: f32_chk(bnd064),
+                    fk_hi,
+                    fk_lo,
+                    bnd0_hi,
+                    bnd0_lo,
                 });
             }
             for t in &b.angles[b.nangles_solute..] {
@@ -10526,20 +10593,34 @@ impl MetalPairs {
                         return Ok(false);
                     }
                     if p.ureyfk > 0.0 {
+                        let fk2 = 2.0 * p.ureyfk;
+                        let fk2_hi = f32_chk(fk2);
+                        let fk2_lo = f32_chk(fk2 - f64::from(fk2_hi));
+                        let ur0_hi = f32_chk(p.ureyr0);
+                        let ur0_lo = f32_chk(p.ureyr0 - f64::from(ur0_hi));
                         wb_bonds.push(GpuBond {
                             i: t.i as u32,
                             j: t.k as u32,
-                            fk: f32_chk(2.0 * p.ureyfk),
-                            bnd0: f32_chk(p.ureyr0),
+                            fk_hi: fk2_hi,
+                            fk_lo: fk2_lo,
+                            bnd0_hi: ur0_hi,
+                            bnd0_lo: ur0_lo,
                         });
                     }
                 }
+                let fk_hi = f32_chk(p.fk);
+                let fk_lo = f32_chk(p.fk - f64::from(fk_hi));
+                let ang0_hi = f32_chk(p.ang0);
+                let ang0_lo = f32_chk(p.ang0 - f64::from(ang0_hi));
                 wb_angles.push(GpuAngle {
                     i: t.i as u32,
                     j: t.j as u32,
                     k: t.k as u32,
-                    fk: f32_chk(p.fk),
-                    ang0: f32_chk(p.ang0),
+                    fk_hi,
+                    fk_lo,
+                    ang0_hi,
+                    ang0_lo,
+                    _pad: 0,
                 });
             }
             for t in &b.torsions[b.ntors_solute..] {
@@ -10635,6 +10716,7 @@ impl MetalPairs {
         let mut qb_impropers: Vec<GpuQImproper> = Vec::new();
         let mut qb_qgpu_sing = 0u32;
         let mut qb_lambdas = [0.0f32; 16];
+        let mut qb_lambdas_lo = [0.0f32; 16];
         let mut qb_nstates = 0usize;
         if has_q_bonded && let Some(qb) = qb {
             let ns = lambdas.len();
@@ -10645,7 +10727,9 @@ impl MetalPairs {
             qb_nstates = ns;
             qb_qgpu_sing = u32::from(qb.qgpu_singularity);
             for (s, &lam) in lambdas.iter().enumerate() {
-                qb_lambdas[s] = f32_chk(lam);
+                let hi = f32_chk(lam);
+                qb_lambdas[s] = hi;
+                qb_lambdas_lo[s] = f32_chk(lam - f64::from(hi));
             }
             let find_coupling = |list: &[crate::qbonded::Coupling],
                                  idx: usize,
@@ -10680,15 +10764,27 @@ impl MetalPairs {
                             self.full.aux.key = None;
                             return Ok(false);
                         };
+                        let dmz_hi = f32_chk(p.dmz);
+                        let dmz_lo = f32_chk(p.dmz - f64::from(dmz_hi));
+                        let amz_hi = f32_chk(p.amz);
+                        let amz_lo = f32_chk(p.amz - f64::from(amz_hi));
+                        let r0_hi = f32_chk(p.r0);
+                        let r0_lo = f32_chk(p.r0 - f64::from(r0_hi));
+                        let fk_hi = f32_chk(p.fk);
+                        let fk_lo = f32_chk(p.fk - f64::from(fk_hi));
                         qb_bond_states.push(GpuQBondState {
                             active: 1,
                             slot_i: 0,
                             slot_j: 0,
                             pad: 0,
-                            dmz: f32_chk(p.dmz),
-                            amz: f32_chk(p.amz),
-                            r0: f32_chk(p.r0),
-                            fk: f32_chk(p.fk),
+                            dmz_hi,
+                            dmz_lo,
+                            amz_hi,
+                            amz_lo,
+                            r0_hi,
+                            r0_lo,
+                            fk_hi,
+                            fk_lo,
                         });
                     } else {
                         qb_bond_states.push(GpuQBondState::default());
@@ -10728,6 +10824,12 @@ impl MetalPairs {
                         self.full.aux.key = None;
                         return Ok(false);
                     };
+                    let fk_hi = f32_chk(p.fk);
+                    let fk_lo = f32_chk(p.fk - f64::from(fk_hi));
+                    let ang0_hi = f32_chk(p.ang0);
+                    let ang0_lo = f32_chk(p.ang0 - f64::from(ang0_hi));
+                    let lam_hi = f32_chk(lambdas[s]);
+                    let lam_lo = f32_chk(lambdas[s] - f64::from(lam_hi));
                     qb_angles.push(GpuQAngle {
                         i: t.atoms[0] as u32,
                         j: t.atoms[1] as u32,
@@ -10741,12 +10843,20 @@ impl MetalPairs {
                         bi: coup_first.map_or(0, |c| qb_bonds[c.bond].i),
                         bj: coup_first.map_or(0, |c| qb_bonds[c.bond].j),
                         pad: 0,
-                        fk: f32_chk(p.fk),
-                        ang0: f32_chk(p.ang0),
-                        lam: f32_chk(lambdas[s]),
+                        fk_hi,
+                        fk_lo,
+                        ang0_hi,
+                        ang0_lo,
+                        lam_hi,
+                        lam_lo,
                         pad2: 0.0,
+                        pad3: 0.0,
                     });
                     if qb.charmm && p.ureyfk != 0.0 {
+                        let ureyfk_hi = f32_chk(p.ureyfk);
+                        let ureyfk_lo = f32_chk(p.ureyfk - f64::from(ureyfk_hi));
+                        let ureyr0_hi = f32_chk(p.ureyr0);
+                        let ureyr0_lo = f32_chk(p.ureyr0 - f64::from(ureyr0_hi));
                         qb_ureys.push(GpuQUrey {
                             i: t.atoms[0] as u32,
                             k: t.atoms[2] as u32,
@@ -10754,8 +10864,12 @@ impl MetalPairs {
                             couple_bond: coup_last.map_or(-1, |c| c.bond as i32),
                             bi: coup_last.map_or(0, |c| qb_bonds[c.bond].i),
                             bj: coup_last.map_or(0, |c| qb_bonds[c.bond].j),
-                            ureyfk: f32_chk(p.ureyfk),
-                            ureyr0: f32_chk(p.ureyr0),
+                            pad0: 0,
+                            pad1: 0,
+                            ureyfk_hi,
+                            ureyfk_lo,
+                            ureyr0_hi,
+                            ureyr0_lo,
                         });
                     }
                 }
@@ -11041,6 +11155,7 @@ impl MetalPairs {
             qgpu_singularity: qb_qgpu_sing,
             two_pi: 2.0 * PI_F32,
             lambdas: qb_lambdas,
+            lambdas_lo: qb_lambdas_lo,
         };
         self.full.aux.qb_uni = qb_uni;
         self.full.aux.qb_uniforms.as_mut_slice()[0] = qb_uni;
@@ -11441,9 +11556,22 @@ impl MetalPairs {
         }
         let dst = self.full.aux.qb_morse_persist.as_mut_slice();
         for ib in 0..n_qb {
-            let e = morse.e_morse_d.get(ib).copied().unwrap_or(0.0) as f32;
+            let e = morse.e_morse_d.get(ib).copied().unwrap_or(0.0);
             let dm = morse.d_morse_i.get(ib).copied().unwrap_or([0.0; 3]);
-            dst[ib] = [e, dm[0] as f32, dm[1] as f32, dm[2] as f32];
+            let e_hi = e as f32;
+            let dm0_hi = dm[0] as f32;
+            let dm1_hi = dm[1] as f32;
+            let dm2_hi = dm[2] as f32;
+            dst[ib] = [
+                e_hi,
+                dm0_hi,
+                dm1_hi,
+                dm2_hi,
+                (e - f64::from(e_hi)) as f32,
+                (dm[0] - f64::from(dm0_hi)) as f32,
+                (dm[1] - f64::from(dm1_hi)) as f32,
+                (dm[2] - f64::from(dm2_hi)) as f32,
+            ];
         }
     }
 
@@ -11460,8 +11588,12 @@ impl MetalPairs {
         }
         for ib in 0..n_qb {
             let v = src[ib];
-            morse.e_morse_d[ib] = f64::from(v[0]);
-            let dmi = [f64::from(v[1]), f64::from(v[2]), f64::from(v[3])];
+            morse.e_morse_d[ib] = f64::from(v[0]) + f64::from(v[4]);
+            let dmi = [
+                f64::from(v[1]) + f64::from(v[5]),
+                f64::from(v[2]) + f64::from(v[6]),
+                f64::from(v[3]) + f64::from(v[7]),
+            ];
             morse.d_morse_i[ib] = dmi;
             morse.d_morse_j[ib] = [-dmi[0], -dmi[1], -dmi[2]];
         }
@@ -13500,7 +13632,8 @@ impl MetalPairs {
                     lam: p.lam,
                     lj_scale: p.lj_scale,
                     q_factor: p.q_factor,
-                    pad: [0; 58],
+                    lam_lo: p.lam_lo,
+                    pad: [0; 56],
                 };
             }
         }
@@ -14869,7 +15002,8 @@ impl MetalPairs {
                 lam: p.lam,
                 lj_scale: p.lj_scale,
                 q_factor: p.q_factor,
-                pad: [0; 58],
+                lam_lo: p.lam_lo,
+                pad: [0; 56],
             };
         }
         let command = self
@@ -15852,7 +15986,7 @@ impl MetalPairs {
                     };
                     let (atoms_buf, qp_pipe, qp_q_pipe, qs_buf, lj_buf) = if is_g {
                         (
-                            &self.atoms_f4.buf,
+                            &self.atoms.buf,
                             &self.q.qp_gapsys_neq_pipe,
                             &self.q.qp_q_gapsys_neq_pipe,
                             &self.q.qp_qstates_gapsys_neq.buf,
@@ -15917,7 +16051,7 @@ impl MetalPairs {
                     };
                     let (atoms_buf, qw_pipe, qw_q_pipe, qs_buf, h_lj_buf) = if is_g {
                         (
-                            &self.atoms_f4.buf,
+                            &self.atoms.buf,
                             &self.q.qw_gapsys_neq_pipe,
                             &self.q.qw_q_gapsys_neq_pipe,
                             &self.q.qw_qstates_gapsys_neq.buf,
@@ -15986,7 +16120,7 @@ impl MetalPairs {
                             };
                             enc.setComputePipelineState(&self.q.qp_1pass_pipe);
                             for (index, buf) in [
-                                &self.atoms_f4.buf,
+                                &self.atoms.buf,
                                 &self.q.qp_qstates.buf,
                                 &self.q.qp_lj2.buf,
                                 &self.q.qp_rsoft2.buf,
@@ -16023,7 +16157,7 @@ impl MetalPairs {
                             };
                             enc.setComputePipelineState(&self.q.qw_1pass_pipe);
                             for (index, buf) in [
-                                &self.atoms_f4.buf,
+                                &self.atoms.buf,
                                 &self.q.qw_qstates.buf,
                                 &self.q.qw_h_lj.buf,
                                 &self.q.qw_h_soft.buf,
@@ -16431,6 +16565,598 @@ impl MetalPairs {
             qu.n_qw_q,
             qu.n_qw_waters,
         )
+    }
+
+    /// P0 diagnostic hook: evaluates the three ordinary pair classes (`pp`,
+    /// `pw`, `ww`) one at a time using the exact production `pair_solute_packed`
+    /// and `pair_water_packed` kernels with zeroed mask/offset buffers for the
+    /// inactive classes, without touching `self.stats` or production lists.
+    #[allow(unsafe_code)]
+    pub fn check_pair_classes_isolated(
+        &mut self,
+        x: &[f64],
+        d_pp: &mut [f64],
+        d_pw: &mut [f64],
+        d_ww: &mut [f64],
+    ) -> bool {
+        assert!(
+            self.pending.is_none() && self.resident.pending_batch.is_none(),
+            "Metal: check during a GPU pass"
+        );
+        assert!(
+            self.use_tile_pairs(),
+            "Metal: P0 pair-class diagnostic requires active tile pair lists"
+        );
+        let n = self.natom;
+        assert_eq!(d_pp.len(), 3 * n);
+        assert_eq!(d_pw.len(), 3 * n);
+        assert_eq!(d_ww.len(), 3 * n);
+        self.resident.state_resident = false;
+        self.upload_positions(x);
+
+        let mut zero_pp_near: Shared<u32> =
+            Shared::new(&self.device, self.lists.pp_near.len).unwrap_or_else(|e| panic!("{e}"));
+        zero_pp_near.as_mut_slice().fill(0);
+        let mut zero_group_wrange: Shared<[u32; 2]> =
+            Shared::new(&self.device, self.tile.group_wrange.len).unwrap_or_else(|e| panic!("{e}"));
+        zero_group_wrange.as_mut_slice().fill([0, 0]);
+        let mut zero_wp_near: Shared<u32> =
+            Shared::new(&self.device, self.lists.wp_near.len).unwrap_or_else(|e| panic!("{e}"));
+        zero_wp_near.as_mut_slice().fill(0);
+        let mut zero_ww_offsets: Shared<u32> =
+            Shared::new(&self.device, self.tile.ww_offsets.len).unwrap_or_else(|e| panic!("{e}"));
+        zero_ww_offsets.as_mut_slice().fill(0);
+
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        let sol_pipe = &self.tile.sol_en_pipe;
+        let wat_pipe = &self.tile.wat_en_pipe;
+        let sol_w = self.tile.sol_en_width;
+        let wat_w = self.tile.wat_en_width;
+        let sol_tg = sol_w
+            .max(64)
+            .min(sol_pipe.maxTotalThreadsPerThreadgroup().max(1));
+        let wat_tg = wat_w
+            .max(64)
+            .min(wat_pipe.maxTotalThreadsPerThreadgroup().max(1));
+        let n_act = self.tile.uni.n_act as usize;
+        let nwat = self.tile.uni.nwat as usize;
+        let two = |h: f32, l: f32| f64::from(h) + f64::from(l);
+
+        let mut run_pass = |run_sol: bool,
+                            use_pp: bool,
+                            use_sol_pw: bool,
+                            run_wat: bool,
+                            use_wp: bool,
+                            use_ww: bool,
+                            dst: &mut [f64]| {
+            self.out.as_mut_slice().fill([0.0; 16]);
+            let command = self
+                .queue
+                .commandBuffer()
+                .expect("Metal: no command buffer");
+            let encoder = command
+                .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+                .expect("Metal: no compute encoder");
+            if run_sol && n_act > 0 {
+                let sol_threads = (n_act * PACKED_SOL_LANES).div_ceil(sol_w) * sol_w;
+                let pp_buf = if use_pp {
+                    &self.lists.pp_near.buf
+                } else {
+                    &zero_pp_near.buf
+                };
+                let wr_buf = if use_sol_pw {
+                    &self.tile.group_wrange.buf
+                } else {
+                    &zero_group_wrange.buf
+                };
+                encoder.setComputePipelineState(sol_pipe);
+                for (index, buffer) in [
+                    &self.tile.p_a4.buf,
+                    &self.tile.p_lj.buf,
+                    &self.tile.p_pwo.buf,
+                    &self.tile.p_typ.buf,
+                    &self.tile.packed_to_atom.buf,
+                    &self.tile.packed_to_group.buf,
+                    &self.tile.group_prange.buf,
+                    pp_buf,
+                    &self.tile.pp_special_bits.buf,
+                    &self.tile.p_excl_near.buf,
+                    &self.tile.p_excl_long_off.buf,
+                    &self.tile.p_excl_long_par.buf,
+                    &self.tile.p_p14_near.buf,
+                    &self.tile.p_p14_long_off.buf,
+                    &self.tile.p_p14_long_par.buf,
+                    &self.tile.p_lj2_near.buf,
+                    &self.tile.p_lj2_long_off.buf,
+                    &self.tile.p_lj2_long_par.buf,
+                    &self.lj.buf,
+                    &self.atoms_f4.buf,
+                    wr_buf,
+                    &self.tile.pw_waters.buf,
+                    &self.out.buf,
+                    &self.tile.uniforms.buf,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    // SAFETY: bindings 0..24 of production `pair_solute_packed`, offset 0,
+                    // buffers sized to match `self.lists` / `self.tile`.
+                    unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+                }
+                encoder.dispatchThreads_threadsPerThreadgroup(size(sol_threads), size(sol_tg));
+            }
+            if run_wat && nwat > 0 {
+                let wat_threads = (nwat * PACKED_WAT_LANES).div_ceil(wat_w) * wat_w;
+                let wp_buf = if use_wp {
+                    &self.lists.wp_near.buf
+                } else {
+                    &zero_wp_near.buf
+                };
+                let ww_buf = if use_ww {
+                    &self.tile.ww_offsets.buf
+                } else {
+                    &zero_ww_offsets.buf
+                };
+                encoder.setComputePipelineState(wat_pipe);
+                for (index, buffer) in [
+                    &self.atoms_f4.buf,
+                    &self.tile.p_a4.buf,
+                    &self.tile.p_pwo.buf,
+                    &self.tile.group_prange.buf,
+                    wp_buf,
+                    ww_buf,
+                    &self.tile.ww_partners.buf,
+                    &self.out.buf,
+                    &self.tile.uniforms.buf,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    // SAFETY: bindings 0..9 of production `pair_water_packed`, offset 0,
+                    // buffers sized to match `self.lists` / `self.tile`.
+                    unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+                }
+                encoder.dispatchThreads_threadsPerThreadgroup(size(wat_threads), size(wat_tg));
+            }
+            encoder.endEncoding();
+            command.commit();
+            command.waitUntilCompleted();
+            if command.status() != MTLCommandBufferStatus::Completed {
+                let why = command
+                    .error()
+                    .map_or_else(String::new, |e| e.localizedDescription().to_string());
+                panic!("Metal: P0 isolated pair-class check failed: {why}");
+            }
+            for (r, g) in self.out.as_slice().iter().zip(dst.as_chunks_mut::<3>().0) {
+                *g = [two(r[0], r[3]), two(r[1], r[4]), two(r[2], r[5])];
+            }
+        };
+
+        run_pass(true, true, false, false, false, false, d_pp);
+        run_pass(true, false, true, true, true, false, d_pw);
+        run_pass(false, false, false, true, false, true, d_ww);
+
+        d_pp.iter()
+            .chain(d_pw.iter())
+            .chain(d_ww.iter())
+            .all(|v| v.is_finite())
+    }
+
+    /// P0 diagnostic hook: evaluates one solute bonded class (`Bonds`,
+    /// `Angles`, `Torsions`, or `Impropers`) in isolation using the exact
+    /// production `bonded_terms_acc` + `combine_forces` kernels without
+    /// touching `self.stats` or mutating production uniforms permanently.
+    #[allow(unsafe_code)]
+    pub fn check_bonded_class_isolated(
+        &mut self,
+        class: BondedClass,
+        x: &[f64],
+        d_out: &mut [f64],
+    ) -> bool {
+        assert!(
+            self.pending.is_none() && self.resident.pending_batch.is_none(),
+            "Metal: check during a GPU pass"
+        );
+        let n = self.natom;
+        assert_eq!(d_out.len(), 3 * n);
+        self.resident.state_resident = false;
+        let orig_uni = match self.bonded.as_ref().and_then(|mb| mb.gpu.as_ref()) {
+            Some(gb) if gb.uni.acc_total_tids > 0 && gb.uni.n_bonded_atoms > 0 => gb.uni,
+            _ => {
+                d_out.fill(0.0);
+                return false;
+            }
+        };
+
+        self.full.nonfinite_flag.as_mut_slice()[0] = 0;
+        self.full.f_acc.as_mut_slice().fill([0; 6]);
+        self.full.f_acc32.as_mut_slice().fill([0; 3]);
+        self.upload_positions(x);
+
+        let mut uni = orig_uni;
+        match class {
+            BondedClass::Bonds => {
+                uni.nbonds = orig_uni.nbonds_true;
+                uni.nangles = 0;
+                uni.ntors_groups = 0;
+                uni.nimps = 0;
+            }
+            BondedClass::Angles => {
+                uni.nbonds = 0;
+                uni.ntors_groups = 0;
+                uni.nimps = 0;
+            }
+            BondedClass::Torsions => {
+                uni.nbonds = 0;
+                uni.nangles = 0;
+                uni.nimps = 0;
+            }
+            BondedClass::Impropers => {
+                uni.nbonds = 0;
+                uni.nangles = 0;
+                uni.ntors_groups = 0;
+            }
+        }
+        let has_ub = class == BondedClass::Angles && orig_uni.nbonds > orig_uni.nbonds_true;
+        let ub_uni_buf = if has_ub {
+            let n_ub = orig_uni.nbonds - orig_uni.nbonds_true;
+            let mut ub_uni = orig_uni;
+            ub_uni.nbonds = n_ub;
+            ub_uni.nbonds_true = 0;
+            ub_uni.nangles = 0;
+            ub_uni.ntors_groups = 0;
+            ub_uni.nimps = 0;
+            ub_uni.acc_total_tids = n_ub;
+            let mut b: Shared<BondedUniforms> =
+                Shared::new(&self.device, 1).unwrap_or_else(|e| panic!("{e}"));
+            b.as_mut_slice()[0] = ub_uni;
+            Some((b, n_ub as usize))
+        } else {
+            None
+        };
+
+        self.bonded
+            .as_mut()
+            .and_then(|mb| mb.gpu.as_mut())
+            .expect("GPU bonded")
+            .uniforms
+            .as_mut_slice()[0] = uni;
+
+        self.full.combine_uniforms.as_mut_slice()[0] = CombineUniforms {
+            natom: n as u32,
+            nat_solute: self.nat_solute as u32,
+            n_bonded_atoms: orig_uni.n_bonded_atoms,
+            pairs_active: 0,
+            bonded_active: 1,
+            q_active: 0,
+            aux_active: 0,
+            has_lrf: 0,
+            fix_active: 0,
+            wpol_active: 0,
+            r_eff_hi: 0.0,
+            r_eff_lo: 0.0,
+            fk_wsphere: 0.0,
+            dwmz: 0.0,
+            awmz: 0.0,
+            use_thermo_reff: 0,
+            xwcent_hi: [0.0; 3],
+            pad1: 0.0,
+            xwcent_lo: [0.0; 3],
+            pad2: 0.0,
+        };
+
+        let command = self
+            .queue
+            .commandBuffer()
+            .expect("Metal: no command buffer");
+        let encoder = command
+            .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+            .expect("Metal: no compute encoder");
+        self.encode_bonded_phase1_full(&encoder, true);
+        if let Some((ref ub_buf, n_ub)) = ub_uni_buf {
+            let gb = self
+                .bonded
+                .as_ref()
+                .and_then(|mb| mb.gpu.as_ref())
+                .expect("GPU bonded");
+            let size = |width| MTLSize {
+                width,
+                height: 1,
+                depth: 1,
+            };
+            encoder.setComputePipelineState(&self.bonded_pipeline_acc);
+            let ub_offset = (orig_uni.nbonds_true as usize) * size_of::<GpuBond>();
+            let term_buffers: [(&ProtocolObject<dyn MTLBuffer>, usize); 10] = [
+                (&self.atoms.buf, 0),
+                (&gb.bonds.buf, ub_offset),
+                (&gb.angles.buf, 0),
+                (&gb.tors_groups.buf, 0),
+                (&gb.impropers.buf, 0),
+                (&self.full.f_acc.buf, 0),
+                (&self.full.nonfinite_flag.buf, 0),
+                (&ub_buf.buf, 0),
+                (&self.full.f_acc32.buf, 0),
+                (&gb.tors_terms.buf, 0),
+            ];
+            for (index, (buffer, off)) in term_buffers.into_iter().enumerate() {
+                // SAFETY: bindings 0..10 of production `bonded_terms_acc`, `bonds` offset
+                // points to `bonds[nbonds_true..nbonds]` (`n_ub` Urey-Bradley entries).
+                unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), off, index) };
+            }
+            encoder.dispatchThreads_threadsPerThreadgroup(size(n_ub), size(self.bonded_acc_width));
+        }
+        encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        self.encode_combine(&encoder, true);
+        encoder.endEncoding();
+        command.commit();
+        command.waitUntilCompleted();
+
+        self.bonded
+            .as_mut()
+            .and_then(|mb| mb.gpu.as_mut())
+            .expect("GPU bonded")
+            .uniforms
+            .as_mut_slice()[0] = orig_uni;
+
+        if command.status() != MTLCommandBufferStatus::Completed {
+            let why = command
+                .error()
+                .map_or_else(String::new, |e| e.localizedDescription().to_string());
+            panic!("Metal: P0 isolated bonded check failed: {why}");
+        }
+        if self.full.nonfinite_flag.as_slice()[0] != 0 {
+            self.full.nonfinite_flag.as_mut_slice()[0] = 0;
+            self.full.f_acc.as_mut_slice().fill([0; 6]);
+            self.full.f_acc32.as_mut_slice().fill([0; 3]);
+            return false;
+        }
+        let two = |h: f32, l: f32| f64::from(h) + f64::from(l);
+        for (r, g) in self
+            .full
+            .f_tot
+            .as_slice()
+            .iter()
+            .zip(d_out.as_chunks_mut::<3>().0)
+        {
+            *g = [two(r[0], r[3]), two(r[1], r[4]), two(r[2], r[5])];
+        }
+        true
+    }
+
+    /// P0 diagnostic hook: evaluates the 1-pass GPU Q-pair kernels (`Qp`, `Qw`,
+    /// or `All`) through production `combine_forces` (`q_active = 2`) without
+    /// touching `self.stats`.
+    #[allow(unsafe_code)]
+    pub fn check_q_batch_part(&mut self, part: QPairPart, x: &[f64], d_q: &mut [f64]) -> bool {
+        assert!(
+            self.pending.is_none() && self.resident.pending_batch.is_none(),
+            "Metal: check during a GPU pass"
+        );
+        let n = self.natom;
+        assert_eq!(d_q.len(), 3 * n);
+        self.resident.state_resident = false;
+        if self.q.batch_kind == QKind::None {
+            d_q.fill(0.0);
+            return false;
+        }
+        self.full.nonfinite_flag.as_mut_slice()[0] = 0;
+        self.full.f_acc.as_mut_slice().fill([0; 6]);
+        self.q.q_f_acc.as_mut_slice().fill([0; 6]);
+        self.q.q_out.as_mut_slice().fill([0.0; 8]);
+        self.upload_positions(x);
+
+        self.full.combine_uniforms.as_mut_slice()[0] = CombineUniforms {
+            natom: n as u32,
+            nat_solute: self.nat_solute as u32,
+            n_bonded_atoms: 0,
+            pairs_active: 0,
+            bonded_active: 0,
+            q_active: 2,
+            aux_active: 0,
+            has_lrf: 0,
+            fix_active: 0,
+            wpol_active: 0,
+            r_eff_hi: 0.0,
+            r_eff_lo: 0.0,
+            fk_wsphere: 0.0,
+            dwmz: 0.0,
+            awmz: 0.0,
+            use_thermo_reff: 0,
+            xwcent_hi: [0.0; 3],
+            pad1: 0.0,
+            xwcent_lo: [0.0; 3],
+            pad2: 0.0,
+        };
+
+        let run_qp = part != QPairPart::Qw;
+        let run_qw = part != QPairPart::Qp;
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        let qu = self.q.uni;
+        let command = self
+            .queue
+            .commandBuffer()
+            .expect("Metal: no command buffer");
+        let encoder = command
+            .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+            .expect("Metal: no compute encoder");
+        match self.q.batch_kind {
+            QKind::None => {}
+            QKind::Gapsys => {
+                if run_qp && qu.n_qp_q > 0 && qu.n_qp_partners > 0 {
+                    encoder.setComputePipelineState(&self.q.qp_1pass_pipe);
+                    for (index, buffer) in [
+                        &self.atoms.buf,
+                        &self.q.qp_qstates.buf,
+                        &self.q.qp_lj2.buf,
+                        &self.q.qp_rsoft2.buf,
+                        &self.q.qp_lj.buf,
+                        &self.q.qp_soft.buf,
+                        &self.q.qp_partners.buf,
+                        &self.q.q_out.buf,
+                        &self.full.f_acc.buf,
+                        &self.full.nonfinite_flag.buf,
+                        &self.q.uniforms.buf,
+                        &self.q.q_atom_reduce_idx.buf,
+                        &self.q.q_f_acc.buf,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        // SAFETY: bindings 0..13 of production `qp_forces_gapsys_1pass`, offset 0.
+                        unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+                    }
+                    encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                        size((qu.n_qp_partners as usize).div_ceil(64)),
+                        size(128),
+                    );
+                }
+                if run_qw && qu.n_qw_q > 0 && qu.n_qw_waters > 0 {
+                    encoder.setComputePipelineState(&self.q.qw_1pass_pipe);
+                    for (index, buffer) in [
+                        &self.atoms.buf,
+                        &self.q.qw_qstates.buf,
+                        &self.q.qw_h_lj.buf,
+                        &self.q.qw_h_soft.buf,
+                        &self.q.qw_atoms.buf,
+                        &self.q.q_out.buf,
+                        &self.full.f_acc.buf,
+                        &self.full.nonfinite_flag.buf,
+                        &self.q.uniforms.buf,
+                        &self.q.q_atom_reduce_idx.buf,
+                        &self.q.q_f_acc.buf,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        // SAFETY: bindings 0..11 of production `qw_forces_gapsys_1pass`, offset 0.
+                        unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+                    }
+                    encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                        size((qu.n_qw_waters as usize).div_ceil(32)),
+                        size(128),
+                    );
+                }
+            }
+            QKind::Beutler | QKind::Linear => {
+                let is_beutler = self.q.batch_kind == QKind::Beutler;
+                if run_qp && qu.n_qp_q > 0 && qu.n_qp_partners > 0 {
+                    let (qp_pipe, qs_buf, lj_buf) = if is_beutler {
+                        (
+                            &self.q.qp_beutler_1pass_pipe,
+                            &self.q.qp_qstates_beutler.buf,
+                            &self.q.qp_lj_beutler.buf,
+                        )
+                    } else {
+                        (
+                            &self.q.qp_linear_1pass_pipe,
+                            &self.q.qp_qstates_linear.buf,
+                            &self.q.qp_lj_linear.buf,
+                        )
+                    };
+                    encoder.setComputePipelineState(qp_pipe);
+                    for (index, buffer) in [
+                        &self.atoms_f4.buf,
+                        &self.atoms.buf,
+                        qs_buf,
+                        lj_buf,
+                        &self.q.qp_partners.buf,
+                        &self.q.q_out.buf,
+                        &self.full.f_acc.buf,
+                        &self.full.nonfinite_flag.buf,
+                        &self.q.uniforms.buf,
+                        &self.q.q_atom_reduce_idx.buf,
+                        &self.q.q_f_acc.buf,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        // SAFETY: bindings 0..11 of production 1-pass Beutler/Linear Q-P kernel.
+                        unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+                    }
+                    encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                        size((qu.n_qp_partners as usize).div_ceil(64)),
+                        size(128),
+                    );
+                }
+                if run_qw && qu.n_qw_q > 0 && qu.n_qw_waters > 0 {
+                    let (qw_pipe, qs_buf, h_lj_buf) = if is_beutler {
+                        (
+                            &self.q.qw_beutler_1pass_pipe,
+                            &self.q.qw_qstates_beutler.buf,
+                            &self.q.qw_h_lj_beutler.buf,
+                        )
+                    } else {
+                        (
+                            &self.q.qw_linear_1pass_pipe,
+                            &self.q.qw_qstates_linear.buf,
+                            &self.q.qw_h_lj_linear.buf,
+                        )
+                    };
+                    encoder.setComputePipelineState(qw_pipe);
+                    for (index, buffer) in [
+                        &self.atoms_f4.buf,
+                        &self.atoms.buf,
+                        qs_buf,
+                        h_lj_buf,
+                        &self.q.qw_atoms.buf,
+                        &self.q.q_out.buf,
+                        &self.full.f_acc.buf,
+                        &self.full.nonfinite_flag.buf,
+                        &self.q.uniforms.buf,
+                        &self.q.q_atom_reduce_idx.buf,
+                        &self.q.q_f_acc.buf,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        // SAFETY: bindings 0..11 of production 1-pass Beutler/Linear Q-W kernel.
+                        unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+                    }
+                    encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                        size((qu.n_qw_waters as usize).div_ceil(32)),
+                        size(128),
+                    );
+                }
+            }
+        }
+        encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        self.encode_combine(&encoder, true);
+        encoder.endEncoding();
+        command.commit();
+        command.waitUntilCompleted();
+        if command.status() != MTLCommandBufferStatus::Completed {
+            let why = command
+                .error()
+                .map_or_else(String::new, |e| e.localizedDescription().to_string());
+            panic!("Metal: P0 isolated Q-pair check failed: {why}");
+        }
+        if self.full.nonfinite_flag.as_slice()[0] != 0 {
+            self.full.nonfinite_flag.as_mut_slice()[0] = 0;
+            self.full.f_acc.as_mut_slice().fill([0; 6]);
+            self.q.q_f_acc.as_mut_slice().fill([0; 6]);
+            self.q.q_out.as_mut_slice().fill([0.0; 8]);
+            return false;
+        }
+        let two = |h: f32, l: f32| f64::from(h) + f64::from(l);
+        for (r, g) in self
+            .full
+            .f_tot
+            .as_slice()
+            .iter()
+            .zip(d_q.as_chunks_mut::<3>().0)
+        {
+            *g = [two(r[0], r[3]), two(r[1], r[4]), two(r[2], r[5])];
+        }
+        self.q.q_out.as_mut_slice().fill([0.0; 8]);
+        true
     }
 
     /// Per-call timings (ms) and table sizes, for `RUSTFEP_PROFILE`.
