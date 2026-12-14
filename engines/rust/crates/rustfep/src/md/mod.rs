@@ -1661,6 +1661,37 @@ impl System {
             cpu_total_iters,
         }))
     }
+
+    #[cfg(test)]
+    pub(crate) fn inspect_metal_restart_ds_loss(&mut self, v_re: &[f64]) -> Option<String> {
+        let saved = (
+            self.tscale,
+            self.tscale_excl,
+            self.last_tfree,
+            self.hot_atoms.clone(),
+        );
+        self.tscale = (1.0, 1.0);
+        self.tscale_excl = 1.0;
+        self.last_tfree = 0.0;
+        let mut v_copy = v_re.to_vec();
+        self.temperature(&mut v_copy);
+        let (cpu_tscale, cpu_tscale_excl, cpu_last_tfree) =
+            (self.tscale, self.tscale_excl, self.last_tfree);
+        (
+            self.tscale,
+            self.tscale_excl,
+            self.last_tfree,
+            self.hot_atoms,
+        ) = saved;
+        let gpu = self.gpu.as_ref()?;
+        Some(gpu.inspect_restart_ds_loss(
+            cpu_tscale,
+            cpu_tscale_excl,
+            cpu_last_tfree,
+            self.restraints.rwat,
+            self.restraints.fk_wsphere,
+        ))
+    }
 }
 
 /// P0 per-term GPU vs f64 CPU force-error diagnostic payload
