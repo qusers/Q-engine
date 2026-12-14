@@ -165,6 +165,23 @@ impl System {
         Ok(())
     }
 
+    /// Phase-2-only FIRE descent (test hook for verifying that phase-1 clash
+    /// rejection matches direct phase-2 descent from the pre-FIRE coordinates).
+    #[doc(hidden)]
+    pub fn fire_phase2_only(
+        &mut self,
+        x: &mut [f64],
+        v: &mut [f64],
+        f: &Fire,
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let mut set = self.shake.molecules.clone();
+        if let Some(group) = self.fire_hydrogen_group() {
+            set.push(group);
+        }
+        self.fire_descend(x, v, f, &set, lines)
+    }
+
     /// `fire_constrain_hydrogens`: every bond of the (shrunk) bond list
     /// with a positive code, no Q-atom and at least one light atom, in
     /// list order, constrained at `bnd0²`; `None` without such bonds.
