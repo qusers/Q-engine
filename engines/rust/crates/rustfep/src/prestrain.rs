@@ -187,6 +187,7 @@ impl InputRestraints {
     /// dispatches them through `aux_seq_center`.
     pub(crate) fn gpu_covered(&self) -> bool {
         !self
+            .terms
             .seq
             .iter()
             .any(|&(_, _, _, _, mode)| mode == 1 || mode == 2)
@@ -194,27 +195,27 @@ impl InputRestraints {
 
     #[cfg(all(feature = "metal", target_os = "macos"))]
     pub(crate) fn seq(&self) -> &[(usize, usize, f64, bool, i32)] {
-        &self.seq
+        &self.terms.seq
     }
 
     #[cfg(all(feature = "metal", target_os = "macos"))]
     pub(crate) fn pos(&self) -> &[(usize, [f64; 3], [f64; 3], usize)] {
-        &self.pos
+        &self.terms.pos
     }
 
     #[cfg(all(feature = "metal", target_os = "macos"))]
     pub(crate) fn dist(&self) -> &[(usize, usize, f64, f64, f64, usize)] {
-        &self.dist
+        &self.terms.dist
     }
 
     #[cfg(all(feature = "metal", target_os = "macos"))]
     pub(crate) fn angle(&self) -> &[(usize, usize, usize, f64, f64, usize)] {
-        &self.angle
+        &self.terms.angle
     }
 
     #[cfg(all(feature = "metal", target_os = "macos"))]
     pub(crate) fn wall(&self) -> &[(usize, usize, f64, f64, f64, f64, bool)] {
-        &self.wall
+        &self.terms.wall
     }
 
     #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -421,11 +422,10 @@ mod tests {
 
     fn group(mass: Vec<f64>, mode: i32, ih: bool, fk: f64) -> InputRestraints {
         InputRestraints {
-            seq: vec![(0, mass.len() - 1, fk, ih, mode)],
-            pos: vec![],
-            dist: vec![],
-            angle: vec![],
-            wall: vec![],
+            terms: super::Terms {
+                seq: vec![(0, mass.len() - 1, fk, ih, mode)],
+                ..Default::default()
+            },
             heavy: mass.iter().map(|&m| m > 2.0).collect(),
             xtop: vec![0.5; 3 * mass.len()],
             mass,
