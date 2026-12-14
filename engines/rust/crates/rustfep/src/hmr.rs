@@ -93,9 +93,10 @@ pub fn repartition_masses(
     // real state only; every other atom is real in both states.
     let mut real_in = vec![3u8; natom];
     if let Some(f) = fep {
-        let hybrid = f.alpha_max.as_ref().filter(|alpha| {
-            f.nstates == 2 && alpha.len() == f.iqseq.len()
-        });
+        let hybrid = f
+            .alpha_max
+            .as_ref()
+            .filter(|alpha| f.nstates == 2 && alpha.len() == f.iqseq.len());
         for (q, &i) in f.iqseq.iter().enumerate() {
             let index = atom(i, "FEP")?;
             let Some(row) = hybrid.map(|alpha| &alpha[q]).filter(|row| row.len() == 2) else {

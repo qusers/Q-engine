@@ -410,7 +410,8 @@ impl Lincs {
     }
 
     pub(crate) fn failure_atoms(&self, c: usize) -> Option<(usize, usize)> {
-        self.constraint_atoms(c).filter(|_| self.report_failure_atoms)
+        self.constraint_atoms(c)
+            .filter(|_| self.report_failure_atoms)
     }
 
     /// 1-based atom numbers of the 1-based constraint `c` (`None` when out
