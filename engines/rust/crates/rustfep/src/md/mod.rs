@@ -148,6 +148,20 @@ impl RestScale {
         self.full != 1.0
     }
 
+    /// Q-X in the order used for the simulation potential. At unit
+    /// scale preserve Q's (QQ + QP) + QW, even under cancellation.
+    #[inline]
+    pub(crate) fn qx(self, p: QEnergies, qw: (f64, f64)) -> (f64, f64) {
+        if self.is_scaled() {
+            (
+                self.full * p.qq_el + self.half * (p.qp_el + qw.0),
+                self.full * p.qq_vdw + self.half * (p.qp_vdw + qw.1),
+            )
+        } else {
+            (p.qq_el + p.qp_el + qw.0, p.qq_vdw + p.qp_vdw + qw.1)
+        }
+    }
+
     /// Factor for an interaction involving `n_q` Q atoms (0, 1, or 2).
     #[inline]
     pub fn pair(self, n_q: u8) -> f64 {
@@ -219,14 +233,13 @@ pub struct Totals {
 
 impl Energies {
     /// Per-state Q energy evaluated at REST2 scale `rest` (unweighted by λ;
-    /// matches `q_state_energies` at `rest = 1`).
+    /// matches `q_state_energies` at the source scale).
     pub fn state_energy(&self, s: usize, rest: RestScale) -> f64 {
         let q = self.q_bonded.get(s).copied().unwrap_or([0.0; 4]);
         let p = self.q.get(s).copied().unwrap_or_default();
         let qw = self.qw.get(s).copied().unwrap_or((0.0, 0.0));
         let restraint = self.restraints.states.get(s).copied().unwrap_or(0.0);
-        let qx0 = rest.full * p.qq_el + rest.half * (p.qp_el + qw.0);
-        let qx1 = rest.full * p.qq_vdw + rest.half * (p.qp_vdw + qw.1);
+        let (qx0, qx1) = rest.qx(p, qw);
         let mut total = q[0] + q[1] + rest.full * q[2] + q[3] + qx0 + qx1 + restraint;
         if let Some(&b) = self.born.get(s) {
             total += b;
@@ -246,7 +259,7 @@ impl Energies {
                 let q = self.q_bonded.get(s).copied().unwrap_or([0.0; 4]);
                 let p = self.q.get(s).copied().unwrap_or_default();
                 let qw = self.qw.get(s).copied().unwrap_or((0.0, 0.0));
-                let qx = (p.qq_el + p.qp_el + qw.0, p.qq_vdw + p.qp_vdw + qw.1);
+                let qx = r.qx(p, qw);
                 for k in 0..4 {
                     t.q[k] += q[k] * l;
                 }
@@ -259,10 +272,7 @@ impl Energies {
                 let q = self.q_bonded.get(s).copied().unwrap_or([0.0; 4]);
                 let p = self.q.get(s).copied().unwrap_or_default();
                 let qw = self.qw.get(s).copied().unwrap_or((0.0, 0.0));
-                let qx = (
-                    r.full * p.qq_el + r.half * (p.qp_el + qw.0),
-                    r.full * p.qq_vdw + r.half * (p.qp_vdw + qw.1),
-                );
+                let qx = r.qx(p, qw);
                 t.q[0] += q[0] * l;
                 t.q[1] += q[1] * l;
                 t.q[2] += r.full * q[2] * l;
@@ -768,7 +778,7 @@ impl System {
                     mode: inp.foreign_mode,
                     targets: inp.foreign_lambdas.clone(),
                     rest,
-                    iene_cycle: inp.iene_cycle.max(1) as usize,
+                    iene_cycle: inp.iene_cycle.max(0) as usize,
                 }
             }),
             rest_scale: RestScale::new(inp.rest_scale_value()),
@@ -1002,6 +1012,7 @@ impl System {
         };
         // Q branch: foreign works before the coordinates advance.
         if let Some(fw) = &self.foreign
+            && fw.iene_cycle > 0
             && istep.is_multiple_of(fw.iene_cycle)
             && istep > 0
         {

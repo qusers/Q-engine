@@ -8,6 +8,8 @@ constraints_input::rules_and_algorithms
 fire_fix::exact_projection_c2
 fire_fix::velocity_projection_c3
 qgpu_log_oracle::split_masks_numbers_only
+rest_output::state_records_use_the_source_scale_once
+rest_output::unit_scale_keeps_q_addition_order
 rest_scale::r1_scale_one_matches_no_rest_bitwise
 rest_scale::r2_fast_mode_matches_exact
 rest_scale::r2_forces_match_central_finite_differences

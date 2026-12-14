@@ -52,6 +52,19 @@ pub(super) fn check(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> Resul
             "rest_scale must be finite and in (0, 1], got {rest_val}"
         ));
     }
+    for (i, &v) in inp.foreign_lambdas.iter().enumerate() {
+        if !(0.0..=1.0).contains(&v) {
+            return Err(format!(
+                "[foreign_lambdas] value {v} must be finite and in [0, 1]"
+            ));
+        }
+        if inp.foreign_lambdas[..i]
+            .iter()
+            .any(|&t| (t - v).abs() < 1.0e-12)
+        {
+            return Err(format!("duplicate [foreign_lambdas] value {v}"));
+        }
+    }
     if !inp.foreign_rest.is_empty() && inp.foreign_rest.len() != inp.foreign_lambdas.len() {
         return Err(format!(
             "[foreign_rest] has {} values but [foreign_lambdas] has {}",
@@ -70,12 +83,13 @@ pub(super) fn check(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> Resul
     }
     let rest_scaled = rest_val != 1.0 || inp.foreign_rest.iter().any(|&v| v != 1.0);
     if rest_scaled {
+        let Some(f) = fep else {
+            return Err("REST2 scaling requires a FEP file".into());
+        };
         if inp.lambda_scaling.is_some() {
             return Err("REST2 scaling does not support [lambda_scaling] NEQ runs".into());
         }
-        if let Some(f) = fep
-            && !f.off_diagonals.is_empty()
-        {
+        if !f.off_diagonals.is_empty() {
             return Err("REST2 scaling does not support EVB [off_diagonals]".into());
         }
     }
