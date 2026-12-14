@@ -401,6 +401,13 @@ pub struct State {
     /// The water-polarisation averages (`theta_corr`), when the run uses
     /// them (`polarisation` on and water present).
     pub theta_corr: Option<Vec<f32>>,
+    /// Whether this state is a restart/continuation state (`true`: loaded from
+    /// a restart file, produced by a finished run, or supplied explicitly as a
+    /// dynamic state) rather than built by [`initial_state`] from
+    /// [`Start::Topology`] (`false`). Non-restart states still run the start-up
+    /// LINCS projection even with `iseed <= 0`, preserving the `initial_state`
+    /// equivalence contract.
+    pub is_restart: bool,
 }
 
 impl State {
@@ -423,7 +430,10 @@ pub enum Start {
     /// A restart file, read after the system is built (as qdyn does).
     RestartFile { path: PathBuf, name: String },
     /// A state in memory; used as a restart file with the same content
-    /// would be (`theta_corr` only when it has one value per shell).
+    /// would be (`theta_corr` only when it has one value per shell), except
+    /// that a state built by [`initial_state`] from [`Start::Topology`]
+    /// (`is_restart == false`) is treated as a topology start for start-up
+    /// LINCS projection.
     State(State),
 }
 
@@ -490,7 +500,11 @@ pub fn run_loaded_configured(
     let top = &loaded.top;
     let mut sys = System::try_new(top, loaded.fep.as_ref(), inp)?;
     configure(&mut sys)?;
-    let is_restart = matches!(start, Start::RestartFile { .. } | Start::State(_));
+    let is_restart = match &start {
+        Start::Topology => false,
+        Start::RestartFile { .. } => true,
+        Start::State(s) => s.is_restart,
+    };
     let (mut x, mut v) = apply_start(&mut sys, inp, loaded, start)?;
     // prep_sim
     let mut rescaled_box = false;
@@ -1066,6 +1080,7 @@ pub fn run_loaded_configured(
         theta_corr: theta(&sys),
         x,
         v,
+        is_restart: true,
     };
     Ok(Finished {
         summary,
@@ -1125,6 +1140,11 @@ pub fn initial_state(
     loaded: &Loaded,
     start: Start,
 ) -> Result<(State, usize), String> {
+    let is_restart = match &start {
+        Start::Topology => false,
+        Start::RestartFile { .. } => true,
+        Start::State(s) => s.is_restart,
+    };
     let mut sys = System::try_new(&loaded.top, loaded.fep.as_ref(), inp)?;
     let (x, v) = apply_start(&mut sys, inp, loaded, start)?;
     let state = State {
@@ -1132,6 +1152,7 @@ pub fn initial_state(
         theta_corr: theta(&sys),
         x,
         v,
+        is_restart,
     };
     Ok((state, sys.restraints.shells.len()))
 }
@@ -2394,6 +2415,309 @@ trajectory                run.dcd
                 .inspect_metal_restart_ds_loss(&r.v)
                 .expect("Metal active");
             println!("=== Metal step-25 Ds -> .re round-trip loss ({kind}) ===\n{report}");
+        }
+    }
+
+    /// Issue #65 (item 1): `Start::State(initial_state(Start::Topology))` must
+    /// equal a direct `Start::Topology` run even with `iseed <= 0` (negative
+    /// seed or library/Python API), running the start-up LINCS projection when
+    /// topology coordinates already lie within the 1e-6 LINCS step tolerance.
+    /// Genuine continuation states (`is_restart == true`, from a restart file
+    /// or a completed run) still skip redundant re-projection.
+    #[test]
+    fn initial_state_topology_provenance_projects_lincs() {
+        use crate::topology::{
+            AtomType, Bond, BondType, Boundary, ChargeGroup, MAX_NBR_RANGE, NLJTYP, Residue,
+        };
+
+        let target = 1.09_f64;
+        // Relative bond error 5e-7: satisfies LINCS step tolerance (1e-6), so a
+        // continuation skips re-projection, while a topology start must project
+        // tightly (< 1e-12).
+        let perturbed = target * (1.0 + 5.0e-7);
+        let top = Topology {
+            version: 5.06,
+            title: "ch_dimer".into(),
+            date: String::new(),
+            pdb_file: String::new(),
+            lib_files: String::new(),
+            forcefield: String::new(),
+            prm_file: String::new(),
+            ff_type: 2,
+            nat_pro: 2,
+            nat_solute: 2,
+            xtop: vec![0.0, 0.0, 0.0, perturbed, 0.0, 0.0],
+            iac: vec![1, 2],
+            bonds: vec![Bond { i: 1, j: 2, cod: 1 }],
+            nbonds_solute: 1,
+            bond_types: vec![BondType {
+                fk: 340.0,
+                bnd0: target,
+                sybyl: String::new(),
+            }],
+            angles: Vec::new(),
+            nangles_solute: 0,
+            angle_types: Vec::new(),
+            torsions: Vec::new(),
+            ntors_solute: 0,
+            torsion_types: Vec::new(),
+            impropers: Vec::new(),
+            nimps_solute: 0,
+            imp_type: 1,
+            improper_types: Vec::new(),
+            crg: vec![0.0, 0.0],
+            charge_groups: vec![ChargeGroup {
+                iswitch: 1,
+                first: 1,
+                last: 2,
+            }],
+            ncgp_solute: 1,
+            iuse_switch_atom: 1,
+            cgpatom: vec![1, 2],
+            ivdw_rule: 2,
+            el14_scale: 0.8333,
+            coulomb_constant: 332.0,
+            atom_types: vec![
+                AtomType {
+                    mass: 12.01,
+                    avdw: [0.0; NLJTYP],
+                    bvdw: [0.0; NLJTYP],
+                    name: "C".into(),
+                    sybyl: String::new(),
+                },
+                AtomType {
+                    mass: 1.008,
+                    avdw: [0.0; NLJTYP],
+                    bvdw: [0.0; NLJTYP],
+                    name: "H".into(),
+                    sybyl: String::new(),
+                },
+            ],
+            lj2: Vec::new(),
+            heavy: vec![true, false],
+            n14nbrs: 0,
+            list14: vec![[false; MAX_NBR_RANGE]; 2],
+            list14long: Vec::new(),
+            nexnbrs: 1,
+            listex: vec![
+                {
+                    let mut row = [false; MAX_NBR_RANGE];
+                    row[0] = true;
+                    row
+                },
+                [false; MAX_NBR_RANGE],
+            ],
+            listexlong: Vec::new(),
+            residues: vec![Residue {
+                start: 1,
+                name: "CH".into(),
+            }],
+            nres_solute: 1,
+            istart_mol: vec![1],
+            solvent_type: 0,
+            boundary: Boundary::Sphere {
+                rexcl_o: 20.0,
+                rexcl_i: None,
+                rwat: 20.0,
+                xpcent: [0.0; 3],
+                xwcent: [0.0; 3],
+                nexats: 0,
+                nexwat: 0,
+                excl: vec![false, false],
+            },
+        };
+        let loaded = Loaded { top, fep: None };
+
+        let bond_rel_err = |x: &[f64]| -> f64 {
+            let d = ((x[3] - x[0]).powi(2) + (x[4] - x[1]).powi(2) + (x[5] - x[2]).powi(2)).sqrt();
+            (d - target).abs() / target
+        };
+
+        for seed in [0, -1] {
+            let text = format!(
+                "\
+[MD]
+steps                     0
+stepsize                  1.0
+temperature               298.0
+bath_coupling             10.0
+random_seed               {seed}
+constrain_hydrogens       on
+constrain_solvent         off
+lrf                       off
+
+[cut-offs]
+solute_solvent            10.0
+solute_solute             10.0
+solvent_solvent           10.0
+
+[sphere]
+shell_force               0.0
+shell_radius              20.0
+
+[solvent]
+radial_force              0.0
+polarization              off
+
+[intervals]
+output                    1
+non_bond                  25
+energy                    0
+trajectory                0
+
+[files]
+topology                  system.top
+final                     final.re
+"
+            );
+            // Parse with a positive seed first if the CLI parser rejects `random_seed 0`
+            // without a restart, then set `iseed` directly (the library/Python path).
+            let mut inp = input::parse(&text.replace(
+                &format!("random_seed               {seed}"),
+                "random_seed               1\ninitial_temperature       298.0",
+            ))
+            .unwrap();
+            inp.iseed = seed;
+
+            let (st_topo, _) = initial_state(&inp, &loaded, Start::Topology).unwrap();
+            assert!(
+                !st_topo.is_restart,
+                "topology initial_state must not be a restart"
+            );
+            let (st_topo_nested, _) =
+                initial_state(&inp, &loaded, Start::State(st_topo.clone())).unwrap();
+            assert!(
+                !st_topo_nested.is_restart,
+                "topology provenance must survive initial_state(Start::State)"
+            );
+
+            let mut log_direct = Vec::new();
+            let fin_direct = run_loaded_configured(
+                &inp,
+                &loaded,
+                Start::Topology,
+                &Outputs::default(),
+                |_| {},
+                &mut log_direct,
+                |sys| {
+                    sys.set_metal(false)?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+            let mut log_via_state = Vec::new();
+            let fin_via_state = run_loaded_configured(
+                &inp,
+                &loaded,
+                Start::State(st_topo.clone()),
+                &Outputs::default(),
+                |_| {},
+                &mut log_via_state,
+                |sys| {
+                    sys.set_metal(false)?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+            assert_eq!(fin_direct.system.constraints.lincs_solute, 1);
+            assert!(!fin_direct.skipped_lincs_reproject);
+            assert!(
+                !fin_via_state.skipped_lincs_reproject,
+                "seed={seed}: Start::State(initial_state(Start::Topology)) must project LINCS"
+            );
+            assert!(bond_rel_err(&fin_direct.state.x) < 1.0e-12);
+            assert_eq!(fin_via_state.state, fin_direct.state);
+            assert!(fin_via_state.state.is_restart);
+            let strip_timing = |bytes: &[u8]| -> Vec<String> {
+                String::from_utf8(bytes.to_vec())
+                    .unwrap()
+                    .lines()
+                    .filter(|l| !l.starts_with("MD loop:"))
+                    .map(str::to_owned)
+                    .collect()
+            };
+            assert_eq!(strip_timing(&log_via_state), strip_timing(&log_direct));
+
+            // A continuation state (either `is_restart: true` in memory or loaded via
+            // `Start::RestartFile`) with the same 5e-7 residual still skips re-projection.
+            let st_cont = State {
+                is_restart: true,
+                ..st_topo.clone()
+            };
+            let mut log_cont = Vec::new();
+            let fin_cont = run_loaded_configured(
+                &inp,
+                &loaded,
+                Start::State(st_cont),
+                &Outputs::default(),
+                |_| {},
+                &mut log_cont,
+                |sys| {
+                    sys.set_metal(false)?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(
+                fin_cont.skipped_lincs_reproject,
+                "seed={seed}: continuation Start::State must skip redundant LINCS re-projection"
+            );
+            assert_eq!(fin_cont.state.x, st_topo.x);
+
+            let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+            let re_path = std::env::temp_dir().join(format!(
+                "rustfep_issue65_prov_{}_{id}.re",
+                std::process::id()
+            ));
+            std::fs::write(&re_path, st_topo.restart_bytes()).unwrap();
+            let (st_re, _) = initial_state(
+                &inp,
+                &loaded,
+                Start::RestartFile {
+                    path: re_path.clone(),
+                    name: "start.re".into(),
+                },
+            )
+            .unwrap();
+            assert!(st_re.is_restart);
+            let mut log_re_direct = Vec::new();
+            let fin_re_direct = run_loaded_configured(
+                &inp,
+                &loaded,
+                Start::RestartFile {
+                    path: re_path.clone(),
+                    name: "start.re".into(),
+                },
+                &Outputs::default(),
+                |_| {},
+                &mut log_re_direct,
+                |sys| {
+                    sys.set_metal(false)?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let mut log_re_state = Vec::new();
+            let fin_re_state = run_loaded_configured(
+                &inp,
+                &loaded,
+                Start::State(st_re),
+                &Outputs::default(),
+                |_| {},
+                &mut log_re_state,
+                |sys| {
+                    sys.set_metal(false)?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let _ = std::fs::remove_file(&re_path);
+            assert!(fin_re_direct.skipped_lincs_reproject);
+            assert!(fin_re_state.skipped_lincs_reproject);
+            assert_eq!(fin_re_state.state, fin_re_direct.state);
+            assert_eq!(fin_re_state.state.x, st_topo.x);
         }
     }
 }
