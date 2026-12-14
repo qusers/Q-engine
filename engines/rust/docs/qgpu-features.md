@@ -240,85 +240,52 @@ length from `d(λ₁)` to `d(λ₂)` for both SHAKE and LINCS).
   the paired ratio is below 0.99. The f32 change for 1-4 pairs and
   impropers is **not** ported: mixed precision needs the user's approval.
 
-#### P1 assessment (`b69ade12` vs rustFEP)
+#### P1 assessment (QGPU `b69ade12` and rustFEP `41dba10`)
 
-The driver (`crates/rustfep/src/qdyn.rs:664-678`) already distinguishes
-observed steps (`log_block || sample || volume` -> `sys.step`) from
-unobserved steps (`sys.step_unobserved` -> `md/mod.rs:863-870` ->
-`step_impl(..., observed=false)`).
+QGPU #145 prepares EVB off-diagonals on positive energy multiples
+(`Handler::prepare_offdiags`, `src/core/common/src/handler.cpp:355–364`)
+and separates force-only pair work on CUDA. In rustFEP, logging,
+pressure moves and work calculations can also need energies. The paths
+below are relative to `crates/rustfep/src` on main after #62.
 
-1. **Exact path (`RUSTFEP_FAST=0`)**:
-   - On threaded sphere runs without NEQ or foreign targets
-     (`crates/rustfep/src/md/mod.rs:891-901`), unobserved steps already call
-     `pot_energy_at_with::<false>` -> `nonbonded_forces::<false>`
-     (`md/forces.rs:819`) -> `threaded_kernel::<false>` (`md/forces.rs:573-638`),
-     which skips recording `buf.terms` and replaying deferred energy sums for
-     `pp` (`nonbonded.rs:647-686`), `pw`/`ww` (`solvent.rs:985-1014`), `qp`
-     (`qnonbonded.rs:1006-1062`), and `qw` (`solvent.rs:1834-1874`).
-   - **Gaps remaining in exact mode**: `self.foreign.is_none()` at
-     `md/mod.rs:896` disables `RECORD=false` on **all** steps of a
-     foreign-work run even on non-energy steps where `foreign_row` will not
-     run (`!(istep > 0 && istep.is_multiple_of(fw.iene_cycle))`). Serial
-     exact (`threads == 1`), PBC, nonlinear `qp_energy_parallel`
-     (`md/forces.rs:601-616`), `step_qw` (`md/forces.rs:487-491`), bonded
-     (`md/forces.rs:837-850`), LRF (`md/forces.rs:497-499`, `lrf.rs:1017-1067`),
-     restraints, Q–Q and Q-bonded still accumulate energies in locals.
-2. **CPU fast path (`RUSTFEP_FAST=1`, default, sphere)**:
-   - `md/mod.rs:893` (`!self.par.fast`) and `md/forces.rs:811-815`
-     (`self.fast_terms(...)` ignores `RECORD`): **accumulates all energies on
-     every step** (`nonbonded.rs:872-1112`, `solvent.rs:1092-1594, 1882-2150`,
-     `qnonbonded.rs:641-862`, bonded `md/forces.rs:955-973`, LRF
-     `md/forces.rs:974-976`, restraints/Q `md/forces.rs:924-944`, block
-     reduction `md/forces.rs:1071-1115`).
-   - Unlike CUDA (where #145 eliminated global atomic contention and warp
-     reductions), CPU fast pair kernels accumulate in thread-local registers
-     with no atomics and already need `vel`/`va`/`vb` to compute `dv`, so
-     omitting pair energy adds has negligible benefit.
-   - **One genuine CPU fast-path waste**: `Lrf::energy_range`
-     (`crates/rustfep/src/lrf.rs:1022-1067`) computes `row2` (`0..3`) and
-     `vij` (`1038-1049`) solely for the energy `e`, unused by the force `df`
-     (`1050-1064`).
-3. **Metal GPU path (`crates/rustfep/src/metal.rs`, macOS)**:
-   - `MetalPairs::submit` (`metal.rs:600-665`), the `pair_forces` shader
-     (`metal.rs:99-169`), and `MetalPairs::finish` (`metal.rs:674-730`) have
-     **no `energy_step` flag**: every step runs compensated two-sum `sum2`
-     (`metal.rs:90-95, 111, 139, 148, 159`) inside the inner pair loop, holds
-     4 extra `float2` accumulators (`130-131`), writes 8 extra `f32`s per
-     atom (`r[6..14]`, `166-167`), and sums them on the CPU in `finish`
-     (`693-729`). There are no GPU atomics (one thread per atom), but
-     inner-loop `sum2` work, output bandwidth and CPU readback are real work
-     performed on unobserved steps.
-4. **Off-diagonal (EVB) terms, `grms`, and foreign work**:
-   - **Off-diagonal EVB terms run on every step**: `crates/rustfep/src/md/mod.rs:918`
-     calls `e.offd = self.offdiag(x);` unconditionally even when `!observed`,
-     although `e.offd` is only consumed on energy steps (`sample == true`,
-     `qdyn.rs:714-718`) and never enters forces (`md/mod.rs:926-943`).
-   - **`grms` runs on every step**: `crates/rustfep/src/md/mod.rs:919` calls
-     `self.last_grms = grms(&d);` (`md/mod.rs:399-405`), scanning all
-     `3 * natom` gradient components on every step even when `force_rms` is
-     off (the default) and on `!observed` steps (`qdyn.rs:699-701` only reads
-     it when `log_block && inp.force_rms`).
-   - **Foreign work**: already skipped on non-energy steps
-     (`md/mod.rs:903-910`: guarded by `istep.is_multiple_of(fw.iene_cycle) && istep > 0`).
-   - **CUDA-only / not ported**: #145's temperature warp reduction is
-     CUDA-specific (`md/mod.rs:741-844` is serial CPU); #145's f32 1-4 pairs,
-     impropers and LRF forces are **not** ported (P2).
+- **CPU and single-step Metal.** An energy sample is a positive multiple
+  of the energy interval. The driver also observes log blocks, including
+  step zero, and volume moves (`qdyn.rs:911–947`). CPU fast mode still
+  sums pair, bonded, restraint, Q and long-range-field (LRF) energies on
+  unobserved steps. Threaded exact sphere runs skip recording and replay
+  of eligible pair energies only without NEQ or foreign targets. Foreign
+  work itself runs only when due. The single-step path, including batch
+  replays, evaluates configured EVB off-diagonals and updates `last_grms`
+  every step. The driver writes EVB on sampled frames and prints RMS
+  force only for `force_rms` log blocks. See `md/mod.rs:2733–2804`
+  (`needs_energies`, `step_impl_inner`) and `md/forces.rs`
+  (`threaded_kernel`, `fast_terms`).
+- **Metal.** Force-only ordinary-pair pipelines already exist
+  (`48cf3b5`, `WANT_ENERGIES` in `metal_shaders/pair.metal`).
+  Single-step Metal requests energies for observed steps, NEQ or a due
+  foreign row. Successful resident batches enable ordinary pair, solute
+  bonded and LRF energy sums and GPU energy reduction only for log
+  blocks, samples or due foreign rows. The CPU completes observed
+  snapshots in f64, including EVB where supported. Log-only steps can
+  therefore evaluate EVB. Resident RMS force is computed only for
+  `force_rms` log blocks. NEQ still saves every pre-step snapshot for CPU
+  Q energies, restraints and work increments. Active water polarisation
+  still sums and checks shell energies every step. See `qdyn.rs:719–740`,
+  `metal.rs:13789–13851` (`submit_gpu_batch`),
+  `md/forces.rs:2010–2268` (`eval_gpu_batch_snapshots`,
+  `eval_neq_batch_snapshots`) and `metal_shaders/full.metal:992–1029`.
 
-#### P2 proposals (for coordinator speed screen; not implemented here)
+#### P2 proposals (not implemented)
 
-1. Guard `e.offd = self.offdiag(x)` (`md/mod.rs:918`) with `if observed` (or
-   only on `sample` steps) and `self.last_grms = grms(&d)` (`md/mod.rs:919`)
-   with `if observed && self.force_rms` (trivial, zero risk to N0, saves a
-   full `3 * natom` memory scan every step).
-2. Relax `self.foreign.is_none()` at `md/mod.rs:896` to
-   `self.foreign.as_ref().is_none_or(|fw| !(istep > 0 && istep.is_multiple_of(fw.iene_cycle)))`
-   so exact-mode foreign-work runs also skip deferred energy replay on
-   non-energy steps.
-3. Add an `observed: bool` fast path to `Lrf::energy_range`
-   (`lrf.rs:1038-1049`) to skip `row2`/`vij` on unobserved steps.
-4. On Metal (macOS screen), specialize `pair_forces` with a function constant
-   (force-only pipeline for `!observed` steps) to drop inner-loop `sum2`,
-   `r[6..14]` writes and CPU energy reduction in `MetalPairs::finish`.
+The earlier proposal to specialize the Metal ordinary pair kernel is
+obsolete. CPU LRF energy terms (`lrf.rs:1038–1064`) and exact-mode replay
+between foreign rows remain candidates. Use `needs_energies`, not just
+`observed`. Any driver-specific EVB or RMS guard must preserve public
+`System::step` outputs and `last_grms` after `step_unobserved`; see
+`metal_gapsys_fallback_and_coverage` in `tests/metal_gate.rs:2499–2533`.
+This audit makes no speed claim. Each proposal needs a single-variable
+control and the existing paired speed screen. No precision change is
+proposed.
 
 ### G5 REST2 and Hamiltonian replica exchange (#144)
 
