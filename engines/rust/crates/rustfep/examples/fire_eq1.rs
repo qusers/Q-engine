@@ -22,8 +22,7 @@ fn main() {
     let mut inp = input::parse(&std::io::read_to_string(std::io::stdin()).unwrap()).unwrap();
     assert!(inp.minimize && !inp.restart && inp.nsteps == 5000 && inp.max_min_steps == Some(1000));
     assert_eq!(inp.min_method, Some(input::MinMethod::Fire));
-    assert_eq!(par::threads(), 1);
-    assert!(!par::metal() && par::fast());
+    assert!(par::fast());
     if let Some(flag) = std::env::args().nth(2) {
         assert_eq!(flag, "--fire-only");
         inp.nsteps = 0;
@@ -39,7 +38,8 @@ fn main() {
         &mut log,
     )
     .unwrap();
-    assert!(run.system.fast() && !run.system.metal());
+    assert!(run.system.fast());
+    assert_eq!(run.system.metal(), par::metal());
     assert_eq!(run.summary.steps, inp.nsteps as usize);
     assert!(
         run.state
@@ -73,26 +73,65 @@ fn main() {
         .unwrap()
         .parse()
         .unwrap();
-    let row = phase
+    let rows: Vec<_> = phase
         .lines()
-        .rfind(|s| s.trim_start().starts_with(|c: char| c.is_ascii_digit()))
-        .unwrap();
-    let dt: f64 = row
-        .split_whitespace()
-        .rev()
-        .nth(1)
-        .unwrap()
-        .parse()
-        .unwrap();
+        .filter(|s| s.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+        .map(|s| s.split_whitespace().collect::<Vec<_>>())
+        .collect();
+    let last_row = rows.last().unwrap();
+    let entry = rows[0][1].parse::<f64>().unwrap();
+    let energy = last_row[1].parse::<f64>().unwrap();
+    assert!(entry.is_finite() && energy.is_finite());
+    let dt = |row: &[&str]| {
+        // Force fields can overflow Q's fixed-width columns on the first step.
+        let dt = row[row.len() - 2].parse::<f64>().unwrap();
+        assert!(dt.is_finite());
+        dt
+    };
+    let min_dt = rows.iter().map(|r| dt(r)).fold(f64::INFINITY, f64::min);
     let hot = log.matches("WARNING: hot atom ").count();
     let angle = (inp.nsteps == 0).then(|| trp_angle(&run.state.x));
+    let metal = run.system.metal();
+    assert_eq!(log.contains("Metal mode:"), metal);
+    let residence = metal.then(|| {
+        let line = log
+            .lines()
+            .find_map(|s| s.strip_prefix("Metal GPU-resident steps: "))
+            .unwrap();
+        let (steps, rollbacks) = line.split_once("; rollbacks: ").unwrap();
+        let (gpu, total) = steps.split_once(" of ").unwrap();
+        assert_eq!(total.parse::<usize>().unwrap(), run.summary.steps);
+        (
+            gpu.parse::<usize>().unwrap(),
+            rollbacks.parse::<usize>().unwrap(),
+        )
+    });
+    let rejected = log.contains("Rejecting bonded-only endpoint:");
     println!(
-        "seed={} steps={} converged={} dt={dt} hot={hot} angle={angle:?} {last}",
-        inp.iseed,
-        run.summary.steps,
-        phase.contains("FIRE converged after")
+        "{}",
+        serde_json::json!({
+            "seed": inp.iseed,
+            "threads": par::threads(),
+            "metal": metal,
+            "md_steps": run.summary.steps,
+            "rejected_phase1": rejected,
+            "p2_converged": phase.contains("FIRE converged after"),
+            "p2_steps": last_row[0].parse::<usize>().unwrap(),
+            "p2_entry_kcal_mol": entry,
+            "p2_energy_kcal_mol": energy,
+            "p2_fmax_kcal_mol_A": fmax,
+            "p2_final_dt_fs": dt(last_row),
+            "p2_min_logged_dt_fs": min_dt,
+            "hot_atom_lines": hot,
+            "gpu_steps": residence.map(|r| r.0),
+            "rollbacks": residence.map(|r| r.1),
+            "trp_angle_deg": angle,
+        })
     );
-    assert!(hot == 0 && (0.0..20.0).contains(&fmax) && dt.is_finite() && dt >= 0.01);
+    assert!(rejected && hot == 0 && (0.0..20.0).contains(&fmax) && min_dt >= 0.01);
+    if let Some(counts) = residence {
+        assert_eq!(counts, (run.summary.steps, 0));
+    }
     if let Some(angle) = angle {
         assert!((angle - 110.0).abs() <= 10.0);
     }
