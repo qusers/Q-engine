@@ -1,0 +1,27 @@
+# Build artifacts
+**/target/
+**/build/
+**/.build/
+**/*.o
+**/*.mod
+**/*.so
+**/*.dylib
+**/*.dll
+**/*.dSYM/
+legacy/qprep/bin/
+legacy/qprep/obj/
+
+# Python environments & packaging
+.venv/
+**/.venv/
+**/__pycache__/
+**/.pytest_cache/
+**/.ruff_cache/
+**/*.egg-info/
+dist/
+wheelhouse/
+
+# Uncommitted local reference corpus & OS files
+engines/rust/reference/system/
+.DS_Store
+**/.DS_Store
