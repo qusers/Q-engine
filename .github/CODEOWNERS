@@ -6,9 +6,8 @@
 # Default: everything not matched below
 *                               @qusers/core
 
-# QGPU C++/CUDA engine and its benchmarks
+# QGPU C++/CUDA engine, including its benchmarks (engines/qgpu/benchmarks/)
 /engines/qgpu/                  @qusers/qgpu
-/benchmarks/qgpu/               @qusers/qgpu
 
 # Shared cross-engine specifications and conformance suite
 /specifications/                @qusers/core @qusers/qgpu

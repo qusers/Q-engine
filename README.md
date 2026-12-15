@@ -38,9 +38,9 @@ Q-engine/
 ├── engines/
 │   ├── rust/               # Rust CPU + macOS Metal backend `q-engine-rust` (LGPL-2.1-or-later)
 │   └── qgpu/               # C++17 / CUDA backend `q-engine-cuda12` (LGPL-2.1-or-later)
+│       └── benchmarks/     # QGPU performance benchmark scripts
 ├── specifications/         # Engine-independent physics, file-format and protocol specs
 ├── validation/             # Backend-parametrized conformance tests and synthetic fixtures
-├── benchmarks/qgpu/        # QGPU performance benchmark scripts
 ├── legacy/qprep/           # Temporary minimal Fortran `qprep` (removal tracked in issue #1)
 ├── docs/migration/         # Migration records
 ├── LICENSES/               # SPDX license texts (LGPL-2.1-or-later and MIT)

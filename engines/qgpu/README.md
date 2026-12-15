@@ -17,6 +17,7 @@ Input settings and their defaults follow Fortran Q6 (`src/q6/md.f90`).
 | `main.cu` | `qdyn` entry point |
 | `python/` | `qgpu` package: `bindings.cpp` (pybind11), `src/qgpu/`, `setup.py`, tests in `test/` |
 | `test/shake/` | C++ regression tests (CTest) |
+| `benchmarks/` | Performance benchmark scripts (`main.py`); see `benchmarks/README.md` |
 | `CMakeLists.txt` | The build for everything above |
 
 ## Requirements

@@ -37,6 +37,8 @@ Scoped engineering rules for the C++17 / CUDA molecular dynamics engine
   the backend abstraction layer, so the HIP port on `feature/qgpu_support_hip` can merge cleanly.
 - Keep host/device physics logic separated cleanly across `common/`, `cpu/`, and
   `cuda/` (and a future `hip/`), ensuring `cpu/` stays valid standard C++17.
+- Performance benchmark scripts live in `engines/qgpu/benchmarks/` (see its README);
+  write their results under that directory's `results/` or the launch directory, never the repo root.
 
 ## Shared Specifications & Cross-Engine Parity
 
