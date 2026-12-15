@@ -97,7 +97,7 @@ failed run adds nothing; its `.en` keeps the frames written so far); the
 EVB off-diagonal elements of the `.en` file are not in the table;
 minimisation steps are not recorded (as in the `.en` file).
 
-## NEQ switching columns (docs/neq.md, work item 1; 2026-12-03)
+## NEQ switching columns (Rust implementation note: engines/rust/docs/neq.md, work item 1)
 
 Runs with `[lambda_scaling]` add three columns after all others:
 `neq_lambda` (the switched λ of state 1 at the step; state 2 is

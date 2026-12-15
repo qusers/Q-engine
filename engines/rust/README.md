@@ -190,8 +190,9 @@ switching (Gapsys and linear). The log line
 `Metal GPU-resident steps: N of M; rollbacks: R` counts the steps of
 batches handed to that path; a rolled-back batch is replayed on the CPU
 and still counted, so every step ran on the GPU only when N = M and R = 0.
-Known limits: no periodic boxes, and a restarted Metal run is not
-bit-identical to an uninterrupted one. CI checks that the feature builds
+Known limit: no periodic boxes. Restart continuity (a restarted run
+writes the same final restart file as an uninterrupted one) is checked by
+the test `metal_restart_lincs_reprojection_and_ds_floor`. CI checks that the feature builds
 but runs no Metal tests.
 
 ```sh

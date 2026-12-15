@@ -265,9 +265,9 @@ float64 values, compared as bits where NaN could occur).
   `get_state`/`set_state`, `RunResult.q_energy`), and `examples/fep_windows.py`
   shows a window sequence.
 - Untested: the Metal build of the package (`--features metal`), Linux,
-  Python versions other than 3.14 (abi3 targets ≥ 3.10), NEQ
-  (`lambda_scaling`) and minimisation through the engine (they run the same
-  code as the CLI, but no Python test covers them), EVB off-diagonal
+  Python versions other than 3.14 (abi3 targets ≥ 3.10), minimisation
+  through the engine (it runs the same code as the CLI, but no Python test
+  covers it), EVB off-diagonal
   energy files from memory (qfep fixtures with off-diagonals were not used).
 
 ## Open questions (for the coordinator)

@@ -1,4 +1,4 @@
-"""R4 of docs/qgpu-features.md (G5 Amendment 3): 20-window HREX(+REST2) on a T15 Gapsys soft-core water leg.
+"""R4 of docs/qgpu-features.md: 20-window HREX(+REST2) on a T15 Gapsys soft-core water leg.
 
 Usage:
     python scripts/qgpu/hrex_t15.py [edge_or_t15_root] [out.tsv] [options]
@@ -52,7 +52,7 @@ T15_WATER_REFERENCE = {
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
-        description="R4 (G5 Amendment 3): 20-window HREX(+REST2) on a T15 Gapsys soft-core water leg."
+        description="R4: 20-window HREX(+REST2) on a T15 Gapsys soft-core water leg."
     )
     ap.add_argument(
         "input_dir",
