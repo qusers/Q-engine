@@ -1,0 +1,58 @@
+name: QGPU CMake & CUDA CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'engines/qgpu/**'
+      - '.github/workflows/qgpu-cmake.yml'
+  pull_request:
+    paths:
+      - 'engines/qgpu/**'
+      - '.github/workflows/qgpu-cmake.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qgpu-cmake:
+    name: QGPU CMake + CUDA 12.6 build (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            ninja-build \
+            python3-dev \
+            pybind11-dev \
+            python3-pybind11
+
+      - name: Install CUDA Toolkit 12.6
+        uses: Jimver/cuda-toolkit@v0.2.23
+        with:
+          cuda: '12.6.0'
+          sub-packages: '["nvcc", "cudart"]'
+
+      - name: Configure QGPU with CMake
+        shell: bash
+        run: |
+          cmake -S engines/qgpu -B build/qgpu -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DQGPU_BUILD_PYTHON=ON \
+            -DQDYN_BUILD_TESTS=ON \
+            -DCMAKE_CUDA_ARCHITECTURES=89
+
+      - name: Build QGPU targets
+        shell: bash
+        run: cmake --build build/qgpu --parallel

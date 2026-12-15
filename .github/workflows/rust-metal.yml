@@ -1,0 +1,94 @@
+name: Rust & Metal CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'engines/rust/**'
+      - 'specifications/**'
+      - '.github/workflows/rust-metal.yml'
+  pull_request:
+    paths:
+      - 'engines/rust/**'
+      - 'specifications/**'
+      - '.github/workflows/rust-metal.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-metal:
+    name: Rust fmt, clippy, fixture-free & Metal wheel (macOS arm64)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read Rust toolchain version
+        id: toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' engines/rust/rust-toolchain.toml)
+          if [ -z "$channel" ]; then
+            echo "Failed to parse channel from engines/rust/rust-toolchain.toml" >&2
+            exit 1
+          fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            engines/rust -> target
+            engines/rust/crates/rustfep-py -> target
+
+      - name: Run rustfmt, clippy, and fixture-free tests
+        shell: bash
+        run: |
+          (
+            cd engines/rust
+            scripts/check.sh fmt
+            scripts/check.sh clippy
+            scripts/check.sh fixture-free
+          )
+
+      - name: Check Metal feature build
+        shell: bash
+        run: cargo check --manifest-path engines/rust/Cargo.toml -p rustfep --features metal
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install maturin
+        shell: bash
+        run: |
+          uv python install 3.12
+          uv venv --python 3.12 .venv-build
+          uv pip install --python .venv-build/bin/python maturin==1.16.0
+
+      - name: Build Metal Python wheel
+        shell: bash
+        run: |
+          .venv-build/bin/maturin build --release \
+            --manifest-path engines/rust/crates/rustfep-py/Cargo.toml \
+            --features metal \
+            --out dist/
+          ls -lh dist/
+
+      - name: Upload Metal wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: q-engine-rust-macos-arm64-metal
+          path: dist/*.whl
+          retention-days: 7

@@ -1,0 +1,100 @@
+name: Python Conformance CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'python/**'
+      - 'validation/**'
+      - 'engines/rust/**'
+      - '.github/workflows/python-conformance.yml'
+  pull_request:
+    paths:
+      - 'python/**'
+      - 'validation/**'
+      - 'engines/rust/**'
+      - '.github/workflows/python-conformance.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  conformance:
+    name: q-engine lint & conformance (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read Rust toolchain version
+        id: toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' engines/rust/rust-toolchain.toml)
+          if [ -z "$channel" ]; then
+            echo "Failed to parse channel from engines/rust/rust-toolchain.toml" >&2
+            exit 1
+          fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            engines/rust -> target
+            engines/rust/crates/rustfep-py -> target
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Create virtual environment and install tooling
+        shell: bash
+        run: |
+          uv python install 3.12
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv/bin/python maturin==1.16.0 numpy pytest ruff
+
+      - name: Build and install rustfep-py (macOS with Metal)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          VIRTUAL_ENV: ${{ github.workspace }}/.venv
+        run: |
+          .venv/bin/maturin develop --release \
+            --manifest-path engines/rust/crates/rustfep-py/Cargo.toml \
+            --features metal
+
+      - name: Build and install rustfep-py (Linux CPU)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          VIRTUAL_ENV: ${{ github.workspace }}/.venv
+        run: |
+          .venv/bin/maturin develop --release \
+            --manifest-path engines/rust/crates/rustfep-py/Cargo.toml
+
+      - name: Install q-engine Python frontend
+        shell: bash
+        run: uv pip install --python .venv/bin/python -e python/
+
+      - name: Run ruff lint
+        shell: bash
+        run: .venv/bin/ruff check python/ validation/
+
+      - name: Run conformance test suite
+        shell: bash
+        run: .venv/bin/pytest validation/

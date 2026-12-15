@@ -1,0 +1,56 @@
+name: Legacy Fortran qprep CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'legacy/qprep/**'
+      - '.github/workflows/legacy-qprep.yml'
+  pull_request:
+    paths:
+      - 'legacy/qprep/**'
+      - '.github/workflows/legacy-qprep.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-qprep:
+    name: Build minimal qprep (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install gfortran (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gfortran
+
+      - name: Install gfortran (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: brew install gcc
+
+      - name: Build legacy/qprep
+        shell: bash
+        run: |
+          make -C legacy/qprep clean
+          make -C legacy/qprep
+
+      - name: Verify qprep binary starts cleanly
+        shell: bash
+        run: |
+          test -x legacy/qprep/bin/qprep
+          printf 'quit\n' | ./legacy/qprep/bin/qprep

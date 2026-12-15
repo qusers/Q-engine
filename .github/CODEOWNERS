@@ -1,0 +1,28 @@
+# Code ownership rules for qusers/Q-engine.
+# GitHub routes pull-request review requests based on the last matching pattern.
+# Maintainers manage team memberships under the @qusers organization.
+
+# Default repository ownership
+*                               @qusers/q-engine-maintainers
+
+# Native engines (LGPL-2.1-or-later)
+/engines/rust/                  @qusers/rust-engine
+/engines/qgpu/                  @qusers/qgpu-engine
+/benchmarks/qgpu/               @qusers/qgpu-engine
+
+# Temporary minimal Fortran qprep (scheduled for removal in PR #1)
+/legacy/qprep/                  @qusers/q-engine-maintainers
+
+# Unified pure-Python frontend (MIT) and shared conformance suite
+/python/                        @qusers/python-frontend
+/validation/                    @qusers/python-frontend @qusers/rust-engine @qusers/qgpu-engine
+
+# Shared cross-engine specifications require alignment across engine & Python owners
+/specifications/                @qusers/rust-engine @qusers/qgpu-engine @qusers/python-frontend
+
+# CI/CD, governance, licenses, and migration records
+/.github/                       @qusers/q-engine-maintainers
+/LICENSES/                      @qusers/q-engine-maintainers
+/docs/migration/                @qusers/q-engine-maintainers
+/AGENTS.md                      @qusers/q-engine-maintainers
+/pyproject.toml                 @qusers/q-engine-maintainers
