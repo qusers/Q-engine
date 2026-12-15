@@ -1,4 +1,4 @@
-//! Fast-mode nonlinear soft-core kernels (docs/perf-softcore.md, S3/S4).
+//! Fast-mode nonlinear soft-core kernels.
 //!
 //! The exact kernels in the parent module evaluate every Q atom in every
 //! state, pair by pair, through the general soft-core functions. These

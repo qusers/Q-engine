@@ -339,8 +339,7 @@ impl System {
             // arithmetic `nonbon2_ww` only (the geometric kernels go per
             // water molecule).
             // Threaded for the arithmetic rule only, as on `main`: with the
-            // geometric rule a short list cost about 3% on 4 threads
-            // (docs/refactor-simplify.md, review follow-up).
+            // geometric rule a short list cost about 3% on 4 threads.
             let pw_rows = (rows && !sp.geometric).then(|| Solvent::sequential_rows(natom, &pw));
             let ww_rows = (rows && !sp.geometric).then(|| {
                 let ww_pairs = sv.ww_pairs(sp, &ww);

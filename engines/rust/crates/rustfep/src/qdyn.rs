@@ -523,7 +523,7 @@ pub fn run_loaded_configured(
     // Skip on a continuation restart whose coordinates already satisfy LINCS's
     // step tolerance (1e-6), so re-projecting to 1e-12 before step 0 does not
     // kick constrained coordinates relative to the restart velocities
-    // (docs/metal-restart-continuity.md). `control_box` rescales coordinates,
+    // (a deliberate deviation from Q `dev`). `control_box` rescales coordinates,
     // `iseed > 0` generates fresh velocities after re-projection, and
     // `minimize` relaxes coordinates before dynamics, so those still project.
     let skip_lincs_reproject = is_restart
@@ -1401,7 +1401,7 @@ fep                       system.fep
         (dx, dv)
     }
 
-    /// RC.2 / RC.5 (docs/metal-restart-continuity.md): on G (`gapsys`), B (`beutler`),
+    /// Restart continuity: on G (`gapsys`), B (`beutler`),
     /// and L (`linear`), for both CPU exact mode (`fast = false`) and CPU fast mode
     /// (`fast = true`), `final.re` of `25 + restart + k` is byte-identical to one
     /// uninterrupted run of `25 + k` steps at `k = 1` and `k = 25`.
@@ -1527,7 +1527,7 @@ fep                       system.fep
 
     /// Small 24-atom spherical system (12-atom benzene solute + 4 SPC `HOH`
     /// waters inside a 12 Å sphere, arithmetic vdW combination rule) built in
-    /// memory for IV.4 (`docs/restart-continuity-on-integration.md`). Under
+    /// memory for the restart-continuity test of a two-window chain. Under
     /// `constraint_rules dev` with `LINCS SETTLE`, the 12 benzene bonds form a
     /// single coupled 12-constraint LINCS Neumann component and the 4 waters
     /// use SETTLE.
@@ -2034,7 +2034,7 @@ trajectory                run.dcd
             .join("\n")
     }
 
-    /// Criterion IV.4 (`docs/restart-continuity-on-integration.md`): two-window
+    /// Restart continuity across windows: two-window
     /// FEP chain with a lambda-dependent Q `[shake_constraints]` bond under
     /// LINCS (`constraint_rules dev`, `LINCS SETTLE`), covering:
     /// - (a) target shift > 1e-6 relative: `lincs_satisfied` false, projection

@@ -26,7 +26,8 @@
 //! the same fields); otherwise as Q main.
 //!
 //! Values that Q leaves unset are `None`. The canonical dump writes them
-//! as the oracle's sentinels (see `reference/q6/rustfep-input.patch`).
+//! as the oracle's sentinels (see `reference/q6/rustfep-input.patch`, not in
+//! this repository; reference/PROVENANCE.md).
 
 use crate::fortran::{self, Records};
 use crate::prmfile::{PrmFile, first_int, first_real8, fstr};
@@ -237,7 +238,7 @@ pub struct QdynInput {
     /// unpatched Q.
     pub min_reset_wpol: bool,
     /// rustFEP's `[MD] lincs_reproject_restart` (default **off**; a deliberate
-    /// deviation from Q `dev`, docs/metal-restart-continuity.md): re-run
+    /// deviation from Q `dev`): re-run
     /// `initialize_lincs_positions` (`1e-12` Gauss–Seidel projection) on a
     /// continuation restart even when the restart coordinates already satisfy
     /// LINCS's step tolerance (`1e-6`). `on` reproduces Q `dev`'s restart

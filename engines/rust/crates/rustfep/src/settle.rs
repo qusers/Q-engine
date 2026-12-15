@@ -17,7 +17,7 @@ const TOL: f64 = 1.0e-12;
 const PARALLEL_MIN: usize = 256;
 
 /// Tasks of the parallel SETTLE loop (waters are independent; one task per
-/// water cost more than the work, docs/perf-throughput.md T2.6). Scheduling
+/// water cost more than the work). Scheduling
 /// only.
 const TASKS: usize = 8;
 
