@@ -34,7 +34,7 @@
 //! With `[MD] minimize`, Q main's steepest descent runs after the first
 //! temperature and before the dynamics, and its log lines are printed.
 //! With `minimize_method FIRE` it is Q dev's FIRE instead
-//! (docs/fire-minimiser.md); without `minimize_method` rustFEP keeps Q
+//! (specifications/fire-minimiser.md); without `minimize_method` rustFEP keeps Q
 //! main's steepest descent (Q dev's default is FIRE) and says so in the log.
 //! Under Q dev's constraint rules FIRE is the default, and steepest descent
 //! is Q dev's; it is refused when constraints involve atoms it moves
@@ -71,7 +71,7 @@ pub struct Summary {
     pub final_tfree: f64,
     /// `MC_volume` attempts, in order.
     pub volume_moves: Vec<crate::md::VolumeMove>,
-    /// Energy-table frames at the `.en` steps (docs/energy-table.md), when
+    /// Energy-table frames at the `.en` steps (specifications/energy-table.md), when
     /// [`Options::energy_table`] is set.
     pub energy_table: Vec<crate::energy_table::Frame>,
     /// Per FIRE phase: the largest constraint violation after any step,
@@ -92,7 +92,7 @@ pub struct Options {
     pub table: Option<TableOutput>,
 }
 
-/// Where a run streams its energy-table rows (docs/foreign-work-table.md).
+/// Where a run streams its energy-table rows (specifications/foreign-work-table.md).
 #[derive(Debug, Clone)]
 pub struct TableOutput {
     pub path: PathBuf,
@@ -300,7 +300,7 @@ pub fn writes_table_only(inp: &QdynInput) -> bool {
     inp.iene_cycle > 0 && (inp.uses_rest2() || !inp.foreign_lambdas.is_empty())
 }
 
-/// The energy-table record of an energy frame (docs/energy-table.md),
+/// The energy-table record of an energy frame (specifications/energy-table.md),
 /// with foreign works, REST2 scales or the switching state of NEQ runs.
 pub fn table_frame(inp: &QdynInput, f: &Frame<'_>) -> crate::energy_table::Frame {
     let time_ps = f.istep as f64 * (inp.dt / input::time_unit()) / 1000.0;

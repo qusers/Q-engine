@@ -73,7 +73,7 @@ machine shared with three other agents, so treat them as indicative.
 | I3 Ignored tests, debug pass | met: debug pass gains `--include-ignored` | Both passes ran the same 160 tests in 45 targets, with 0 failures. No test fails only with debug assertions or overflow checks. Summed per-binary run times: debug 315 s (wall 335 s), release 276 s (wall 420 s, including waits for the lock). Ratio 1.14 ≤ 1.5. |
 | I4a `scripts/check.sh` | met | The steps behave as specified. An unknown step exits 2; a failing step stops the run and is named (seen with `fixtures`). The README points to the script. |
 | I4b No vacuous passes | met | See below: 49 pass, 111 fail with the missing-fixture panic, 0 other failures. The allowlist is `scripts/ci/fixture_free_tests.txt`. A negative control (one listed test dropped, one bogus test added) is rejected with both problems named. |
-| I4c CI | met | `.github/workflows/ci.yml`, `macos-15` (arm64). The first run on PR #19 was green (run 45046233557), with the fixture-free step reporting 49 passed and 111 failed loudly. Cost is below. |
+| I4c CI | met | `.github/workflows/ci.yml` of the original standalone repository, `macos-15` (arm64). The first run on PR #19 was green (run 45046233557), with the fixture-free step reporting 49 passed and 111 failed loudly. Cost is below. |
 | I4d Fixture subset in CI | decided: not added | See below. |
 
 Full local run on `f56c4ff`: `scripts/check.sh fmt clippy debug release python`
@@ -144,6 +144,11 @@ target directory.
 
 ### I4c: what CI costs and what it does not cover
 
+The figures below were measured in the original standalone repository. In
+the monorepo, `.github/workflows/rust-metal.yml` at the repository root
+runs the same steps for changes under `engines/rust/`, plus a `metal`
+feature check and a Metal wheel build.
+
 - The repository is private (`gh repo view`: `PRIVATE`). GitHub bills macOS
   minutes on private repositories at 10× the Linux rate, each job rounded
   up to the whole minute. The job took 69 s on the first run (no cache):
@@ -177,12 +182,13 @@ rustFEP is LGPL-2.1-or-later. Even so, it is not added:
 A follow-up could cache a small fixture subset built once with the pinned
 compiler. That was not measured here.
 
-## Proposed goal.md checklist rows
+## Validation status
 
 - [ ] `scripts/check.sh` passes before every PR (fmt, clippy for both
   crates, fixtures, debug and release passes with `--include-ignored`,
   Python suite).
-- [ ] CI (`.github/workflows/ci.yml`) is green on every PR. It covers fmt,
-  clippy and the fixture-free tests only.
+- [ ] CI (`.github/workflows/rust-metal.yml` at the repository root) is
+  green on every PR. It covers fmt, clippy, the fixture-free tests and the
+  `metal` feature build.
 - [ ] Fixture generators never leave unlisted files in `reference/system`;
   `verify_fixtures.py` is clean on `main`.

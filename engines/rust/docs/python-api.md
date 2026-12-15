@@ -152,7 +152,7 @@ API summary:
 | `read_energy_file(path_or_bytes, n_states, n_offdiag=0)` | the `.en` records as arrays |
 | `RunResult.append_csv(path, run, if_exists="error")` | append to the energy table; a label already there is refused, or added as the next part (`"continue"`), or replaced (`"replace"`) |
 | `RunResult.softcore_method`, `softcore_parameters` | nonlinear soft-core runs: `"gapsys"`/`"beutler"` and its parameters (table columns `softcore_method`, `softcore_param_k`) |
-| `RunResult.foreign_lambdas`, `foreign_work`, `final_foreign_work` | nonlinear soft-core runs: target state-2 weights (M,), per-frame works H(target) − H(source) (n_frames, M), and final-state works (M,); `None` for linear runs. Nonlinear runs write no `.en`/`.fhe` file (docs/foreign-work-table.md) |
+| `RunResult.foreign_lambdas`, `foreign_work`, `final_foreign_work` | nonlinear soft-core runs: target state-2 weights (M,), per-frame works H(target) − H(source) (n_frames, M), and final-state works (M,); `None` for linear runs. Nonlinear runs write no `.en`/`.fhe` file ([specifications/foreign-work-table.md](../../../specifications/foreign-work-table.md)) |
 | `foreign_bar(tables, temperature=298.0, skip=100, stride=1)` | `rustfep bar`: QligFEP's foreign-work BAR on energy tables → dict (the keys of `PREFIX.json`) |
 | `set_threads`, `threads`, `set_fast`, `fast` | process-wide settings (environment variables take precedence) |
 
@@ -161,7 +161,7 @@ Units: Q's. Energies kcal/mol, coordinates Å, velocities Å per Q time unit
 
 ## Energy table
 
-The table is `rustfep::energy_table` (docs/energy-table.md, PR #3), the
+The table is `rustfep::energy_table` ([specifications/energy-table.md](../../../specifications/energy-table.md), PR #3), the
 writer of `rustfep qdyn input.inp --energy-table FILE [--run LABEL]`.
 A run collects its frames through `qdyn::table_frame`, the constructor the
 CLI path uses, at the `.en` steps; `RunResult`'s per-frame arrays are those
@@ -280,7 +280,7 @@ merge to note: `rustfep.qfep()` follows the command's new default (Q dev's
 qfep, writing `energies.csv` into `workdir`); `energies_csv=False` gives Q
 main's report, as `rustfep qfep --no-energies-csv`.
 
-## Proposed rows for docs/goal.md
+## Validation status
 
 | Feature | Status |
 |---|---|
@@ -315,7 +315,7 @@ Evidence commands are in Install; logs were kept outside git
 | P7 State access | met | `test_state_from_restart_file`, `test_state_round_trip_and_errors` |
 | P8 Current frame | met | `test_compute_equals_final_and_finite_differences` (bit-equal to `final_*`; 30 force components within the declared tolerance) |
 | P9 Threads | met | `test_thread_counts[fast, exact]`, `test_set_threads_errors`; the whole Python suite passes with `RUSTFEP_THREADS=1` (21 passed) and `=4` (21 passed) |
-| P10 Energy table (revised) | met | `test_energy_table_equals_cli`: two appended runs through `rustfep qdyn --energy-table` and through `append_csv` give byte-identical files; `test_energy_table`: only the `.en` frames, columns as docs/energy-table.md (written out in the test), per-state columns = `.en` records bit for bit, exact reals, refusal of another header; `test_run_result_fields` |
+| P10 Energy table (revised) | met | `test_energy_table_equals_cli`: two appended runs through `rustfep qdyn --energy-table` and through `append_csv` give byte-identical files; `test_energy_table`: only the `.en` frames, columns as [specifications/energy-table.md](../../../specifications/energy-table.md) (written out in the test), per-state columns = `.en` records bit for bit, exact reals, refusal of another header; `test_run_result_fields` |
 | P11 Hygiene | met | `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` clean for the workspace and `crates/rustfep-py`; Rust suite green at `RUSTFEP_THREADS=1` and `=4`; Python suite green at both |
 
 A first Python run at 4 threads failed `test_example` only: the example

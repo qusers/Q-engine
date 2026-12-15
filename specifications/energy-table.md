@@ -9,15 +9,16 @@ temperatures; compatible with Q PR #139 (`feature/qgpu_support_python_api`
 (`feat/python-api`) returns the same records in memory and appends with the
 same writer. This complements, and does not replace, the binary `.en` file
 (qfep's input) and Q dev's qfep `energies.csv`
-([qfep-energies-csv.md](qfep-energies-csv.md)).
+(Rust implementation note:
+[qfep-energies-csv.md](../engines/rust/docs/qfep-energies-csv.md)).
 
 ## Design (coordinator decision)
 
-- (2026-11-24, docs/foreign-work-table.md) Runs with `[foreign_lambdas]`
+- (2026-11-24, [foreign-work-table.md](foreign-work-table.md)) Runs with `[foreign_lambdas]`
   (nonlinear soft-core) add `foreign_lambda_1..M, W_1..M` after the
   per-state columns, write no `.en` or `.fhe` file, and are appended by
   default to `energy_table.csv`.
-- (2026-11-24, increment 2 of docs/foreign-work-table.md) Columns start
+- (2026-11-24, increment 2 of [foreign-work-table.md](foreign-work-table.md)) Columns start
   `run, part, step`; rows are streamed while the run goes; the default
   label is the energy file's stem; a label already in the table is
   refused unless `--continue-run` (next part) or `--replace-run`. Foreign
@@ -120,6 +121,6 @@ values without `[lambda_scaling]`), `crates/rustfep-py/tests/test_neq.py`
 (Engine arrays against the log, Q's REAL schedule, CLI table byte-identical
 to `append_csv`, refusal of a plain run).
 
-## Proposed goal.md row
+## Validation status
 
 | Energy table (`--energy-table`, user request 2026-11-21) | done | `energy_table` test |

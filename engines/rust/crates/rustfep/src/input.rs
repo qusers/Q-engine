@@ -16,9 +16,9 @@
 //! **Legacy positional inputs** (`old_initialize`) are rejected. The
 //! reference calls `prm_get_int_real8` after closing the keyword file, so
 //! every such input stops with "Wrong input format" (verified with the
-//! reference build; reported in docs/startup-handoff.md).
+//! reference build; see specifications/readers.md).
 //!
-//! **Q `dev`'s constraint keys** (docs/lincs-settle.md): with `[MD]
+//! **Q `dev`'s constraint keys** (specifications/lincs-settle.md): with `[MD]
 //! constraint_rules dev`, or without that key when any of
 //! `constrain_solvent`, `constrain_solute`, `constrain_hydrogens` or
 //! `constraint_algorithm` is present, the constraint keys are read as Q `dev`
@@ -93,7 +93,7 @@ pub struct WallRestraint {
     pub ih: i32,
 }
 
-/// Whose constraint semantics apply (docs/lincs-settle.md).
+/// Whose constraint semantics apply (specifications/lincs-settle.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConstraintRules {
     /// Q main `ebb00769`: SHAKE only.
@@ -165,7 +165,7 @@ pub struct QdynInput {
     pub separate_scaling: bool,
     /// Q's `excluded_thermostat` (lower case): `separate` (default),
     /// `none` or `legacy`. Q main also accepted `frozen`; Q dev `344d17cc`
-    /// removed it and rejects it, as rustFEP does (docs/fire-minimiser.md).
+    /// removed it and rejects it, as rustFEP does (specifications/fire-minimiser.md).
     pub excluded_thermostat: String,
     pub iseed: i32,
     pub tmaxw: f64,
@@ -249,7 +249,7 @@ pub struct QdynInput {
     /// Q dev's `[MD] minimize_method` (`FIRE`, `SD` or `STEEPEST_DESCENT`,
     /// any case; read only with `minimize on`). When absent: FIRE under Q
     /// dev's constraint rules (Q dev's default), `None` under Q main's rules,
-    /// where rustFEP runs Q main's steepest descent (docs/fire-minimiser.md,
+    /// where rustFEP runs Q main's steepest descent (specifications/fire-minimiser.md,
     /// docs/minimise-constraints.md).
     pub min_method: Option<MinMethod>,
     /// Q dev's `minimize_freeze_qatoms` (default off).

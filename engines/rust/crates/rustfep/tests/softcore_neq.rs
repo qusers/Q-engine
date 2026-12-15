@@ -5,7 +5,7 @@
 //! switch (b), and against Q's linear dU/dλ·Δλ when the soft-core radii
 //! are zero, so H is linear in λ (c). Beutler and `[foreign_lambdas]` stay
 //! refused with NEQ (d). Fixtures: the Na⁺–benzene–water sphere of
-//! `reference/system/softcore/` (docs/softcore-nonlinear.md).
+//! `reference/system/softcore/` (specifications/softcore-nonlinear.md).
 
 use rustfep::fep::SoftcoreMethod;
 use rustfep::input::{LambdaScaling, QdynInput};

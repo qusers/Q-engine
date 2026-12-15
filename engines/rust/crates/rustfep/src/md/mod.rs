@@ -551,7 +551,7 @@ pub struct Energies {
     /// (empty when off), in `EQ%total` and λ-weighted in `E%potential`.
     pub born: Vec<f64>,
     /// Q branch foreign-Hamiltonian work of an energy step (energy-table
-    /// columns `W_k`, docs/foreign-work-table.md).
+    /// columns `W_k`, specifications/foreign-work-table.md).
     pub foreign: Option<ForeignRow>,
     /// Unscaled energy of topology torsions whose four atoms are all Q atoms
     /// (REST2, QGPU PR #144). Included in `torsion` scaled by `rest_scale.full`.

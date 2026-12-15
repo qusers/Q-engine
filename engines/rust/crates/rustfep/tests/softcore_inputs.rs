@@ -1,4 +1,4 @@
-//! Criterion C2 (docs/softcore-nonlinear.md): the nonlinear soft-core
+//! Criterion C2 (specifications/softcore-nonlinear.md): the nonlinear soft-core
 //! inputs are read as Q branch `feature/softcore-charge-changing`
 //! (`998f7498a4`) reads them, and each of its refusals is a rustFEP error
 //! naming the same condition.

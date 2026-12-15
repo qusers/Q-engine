@@ -152,8 +152,7 @@ and had no rollbacks. This doesn't establish restart continuity.
 On the #49-only CPU, the extra four-thread fast-mode test still
 fails at gradient component 8 of library-charge benzene (7.0222e-15
 versus 6.5406e-15). This is the identical pre-#46 failure. The
-ordinary AMBER rounding repair at `bc6eaa2` is separate. Its joint
-check with #49 is defined at `8900644:docs/metal-main-integration.md`.
+ordinary AMBER rounding repair at `bc6eaa2` is separate.
 
 ## Reproduce
 

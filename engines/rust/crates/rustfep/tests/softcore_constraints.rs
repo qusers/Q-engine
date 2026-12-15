@@ -1,6 +1,6 @@
 //! Nonlinear soft-core (Gapsys, Beutler) together with Q dev constraint
 //! rules (strict SHAKE, LINCS, SETTLE), criteria SC2–SC10 of
-//! docs/softcore-constraints.md, against Q `feature/softcore-charge-changing`
+//! specifications/softcore-constraints.md, against Q `feature/softcore-charge-changing`
 //! `998f7498a4` (which contains Q dev `74f4739c`); fixtures from
 //! scripts/reference/softcore_constraint_cases.py in
 //! reference/system/softcore-constraints/.
@@ -88,7 +88,7 @@ fn scratch(prefix: &str, case: &str) -> PathBuf {
 const FILES: [&str; 2] = ["run.dcd", "final.re"];
 
 /// The run's trajectory and restart (`names`) are Q's bytes; its energy
-/// table holds Q's `run.en` and `run.en.fhe` (docs/foreign-work-table.md).
+/// table holds Q's `run.en` and `run.en.fhe` (specifications/foreign-work-table.md).
 fn compare(case: &str, dir: &Path, frames: &[rustfep::energy_table::Frame], names: [&str; 2]) {
     for (ours, f) in names.iter().zip(FILES) {
         let got = std::fs::read(dir.join(ours)).unwrap_or_else(|e| panic!("{case}/{ours}: {e}"));
@@ -523,7 +523,7 @@ fn sc6_restarts_from_state_match_q() {
 // ---------------------------------------------------------------- SC10
 
 /// (1) Library outputs: with `Outputs::energy` set, a nonlinear run still
-/// writes neither the energy file nor a sidecar (docs/foreign-work-table.md,
+/// writes neither the energy file nor a sidecar (specifications/foreign-work-table.md,
 /// decision 2); the `on_frame` table records hold Q's energies and works,
 /// and the other files are named from `Outputs`.
 #[test]

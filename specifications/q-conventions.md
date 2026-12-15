@@ -2,15 +2,16 @@
 
 Q behaviour that changes results, and the validation method used against
 it. The reference pipeline itself (patched qdyn, fixtures, oracles) is
-described in [reference/PROVENANCE.md](../reference/PROVENANCE.md).
+described in the Rust engine's
+[reference/PROVENANCE.md](../engines/rust/reference/PROVENANCE.md).
 
 The reference dump patch and some oracles were first written for an
 earlier, abandoned port of Q (bendFEP). Its traces remain only as names
 (`BENDFEP_DUMP*` environment variables and `bendfep_dump` in
 `reference/q6/*.patch`, "bendFEP synthetic perturbation" comments in
 generated FEP files). These names are frozen because the fixture hashes
-depend on them. Everything needed lives in this repository; no other
-checkout is required.
+depend on them. The `reference/q6/` patches were not imported into this
+repository; fixtures are regenerated outside it (see PROVENANCE).
 
 ## Q numerical conventions that change results
 
@@ -30,7 +31,8 @@ checkout is required.
 - Water polarisation keeps shell/rank state and running averages; the
   patched dump must not re-call `watpol` (that advances the averages).
   rustFEP repairs two polarisation defects by default
-  ([watpol-minimize.md](watpol-minimize.md)).
+  (Rust implementation note:
+[watpol-minimize.md](../engines/rust/docs/watpol-minimize.md)).
 - Q lists must be all-covering for Q atoms; cutoffs use inclusive
   comparisons (`r² ≤ Rc²`); LRF freezes group fields at each list build.
 - Coinciding dual-topology atoms can sit closer than 6e-4 Å. In f32 the
@@ -48,10 +50,9 @@ checkout is required.
   relaxed thrombin steps, 250-step block means of potential, FEP gap,
   temperatures, LRF and polarisation energies and shell populations must
   lie within the spread of 17 Q runs started with 1e-6 velocity
-  perturbations (`crates/rustfep/tests/relaxed_gate.rs`, criterion T5.4 in
-  [overnight-plan.md](overnight-plan.md)).
+  perturbations (`crates/rustfep/tests/relaxed_gate.rs`, criterion T5.4).
 - Free energies: compare qfep-equivalent estimates from sampled windows
-  with the spread of Q replicas ([fe-new-features.md](fe-new-features.md)).
+  with the spread of Q replicas.
 
 ## Performance notes
 
@@ -60,6 +61,4 @@ checkout is required.
   every `NB_update` (25) steps.
 - Serial stages (bonded terms, list rows, integration) cap thread scaling.
 - Apple GPUs lack f64; the Metal path uses the mixed-precision policy in
-  [metal.md](metal.md).
-- Measured speed against Q: [results/campaign-runtimes.md](results/campaign-runtimes.md)
-  and the perf docs it references.
+  [metal.md](../engines/rust/docs/metal.md) (Rust implementation note).

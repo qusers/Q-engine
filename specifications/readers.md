@@ -73,10 +73,10 @@ rustFEP rejects the file. Recorded Q behaviour that rustFEP keeps: an
 unknown `offset_name` gives offset 0, and `prm_open_section(s, file)` does
 not reload a file it last opened.
 
-## 3c. qdyn input (T1.2 in overnight-plan.md)
+## 3c. qdyn input (criterion T1.2)
 
-The criterion is in [overnight-plan.md](overnight-plan.md) (T1.2), written
-before evaluation. The oracle is `reference/q6/rustfep-input.patch`, applied
+The criterion (T1.2) was written before evaluation. The oracle is
+`reference/q6/rustfep-input.patch` (not imported into this repository), applied
 after the unchanged base `qdyn.patch`. It fills every variable `initialize` may set
 with a sentinel, runs `initialize` unchanged, then dumps the state and stops.
 `scripts/reference/input_corpus.py` builds the corpus:
@@ -101,7 +101,7 @@ Findings:
   `initialize` closes the keyword file before `old_initialize` reads its
   first line through it, so every legacy input stops with "Wrong input
   format" (verified with the reference build). rustFEP rejects them the
-  same way. This is a question for the user in the handoff.
+  same way.
 - QligFEP inputs write `polarisation`/`polarisation_force`, but Q only reads
   `polarization`, so these keys are silently ignored and the defaults apply
   (on; force set later from the radius). rustFEP behaves identically.
@@ -109,7 +109,7 @@ Findings:
   defaults to `f32(0.85)`.
 - Only the first line of `[lambdas]` is read.
 
-## Restart files (T1.3 in overnight-plan.md)
+## Restart files (criterion T1.3)
 
 **Result (2026-11-17): met.** `scripts/reference/restart_corpus.py` collects
 106 unique restart files written by the reference qdyn: vacuum, FEP and

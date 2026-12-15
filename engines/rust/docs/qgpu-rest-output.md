@@ -17,7 +17,7 @@ not again in each state's Q torsion. QGPU's `native_out.cpp` records the
 source and target scales in `.fhe` only when scaling is active. Here the
 scales belong in the table, not a sidecar.
 
-See [G5 and N0](qgpu-features.md) and [Foreign work in the energy table](foreign-work-table.md).
+See [G5 and N0](qgpu-features.md) and [Foreign work in the energy table](../../../specifications/foreign-work-table.md).
 
 ## Using the outputs
 

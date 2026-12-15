@@ -5,7 +5,7 @@
 # Both sides build from `git archive` (committed sources only).
 #   scripts/python/cli_identity.sh [base-revision [revision]]   (82738c6 HEAD)
 set -euo pipefail
-export PATH=/opt/homebrew/opt/rustup/bin:$PATH
+[ -d /opt/homebrew/opt/rustup/bin ] && export PATH=/opt/homebrew/opt/rustup/bin:$PATH
 root=$(cd "$(dirname "$0")/../.." && pwd)
 base=${1:-82738c6}
 rev=$(git -C "$root" rev-parse "${2:-HEAD}")

@@ -1,14 +1,25 @@
 # Reference pipeline provenance
 
+> **Not in this repository:** the Q patches under `reference/q6/`
+> (`qdyn.patch`, `rustfep-input.patch`, `sequence-centre.patch`,
+> `q-planar.patch`, `qimproper-sign.patch`, `rustfep-mcvolume.patch`,
+> `rustfep-neq.patch` and the others the generators name) and the copy of
+> Q's license were not imported with the engine. The generators in
+> `scripts/reference/` expect them, so fixtures are regenerated outside this
+> repository. The revisions, patch hashes and procedures below remain the
+> record of how the fixtures were made; the hashes they must match are in
+> [fixtures.sha256](fixtures.sha256).
+
 - **Q reference (since 2026-11-18):** Q `main`
   `ebb00769cc91e6c1cb1c9eccf4be4adb97ce743a` for `src/q6`; test data
   (`test/data/topology`, `test/data/inputs`) from
   `c783d27062f47e256edf3b82ba8d842290e5240e`, because `main` lacks part of it
   (every file present in both is byte-identical). Both pinned in
   `scripts/reference/q_revision.py`, exported with `git archive`; the Q
-  checkout is never modified. Q's license: [q6/LICENSE](q6/LICENSE).
+  checkout is never modified. Q's license was kept as `q6/LICENSE` (not
+  imported).
   Before 2026-11-18 the reference was `c783d270` (`feature/qgpu`) for both.
-- **Patch:** [q6/qdyn.patch](q6/qdyn.patch), sha256
+- **Patch:** `q6/qdyn.patch` (not imported), sha256
   `67f0414e05078a64584f5349fe2da3f11e28273f3aeb9b59a7668a8467eb6a24`: the base dump patch, ported to `main`
   (the dump call moved after `pot_energy`'s new NEQ block). It types the
   no-op signal stub for modern gfortran and adds an opt-in full-precision
@@ -57,7 +68,7 @@ regenerates byte for byte.
 ## Sequence restraint oracle (T6.2)
 
 Only `scripts/reference/restraint_cases.py` applies
-[q6/sequence-centre.patch](q6/sequence-centre.patch) after the dump
+`q6/sequence-centre.patch` after the dump
 patch, in `build/qdyn-restraints`. It changes only the two centre
 gradients in `p_restrain` (see [the derivation](../docs/sequence-centre.md)).
 Both case records include the two patch hashes. The Born case uses no
@@ -83,7 +94,7 @@ and `evb_md_cases.py` against the frozen manifest, including the inputs.
 Report any compiler or platform metadata mismatch without rebaselining it.
 
 `qdyn_reference.py` and `bonded_cases.py` apply
-[q6/q-planar.patch](q6/q-planar.patch) after the dump patch in
+`q6/q-planar.patch` after the dump patch in
 `build/qdyn-planar` for the T2.2 cases listed above. Other cases,
 including ordinary GROMOS and CHARMM impropers, still use `build/qdyn`.
 The JSON field `q_planar_patch_sha256` identifies the repair. The dump
@@ -99,7 +110,7 @@ the frozen hashes. Keep the original digests for these files.
 ## EVB oracle (T7.2)
 
 Only `scripts/reference/evb_md_cases.py` applies
-[q6/qimproper-sign.patch](q6/qimproper-sign.patch) after the dump patch
+`q6/qimproper-sign.patch` after the dump patch
 and before the planar patch, in `build/qdyn-evb-planar`. For improper
 coupling flag 1, `qimproper` uses
 `γ = 1 − g`, so the Morse gradient term must change sign
@@ -132,7 +143,8 @@ JSON (`neq`, `driver_neq`).
 ## Fixtures
 
 Fixtures (about 83 MB) are regenerated, not committed; `reference/system/` is
-ignored by git. [fixtures.sha256](fixtures.sha256) records the frozen
+ignored by git. Tests look for them in `$RUSTFEP_REFERENCE`, then
+`$Q_FIXTURES_DIR`, then `reference/system/`. [fixtures.sha256](fixtures.sha256) records the frozen
 fixture hashes, and a regeneration must match them
 (`scripts/reference/verify_fixtures.py`).
 

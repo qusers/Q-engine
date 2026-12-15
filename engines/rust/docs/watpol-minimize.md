@@ -1,8 +1,7 @@
 # Water-polarisation averages and the minimiser
 
-Criterion T12.3 in [overnight-plan.md](overnight-plan.md). Q reference
-`ebb00769`. Found by the audit of the T11 campaign
-([results/audit_thrombin_campaign.md](results/audit_thrombin_campaign.md), finding A1).
+Criterion T12.3. Q reference `ebb00769`. Found by the audit of the T11
+campaign (finding A1).
 
 ## What happens in Q
 
@@ -39,8 +38,8 @@ with unpatched Q. Until then the key was opt-in (default off).
 
 - rustFEP: `SphereRestraints::reset_polarisation_history`, called in
   `qdyn.rs` after `System::minimize`.
-- Q: [`reference/q6/minimize-reset-polarisation.patch`](../reference/q6/minimize-reset-polarisation.patch)
-  (same key, same log line; 18 added lines in `md.f90`). **Unpatched Q
+- Q: `reference/q6/minimize-reset-polarisation.patch` (not imported into
+  this repository; see [PROVENANCE.md](../reference/PROVENANCE.md)) (same key, same log line; 18 added lines in `md.f90`). **Unpatched Q
   ignores the key silently and keeps its old behaviour without any
   message, so an input with the key is only safe with a patched Q.**
 
@@ -86,10 +85,10 @@ and the patched Q's byte for byte; with the reset, rustFEP's `eq1.re` and
 ## The reset becomes the default (user, 2026-11-23; written before the change)
 
 Decision: a defect found in Q is repaired in rustFEP's default, not kept
-behind an opt-in key (AGENTS.md, "Implementation and validation"). Reason
+behind an opt-in key ([AGENTS.md](../AGENTS.md), "Correctness & Q Parity"). Reason
 here: every campaign so far ran both engines with the polluted average,
-and the one Q dev failure of T13 (docs/fe-new-features.md) is tied to it
-(docs/t13-kernel-check.md, F).
+and the one Q dev failure of T13 is tied to it (T13 kernel check,
+finding F).
 
 Change: `minimize_reset_polarisation` defaults to **on**. `off` stays only
 so the oracles against unpatched Q can still be compared bit for bit; the
@@ -136,7 +135,7 @@ is in Q; rustFEP and unpatched Q then differ in eq1 by design.
 
 ## The singular force near the radial direction (user, 2026-11-23; written before the change)
 
-Found by docs/t13-kernel-check.md (F). `watpol` (`md.f90` 18091–18097, Q
+Found by the T13 kernel check (finding F). `watpol` (`md.f90` 18091–18097, Q
 main and dev) computes the force as `-dv/sin θ` times vectors of length
 `sin θ` (`rcu − rmu·cos θ` and `rmu − rcu·cos θ`), with
 `sin θ = sin(acos(cos θ))` clamped below at 1e-12. Near θ = 0 or π the

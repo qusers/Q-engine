@@ -1,4 +1,4 @@
-//! Criterion 3a (docs/readers.md): rustFEP's topology reader reproduces Q's
+//! Criterion 3a (specifications/readers.md): rustFEP's topology reader reproduces Q's
 //! own reader exactly on every corpus topology, and rejects what Q rejects.
 
 use rustfep::reference::fixture;

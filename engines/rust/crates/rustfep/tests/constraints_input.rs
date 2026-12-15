@@ -1,4 +1,4 @@
-//! Criterion C1 of docs/lincs-settle.md: which constraint rules an input
+//! Criterion C1 of specifications/lincs-settle.md: which constraint rules an input
 //! selects, and the inputs Q `dev` `74f4739c` rejects (`initialize`,
 //! `init_settle`) end in an error, not a panic.
 
