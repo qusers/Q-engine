@@ -4,13 +4,16 @@ eq1..eq5, then the lambda windows from 0.5 toward 1.0 and toward 0.0. Writes md_
 files for qfep. test_qligfep_workflow.py runs this for every replicate in parallel.
 """
 
+import os
 from pathlib import Path
 import time
 
 from qgpu import Config, DistRestraint, Engine, SeqRestraint
 
-FEP_DIR = Path(
-    "~/code/qligfepv2-BenchmarkExperiments-shen/perturbations/cdk2/2.protein/FEP_1h1q_1oiu")
+FEP_DIR = (
+    Path(os.environ.get("QGPU_BENCHMARK_DIR", "qligfepv2-BenchmarkExperiments"))
+    / "perturbations/cdk2/2.protein/FEP_1h1q_1oiu"
+)
 
 
 def sigmoidal_lambdas(windows=100):

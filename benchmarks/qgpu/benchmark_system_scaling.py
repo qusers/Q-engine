@@ -34,7 +34,7 @@ from benchmark_nsday import run_concurrency_batch
 
 def default_collect_out():
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    return ROOT / "benchmark-qgpu" / "results" / f"{stamp}_system_scaling"
+    return ROOT / "benchmarks" / "qgpu" / "results" / f"{stamp}_system_scaling"
 
 
 def successful_times(records):

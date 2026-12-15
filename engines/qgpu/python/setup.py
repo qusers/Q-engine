@@ -38,7 +38,14 @@ class CMakeBuild(build_ext):
         build_dir.mkdir(parents=True, exist_ok=True)
 
         config = "Debug" if self.debug else "Release"
-        architecture = os.environ.get("QGPU_CUDA_ARCH", "89")
+        release_wheel = os.environ.get("QGPU_RELEASE_WHEEL", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        default_arch = "70;75;80;86;89;90" if release_wheel else "89"
+        architecture = os.environ.get("QGPU_CUDA_ARCH") or default_arch
         parallel = os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL", "4")
 
         configure_command = [

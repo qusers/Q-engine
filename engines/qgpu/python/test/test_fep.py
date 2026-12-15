@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 import time
 import tempfile
@@ -7,8 +8,10 @@ from qgpu import Config, DistRestraint, Engine, SeqRestraint
 
 from dataclasses import replace
 
-FEP_DIR = Path(
-    "~/code/qligfepv2-BenchmarkExperiments-shen/perturbations/cdk2/2.protein/FEP_1h1q_1oiu")
+FEP_DIR = (
+    Path(os.environ.get("QGPU_BENCHMARK_DIR", "qligfepv2-BenchmarkExperiments"))
+    / "perturbations/cdk2/2.protein/FEP_1h1q_1oiu"
+)
 
 
 def pair_restraints(k):   # qligfep's heavy-atom pairs between the two ligands
