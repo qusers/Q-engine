@@ -12715,8 +12715,8 @@ fn metal_pl_lrf_30_checkpoint_energy_parity() {
     );
 }
 
-/// Restart continuity on Metal: with per-step software binary64 round-trip canonicalisation (`canon_pos_ds`
-/// and `canon_vel_ds` in `vel_and_ekin`) and on-GPU `thermo_state[0]` startup
+/// Restart continuity on Metal: with per-step software binary64 round-trip
+/// canonicalisation (`canon_pos_ds` and `canon_vel_ds` in `vel_and_ekin`) and on-GPU `thermo_state[0]` startup
 /// initialisation (`init_ekin` + `temp_update` before step 0 when `!thermo_resident`),
 /// Metal `25 + restart + k` is strictly byte-identical in `final.re` to one
 /// uninterrupted `25 + k` run for `k in {0, 1, 2, 5, 25}` on `gapsys`, `beutler`,
