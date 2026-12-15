@@ -5,7 +5,7 @@
 #   python3 scripts/bench/locked.py scripts/python/test.sh [pytest args]
 # RUSTFEP_THREADS applies to the in-process engine runs (default 1).
 set -euo pipefail
-export PATH=/opt/homebrew/opt/rustup/bin:$PATH
+[ -d /opt/homebrew/opt/rustup/bin ] && export PATH=/opt/homebrew/opt/rustup/bin:$PATH
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 [ -x .venv/bin/python ] || { uv venv -q .venv && uv pip install -q -p .venv/bin/python \
