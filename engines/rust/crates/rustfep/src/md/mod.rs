@@ -865,7 +865,7 @@ pub struct MetalBondedCheck {
     pub di_abs: Vec<f64>,
     /// Per gradient component: `Σ fk·|v|·|∂v/∂x|` over solute bonds, angles
     /// (and Urey-Bradley), with v the bond length or angle: the scale of the
-    /// f32 rounding of `v` in `fk·(v − v0)` (I4.a amendment, 1c1df9c).
+    /// f32 rounding of `v` in `fk·(v − v0)`.
     pub ba_eq: Vec<f64>,
     /// Whether the GPU solute bonded kernels ran (`false` if P7 left them on the CPU).
     pub gpu_ran: bool,
