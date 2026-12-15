@@ -37,7 +37,7 @@ one thread.
   both refuse the input. A case that one program runs and the other
   refuses, or any differing byte, fails and is investigated.
 - **N2** The outcome becomes a test in the default suite (fixtures from
-  this reference) once N1 holds; until then nothing is claimed in goal.md.
+  this reference) once N1 holds; until then nothing is claimed.
 
 Not covered here: fast mode, threads, the geometric rule, restarts.
 

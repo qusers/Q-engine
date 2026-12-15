@@ -188,14 +188,8 @@ results table (not imported into this repository) recorded the inputs and
 module digest per replica. Its module came from `7103da1`, not the
 later integration candidate.
 
-To reproduce the analysis from the integration checkout, read the
-control from `2ae13a6` on the Metal branch. The command prints every
-replica, overlap count and rollback count in both arms.
-
-```sh
-python3 -m unittest scripts.bench.test_sequence_centre_eval
-mkdir -p build
-git show 2ae13a6:docs/results/thrombin_t16_metal.csv > build/centre_control.csv
-python3 scripts/bench/sequence_centre_eval.py \
-  build/centre_control.csv docs/results/sequence_centre_water.csv
-```
+The analysis was made with `scripts/bench/sequence_centre_eval.py`, which
+prints every replica, overlap count and rollback count in both arms. Its
+inputs, the control table (read from `2ae13a6` on the Metal branch) and
+the corrected table, were not imported into this repository, so the
+analysis cannot be rerun from this tree.

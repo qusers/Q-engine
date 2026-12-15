@@ -16,7 +16,7 @@
 //! **Legacy positional inputs** (`old_initialize`) are rejected. The
 //! reference calls `prm_get_int_real8` after closing the keyword file, so
 //! every such input stops with "Wrong input format" (verified with the
-//! reference build; reported in docs/startup-handoff.md).
+//! reference build; see specifications/readers.md).
 //!
 //! **Q `dev`'s constraint keys** (specifications/lincs-settle.md): with `[MD]
 //! constraint_rules dev`, or without that key when any of

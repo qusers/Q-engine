@@ -1,7 +1,7 @@
 //! Q-equivalent free energy perturbation (FEP) molecular dynamics.
 //!
-//! The numerical reference is Q (Q main `ebb00769`, `src/q6`). See
-//! `docs/goal.md` for the acceptance contract.
+//! The numerical reference is Q (Q main `ebb00769`, `src/q6`). Shared
+//! contracts are in the repository's `specifications/`.
 
 pub mod bonded;
 pub mod constraints;
