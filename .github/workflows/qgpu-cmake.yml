@@ -5,10 +5,12 @@ on:
     branches: [main]
     paths:
       - 'engines/qgpu/**'
+      - '!engines/qgpu/benchmarks/**'
       - '.github/workflows/qgpu-cmake.yml'
   pull_request:
     paths:
       - 'engines/qgpu/**'
+      - '!engines/qgpu/benchmarks/**'
       - '.github/workflows/qgpu-cmake.yml'
   workflow_dispatch:
 

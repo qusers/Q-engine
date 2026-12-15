@@ -1,7 +1,8 @@
 # AGENTS.md — `engines/qgpu/`
 
-Scoped engineering rules for the C++17 / CUDA / HIP molecular dynamics engine
-(`q-engine-cuda12` / `q-engine-rocm`, Python module `qgpu`).
+Scoped engineering rules for the C++17 / CUDA molecular dynamics engine
+(`q-engine-cuda12`, Python module `qgpu`). CUDA today; HIP (AMD ROCm) is on branch
+`feature/qgpu_support_hip`, not yet merged.
 
 ## Scope & Licensing
 
@@ -27,15 +28,17 @@ Scoped engineering rules for the C++17 / CUDA / HIP molecular dynamics engine
 - Keep build outputs inside the build tree (`OUT_BIN_DIR` defaults to
   `${CMAKE_CURRENT_BINARY_DIR}/bin`); do not write binaries into the repository root.
 
-## Multi-Architecture CUDA & ROCm/HIP Portability
+## Multi-Architecture CUDA & HIP Portability
 
 - **Local development default:** `QGPU_CUDA_ARCH` defaults to `"89"` for fast iteration.
 - **Release wheels:** Set `QGPU_RELEASE_WHEEL=1` (when `QGPU_CUDA_ARCH` is unset) to
   compile fatbins across `"70;75;80;86;89;90"` (Volta through Hopper).
 - Avoid hardcoding single-architecture PTX assumptions or warp-size constants outside
-  the backend abstraction layer so future ROCm/HIP (`q-engine-rocm`) ports stay clean.
+  the backend abstraction layer, so the HIP port on `feature/qgpu_support_hip` can merge cleanly.
 - Keep host/device physics logic separated cleanly across `common/`, `cpu/`, and
-  `cuda/` (and future `hip/`), ensuring `cpu/` stays valid standard C++17.
+  `cuda/` (and a future `hip/`), ensuring `cpu/` stays valid standard C++17.
+- Performance benchmark scripts live in `engines/qgpu/benchmarks/` (see its README);
+  write their results under that directory's `results/` or the launch directory, never the repo root.
 
 ## Shared Specifications & Cross-Engine Parity
 

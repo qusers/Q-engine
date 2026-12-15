@@ -40,7 +40,7 @@ import compare  # noqa: E402
 
 def default_collect_out(test_name):
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    return ROOT / "benchmarks" / "qgpu" / "results" / f"{stamp}_{test_name}_correctness"
+    return ROOT / "engines" / "qgpu" / "benchmarks" / "results" / f"{stamp}_{test_name}_correctness"
 
 
 def run_qgpu_once(qgpu_bin, input_file, run_dir):

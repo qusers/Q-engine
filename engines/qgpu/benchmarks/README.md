@@ -1,6 +1,6 @@
 # QGPU Performance Benchmark Guide: CDK2 Example
 
-This guide explains how to benchmark QGPU with the CDK2 `eq5.inp` input using `benchmarks/qgpu/main.py`. It measures runtime, throughput, and resource usage at different concurrency levels and generates an HTML report. Run the commands in Bash on Linux or WSL.
+This guide explains how to benchmark QGPU with the CDK2 `eq5.inp` input using `engines/qgpu/benchmarks/main.py`. It measures runtime, throughput, and resource usage at different concurrency levels and generates an HTML report. Run the commands in Bash on Linux or WSL.
 
 ## Environment requirements
 
@@ -56,7 +56,7 @@ This builds `engines/qgpu/build/bin/qdyn` in double precision. `CMAKE_CUDA_ARCHI
 
 ## 3. CDK2 input files
 
-The input files are in the `qligfepv2-BenchmarkExperiments` repository. Relative to the Q repository root, the directory is:
+The input files are in the `qligfepv2-BenchmarkExperiments` repository. Relative to the `Q-engine` repository root, the directory is:
 
 ```text
 ../qligfepv2-BenchmarkExperiments/perturbations/experiment/cdk2_test/
@@ -79,10 +79,10 @@ The throughput calculation uses the actual `stepsize` in the input. For the orig
 
 ### 4.1 Selecting concurrency levels
 
-From the Q repository root, run:
+From the `Q-engine` repository root, run:
 
 ```bash
-python benchmarks/qgpu/main.py \
+python engines/qgpu/benchmarks/main.py \
   --input ../qligfepv2-BenchmarkExperiments/perturbations/experiment/cdk2_test/eq5.inp \
   --bin ./engines/qgpu/build/bin/qdyn \
   --concurrency 1 2 4 8
@@ -95,7 +95,7 @@ The script runs the CPU baseline, then the selected GPU batches. Each process re
 To test 1, 2, 3, and 4 simultaneous GPU simulations, use:
 
 ```bash
-python benchmarks/qgpu/main.py \
+python engines/qgpu/benchmarks/main.py \
   --input ../qligfepv2-BenchmarkExperiments/perturbations/experiment/cdk2_test/eq5.inp \
   --bin ./engines/qgpu/build/bin/qdyn \
   --max-processes 4

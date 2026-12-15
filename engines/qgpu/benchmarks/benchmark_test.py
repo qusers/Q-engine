@@ -22,7 +22,7 @@ matplotlib.use("Agg")
 from matplotlib import pyplot as plt
 
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 
 sys.path.insert(0, str(ROOT / "test"))
 
@@ -496,7 +496,7 @@ def plot_summary_csv(args):
 def default_out_dir(test_names):
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     label = test_names[0] if len(test_names) == 1 else "multi"
-    return ROOT / "benchmarks" / "qgpu" / "results" / f"{stamp}_{label}"
+    return ROOT / "engines" / "qgpu" / "benchmarks" / "results" / f"{stamp}_{label}"
 
 
 def parse_args():

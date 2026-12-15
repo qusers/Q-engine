@@ -6,7 +6,7 @@ This directory contains a temporary, minimal extraction of the legacy Fortran 90
 
 > **Deprecation Notice:** `legacy/qprep` is temporary scaffolding kept solely for
 > building Q topology (`.top`) files while the native replacement is completed, and
-> is **scheduled for removal in PR #1**. Do not add new features here.
+> will be removed; see [issue #1](https://github.com/qusers/Q-engine/issues/1). Do not add new features here.
 
 ## Building
 
