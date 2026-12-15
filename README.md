@@ -41,7 +41,7 @@ Q-engine/
 ├── specifications/         # Shared engine-independent physics, file-format & protocol specs
 ├── validation/             # Backend-parametrized conformance test suite & synthetic fixtures
 ├── benchmarks/qgpu/        # QGPU performance benchmark scripts
-├── legacy/qprep/           # Temporary minimal Fortran `qprep` (scheduled for removal in PR #1)
+├── legacy/qprep/           # Temporary minimal Fortran `qprep` (removal tracked in issue #1)
 ├── docs/migration/         # Upstream git provenance maps & preserved branch reference
 ├── LICENSES/               # Full SPDX license texts (LGPL-2.1-or-later & MIT)
 ├── .github/                # Path-filtered CI workflows & CODEOWNERS
@@ -153,9 +153,9 @@ pytest validation/
 
 ## Temporary Notice: `legacy/qprep/`
 
-> **Deprecated — Scheduled for Removal in PR #1**
+> **Deprecated.** Removal is tracked in [issue #1](https://github.com/qusers/Q-engine/issues/1).
 >
-> [`legacy/qprep/`](legacy/qprep/) contains a minimal 15-file Fortran extraction of `qprep` solely to bridge topology generation until the pure-Rust OpenFF/XML force-field preparation pipeline (seeded on branch `feature/rust-offxml-forcefields`) lands in **PR #1**. Do not add new features to `legacy/qprep/`.
+> [`legacy/qprep/`](legacy/qprep/) contains a minimal 15-file Fortran extraction of `qprep`, kept only to build Q topologies until the Rust OpenFF/XML force-field preparation (work in progress on branch `feature/rust-offxml-forcefields`) replaces it. Do not add new features to `legacy/qprep/`.
 
 If you need the standalone `qprep` binary in the meantime (requires `gfortran`):
 

@@ -19,7 +19,7 @@ Keep every pull request scoped to the directories it owns:
 - `python/` — Pure-Python unified frontend, adapters, workflows, and analysis re-exports (`q-engine`).
 - `specifications/` — Engine-independent physics, file-format, and protocol contracts. Changes require agreement across engine and Python owners.
 - `validation/` — Shared, backend-parametrized conformance tests and lightweight synthetic fixtures.
-- `legacy/qprep/` — Temporary minimal Fortran `qprep` build only (scheduled for removal in PR #1). Do not add features here.
+- `legacy/qprep/` — Temporary minimal Fortran `qprep` build only (removal tracked in [issue #1](https://github.com/qusers/Q-engine/issues/1)). Do not add features here.
 
 ## 3. Dual-Licensing Boundary
 

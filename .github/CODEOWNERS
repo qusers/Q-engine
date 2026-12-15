@@ -10,7 +10,7 @@
 /engines/qgpu/                  @qusers/qgpu-engine
 /benchmarks/qgpu/               @qusers/qgpu-engine
 
-# Temporary minimal Fortran qprep (scheduled for removal in PR #1)
+# Temporary minimal Fortran qprep (removal tracked in issue #1)
 /legacy/qprep/                  @qusers/q-engine-maintainers
 
 # Unified pure-Python frontend (MIT) and shared conformance suite
