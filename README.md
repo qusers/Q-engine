@@ -1,6 +1,6 @@
 # Q-engine
 
-**Q-engine** is the next-generation molecular dynamics (MD) and free-energy perturbation (FEP) engine monorepo for the [`qusers/Q`](https://github.com/qusers/Q) ecosystem. It consolidates the **Rust CPU/Metal** engine (`rustFEP`) and the **C++/CUDA/HIP** engine (`QGPU`) behind a single, MIT-licensed Python frontend (`q_engine`) while preserving full file-format compatibility with Q's `.top`, `.fep`, `.inp`, `.re`, `.dcd`, and `.en` conventions.
+**Q-engine** is the next-generation molecular dynamics (MD) and free-energy perturbation (FEP) engine monorepo for the [`qusers/Q`](https://github.com/qusers/Q) ecosystem. It consolidates the **Rust CPU/Metal** engine (`rustFEP`) and the **C++/CUDA** engine (`QGPU`) behind a single, MIT-licensed Python frontend (`q_engine`) while preserving full file-format compatibility with Q's `.top`, `.fep`, `.inp`, `.re`, `.dcd`, and `.en` conventions.
 
 ## Architecture
 
@@ -18,15 +18,17 @@
                        ┌───────────────────────┴───────────────────────┐
                        ▼                                               ▼
         ┌─────────────────────────────┐                 ┌─────────────────────────────┐
-        │   q-engine-rust (LGPL-2.1+) │                 │ q-engine-cuda12 / -rocm     │
+        │   q-engine-rust (LGPL-2.1+) │                 │   q-engine-cuda12           │
         │     engines/rust/ (PyO3)    │                 │   (LGPL-2.1+, pybind11)     │
-        ├──────────────┬──────────────┤                 ├──────────────┬──────────────┤
-        │   rust-cpu   │    metal     │                 │     cuda     │     hip      │
-        │ (f64 / SIMD) │ (Apple GPU)  │                 │ (NVIDIA GPU) │  (AMD GPU)   │
-        └──────────────┴──────────────┘                 └──────────────┴──────────────┘
+        ├──────────────┬──────────────┤                 ├─────────────────────────────┤
+        │   rust-cpu   │    metal     │                 │            cuda             │
+        │ (f64 / SIMD) │ (Apple GPU)  │                 │        (NVIDIA GPU)         │
+        └──────────────┴──────────────┘                 └─────────────────────────────┘
 ```
 
-Backend auto-selection (`backend="auto"`) ranks available backends by priority (`cuda > hip > metal > rust-cpu`) and validates explicit `precision` (`"double"` or `"spfp"`) and feature requirements against each backend's `Capabilities` (see [`specifications/engine-protocol.md`](specifications/engine-protocol.md)).
+QGPU supports CUDA today. HIP (AMD GPUs) is on branch `feature/qgpu_support_hip`, not yet merged.
+
+Backend auto-selection (`backend="auto"`) ranks available backends by priority (`cuda > metal > rust-cpu`) and validates explicit `precision` (`"double"` or `"spfp"`) and feature requirements against each backend's `Capabilities` (see [`specifications/engine-protocol.md`](specifications/engine-protocol.md)).
 
 ## Repository Layout
 
@@ -35,7 +37,7 @@ Q-engine/
 ├── python/                 # Pure-Python `q-engine` package (MIT)
 ├── engines/
 │   ├── rust/               # Rust CPU + macOS Metal backend `q-engine-rust` (LGPL-2.1-or-later)
-│   └── qgpu/               # C++17 / CUDA / HIP backend `q-engine-cuda12` / `-rocm` (LGPL-2.1-or-later)
+│   └── qgpu/               # C++17 / CUDA backend `q-engine-cuda12` (LGPL-2.1-or-later)
 ├── specifications/         # Shared engine-independent physics, file-format & protocol specs
 ├── validation/             # Backend-parametrized conformance test suite & synthetic fixtures
 ├── benchmarks/qgpu/        # QGPU performance benchmark scripts
@@ -67,7 +69,7 @@ maturin develop --release \
 uv pip install -e python/
 ```
 
-On Linux machines without Apple Metal, omit `--features metal`. To install the CUDA backend alongside `q_engine`, see the [QGPU developer build](#qgpu-c--cuda--hip-enginesqgpu) instructions below.
+On Linux machines without Apple Metal, omit `--features metal`. To install the CUDA backend alongside `q_engine`, see the [QGPU developer build](#qgpu-c--cuda-enginesqgpu) instructions below.
 
 ### Python Usage
 
@@ -122,7 +124,7 @@ maturin build --release --manifest-path crates/rustfep-py/Cargo.toml --features 
 
 To run the full Q reference oracle suite locally, point `RUSTFEP_REFERENCE` (or `Q_FIXTURES_DIR`) to your local Q fixture directory before running `cargo test --workspace -- --include-ignored`.
 
-### QGPU C++ / CUDA / HIP (`engines/qgpu/`)
+### QGPU C++ / CUDA (`engines/qgpu/`)
 
 Requires CMake >= 3.24, Ninja (optional), CUDA Toolkit 12.x, Python development headers, and `pybind11`.
 
@@ -140,7 +142,7 @@ cmake --build build/qgpu --parallel
 pip install --no-build-isolation -e engines/qgpu/python
 ```
 
-AMD ROCm/HIP support is maintained on the preserved `feature/qgpu_support_hip` branch with shared git history for upcoming integration into `main`.
+AMD GPU (HIP) support is on branch `feature/qgpu_support_hip`, not yet merged into `main`.
 
 ### Python Frontend & Shared Conformance Suite (`python/`, `validation/`)
 

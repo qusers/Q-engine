@@ -2,7 +2,7 @@
 # Distributable Python packages live in their own subdirectories:
 #   - python/                           (q-engine, MIT)
 #   - engines/rust/crates/rustfep-py/   (q-engine-rust, LGPL-2.1-or-later)
-#   - engines/qgpu/python/              (q-engine-cuda12 / q-engine-rocm, LGPL-2.1-or-later)
+#   - engines/qgpu/python/              (q-engine-cuda12, LGPL-2.1-or-later)
 
 [tool.ruff]
 target-version = "py310"

@@ -1,6 +1,6 @@
 # Agent Guidelines for `qusers/Q-engine`
 
-`Q-engine` is a multi-engine molecular dynamics monorepo combining native Rust/Metal and C++/CUDA/HIP simulation backends behind a unified Python frontend. Follow these guardrails whenever working in this repository.
+`Q-engine` is a multi-engine molecular dynamics monorepo combining native Rust CPU/Metal and C++/CUDA simulation backends behind a unified Python frontend. Follow these guardrails whenever working in this repository.
 
 ## 1. Read Before Editing
 
@@ -8,14 +8,14 @@
 2. Read the physics and file-format specs under `specifications/` before touching numerical kernels or parsers.
 3. Read the scoped engine guide for your target subsystem:
    - Rust CPU / Metal: [`engines/rust/AGENTS.md`](engines/rust/AGENTS.md)
-   - C++ / CUDA / HIP: [`engines/qgpu/AGENTS.md`](engines/qgpu/AGENTS.md)
+   - C++ / CUDA: [`engines/qgpu/AGENTS.md`](engines/qgpu/AGENTS.md)
 
 ## 2. Directory Boundaries
 
 Keep every pull request scoped to the directories it owns:
 
 - `engines/rust/` — Rust CPU & macOS Metal engine (`q-engine-rust`).
-- `engines/qgpu/` — C++17 / CUDA / HIP engine (`q-engine-cuda12`, `q-engine-rocm`).
+- `engines/qgpu/` — C++17 / CUDA engine (`q-engine-cuda12`). CUDA today; HIP is on branch `feature/qgpu_support_hip`, not yet merged.
 - `python/` — Pure-Python unified frontend, adapters, workflows, and analysis re-exports (`q-engine`).
 - `specifications/` — Engine-independent physics, file-format, and protocol contracts. Changes require agreement across engine and Python owners.
 - `validation/` — Shared, backend-parametrized conformance tests and lightweight synthetic fixtures.
