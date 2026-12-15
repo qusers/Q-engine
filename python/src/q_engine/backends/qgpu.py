@@ -49,7 +49,7 @@ from ..restraints import (
 )
 from ..results import FrameEnergies, RunResult
 
-# ---- Q Fortran unformatted sequential restart I/O (fallback when native load/write_restart is absent)
+# ---- Q Fortran unformatted sequential restart I/O (fallback if native restart I/O is absent)
 
 
 def _fortran_read_records(data: bytes) -> list[bytes]:
@@ -1048,7 +1048,7 @@ class ProcessWorkerPool:
 
 
 def get_backends() -> list[BackendDescriptor]:
-    """Return `BackendDescriptor` for `"cuda"` or `"hip"` without crashing if native `.so` is absent."""
+    """Return `BackendDescriptor` for cuda/hip without crashing if native `.so` is absent."""
     import qgpu
     from qgpu import _native as qgpu_native
 

@@ -304,13 +304,13 @@ def _validate_windows(
         if any(
             abs(other_w[1] - weights[1]) < 1e-12 and abs(other_s - scales[k]) < 1e-12
             for other_w, other_s in zip(
-                windows[max(0, k - 2) : k], scales[max(0, k - 2) : k]
+                windows[max(0, k - 2) : k], scales[max(0, k - 2) : k], strict=True
             )
         ):
             raise InputError(
                 "neighbour foreign targets require distinct (lambda, rest) pairs"
             )
-    if len(set(zip(windows, scales))) != n:
+    if len(set(zip(windows, scales, strict=True))) != n:
         raise InputError("replica exchange needs distinct (lambdas, scale) windows")
 
 

@@ -48,8 +48,7 @@ fn driver(case: &str) {
     }
     // The `minimize off` control has no FIRE block (and no such fixture).
     let want = std::fs::read_to_string(
-        rustfep::reference::repository_root()
-            .join(format!("reference/system/fire_fix/{case}.fire.txt")),
+        rustfep::reference::fixtures_root().join(format!("fire_fix/{case}.fire.txt")),
     )
     .ok();
     assert_eq!(fire_block(&log), want, "{case}: FIRE log block");

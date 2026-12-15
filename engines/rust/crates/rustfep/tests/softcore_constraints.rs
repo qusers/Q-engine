@@ -77,9 +77,7 @@ fn scratch(prefix: &str, case: &str) -> PathBuf {
         dir.join("system.fep"),
     )
     .unwrap();
-    let restart = rustfep::reference::repository_root()
-        .join("reference/system")
-        .join(format!("{DIR}/{case}/restart.re"));
+    let restart = rustfep::reference::fixtures_root().join(format!("{DIR}/{case}/restart.re"));
     if restart.is_file() {
         std::fs::copy(restart, dir.join("restart.re")).unwrap();
     }

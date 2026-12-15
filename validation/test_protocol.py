@@ -419,7 +419,7 @@ def _make_mock_qgpu_module(
             )
             n_states = len(self.config.lambdas)
             n_targets = len(self.config.foreign_lambdas)
-            # Deliberately return int32 steps and 0-width foreign arrays (exact bindings.cpp behavior)
+            # Deliberately return int32 steps and 0-width foreign arrays (matches bindings.cpp)
             steps = (
                 np.arange(1, n_frames + 1, dtype=np.int32) * int(self.config.energy or 1)
                 if n_frames

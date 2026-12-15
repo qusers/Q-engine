@@ -197,7 +197,7 @@ class RunResult:
         return cols
 
     def to_records(self, run: str, part: int = 1) -> list[dict[str, Any]]:
-        """Return energy frames as a list of dicts (compatible with `pandas.DataFrame.from_records`)."""
+        """Return energy frames as dicts (compatible with `pandas.DataFrame.from_records`)."""
         if self._backend_result is not None and hasattr(
             self._backend_result, "to_records"
         ):
@@ -224,7 +224,11 @@ class RunResult:
                 row[f"Q_{s + 1}"] = float(self.q_energy[i, s])
             if self.has_rest:
                 row["rest_scale"] = float(self.rest_scale)
-            if self.n_targets and self.foreign_lambdas is not None and self.foreign_work is not None:
+            if (
+                self.n_targets
+                and self.foreign_lambdas is not None
+                and self.foreign_work is not None
+            ):
                 for k in range(self.n_targets):
                     row[f"foreign_lambda_{k + 1}"] = float(self.foreign_lambdas[k])
                     if self.has_rest and self.foreign_rest is not None:

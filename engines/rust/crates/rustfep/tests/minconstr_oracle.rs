@@ -16,7 +16,7 @@
 //!   dev's message.
 
 use rustfep::qdyn;
-use rustfep::reference::{fixture, repository_root};
+use rustfep::reference::{fixture, fixtures_root};
 use std::path::{Path, PathBuf};
 
 fn cases() -> serde_json::Value {
@@ -129,10 +129,8 @@ fn run(case: &str) {
             ours.iter().zip(&want).position(|(a, b)| a != b)
         );
     }
-    let want = std::fs::read_to_string(
-        repository_root().join(format!("reference/system/minconstr/{case}/fire.txt")),
-    )
-    .ok();
+    let want =
+        std::fs::read_to_string(fixtures_root().join(format!("minconstr/{case}/fire.txt"))).ok();
     assert_eq!(fire_block(&log), want, "{case}: FIRE log block");
     if want.is_some() {
         check_violations(case, &summary.fire_violations);

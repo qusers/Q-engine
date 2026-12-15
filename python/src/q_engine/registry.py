@@ -89,7 +89,11 @@ def _discover_backends() -> dict[str, BackendDescriptor]:
             reason = f"{type(exc).__name__}: {exc}"
             ep_name = ep.name
             if ep_name not in found:
-                family: EngineFamily = "qgpu" if "qgpu" in ep_name or "cuda" in ep_name or "hip" in ep_name else "rust"
+                family: EngineFamily = (
+                    "qgpu"
+                    if "qgpu" in ep_name or "cuda" in ep_name or "hip" in ep_name
+                    else "rust"
+                )
                 device: DeviceKind = (
                     "cuda"
                     if "cuda" in ep_name

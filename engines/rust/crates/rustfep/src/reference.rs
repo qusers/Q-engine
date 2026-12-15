@@ -15,7 +15,7 @@ pub fn repository_root() -> PathBuf {
 ///
 /// Checks `RUSTFEP_REFERENCE`, then `Q_FIXTURES_DIR`, before falling back to
 /// `<repo>/reference/system`.
-fn fixtures_root() -> PathBuf {
+pub fn fixtures_root() -> PathBuf {
     for var in ["RUSTFEP_REFERENCE", "Q_FIXTURES_DIR"] {
         if let Some(dir) = std::env::var_os(var)
             && !dir.is_empty()

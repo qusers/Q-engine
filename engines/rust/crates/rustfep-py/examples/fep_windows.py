@@ -8,6 +8,7 @@ Each "# %%" block is one notebook cell.
 """
 
 # %% Setup: a folder with a topology, an FEP file and a qdyn input
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -18,7 +19,11 @@ import numpy as np
 import rustfep
 
 repo = Path(__file__).resolve().parents[3]
-system = repo / "reference" / "system"
+system = Path(
+    os.environ.get("RUSTFEP_REFERENCE")
+    or os.environ.get("Q_FIXTURES_DIR")
+    or (repo / "reference" / "system")
+)
 work = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(tempfile.mkdtemp(prefix="rustfep_"))
 work.mkdir(parents=True, exist_ok=True)
 shutil.copy(system / "benzene_arithmetic_synthetic.top", work / "system.top")
@@ -28,7 +33,6 @@ shutil.copy(system / "qdyn/vacuum_seed/run.inp", work / "eq.inp")
 # Threads and the fast/exact mode are process-wide: set them before the first run
 # (or use RUSTFEP_THREADS / RUSTFEP_FAST, which take precedence). The default mode is the
 # `rustfep qdyn` default.
-import os
 if "RUSTFEP_THREADS" not in os.environ:
     rustfep.set_threads(1)
 

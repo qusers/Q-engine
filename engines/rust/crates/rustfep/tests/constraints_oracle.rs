@@ -51,9 +51,7 @@ fn scratch_in(prefix: &str, name: &str) -> PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     for f in ["system.top", "system.fep", "restart.re"] {
         let rel = format!("constraints/{name}/{f}");
-        let path = rustfep::reference::repository_root()
-            .join("reference/system")
-            .join(&rel);
+        let path = rustfep::reference::fixtures_root().join(&rel);
         if path.is_file() {
             std::fs::copy(path, dir.join(f)).unwrap();
         }

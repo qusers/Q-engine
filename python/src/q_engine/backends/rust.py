@@ -340,10 +340,16 @@ class RustEngineAdapter:
                     replacements[field_name] = self._short_symlink(val, short_name)
 
             # Defer >80-char output files to Python-side handling
-            if cfg.final_file and len(try_format_inp_path(cfg.final_file, eff_wd)) > MAX_INP_PATH_LEN:
+            if (
+                cfg.final_file
+                and len(try_format_inp_path(cfg.final_file, eff_wd)) > MAX_INP_PATH_LEN
+            ):
                 deferred["final"] = eff_wd / Path(cfg.final_file).expanduser()
                 replacements["final_file"] = ""
-            if cfg.energy_file and len(try_format_inp_path(cfg.energy_file, eff_wd)) > MAX_INP_PATH_LEN:
+            if (
+                cfg.energy_file
+                and len(try_format_inp_path(cfg.energy_file, eff_wd)) > MAX_INP_PATH_LEN
+            ):
                 deferred["energy"] = eff_wd / Path(cfg.energy_file).expanduser()
                 replacements["energy_file"] = ""
             if (
