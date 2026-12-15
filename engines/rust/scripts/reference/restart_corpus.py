@@ -1,4 +1,4 @@
-"""Build the restart-file corpus (docs/overnight-plan.md, T1.3).
+"""Build the restart-file corpus.
 
 Requires the bendFEP-patched reference qdyn from qdyn_reference.py
 (build/qdyn/src/q6/qdyn) and the reader corpus (synthetic_pbc topology).

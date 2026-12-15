@@ -22,7 +22,7 @@ Cases:
 
   python3 scripts/bench/locked.py python3 scripts/reference/fire_fixtures.py
 
-With `fix` (docs/fire-fix.md, Part 2): the corrected FIRE of patched Q dev
+With `fix`: the corrected FIRE of patched Q dev
 (FIRE_REVISION + FIRE_FIX_PATCH, `fire_q_build.py <Q> fix` -> build/fire-fix/qfix_ref)
 into reference/system/fire_fix/, with one more case:
   na_water_fire_hshake   shake_solvent and shake_hydrogens on, no freeze, steps 0 (dumps)

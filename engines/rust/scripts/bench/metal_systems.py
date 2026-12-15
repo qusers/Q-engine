@@ -1,4 +1,4 @@
-"""The three benchmark systems of docs/metal-12x.md, all the relaxed
+"""The three Metal benchmark systems, all the relaxed
 thrombin sphere (thrombin.top, thrombin_relaxed.re, the relaxed-run input
 of thrombin_relaxed.json) with a campaign's output intervals (log block
 every 25 steps, energies every 10, trajectory every 100):
@@ -208,7 +208,7 @@ def input_text(system, steps, *, direction="fwd", seed=None):
             f"[lambdas]\n{neq_lam}\n\n[lambda_scaling]\nscaling_parameter         sigmoidal\nL_sigmoid                 8.0\n",
         )
     elif not system.startswith("linear"):
-        # T15's production input (scripts/neq/t15_provenance.py): Q dev's
+        # The T15 campaign's production input: Q dev's
         # constraint keys, which also select Q dev's constraint rules, as
         # the nonlinear soft-core requires (specifications/lincs-settle.md).
         sub("stepsize                  1.0", "stepsize                  2.0")

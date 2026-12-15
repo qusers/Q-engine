@@ -6,7 +6,7 @@ repairs against the same repairs in Fortran.
 Builds serial qdyn from `git archive <commit>` of the local Q checkout (Q dev
 74f4739c + the FIRE patch + reference/q6/watpol-repairs.patch) with 1ba96fe8
 reverted, as the constraint oracles do, into build/watpol-fix/. The third
-argument is the build directory left by docs/t13-kernel-check.md
+argument is the build directory of an earlier diagnostic run
 (`build/t13diag`): its unrepaired reverted Q dev build and its eq1 end state
 of edge 6e->1b (water leg, seed 14380) are reused.
 

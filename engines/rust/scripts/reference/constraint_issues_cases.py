@@ -1,4 +1,4 @@
-"""Q fixtures and evidence for the constraint issues (docs/constraints-issues.md).
+"""Q fixtures and evidence for the constraint issues #9, #10 and #11.
 
 Issue #9 (SETTLE reference):
 

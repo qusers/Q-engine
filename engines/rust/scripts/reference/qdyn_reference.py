@@ -806,10 +806,10 @@ def thrombin_dynamics(executable, q, name="thrombin_dynamics", steps=DYNAMICS_ST
     from Q's coordinates the smallest rc margin and within-shell theta gap;
     x, v, D at every DYNAMICS_SEGMENT steps (binary64). Checks at every step
     that the Python Q-arithmetic plan reproduces Q's shell state bitwise and
-    Q's water polarisation and radial energies (docs/thrombin-gate.md).
+    Q's water polarisation and radial energies.
 
     With `shake` (solvent, hydrogens, solute flags) in `extra`, also checked:
-    Q's constraint and degree-of-freedom counts against scripts/q_shake.py,
+    Q's constraint and degree-of-freedom counts against scripts/reference/q_shake.py,
     Q's step-0 coordinates against the replica's x-shaking of the topology
     coordinates, and at every step the replica's update (Berendsen factor,
     leap-frog, SHAKE, velocities) of Q's state against Q's next state, with
@@ -1046,7 +1046,7 @@ def thrombin_shake(executable, q):
     thrombin_dynamics(executable, q, "thrombin_separate_dynamics", CUTOFF_DYNAMICS_STEPS, SHAKE_SEPARATE)
 
 
-# Relaxed-run gate (docs/thrombin-gate.md, "Relaxed run extension"): a
+# Relaxed-run gate: a
 # shortened QligFEP relaxation in Q, then RELAXED_RUNS production runs of
 # RELAXED_STEPS steps from its restart file, all but the first with
 # velocities perturbed by RELAXED_PERTURBATION (relative, normal, seeded).

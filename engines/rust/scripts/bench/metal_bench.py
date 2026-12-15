@@ -1,9 +1,9 @@
-"""Speed benchmark of docs/metal-12x.md: CPU fast mode against the Metal
-path on the three systems of metal_systems.py.
+"""Speed benchmark: CPU fast mode against the Metal path on the three
+systems of metal_systems.py.
 
 Per-step time = (T(LONG) - T(SHORT)) / (LONG - SHORT) from two wall-clock
 runs; every round runs each configuration once in a rotated order; medians
-and ranges are reported, with the speed-ups the contract names. Beside it
+and ranges are reported, with the speed-ups. Beside it
 the wall time of the LONG run (start-up included) is kept per run.
 
   python3 scripts/bench/metal_bench.py --label NAME [--rounds 7]

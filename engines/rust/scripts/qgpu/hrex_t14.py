@@ -30,7 +30,7 @@ import numpy as np
 import rustfep
 from rustfep import _inp, hrex
 
-# rustFEP equilibrium water-leg reference values (PR B, docs/fep-two-pr.md):
+# rustFEP equilibrium water-leg reference values:
 # edge -> (mean_kcal, se_kcal), n = 5 replicates.
 FEP_TWO_PR_WATER = {
     "6a_6e": (-1.11, 0.26),

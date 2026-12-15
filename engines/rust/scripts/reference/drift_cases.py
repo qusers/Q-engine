@@ -1,5 +1,4 @@
-"""Energy-drift measurements for issue #11 (docs/constraints-issues.md, I11.1
-and I11.2).
+"""Energy-drift measurements for issue #11.
 
 The C8 system: Na+-benzene-water sphere (frozen fixture
 sphere/na_water_shake_constraints.top, no FEP file), polarisation off,

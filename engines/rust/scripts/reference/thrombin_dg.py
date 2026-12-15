@@ -1,5 +1,4 @@
-"""End-to-end thrombin free energy, Q against rustFEP (T7.6; criterion in
-docs/overnight-plan.md, written before evaluation).
+"""End-to-end thrombin free energy, Q against rustFEP (criterion T7.6).
 
 Protocol: solvated thrombin (thrombin.top, FEPm_thrombin.fep as
 thrombin_mid.fep, its restraints) with the relaxed-run settings frozen in
@@ -43,8 +42,8 @@ WORK = ROOT / "build/t76"
 QDYN = ROOT / "build/qdyn/src/q6/qdyn"
 QFEP = ROOT / "build/qdyn/src/q6/qfep"
 RUSTFEP = Path(os.environ.get("P6_EXE", ROOT / "target/release/rustfep"))
-# P6_SOURCE: commit an executable kept under build/ was built from
-# (docs/metal-12x.md); the checkout may have moved on since.
+# P6_SOURCE: commit an executable kept under build/ was built from; the
+# checkout may have moved on since.
 SOURCE = os.environ.get("P6_SOURCE")
 RESULT = ROOT / "docs/results/thrombin_dg.json"
 
@@ -262,7 +261,7 @@ def report(fast=False):
                       "sd_ok": (1 / 3) <= (sr / sq if sq else math.inf) <= 3}
     determinism = all(i["identical"] for i in identity)
     statistics_ok = all(stats[k]["mean_ok"] and stats[k]["sd_ok"] for k in ("bar", "zwanzig"))
-    summary = {"criterion": "T9.4 (d): fast mode, 4 threads (docs/overnight-plan.md)" if fast else "T7.6 (docs/overnight-plan.md)", "q_revision": REVISION, "platform": platform.platform(),
+    summary = {"criterion": "T9.4 (d): fast mode, 4 threads" if fast else "T7.6", "q_revision": REVISION, "platform": platform.platform(),
                "windows": WINDOWS, "steps_per_window": STEPS, "energy_interval": ENERGY, "kT": KT, "skip": SKIP,
                "replicas": rows, "identity_seed": IDENTITY_SEED, "identity": identity, "statistics": stats,
                "determinism_ok": determinism, "statistics_ok": statistics_ok, "met": determinism and statistics_ok}
@@ -325,7 +324,7 @@ def metal_report(hpc=False):
     stats = {name: {key: compare([r[key] for r in rows], [r[key] for r in ref], sd_range)
                     for key in ("bar", "zwanzig", "ti", "os")} for name, ref in refs.items()}
     met = all(stats[name][key]["mean_ok"] and stats[name][key]["sd_ok"] for name in refs for key in ("bar", "zwanzig"))
-    summary = {"criterion": "T10 (f) extended: Metal path against the habrok replicas (docs/metal.md)" if hpc
+    summary = {"criterion": "T10 (f) extended: Metal path against the x86-64 cluster replicas (docs/metal.md)" if hpc
                else "T10 (f): Metal path, 4 CPU threads (docs/metal.md)",
                "q_revision": REVISION, "platform": platform.platform(),
                "rustfep_commit": source, "executable_sha256": digest,
