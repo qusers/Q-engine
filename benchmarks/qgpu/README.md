@@ -1,6 +1,6 @@
 # QGPU Performance Benchmark Guide: CDK2 Example
 
-This guide explains how to benchmark QGPU with the CDK2 `eq5.inp` input using `benchmark-qgpu/main.py`. It measures runtime, throughput, and resource usage at different concurrency levels and generates an HTML report. Run the commands in Bash on Linux or WSL.
+This guide explains how to benchmark QGPU with the CDK2 `eq5.inp` input using `benchmarks/qgpu/main.py`. It measures runtime, throughput, and resource usage at different concurrency levels and generates an HTML report. Run the commands in Bash on Linux or WSL.
 
 ## Environment requirements
 
@@ -11,20 +11,19 @@ Prepare the following tools and make sure their commands are available in your t
 - **An NVIDIA GPU and driver**, with `nvidia-smi` available for resource monitoring.
 - **Git, CMake (3.24 or newer) and GNU Make**, for obtaining and compiling the code.
 
-This workflow uses QGPU's `bin/qdyn` for both the CPU baseline and GPU runs. It does not require a Fortran executable or Matplotlib.
+This workflow uses QGPU's `qdyn` binary for both the CPU baseline and GPU runs. It does not require a Fortran executable or Matplotlib.
 
 ## Getting the code and test data
 
-If you already followed the [CDK2 energy comparison guide](../test/QGPU_TESTING.md), reuse those repositories. Otherwise, clone them under the same parent directory:
+Clone the repository and the benchmark dataset under the same parent directory:
 
 ```bash
-git clone https://github.com/qusers/Q.git
+git clone https://github.com/qusers/Q-engine.git
 git clone https://github.com/goodstudyqaq/qligfepv2-BenchmarkExperiments.git
-cd Q
-git switch feature/qgpu
+cd Q-engine
 ```
 
-Run the remaining commands from the Q repository root.
+Run the remaining commands from the `Q-engine` repository root.
 
 ## 1. What the benchmark runs
 
@@ -46,14 +45,14 @@ python -m pip install psutil jinja2
 
 ### 2.2 Compiling QGPU
 
-From the Q repository root, run:
+From the `Q-engine` repository root, run:
 
 ```bash
-cmake -S src/core -B src/core/build -DCMAKE_CUDA_ARCHITECTURES=89 -DQDYN_SPFP=OFF -DQDYN_BUILD_TESTS=OFF
-cmake --build src/core/build --target move --parallel
+cmake -S engines/qgpu -B engines/qgpu/build -DCMAKE_CUDA_ARCHITECTURES=89 -DQDYN_SPFP=OFF -DQDYN_BUILD_TESTS=OFF
+cmake --build engines/qgpu/build --target move --parallel
 ```
 
-This builds `bin/qdyn` in double precision. `CMAKE_CUDA_ARCHITECTURES=89` matches an RTX 40-series GPU; set it for your target GPU (for example `80` for A100, `90` for H100). Use `-DQDYN_SPFP=ON` instead if you want to benchmark an SPFP build.
+This builds `engines/qgpu/build/bin/qdyn` in double precision. `CMAKE_CUDA_ARCHITECTURES=89` matches an RTX 40-series GPU; set it for your target GPU (for example `80` for A100, `90` for H100). Use `-DQDYN_SPFP=ON` instead if you want to benchmark an SPFP build.
 
 ## 3. CDK2 input files
 
@@ -83,9 +82,9 @@ The throughput calculation uses the actual `stepsize` in the input. For the orig
 From the Q repository root, run:
 
 ```bash
-python benchmark-qgpu/main.py \
+python benchmarks/qgpu/main.py \
   --input ../qligfepv2-BenchmarkExperiments/perturbations/experiment/cdk2_test/eq5.inp \
-  --bin ./bin/qdyn \
+  --bin ./engines/qgpu/build/bin/qdyn \
   --concurrency 1 2 4 8
 ```
 
@@ -96,9 +95,9 @@ The script runs the CPU baseline, then the selected GPU batches. Each process re
 To test 1, 2, 3, and 4 simultaneous GPU simulations, use:
 
 ```bash
-python benchmark-qgpu/main.py \
+python benchmarks/qgpu/main.py \
   --input ../qligfepv2-BenchmarkExperiments/perturbations/experiment/cdk2_test/eq5.inp \
-  --bin ./bin/qdyn \
+  --bin ./engines/qgpu/build/bin/qdyn \
   --max-processes 4
 ```
 

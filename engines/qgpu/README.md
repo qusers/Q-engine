@@ -1,9 +1,9 @@
 # QGPU core
 
-The CUDA/C++ molecular dynamics engine of Q (QGPU), with two front ends:
+The CUDA/C++ molecular dynamics engine of Q-engine (QGPU, licensed under `LGPL-2.1-or-later`; see `LICENSE`), with two front ends:
 
 - `qdyn`, the command-line program. It runs one Q `.inp` file, like Fortran Q's `qdyn`.
-- `qgpu`, a Python package. It loads a system once and runs many stages in one process, without `.inp` files.
+- `q-engine-cuda12` (Python import package `qgpu`), a Python package that registers the `q_engine.backends` entry point and runs many stages in one process without `.inp` files.
 
 Input settings and their defaults follow Fortran Q6 (`src/q6/md.f90`).
 
@@ -31,26 +31,26 @@ Input settings and their defaults follow Fortran Q6 (`src/q6/md.f90`).
 Run the commands from the repository root.
 
 ```bash
-cmake -S src/core -B src/core/build -DCMAKE_CUDA_ARCHITECTURES=89 -DQDYN_SPFP=OFF -DQDYN_BUILD_TESTS=OFF
+cmake -S engines/qgpu -B engines/qgpu/build -DCMAKE_CUDA_ARCHITECTURES=89 -DQDYN_SPFP=OFF -DQDYN_BUILD_TESTS=OFF
 ```
 
 ```bash
-cmake --build src/core/build --target move --parallel
+cmake --build engines/qgpu/build --target move --parallel
 ```
 
-This builds `qdyn` and copies it to `bin/qdyn`.
+This builds `qdyn` and copies it to `engines/qgpu/build/bin/qdyn` (override with `-DOUT_BIN_DIR=...`).
 
 - The first command (configure) is only needed once, or after changing an option.
 - After editing code, rerun only the second command. It recompiles just what changed.
 
-For SPFP, use a separate build folder and run the binary from there. The `move` target always writes `bin/qdyn`, so building it here would replace the double-precision binary.
+For SPFP, use a separate build folder and run the binary from there.
 
 ```bash
-cmake -S src/core -B src/core/build_spfp -DCMAKE_CUDA_ARCHITECTURES=89 -DQDYN_SPFP=ON -DQDYN_BUILD_TESTS=OFF
+cmake -S engines/qgpu -B engines/qgpu/build_spfp -DCMAKE_CUDA_ARCHITECTURES=89 -DQDYN_SPFP=ON -DQDYN_BUILD_TESTS=OFF
 ```
 
 ```bash
-cmake --build src/core/build_spfp --target qdyn --parallel
+cmake --build engines/qgpu/build_spfp --target qdyn --parallel
 ```
 
 ### Options
@@ -68,7 +68,7 @@ CUDA code is compiled with `--fmad=false`, in both `qdyn` and the Python modules
 ## Running `qdyn`
 
 ```bash
-bin/qdyn --gpu eq1.inp > eq1.log
+engines/qgpu/build/bin/qdyn --gpu eq1.inp > eq1.log
 ```
 
 - Without `--gpu`, the CPU implementation is used.
@@ -79,12 +79,13 @@ bin/qdyn --gpu eq1.inp > eq1.log
 ### Install
 
 ```bash
-cd src/core/python && CMAKE_BUILD_PARALLEL_LEVEL=16 python -m pip install .
+cd engines/qgpu/python && CMAKE_BUILD_PARALLEL_LEVEL=16 python -m pip install .
 ```
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `QGPU_CUDA_ARCH` | `89` | GPU architecture, as `CMAKE_CUDA_ARCHITECTURES` above |
+| `QGPU_CUDA_ARCH` | `89` (or `70;75;80;86;89;90` when `QGPU_RELEASE_WHEEL=1`) | GPU architecture(s), as `CMAKE_CUDA_ARCHITECTURES` above |
+| `QGPU_RELEASE_WHEEL` | unset | Set to `1` for multi-architecture release wheels (`70;75;80;86;89;90`) when `QGPU_CUDA_ARCH` is unset |
 | `QGPU_PRECISIONS` | `double,spfp` | Which modules to build. `double` alone halves the build time. |
 | `CMAKE_BUILD_PARALLEL_LEVEL` | `4` | Parallel compile jobs |
 
@@ -157,5 +158,5 @@ result.q_energy                                         # (frames, states): the 
 Configure with `QDYN_BUILD_TESTS=ON` (the default), build, then run:
 
 ```bash
-ctest --test-dir src/core/build --output-on-failure
+ctest --test-dir engines/qgpu/build --output-on-failure
 ```

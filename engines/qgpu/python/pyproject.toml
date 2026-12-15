@@ -8,11 +8,15 @@ requires = [
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "qgpu"
+name = "q-engine-cuda12"
 version = "0.1.0"
 description = "Python interface to the QGPU molecular dynamics engine"
+license = { text = "LGPL-2.1-or-later" }
 requires-python = ">=3.10"
-dependencies = []
+dependencies = ["numpy>=1.24"]
+
+[project.entry-points."q_engine.backends"]
+qgpu = "qgpu._q_engine_backend:get_backends"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

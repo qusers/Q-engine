@@ -93,7 +93,7 @@ set_target_properties(qdyn PROPERTIES
     CUDA_RUNTIME_LIBRARY Shared
 )
 
-set(OUT_BIN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../bin")
+set(OUT_BIN_DIR "${CMAKE_CURRENT_BINARY_DIR}/bin" CACHE PATH "Output directory for the move target")
 
 add_custom_target(move
     COMMAND ${CMAKE_COMMAND} -E make_directory "${OUT_BIN_DIR}"

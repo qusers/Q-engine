@@ -32,7 +32,7 @@ from benchmark_input import ns_per_day, read_inp_settings, stage_inp_input
 def default_collect_out(label):
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     safe_label = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in label)
-    return ROOT / "benchmark-qgpu" / "results" / f"{stamp}_{safe_label}_nsday"
+    return ROOT / "benchmarks" / "qgpu" / "results" / f"{stamp}_{safe_label}_nsday"
 
 
 def prepare_from_test(args, out_dir):

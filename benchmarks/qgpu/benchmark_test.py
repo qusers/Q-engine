@@ -22,7 +22,7 @@ matplotlib.use("Agg")
 from matplotlib import pyplot as plt
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 
 sys.path.insert(0, str(ROOT / "test"))
 
@@ -76,14 +76,16 @@ def resolve_qgpu_bin(path):
         return candidate
 
     for candidate in (
+        ROOT / "engines" / "qgpu" / "build" / "bin" / "qdyn",
+        ROOT / "engines" / "qgpu" / "build" / "qdyn",
+        ROOT / "engines" / "qgpu" / "qdyn",
         ROOT / "bin" / "qdyn",
-        ROOT / "src" / "core" / "build" / "qdyn",
-        ROOT / "src" / "core" / "qdyn",
     ):
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
     raise FileNotFoundError(
-        "QGPU binary not found. Expected bin/qdyn, src/core/build/qdyn, or src/core/qdyn, "
+        "QGPU binary not found. Expected engines/qgpu/build/bin/qdyn, "
+        "engines/qgpu/build/qdyn, engines/qgpu/qdyn, or bin/qdyn, "
         "or pass --qgpu-bin."
     )
 
@@ -494,7 +496,7 @@ def plot_summary_csv(args):
 def default_out_dir(test_names):
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     label = test_names[0] if len(test_names) == 1 else "multi"
-    return ROOT / "benchmark-qgpu" / "results" / f"{stamp}_{label}"
+    return ROOT / "benchmarks" / "qgpu" / "results" / f"{stamp}_{label}"
 
 
 def parse_args():

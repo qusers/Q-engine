@@ -1,9 +1,13 @@
+import os
 from pathlib import Path
 import time
 
 from qgpu import Config, Engine
 
-INPUT = Path("~/code/qligfepv2-BenchmarkExperiments-shen/perturbations/experiment/cdk2_test/eq5.inp")
+INPUT = (
+    Path(os.environ.get("QGPU_BENCHMARK_DIR", "qligfepv2-BenchmarkExperiments"))
+    / "perturbations/experiment/cdk2_test/eq5.inp"
+)
 
 config = Config.from_inp(INPUT.expanduser())
 
