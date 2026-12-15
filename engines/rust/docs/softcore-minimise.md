@@ -14,7 +14,7 @@ campaign needs it (user, 2026-11-23: test it).
 
 Q `feature/softcore-charge-changing` `998f7498` (`SOFTCORE_REVISION`) plus
 the two local patches, as local branch `softcore-firefix` (`2128a7fd`,
-worktree `/Users/davidararipe/projects/Q-softcore-firefix`; **not pushed**,
+worktree `<path-to-Q-softcore-firefix>`; **not pushed**,
 user): the FIRE constraint projection (`3932ff16`, cherry-picked cleanly)
 and the water-polarisation repairs (`4568cb49`, cherry-picked cleanly). The
 branch itself already keeps the minimiser out of the polarisation
@@ -24,7 +24,7 @@ rustFEP clears the sums afterwards, docs/watpol-minimize.md).
 ## Criterion (written before the first run)
 
 `python3 scripts/reference/softcore_minimise_check.py
-/Users/davidararipe/projects/Q-softcore-firefix 2128a7fd`: the
+$Q_REPO 2128a7fd`: the
 charge-changing Na⁺/benzene/water fixture at λ 0.5 with foreign lambdas,
 `minimize on` (at most 200 minimiser steps) and 120 MD steps of 1 fs, for
 Gapsys and Beutler × {LINCS + SETTLE, strict SHAKE} × {FIRE, steepest

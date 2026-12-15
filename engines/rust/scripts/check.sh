@@ -32,7 +32,7 @@ step_clippy() {
     locked cargo clippy --workspace --all-targets -- -D warnings
     # rustfep-py is its own workspace (built by maturin; docs/python-api.md),
     # so --workspace above does not reach it. Shares target/ to save disk.
-    locked cargo clippy --manifest-path "$py_manifest" --target-dir target --all-targets -- -D warnings
+    locked cargo clippy --manifest-path "$py_manifest" --target-dir "${CARGO_TARGET_DIR:-target}" --all-targets -- -D warnings
 }
 step_fixtures() { python3 scripts/reference/verify_fixtures.py; }
 step_debug() {

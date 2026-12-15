@@ -11,16 +11,32 @@ pub fn repository_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// Path to a fixture under `reference/system/`.
+/// Base directory for regenerated Q reference fixtures.
+///
+/// Checks `RUSTFEP_REFERENCE`, then `Q_FIXTURES_DIR`, before falling back to
+/// `<repo>/reference/system`.
+fn fixtures_root() -> PathBuf {
+    for var in ["RUSTFEP_REFERENCE", "Q_FIXTURES_DIR"] {
+        if let Some(dir) = std::env::var_os(var)
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir);
+        }
+    }
+    repository_root().join("reference/system")
+}
+
+/// Path to a fixture under the Q reference fixture root (`RUSTFEP_REFERENCE`,
+/// `Q_FIXTURES_DIR`, or `reference/system/`).
 ///
 /// # Panics
 ///
 /// If the file does not exist, with instructions to regenerate fixtures.
 pub fn fixture(relative: &str) -> PathBuf {
-    let path = repository_root().join("reference/system").join(relative);
+    let path = fixtures_root().join(relative);
     assert!(
         path.is_file(),
-        "missing Q reference fixture {}; regenerate with \
+        "missing Q reference fixture {}; set RUSTFEP_REFERENCE / Q_FIXTURES_DIR or regenerate with \
          `python3 scripts/reference/qdyn_reference.py <Q checkout> [thrombin|relaxed]` \
          and check with `python3 scripts/reference/verify_fixtures.py` (see README)",
         path.display()

@@ -1,8 +1,8 @@
 """QGPU c783d270 production softcore lookup (binary64, offsets in angstrom^6).
 
 Adapted from Q qatom.f90, Copyright (c) 2017 Johan Aqvist, John Marelius,
-Shina Caroline Lynn Kamerlin and Paul Bauer; GPLv3, see
-reference/q6/LICENSE.
+Shina Caroline Lynn Kamerlin and Paul Bauer; LGPL-2.1-or-later, see
+engines/rust/LICENSE.
 
 No simulation/pair-list parsing is implied by read_fep_parameters: it reads
 only the fields needed here and intentionally leaves other FEP sections alone.

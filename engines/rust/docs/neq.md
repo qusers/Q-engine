@@ -76,7 +76,7 @@ after every context reset, and keep its Status section and
 ## Rules
 
 - Everything runs on Hábrók via Slurm (`docs/vps-habrok.md`). No builds,
-  tests or benchmarks run on the VPS. Use `H=/scratch/p289890/rustfep_dg`,
+  tests or benchmarks run on the VPS. Use `H=$SCRATCH/rustfep_dg`,
   with the shared caches `$H/cargo`, `$H/rustup` and `$H/vps-wheels`.
 - **File count:** code goes over as one overwritten bundle (`$H/neq.bundle`)
   and is fetched into the shared checkout. Job scripts are taken from a

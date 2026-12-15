@@ -167,7 +167,7 @@ Criteria:
   `restraints_oracle` on unmodified frames.
 - **S3 Fortran.** The same repair, and the polarisation reset after
   steepest descent as the default, on the local Q branch in
-  `/Users/davidararipe/projects/Q-firefix` (user: no PR to qusers/Q). With
+  `<path-to-Q-firefix>` (user: no PR to qusers/Q). With
   both, rustFEP exact mode and that Q are compared bit for bit on a
   turned-water case and on a minimisation run; the outcome is reported.
 
@@ -189,7 +189,7 @@ expression is accurate to about 1e-6).
 - **S2 met:** `scripts/check.sh fmt clippy debug release python`, all ok;
   no oracle changed (none has a shell water within 1e-4 rad of radial).
 - **S3 met:** both repairs are in the local Q checkout
-  `/Users/davidararipe/projects/Q-firefix` (commit `4568cb49` on
+  `<path-to-Q-firefix>` (commit `4568cb49` on
   `fix/fire-constraint-projection`, not pushed; exported as
   `reference/q6/watpol-repairs.patch`, which applies on top of the FIRE
   patch). In Fortran the reset after steepest descent is unconditional (no
