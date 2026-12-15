@@ -103,7 +103,6 @@ Tests (criteria P2–P10; builds the release CLI and extension first):
 python3 scripts/bench/locked.py scripts/python/test.sh              # all but the slow tests
 python3 scripts/bench/locked.py scripts/python/test.sh -m slow      # solvated thrombin
 RUSTFEP_THREADS=4 python3 scripts/bench/locked.py scripts/python/test.sh
-scripts/python/cli_identity.sh                                      # P1: CLI unchanged vs 82738c6
 ```
 
 ## Usage
@@ -306,7 +305,7 @@ Evidence commands are in Install; logs were kept outside git
 
 | Criterion | Status | Evidence |
 |---|---|---|
-| P1 CLI unchanged | met | `scripts/python/cli_identity.sh 82738c6 fb6611a`: `.en`, `.dcd`, restart files and logs (timing line removed) identical for vacuum seed, vacuum restart, thrombin (100 steps, polarisation, restraints) and the periodic NPT driver; `cargo test --release --workspace` green (75 passed, 15 ignored as before). The `--ignored` long oracles were not rerun; the thrombin and periodic CLI outputs are covered by the byte comparison. |
+| P1 CLI unchanged | met | a CLI identity script (not imported; its base revision is not in this history): `.en`, `.dcd`, restart files and logs (timing line removed) identical for vacuum seed, vacuum restart, thrombin (100 steps, polarisation, restraints) and the periodic NPT driver; `cargo test --release --workspace` green (75 passed, 15 ignored as before). The `--ignored` long oracles were not rerun; the thrombin and periodic CLI outputs are covered by the byte comparison. |
 | P2 One run | met | `test_single_run_matches_cli` (vacuum seed/restart, pbc NPT, thrombin): files and run log identical |
 | P3 Continuation | met | `test_continuation_matches_cli_chain` (vacuum, pbc NPT with MC volume moves carrying the box, thrombin carrying `theta_corr`): 3 runs with lambda and step changes = 3 chained CLI runs, all files identical |
 | P4 Energies in memory | met | `test_energies_equal_energy_file`, `test_energies_in_memory_without_file` |
@@ -326,7 +325,7 @@ variable (`45390ac`).
 After merging PR #3 (`cb2a4b5`) and moving the table onto
 `rustfep::energy_table` (`5dd44d9`), everything was rerun on `5dd44d9`:
 `cargo test --release --workspace` 85 passed, 15 ignored at
-`RUSTFEP_THREADS=1` and `=4`; `scripts/python/cli_identity.sh 82738c6 HEAD`
+`RUSTFEP_THREADS=1` and `=4`; the CLI identity comparison against `82738c6`
 all 28 files identical; Python suite 22 passed at `RUSTFEP_THREADS=1` and
 `=4` (slow thrombin tests included); fmt and clippy `-D warnings` clean on
 both crates. P5 now also checks Q dev mode: `rustfep.qfep()` equals

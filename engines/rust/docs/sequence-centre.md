@@ -144,22 +144,9 @@ are reported, not exclusions. T16 counts all steps in a batch even
 if the CPU replayed that batch. The step count establishes GPU-only
 production only if the production rollback count is also zero.
 
-To reproduce the corrected arm, use a separate checkout at `7103da1`
-and a private Metal Python build as in `scripts/bench/t16_setup.sh`.
-Use the original `build/t15/setup_sc2/1.water` inputs (including the
-stage scripts) in that checkout. Start with a new table. Each
-invocation holds the machine lock for one replica.
-
-```sh
-export RUSTFEP_METAL=1 RUSTFEP_THREADS=4 RUSTFEP_FAST=1
-for rep in 1 2 3 4 5; do
-  for edge in FEP_1a_1c FEP_6a_6e; do
-    python3 scripts/bench/locked.py build/t15/venv/bin/python \
-      scripts/bench/t16_metal_campaign.py run --table build/t15/centre_water.csv \
-      --only 1.water "$edge" "$rep"
-  done
-done
-```
+The corrected arm was run from a separate checkout with a private Metal
+Python build; the campaign driver scripts were not imported into this
+repository.
 
 ### Water-leg results
 
@@ -188,8 +175,6 @@ results table (not imported into this repository) recorded the inputs and
 module digest per replica. Its module came from `7103da1`, not the
 later integration candidate.
 
-The analysis was made with `scripts/bench/sequence_centre_eval.py`, which
-prints every replica, overlap count and rollback count in both arms. Its
-inputs, the control table (read from `2ae13a6` on the Metal branch) and
-the corrected table, were not imported into this repository, so the
-analysis cannot be rerun from this tree.
+The analysis script and its inputs (the control table and the corrected
+table) were not imported into this repository, so the analysis cannot be
+rerun from this tree.
