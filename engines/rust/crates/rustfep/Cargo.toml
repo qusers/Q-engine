@@ -23,7 +23,8 @@ rayon = "1.12"
 #
 # `sealed-t15` compiles two harness-only tests (`md::exterior_tests` and
 # `md::qw_replay_tests`, `sealed_t15_matches_scalar`) that read a sealed T15
-# restart passed in by the Hábrók job; no code outside tests depends on it.
+# restart passed in by a cluster job script that is not in this repository;
+# no code outside tests depends on it.
 [features]
 sealed-t15 = []
 metal = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal"]

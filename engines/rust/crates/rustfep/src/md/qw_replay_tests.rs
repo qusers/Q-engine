@@ -435,7 +435,8 @@ fn method_thread_mode_source_and_foreign_exclusions() {
     });
 }
 
-// Needs a sealed T15 restart that only the Hábrók harness provides, so it is
+// Needs a sealed T15 restart that only an external cluster harness (not in
+// this repository) provides, so it is
 // compiled only with the `sealed-t15` feature (not in `scripts/check.sh`).
 #[cfg(feature = "sealed-t15")]
 #[test]
