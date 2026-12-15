@@ -1,0 +1,22 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "q-engine"
+version = "0.1.0"
+description = "Unified engine-agnostic Python frontend for Q-engine molecular dynamics"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+rust = ["q-engine-rust==0.1.0"]
+cuda = ["q-engine-cuda12==0.1.0"]
+rocm = ["q-engine-rocm==0.1.0"]
+analysis = ["pandas>=2.0"]
+test = ["pytest>=8"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/q_engine"]
