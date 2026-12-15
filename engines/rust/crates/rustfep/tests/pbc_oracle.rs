@@ -1,13 +1,13 @@
-//! Criterion T7.5a (docs/overnight-plan.md): periodic box, NVT, no LRF,
-//! against Q main (scripts/reference/pbc_cases.py): Q's test ligand in a
-//! TIP3P box built by Q's qprep; geometric (SPC, with and without
-//! switching atoms), arithmetic and three-atom variants, and the geometric
-//! case with LRF (T7.5b). T7.5c: constant pressure (`MC_volume` every 5
-//! steps; geometric, with LRF, arithmetic, and from a restart where
-//! `pressure_seed` seeds Q's generator), `control_box` (22 Å) and a restart
-//! box of 22 Å (both keep the topology's `inv_boxl`, as Q): every volume
-//! move's box, potentials, ΔW and decision bit-identical to Q's
-//! (`RUSTFEP_MCV` records from reference/q6/rustfep-mcvolume.patch).
+//! Periodic box, NVT, no LRF, against Q main (scripts/reference/pbc_cases.py):
+//! Q's test ligand in a TIP3P box built by Q's qprep; geometric (SPC, with and
+//! without switching atoms), arithmetic and three-atom variants, and the
+//! geometric case with LRF. T7.5c: constant pressure (`MC_volume` every
+//! 5 steps; geometric, with LRF, arithmetic, and from a restart where
+//! `pressure_seed` seeds Q's generator), `control_box` (22 Å) and a restart box
+//! of 22 Å (both keep the topology's `inv_boxl`, as Q): every volume move's
+//! box, potentials, ΔW and decision bit-identical to Q's
+//! (`RUSTFEP_MCV` records from reference/q6/rustfep-mcvolume.patch, which
+//! is not in this repository; see reference/PROVENANCE.md).
 
 use rustfep::md::System;
 use rustfep::reference::fixture;

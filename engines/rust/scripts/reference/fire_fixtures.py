@@ -1,4 +1,4 @@
-"""Fixtures of the FIRE port (docs/fire-minimiser.md, Part 2, P1-P3).
+"""Fixtures of the FIRE port (specifications/fire-minimiser.md, Part 2, P1-P3).
 
 Runs Q dev (FIRE_REVISION, built from `git archive` by
 `fire_q_build.py <Q> ref` into build/fire/qdev_ref: 1ba96fe8, Q dev's bonded
@@ -22,7 +22,7 @@ Cases:
 
   python3 scripts/bench/locked.py python3 scripts/reference/fire_fixtures.py
 
-With `fix` (docs/fire-fix.md, Part 2): the corrected FIRE of patched Q dev
+With `fix`: the corrected FIRE of patched Q dev
 (FIRE_REVISION + FIRE_FIX_PATCH, `fire_q_build.py <Q> fix` -> build/fire-fix/qfix_ref)
 into reference/system/fire_fix/, with one more case:
   na_water_fire_hshake   shake_solvent and shake_hydrogens on, no freeze, steps 0 (dumps)

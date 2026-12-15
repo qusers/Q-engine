@@ -1,6 +1,6 @@
-//! Criterion T5.1 (docs/overnight-plan.md): leap-frog + Berendsen runs from
-//! Q's own frame 0 track Q's trajectory (positions/velocities within 1e-9,
-//! energies within 1e-9·(1+|E|)) at every dumped step.
+//! Leap-frog + Berendsen runs from Q's own frame 0 track Q's trajectory
+//! (positions/velocities within 1e-9, energies within 1e-9·(1+|E|)) at every
+//! dumped step.
 
 #[path = "support/q_main_shake.rs"]
 mod q_main_shake;

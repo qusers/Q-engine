@@ -1,8 +1,9 @@
-"""Build the qdyn-input oracle corpus (docs/overnight-plan.md, T1.2).
+"""Build the qdyn-input oracle corpus.
 
 Builds the reference qdyn from `git archive` of the pinned Q revision with
 bendFEP's reference/q6/qdyn.patch (unchanged) and then
-reference/q6/rustfep-input.patch, into build/qdyn-input. With
+reference/q6/rustfep-input.patch (neither patch is in this repository; see
+reference/PROVENANCE.md), into build/qdyn-input. With
 RUSTFEP_INPUT_DUMP set, that qdyn runs Q's own `initialize`, writes the
 resulting settings and stops (see the patch). For every tracked `*.inp` file
 and every synthetic case it writes:

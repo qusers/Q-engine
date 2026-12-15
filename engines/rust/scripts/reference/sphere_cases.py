@@ -29,6 +29,9 @@ reference/system/sphere/<case>.{json,f64,top,fep} and
 <case>_driver.{inp,en,re} (plus extra input files).
 
 Usage: python3 scripts/reference/sphere_cases.py /absolute/path/to/Q
+
+The Q patches under reference/q6/ are not in this repository; see
+reference/PROVENANCE.md.
 """
 import json
 from pathlib import Path

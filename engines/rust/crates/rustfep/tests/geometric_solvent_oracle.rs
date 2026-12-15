@@ -1,6 +1,6 @@
-//! Criteria T4.1b and T4.4 (docs/overnight-plan.md): geometric-rule solvent
-//! kernels (SPC water and three-atom solvent) against Q main, on Na+ and
-//! benzene in a water sphere (scripts/reference/solvent_cases.py).
+//! Geometric-rule solvent kernels (SPC water and three-atom solvent) against Q
+//! main, on Na+ and benzene in a water sphere
+//! (scripts/reference/solvent_cases.py).
 //! (1) Static, on every dumped frame: list sizes, pw/ww energies, DPW/DWW,
 //!     per-state Q-water energies and the total gradient.
 //! (2) Dynamics from Q's frame 0: positions, velocities and energies track

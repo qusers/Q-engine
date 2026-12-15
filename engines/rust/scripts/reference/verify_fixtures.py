@@ -1,15 +1,19 @@
 """Check regenerated reference fixtures against reference/fixtures.sha256.
 
 Usage: python3 scripts/reference/verify_fixtures.py
+The fixture root is found as by rustfep::reference: $RUSTFEP_REFERENCE, then
+$Q_FIXTURES_DIR (the first that is set and not empty), then reference/system/.
 Exit status 0 only if every listed file exists and matches, and no unlisted
-file is present under reference/system/ (except the build copies in q6/).
+file is present under the fixture root (except the build copies in q6/).
 """
 import hashlib
+import os
 from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-SYSTEM = ROOT / "reference/system"
+SYSTEM = next((Path(d) for d in (os.environ.get(v) for v in ("RUSTFEP_REFERENCE", "Q_FIXTURES_DIR"))
+               if d), ROOT / "reference/system")
 
 
 def main():

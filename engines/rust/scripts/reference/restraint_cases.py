@@ -25,6 +25,9 @@ The T6.2 build alone applies sequence-centre.patch to Q's p_restrain
 after the dump patch (docs/sequence-centre.md). No other terms change.
 
 Usage: python3 scripts/reference/restraint_cases.py /absolute/path/to/Q
+
+The Q patches under reference/q6/ are not in this repository; see
+reference/PROVENANCE.md.
 """
 import json
 from pathlib import Path

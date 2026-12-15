@@ -36,6 +36,9 @@ from a steps-0 run, and whether the MD completes), and Q dev's unpatched
 FIRE on the Na `_h` sets.
 
   python3 scripts/bench/locked.py python3 scripts/reference/minconstr_cases.py
+
+The Q patches under reference/q6/ are not in this repository; see
+reference/PROVENANCE.md.
 """
 import hashlib
 import json

@@ -1,11 +1,11 @@
-//! Criterion C of docs/t13-kernel-check.md: fast against exact mode at
-//! one campaign frame, policy A of `tests/fast_mode.rs` (same bounds).
+//! Fast against exact mode at one campaign frame, policy A of
+//! `tests/fast_mode.rs` (same bounds).
 //!
 //! `cargo run --release --example t13_fast_static -- DIR RESTART`
 //! (DIR holds `run.inp` and the files it names; RESTART is the frame).
 //! With a third argument `singularity` it instead compares exact mode with
-//! and without Q dev's bonded singularity handling (`1ba96fe8`, criterion
-//! B): the largest gradient difference and the bonded energy differences.
+//! and without Q dev's bonded singularity handling (`1ba96fe8`): the
+//! largest gradient difference and the bonded energy differences.
 //! With `qdump DUMP` it compares exact mode's first force call at Q's dumped
 //! coordinates (`X` of the first `STEP` of a `BENDFEP_DUMP` dump) with Q's `D`.
 use rustfep::input;

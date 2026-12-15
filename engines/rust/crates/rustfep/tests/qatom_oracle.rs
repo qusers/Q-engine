@@ -1,7 +1,7 @@
-//! Criterion T7.1 (docs/overnight-plan.md): Q-atom options against Q main
-//! on Na+ and benzene in water (scripts/reference/qatom_cases.py): a small
-//! q_atom cut-off with both Q-ordinary list variants, library LJ for the Q
-//! atom (no [change_atoms]) and polar (type-2) LJ pairs.
+//! Q-atom options against Q main on Na+ and benzene in water
+//! (scripts/reference/qatom_cases.py): a small q_atom cut-off with both
+//! Q-ordinary list variants, library LJ for the Q atom (no [change_atoms]) and
+//! polar (type-2) LJ pairs.
 //! (1) Static, on every dumped frame: list sizes, pw/ww energies, DPW/DWW,
 //!     per-state Q-water energies and the total gradient.
 //! (2) Dynamics from Q's frame 0: positions, velocities and energies track

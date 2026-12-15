@@ -1,4 +1,4 @@
-"""Evidence for issue #10 (docs/constraints-issues.md, I10.1 and I10.2): Q dev's
+"""Evidence for issue #10: Q dev's
 LINCS fails on `constraints/default_h_hh` (both FEP constraints appended).
 
 Runs the frozen inputs of `reference/system/constraints/default_h_hh` (and,
@@ -20,6 +20,9 @@ message, the LINCS echo, and the last energy summary step. Writes
 reference/system/constraints-issues/lincs_hh.json.
 
 Usage: python3 scripts/reference/lincs_issue_cases.py /absolute/path/to/Q
+
+The Q patches under reference/q6/ are not in this repository; see
+reference/PROVENANCE.md.
 """
 import hashlib
 import io

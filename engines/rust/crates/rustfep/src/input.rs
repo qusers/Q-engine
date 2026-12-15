@@ -26,7 +26,8 @@
 //! the same fields); otherwise as Q main.
 //!
 //! Values that Q leaves unset are `None`. The canonical dump writes them
-//! as the oracle's sentinels (see `reference/q6/rustfep-input.patch`).
+//! as the oracle's sentinels (see `reference/q6/rustfep-input.patch`, not in
+//! this repository; reference/PROVENANCE.md).
 
 use crate::fortran::{self, Records};
 use crate::prmfile::{PrmFile, first_int, first_real8, fstr};
@@ -237,7 +238,7 @@ pub struct QdynInput {
     /// unpatched Q.
     pub min_reset_wpol: bool,
     /// rustFEP's `[MD] lincs_reproject_restart` (default **off**; a deliberate
-    /// deviation from Q `dev`, docs/metal-restart-continuity.md): re-run
+    /// deviation from Q `dev`): re-run
     /// `initialize_lincs_positions` (`1e-12` Gauss–Seidel projection) on a
     /// continuation restart even when the restart coordinates already satisfy
     /// LINCS's step tolerance (`1e-6`). `on` reproduces Q `dev`'s restart
@@ -544,13 +545,14 @@ pub fn parse(text: &str) -> R<QdynInput> {
     q.minimize = flag(&mut prm, "minimize", false, false)?;
     q.min_reset_wpol = flag(&mut prm, "minimize_reset_polarisation", true, true)?;
     q.lincs_reproject_restart = flag(&mut prm, "lincs_reproject_restart", false, true)?;
-    // The opt-in `fire_corrected` of an unmerged rustFEP branch: FIRE is now
-    // always corrected, so the key is rejected rather than silently ignored
-    // (docs/fire-fix.md, Part 2).
+    // `fire_corrected` was an opt-in key of an unmerged rustFEP branch. FIRE
+    // now always uses the corrected projection (defects D1-D3 of
+    // specifications/fire-minimiser.md), so the key is rejected rather than
+    // silently ignored.
     if prm.string_by_key("fire_corrected", 80).is_some() {
         return err(
             "fire_corrected was removed: minimize_method FIRE always uses exact \
-             constraint projection (docs/fire-fix.md)",
+             constraint projection",
         );
     }
     if q.minimize {

@@ -477,8 +477,8 @@ impl BondedTerms {
 
     /// `torsion(istart, iend)` over `range` (evaluated last to first).
     ///
-    /// Two shortcuts that keep every bit of the result
-    /// (docs/perf-torsion.md): a term on the same four atoms as the term
+    /// Two shortcuts that keep every bit of the result: a term on the same
+    /// four atoms as the term
     /// evaluated just before it (another multiplicity of the same
     /// dihedral) reuses that term's geometry and gradient factors, and a
     /// term with a zero force constant is skipped (it adds `+0.0` to the
@@ -642,7 +642,7 @@ impl BondedTerms {
             let dv = if periodic {
                 // At a cosine gap ≤ ε^(1/4), 1/|sin φ| magnifies roundoff
                 // at least 64-fold. Use Q's same rounded φ for the phase
-                // and the gradient denominator (docs/fast-benzene.md).
+                // and the gradient denominator.
                 if algebraic && 1.0 - g.scp.abs() <= f64::EPSILON.sqrt().sqrt() {
                     g.azimuth = Azimuth::Libm(g.phi());
                 }

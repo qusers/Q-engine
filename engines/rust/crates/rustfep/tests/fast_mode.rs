@@ -1,7 +1,7 @@
-//! Criterion T9.4 (b) and (c) (docs/overnight-plan.md): the opt-in fast
-//! threaded mode against the default mode, which is bit-identical to Q
-//! (`ebb00769`). (a), (d) and (f) are checked by
-//! `scripts/bench/fast_mode_check.py` and the benchmark.
+//! The opt-in fast threaded mode against the default mode, which is
+//! bit-identical to Q (`ebb00769`): (b) static terms at the first force call
+//! and (c) a 120-step trajectory. Thread-count invariance is checked by
+//! `scripts/bench/fast_mode_check.py`.
 
 use rustfep::md::{Energies, System};
 use rustfep::reference::fixture;

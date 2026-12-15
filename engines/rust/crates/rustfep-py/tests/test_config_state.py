@@ -1,4 +1,4 @@
-"""State and configuration contracts from docs/qgpu-api-checks.md."""
+"""State and configuration contracts of the Python API."""
 
 from dataclasses import replace
 from pathlib import Path

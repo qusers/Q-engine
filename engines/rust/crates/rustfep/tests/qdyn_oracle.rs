@@ -1,4 +1,4 @@
-//! Criterion T7.7 (docs/overnight-plan.md): the qdyn driver.
+//! The qdyn driver.
 //! (a) Q's own runs (scripts/reference/qdyn_cases.py): rustFEP's run.en,
 //!     run.dcd and final.re are byte-identical, from a seed and from Q's
 //!     restart files.

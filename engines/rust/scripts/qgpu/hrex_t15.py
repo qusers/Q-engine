@@ -30,7 +30,7 @@ if _HERE not in sys.path:
 import hrex_t14  # noqa: E402
 
 # rustFEP T15 Gapsys soft-core equilibrium water-leg replicates (kcal/mol).
-# Source: campaign_t15_result.json on Habrok (n = 5 replicates).
+# Source: the T15 campaign's result file (n = 5 replicates).
 T15_WATER_REPLICATES = {
     "6e_1b": (
         13.289092215185859,

@@ -1,5 +1,5 @@
-//! Criterion T3.1 (docs/overnight-plan.md): solute–solute pair lists equal
-//! Q's (including LJ codes), and pair energies and gradients agree with Q.
+//! Solute–solute pair lists equal Q's (including LJ codes), and pair energies
+//! and gradients agree with Q.
 
 use rustfep::nonbonded::SolutePairs;
 use rustfep::reference::fixture;

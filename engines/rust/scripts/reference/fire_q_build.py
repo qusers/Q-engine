@@ -1,4 +1,4 @@
-"""Builds the Q binaries of the FIRE analysis (docs/fire-minimiser.md) from
+"""Builds the Q binaries of the FIRE analysis (specifications/fire-minimiser.md) from
 `git archive` (the Q checkout is not touched), with the reference flags of
 qdyn_reference.py:
 
@@ -27,11 +27,14 @@ the simulation.
 
   python3 scripts/reference/fire_q_build.py /path/to/Q        # all but qdev_ref
   python3 scripts/reference/fire_q_build.py /path/to/Q ref    # qdev_ref only
-  python3 scripts/reference/fire_q_build.py /path/to/Q fix    # corrected FIRE (docs/fire-fix.md):
+  python3 scripts/reference/fire_q_build.py /path/to/Q fix    # corrected FIRE:
 
   build/fire-fix/qfix/src/q6/qdyn       FIRE_REVISION + FIRE_FIX_PATCH (thrombin runs)
   build/fire-fix/qfix_ref/src/q6/qdyn   the same with 1ba96fe8 reverted and the DUMP
                                         hook (fixtures of fire_fix/)
+
+The Q patches under reference/q6/ are not in this repository; see
+reference/PROVENANCE.md.
 """
 import io
 import platform

@@ -1,8 +1,7 @@
-//! Criterion V4 of docs/pr23-review.md: the fast-mode pair kernels of PR #23
-//! (`FastPairs`, `FastPw`, `ww_energy_fast`, `qp_energy_fast`,
-//! `qw_energy_fast`, the 2-lane LRF accumulation) against the exact mode
-//! (bit-identical to Q `ebb00769`, or to the Q branches the fixtures
-//! name) on inputs that `tests/fast_mode.rs` does not cover.
+//! The fast-mode pair kernels (`FastPairs`, `FastPw`, `ww_energy_fast`,
+//! `qp_energy_fast`, `qw_energy_fast`, the 2-lane LRF accumulation) against
+//! the exact mode (bit-identical to Q `ebb00769`, or to the Q branches the
+//! fixtures name) on inputs that `tests/fast_mode.rs` does not cover.
 //!
 //! Bounds as in `tests/fast_mode.rs`: policy A on the first force call per
 //! gradient component and energy component; positions and velocities within
@@ -37,7 +36,7 @@ struct Case {
     no_switch: bool,
     /// The second water's hydrogens get +0.01 e and −0.01 e (in memory):
     /// a solvent that is not uniform, which the SPC fast kernels must not
-    /// take (docs/pr23-review.md, V4, coordinator's review).
+    /// take.
     odd_water: bool,
     /// What the fast kernels must evaluate themselves (`None`: the box).
     expect: Option<fn(&FastKernels) -> bool>,
@@ -805,7 +804,7 @@ fn thrombin_lists_enter_the_fast_kernels() {
     assert!(matches!(k.qp_runs, Some((f, 0)) if f > 0), "{k:?}");
 }
 
-/// A production window outside the fixtures (docs/perf-softcore.md, G2):
+/// A production window outside the fixtures:
 /// `FAST_COVERAGE_DIR` holds `md.inp`, the topology and FEP file it names
 /// and its restart file. Policy A at the first force call and the
 /// 100-step trajectory bound; the fast Q–ordinary kernel must take runs.

@@ -1,6 +1,6 @@
-//! Criterion T7.3b (docs/overnight-plan.md): the trajectory written by a
-//! rustFEP run (from the topology coordinates and the input seed, with
-//! `[trajectory_atoms]` masks) is byte-identical to Q's DCD file.
+//! The trajectory written by a rustFEP run (from the topology coordinates and
+//! the input seed, with `[trajectory_atoms]` masks) is byte-identical to Q's
+//! DCD file.
 
 use rustfep::md::System;
 use rustfep::reference::fixture;

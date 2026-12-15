@@ -69,7 +69,7 @@ unsafe extern "C" {}
 
 /// GPU threads per atom (see the kernel). Part of the result's bits: the
 /// order of every sum depends on it. 4, 8 and 16 gave the same kernel
-/// time on thrombin (docs/perf-metal.md, D1).
+/// time on thrombin.
 const LANES: usize = 8;
 
 const SOL_FAST_LANES: usize = 8;
@@ -3229,8 +3229,7 @@ pub struct Reference {
     pub energy_abs: [f64; 6],
 }
 
-/// The f64 reference bounds for the GPU's Gapsys Q-pair terms (`docs/metal-12x.md`,
-/// Increments 1 & 5).
+/// The f64 reference bounds for the GPU's Gapsys Q-pair terms.
 #[derive(Debug, Clone, Default)]
 pub struct QReference {
     /// Per gradient component: `S_k = Σ λ_s · (F_el + F_rep + F_att) · |dx_c|`.
@@ -7081,7 +7080,7 @@ impl MetalPairs {
 
     /// The contract's f64 bound quantities (`S_k`, `Σ 2t²`, and interior
     /// pair-state count) over the GPU's Gapsys Q-pair terms at `x`
-    /// (`docs/metal-12x.md`, Increments 1 & 5; validation only).
+    /// (validation only).
     pub fn q_reference(
         &self,
         qp: &QPairs,
@@ -7209,7 +7208,7 @@ impl MetalPairs {
 
     /// A priori f64 bound quantities (`S_k`, `Σ 2t²`, and soft-core pair-state
     /// count) over the GPU's Q-pair terms (Gapsys, Beutler, or linear) at `x`
-    /// (`docs/metal-12x.md`, C1 validation).
+    /// (validation only).
     pub fn q_reference_c1(
         &self,
         qp: &QPairs,

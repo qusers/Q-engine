@@ -1,7 +1,8 @@
-//! The corrected FIRE (docs/fire-fix.md): criteria C2 (exact projection),
-//! C3 (velocities), C4 (clean freeze), C6 (thread-count reproducibility),
-//! and R1 (the removed `fire_corrected` key is rejected). Bit-identity with
-//! patched Q dev is checked by `fire_oracle` (R2).
+//! The corrected FIRE, which fixes defects D1-D3 of
+//! specifications/fire-minimiser.md: exact projection (C2), velocities (C3),
+//! clean freeze (C4), thread-count reproducibility (C6), and rejection of the
+//! removed `fire_corrected` key (R1). Bit-identity with patched Q dev is
+//! checked by `fire_oracle`.
 
 use rustfep::md::ConstraintProjector;
 use rustfep::shake::Constraint;

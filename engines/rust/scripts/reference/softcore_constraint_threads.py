@@ -1,5 +1,5 @@
 """Criteria SC7 (fast mode) and SC8 (foreign-work BAR) of
-docs/softcore-constraints.md, and F5 of docs/foreign-work-table.md.
+specifications/softcore-constraints.md, and F5 of specifications/foreign-work-table.md.
 
 For every window case of reference/system/softcore-constraints/, the release
 CLI runs the case's input (run label = case name, energy table

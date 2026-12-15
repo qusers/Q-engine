@@ -1,5 +1,5 @@
-"""Criterion T9.4 (a) and the exact-mode identity of (e)
-(docs/overnight-plan.md): thread-count invariance of the opt-in fast mode.
+"""Thread-count invariance of the opt-in fast mode, and the exact-mode
+identity across thread counts.
 
 Thrombin benchmark input with `energy 5`, STEPS steps (default 600):
 - fast mode (RUSTFEP_FAST=1) on 1, 2, 4 and 10 threads and a second run on

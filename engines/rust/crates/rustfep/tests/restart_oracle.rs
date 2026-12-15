@@ -1,5 +1,4 @@
-//! Criterion T1.3 (docs/overnight-plan.md): Q restart files are read as Q
-//! reads them and rewritten byte for byte.
+//! Q restart files are read as Q reads them and rewritten byte for byte.
 
 use rustfep::reference::fixture;
 use rustfep::restart::{self, Restart};

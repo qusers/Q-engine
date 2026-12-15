@@ -1,4 +1,4 @@
-"""Thrombin speed benchmark (T9.0; criterion in docs/overnight-plan.md).
+"""Thrombin speed benchmark.
 
 Relaxed thrombin with the relaxed-run input, from thrombin_relaxed.re, no
 energy or trajectory output. Per-step time = (T(LONG) - T(SHORT)) /
@@ -13,7 +13,7 @@ Configurations: q_serial, q_mpi4 (q_mpiN for any N), qgpu_cpu, rustfep_t1, rustf
 Metal GPU path with N CPU threads, RUSTFEP_METAL=1, which needs a binary built with
 `--features metal`). Results: docs/results/bench_<label>.json.
 
-Q builds (Q's makefile, COMP=gcc, -O3) are made as in docs/performance.md:
+Q builds (Q's makefile, COMP=gcc, -O3) are expected at
 build/qdyn-bench/src/q6/qdyn and build/qdyn-bench-mpi/src/q6/bin/q6/qdynp.
 """
 import argparse

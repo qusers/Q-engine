@@ -1,4 +1,4 @@
-"""Q `dev` constraint-solver fixtures (docs/lincs-settle.md; not Q fixtures).
+"""Q `dev` constraint-solver fixtures (specifications/lincs-settle.md; not Q fixtures).
 
 Builds serial qdyn from `git archive` of Q `dev` (DEV_REVISION) twice:
 

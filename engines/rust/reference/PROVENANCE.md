@@ -48,7 +48,8 @@
 ## Reader oracle
 
 `scripts/reference/reader_corpus.py` (rustFEP's own)
-compiles `scripts/reference/reader_dump.f90` against Q's unmodified `topo.f90`
+compiles `scripts/reference/reader_dump.f90` (not imported with the engine)
+against Q's unmodified `topo.f90`
 from the same `git archive`, using the same flags. It dumps every topology
 tracked in Q at the reference revision and the test-data revision, plus synthetic variants of
 `test/data/topology/benzene-vacuum.top`, into `reference/system/readers/`
@@ -77,7 +78,7 @@ use no centre patch.
 
 ## Planar Q-atom oracle acceptance (#49)
 
-For the derivative checks in `d702c9e`, isolate the corrected Fortran
+For the derivative checks of the planar correction, isolate the corrected Fortran
 builds from the dump-only build. Change only `qtorsion` and `qimproper`:
 use a signed `atan2` angle and direct Cartesian gradients when
 `1 − |scp| ≤ 1e-8`, and wrap all improper displacements with binary64

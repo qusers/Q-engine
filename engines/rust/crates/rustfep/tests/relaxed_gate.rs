@@ -1,5 +1,4 @@
-//! Criterion T5.4, relaxed gate (docs/overnight-plan.md, refined before
-//! evaluation): 5,000 relaxed thrombin steps against the 17 Q runs of
+//! Relaxed gate: 5,000 relaxed thrombin steps against the 17 Q runs of
 //! `thrombin_relaxed.json` (Q `ebb00769`, the exchangeability rule of
 //! specifications/q-conventions.md).
 

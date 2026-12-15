@@ -1,5 +1,5 @@
 """Nonlinear soft-core together with Q dev constraint rules
-(docs/softcore-constraints.md; not Q fixtures).
+(specifications/softcore-constraints.md; not Q fixtures).
 
 Reference: Q branch `feature/softcore-charge-changing` at SOFTCORE_REVISION,
 which contains Q `dev` DEV_REVISION (checked here: ancestry, and the
@@ -22,6 +22,9 @@ Writes reference/system/softcore-constraints/:
 
 Usage: python3 scripts/reference/softcore_constraint_cases.py /absolute/path/to/Q
 Run directories under build/softcons-runs are overwritten, never removed.
+
+The Q patches under reference/q6/ are not in this repository; see
+reference/PROVENANCE.md.
 """
 import hashlib
 import json

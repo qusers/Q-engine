@@ -1440,7 +1440,7 @@ impl Solvent {
     /// (arithmetic rule, SPC-type and uniform solvent, zero O–H and H–H LJ).
     /// Otherwise the lists and kernel of [`Self::ww_energy_range`] are used.
     /// The one predicate for both, so that the list that is built and the
-    /// kernel that reads it cannot disagree (docs/post-pr23-review.md, W0).
+    /// kernel that reads it cannot disagree.
     pub(crate) fn ww_fast_applies(&self, sp: &SolutePairs) -> bool {
         if sp.geometric || self.three_atom || self.nwat == 0 || !self.uniform {
             return false;
@@ -2753,7 +2753,7 @@ impl Solvent {
 
     /// `nonbond_ww_spc` or `nonbond_3atomsolvent`.
     // Kept out of line: inlined into `ww_energy_range` the hot loop costs
-    // about 4% more instructions (docs/refactor-simplify.md, S3).
+    // about 4% more instructions.
     #[inline(never)]
     fn ww_geometric_range(
         &self,

@@ -3,7 +3,6 @@ initial_shaking and the constrained part of md_run), with qdyn's kinds:
 binary64 coordinates, velocities, bond lengths and time step; default-REAL
 `winv` (their sum is formed in default REAL), `shake_tol = 0.0001` (a
 default-REAL literal) and `boltz`. Atom indices are one-based as in Q.
-See docs/thrombin-gate.md (SHAKE extension).
 """
 import math
 

@@ -1,6 +1,5 @@
-//! Criterion T1.2 (docs/overnight-plan.md): rustFEP's qdyn input reader
-//! reproduces Q's `initialize` state exactly on every corpus input and
-//! rejects what Q rejects.
+//! The qdyn input reader of rustFEP reproduces Q's `initialize` state exactly
+//! on every corpus input and rejects what Q rejects.
 
 use rustfep::input;
 use rustfep::reference::fixture;
