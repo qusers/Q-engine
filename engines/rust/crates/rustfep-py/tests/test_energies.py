@@ -12,7 +12,7 @@ import rustfep
 from conftest import (REFERENCE, case_text, continuation, read, run_cli, run_qfep_cli, set_file,
                       set_lambdas, set_value, setup_case)
 
-# The energy table's columns (docs/energy-table.md), written out here
+# The energy table's columns (specifications/energy-table.md), written out here
 # independently of the package.
 SYSTEM = ("p_Ubond p_Uangle p_Utor p_Uimp w_Ubond w_Uangle w_Utor w_Uimp qp_Ubond qp_Uangle "
           "qp_Utor qp_Uimp pp_Ucoul pp_Uvdw pw_Ucoul pw_Uvdw ww_Ucoul ww_Uvdw qx_Ucoul qx_Uvdw "

@@ -53,7 +53,7 @@ cargo test --release --test pbc_oracle -- --include-ignored              # perio
 cargo test --release --test trajectory_oracle -- --include-ignored  # DCD trajectories vs Q
 cargo test --release --test qfep_oracle                   # qfep reports vs Q (byte for byte)
 cargo test --release --test qfep_dev_oracle               # qfep energies.csv vs Q dev
-cargo test --release --test energy_table                 # appendable energy table (docs/energy-table.md)
+cargo test --release --test energy_table                 # appendable energy table (specifications/energy-table.md)
 cargo test --release --test qdyn_oracle -- --include-ignored  # qdyn driver + qdyn→qfep pipeline (~3 min)
 cargo test --release --test qgpu_log_oracle -- --include-ignored  # QGPU-format log vs QGPU
 cargo run --release -p rustfep-cli -- qdyn run.inp           # qdyn drop-in (Q's files, QGPU-format log)
@@ -61,7 +61,7 @@ cargo run --release -p rustfep-cli -- qfep < run.qfep.inp   # qfep drop-in (Q de
 # add --no-energies-csv for Q main's qfep output exactly
 cargo run --release -p rustfep-cli -- qdyn md.inp --energy-table all.csv [--run LABEL] [--continue-run|--replace-run]  # stream every energy frame to one CSV (label: energy file stem)
 # nonlinear soft-core runs ([foreign_lambdas]) write no .en/.fhe: energies and foreign works go to the
-# energy table (default energy_table.csv); BAR on the foreign works (QligFEP's analyze_fhe, docs/foreign-work-table.md):
+# energy table (default energy_table.csv); BAR on the foreign works (QligFEP's analyze_fhe, specifications/foreign-work-table.md):
 cargo run --release -p rustfep-cli -- bar energy_table.csv -T 298 [--skip 100] [--stride 1] [-o foreign_bar]
 ```
 

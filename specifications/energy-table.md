@@ -13,11 +13,11 @@ same writer. This complements, and does not replace, the binary `.en` file
 
 ## Design (coordinator decision)
 
-- (2026-11-24, docs/foreign-work-table.md) Runs with `[foreign_lambdas]`
+- (2026-11-24, [foreign-work-table.md](foreign-work-table.md)) Runs with `[foreign_lambdas]`
   (nonlinear soft-core) add `foreign_lambda_1..M, W_1..M` after the
   per-state columns, write no `.en` or `.fhe` file, and are appended by
   default to `energy_table.csv`.
-- (2026-11-24, increment 2 of docs/foreign-work-table.md) Columns start
+- (2026-11-24, increment 2 of [foreign-work-table.md](foreign-work-table.md)) Columns start
   `run, part, step`; rows are streamed while the run goes; the default
   label is the energy file's stem; a label already in the table is
   refused unless `--continue-run` (next part) or `--replace-run`. Foreign

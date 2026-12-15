@@ -364,7 +364,7 @@ both thread counts (`build/fire/suite/`, run through
 ## Proposed rows for docs/goal.md
 
 - [x] FIRE (Q dev `74f4739c2a`) assessed against Q main's steepest
-  descent on QligFEP thrombin sphere inputs (docs/fire-minimiser.md):
+  descent on QligFEP thrombin sphere inputs (this document):
   verdict negative (A4: eq1 fails after FIRE with `shake_hydrogens on`);
   not ported; opt-in port bit-identical to Q dev on `feat/fire-port`.
 - [x] `excluded_thermostat frozen` rejected as Q dev `344d17cc` does.

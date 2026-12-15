@@ -1,4 +1,4 @@
-//! Q `dev` constraint solvers (docs/lincs-settle.md, criteria C1, C3–C6),
+//! Q `dev` constraint solvers (specifications/lincs-settle.md, criteria C1, C3–C6),
 //! against `scripts/reference/constraint_cases.py`'s fixtures
 //! (`reference/system/constraints/`, Q `dev` `74f4739c` with `1ba96fe8`
 //! reverted in `md.f90`).

@@ -3,7 +3,7 @@
 //! correction of `reference/q6/fire-constraint-projection.patch` (not
 //! upstream). Reject a bonded-only endpoint that creates a severe solute
 //! overlap (docs/fire-phase2.md). See docs/fire-fix.md for the projection
-//! correction and docs/fire-minimiser.md for the original analysis.
+//! correction and specifications/fire-minimiser.md for the original analysis.
 //!
 //! Two phases of at most `max_steps` `pot_energy` calls each: bonded terms
 //! plus the SCAAS `fix_shell` restraint, then the full force field with

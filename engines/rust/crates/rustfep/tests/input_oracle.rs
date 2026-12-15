@@ -54,11 +54,11 @@ fn input_reader_matches_q_initialize() {
                     failures.push(format!("{blob}: {detail}"));
                 }
             }
-            // Documented deviation (docs/readers.md, T1.2): Q accepts an
+            // Documented deviation (specifications/readers.md, T1.2): Q accepts an
             // unreadable sequence-restraint line and keeps uninitialised
             // values (observed as zeros); rustFEP rejects it.
             ("ok", Err(e)) if e.0.starts_with("incomplete sequence restraint") => deviations += 1,
-            // Q dev `344d17cc` (docs/fire-minimiser.md, F2): `excluded_thermostat
+            // Q dev `344d17cc` (specifications/fire-minimiser.md, F2): `excluded_thermostat
             // frozen` was removed; Q main accepts it, Q dev and rustFEP reject it.
             ("ok", Err(e)) if e.0 == "excluded_thermostat must be separate, none or legacy" => {
                 frozen_removed += 1

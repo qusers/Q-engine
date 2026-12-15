@@ -1,4 +1,4 @@
-"""F6 of docs/foreign-work-table.md: foreign works of nonlinear soft-core runs in
+"""F6 of specifications/foreign-work-table.md: foreign works of nonlinear soft-core runs in
 RunResult and the energy table (no .en or .fhe file), and rustfep.foreign_bar
 against `rustfep bar`."""
 

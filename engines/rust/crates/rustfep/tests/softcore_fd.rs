@@ -1,4 +1,4 @@
-//! Criterion C5 (docs/softcore-nonlinear.md): finite-difference checks of
+//! Criterion C5 (specifications/softcore-nonlinear.md): finite-difference checks of
 //! the nonlinear soft-core Q-atom forces (Gapsys and Beutler, both
 //! combination rules, state-2 weight 0, 0.25, 0.5, 0.75, 1), on a fixture
 //! frame and on the same frame with pairs pushed into the soft region.

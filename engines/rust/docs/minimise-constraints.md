@@ -2,7 +2,7 @@
 
 Branch `fix/minimise-constraints`, from main `9064df9`. Task: the FIRE
 minimiser (`md/fire.rs`) and steepest descent (`md/minimize.rs`) under Q
-dev's constraint rules (LINCS, SETTLE, strict SHAKE; docs/lincs-settle.md),
+dev's constraint rules (LINCS, SETTLE, strict SHAKE; [specifications/lincs-settle.md](../../../specifications/lincs-settle.md)),
 and the duplicate strict SHAKE of PRs #5 and #14.
 
 ## References
@@ -131,11 +131,11 @@ SHAKE`, `lincs` = `LINCS SHAKE` (LINCS solute, SHAKE the rest), `settle`
 Systems: **Na** = the Na⁺–benzene–SPC sphere
 (`sphere/na_water_shake_constraints.top`), λ = 0.5/0.5; FIRE cases use
 its FEP file with the C1–C2 `[shake_constraints]` only (the H7–H10 one
-makes Q dev's LINCS fail, docs/lincs-settle.md deviation 2), SD cases
+makes Q dev's LINCS fail, [specifications/lincs-settle.md](../../../specifications/lincs-settle.md) deviation 2), SD cases
 `sphere/na_water_minimize.fep` (no FEP constraints). **Thrombin** =
 `solvated/thrombin.top` + `thrombin_mid.fep` from
 `qdyn/thrombin_seed/final.re`, new velocities, as `thrombin_lincs` of
-docs/lincs-settle.md.
+[specifications/lincs-settle.md](../../../specifications/lincs-settle.md).
 
 - **M1 FIRE = patched Q dev, bit-identical.** Na: the 8 FIRE cases
   (200 steps per phase, then 30 MD steps of 0.5 fs): run.en and final.re

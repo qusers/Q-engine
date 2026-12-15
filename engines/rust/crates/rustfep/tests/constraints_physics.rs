@@ -1,5 +1,5 @@
 //! Q `dev` constraint solvers: constraint satisfaction (C7) and energy
-//! conservation (C8) of docs/lincs-settle.md, on the Na+–benzene–water
+//! conservation (C8) of specifications/lincs-settle.md, on the Na+–benzene–water
 //! sphere (Q test data, frozen fixture `sphere/na_water_shake_constraints.top`)
 //! without an FEP file. Criteria and tolerances are fixed in the doc.
 //!
@@ -157,7 +157,7 @@ fn drift(e: &[f64]) -> (f64, f64) {
     (slope * 1000.0, var.sqrt())
 }
 
-// C8' (docs/constraints-issues.md, replacing C8 of docs/lincs-settle.md).
+// C8' (docs/constraints-issues.md, replacing C8 of specifications/lincs-settle.md).
 // Q reads `polarization` only; the old C8 input wrote `polarisation off`,
 // which left the non-conservative water-polarisation restraint on.
 #[test]

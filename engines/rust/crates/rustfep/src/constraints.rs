@@ -1,6 +1,6 @@
 //! Constraint solvers of Q `dev` `74f4739c` (`md.f90`: `init_constraints`,
 //! `init_lincs`, `init_settle`, `apply_constraints`); see
-//! docs/lincs-settle.md.
+//! specifications/lincs-settle.md.
 //!
 //! Under Q `dev`'s rules LINCS claims its bonds first (and the first angle
 //! spanning each), then SETTLE claims every solvent bond (and clears every

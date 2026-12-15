@@ -1,7 +1,7 @@
 # Nonlinear soft-core (Gapsys, Beutler), per-state Born term, foreign work
 
 > **2026-11-24:** rustFEP no longer writes `.en` or `.fhe` files for nonlinear
-> soft-core runs; the energy table holds both (docs/foreign-work-table.md).
+> soft-core runs; the energy table holds both ([foreign-work-table.md](foreign-work-table.md)).
 > The byte comparisons with Q's `run.en`/`run.en.fhe` below are now made on
 > the table (`tests/support/foreign_table.rs`), and the foreign-work BAR is
 > `rustfep bar`. Results below are as recorded at the time.
@@ -74,7 +74,7 @@ Not taken (other ports, or outside `src/q6` physics):
 - Foreign-work BAR analysis (`analyze_fhe.py`, `qligfep_fhe_analyze`,
   qresfep integration): **decision (2026-11-21) — stays in Python tooling;
   superseded 2026-11-24: ported to `rustfep bar` on the energy table,
-  docs/foreign-work-table.md.** It is a
+  [foreign-work-table.md](foreign-work-table.md).** It is a
   QligFEP analysis of the `.fhe` sidecar, not part of qfep; rustFEP writes
   the sidecar byte-identical to Q (criterion C6), so QligFEP's analysis
   reads rustFEP output unchanged, which is the interchangeability goal.
@@ -225,7 +225,7 @@ soft-core untested; the "explicit solvent" Born refusal has no test.
 
 | Area | Status |
 | --- | --- |
-| Q branch `feature/softcore-charge-changing` (`998f7498a4`): Gapsys/Beutler soft-core (sphere, both rules, SPC and three-atom solvent), per-state Born term, zero/frozen polarisation offsets, foreign-work `.fhe` (correction/direct/validate) | done: bit-identical to the branch's patched qdyn (static terms, trajectories, energy and `.fhe` files); FD-checked; `docs/softcore-nonlinear.md` |
+| Q branch `feature/softcore-charge-changing` (`998f7498a4`): Gapsys/Beutler soft-core (sphere, both rules, SPC and three-atom solvent), per-state Born term, zero/frozen polarisation offsets, foreign-work `.fhe` (correction/direct/validate) | done: bit-identical to the branch's patched qdyn (static terms, trajectories, energy and `.fhe` files); FD-checked; this document |
 | STANDARD soft-core Q-solute offset indexing (`26befc72`) | both revisions: Q main default, `softcore_qsolute_offset atom_type` for the branch |
 | Foreign-work BAR analysis | in Python tooling (QligFEP), by decision |
 | Nonlinear soft-core in a periodic box, EVB, library charges; Beutler with NEQ | refused, as in the branch (Gapsys NEQ: rustFEP extension, docs/neq.md "Gapsys NEQ") |

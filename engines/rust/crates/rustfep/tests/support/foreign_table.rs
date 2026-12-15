@@ -1,5 +1,5 @@
 //! The energy table of a nonlinear soft-core run against the Q branch's
-//! `run.en` and `run.en.fhe` (docs/foreign-work-table.md, F2 and F3).
+//! `run.en` and `run.en.fhe` (specifications/foreign-work-table.md, F2 and F3).
 //! Shared by the soft-core oracles (`#[path]` module).
 
 use rustfep::energy_file::{QStateEnergies, put_ene};
