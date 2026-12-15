@@ -1,4 +1,4 @@
-"""Criterion C6 (docs/lincs-settle.md): thread-count invariance of the Q dev
+"""Criterion C6 (specifications/lincs-settle.md): thread-count invariance of the Q dev
 constraint solvers, with the release CLI (target/release/rustfep).
 
 - Exact mode (RUSTFEP_FAST=0) on 1, 2, 3 and 4 threads: run.en, run.dcd and

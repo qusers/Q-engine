@@ -1,4 +1,4 @@
-"""Fixtures for the nonlinear soft-core port (docs/softcore-nonlinear.md).
+"""Fixtures for the nonlinear soft-core port (specifications/softcore-nonlinear.md).
 
 Reference: Q branch `feature/softcore-charge-changing` at SOFTCORE_REVISION
 (scripts/reference/q_revision.py), exported with `git archive` into

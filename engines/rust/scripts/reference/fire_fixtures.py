@@ -1,4 +1,4 @@
-"""Fixtures of the FIRE port (docs/fire-minimiser.md, Part 2, P1-P3).
+"""Fixtures of the FIRE port (specifications/fire-minimiser.md, Part 2, P1-P3).
 
 Runs Q dev (FIRE_REVISION, built from `git archive` by
 `fire_q_build.py <Q> ref` into build/fire/qdev_ref: 1ba96fe8, Q dev's bonded

@@ -14,7 +14,7 @@ every 25 steps, energies every 10, trajectory every 100):
 `prepare(directory, system, steps)` makes a new run directory with run.inp,
 system.fep and links to the topology and the restart. The nonlinear
 systems write their energies to energy_table.csv
-(docs/foreign-work-table.md).
+(specifications/foreign-work-table.md).
 """
 import json
 from pathlib import Path
@@ -210,7 +210,7 @@ def input_text(system, steps, *, direction="fwd", seed=None):
     elif not system.startswith("linear"):
         # T15's production input (scripts/neq/t15_provenance.py): Q dev's
         # constraint keys, which also select Q dev's constraint rules, as
-        # the nonlinear soft-core requires (docs/lincs-settle.md).
+        # the nonlinear soft-core requires (specifications/lincs-settle.md).
         sub("stepsize                  1.0", "stepsize                  2.0")
         sub("shake_solvent             on", "constrain_solvent         on")
         sub("shake_hydrogens           off", "constrain_hydrogens       on")

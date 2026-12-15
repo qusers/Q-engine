@@ -29,7 +29,7 @@ QGPU_PYTHON_API_REVISION = "cd41722fde2de8b85c147f779243f47aa9456711"
 DEV_REVISION = "74f4739c2acb502dab698df8d50c74b91452438d"
 
 # Q `dev` for the constraint solvers only (LINCS, SETTLE, strict SHAKE;
-# docs/lincs-settle.md). `origin/dev` was at this commit on 2026-11-21.
+# specifications/lincs-settle.md). `origin/dev` was at this commit on 2026-11-21.
 # Reference builds revert 1ba96fe8 (bonded singularity handling) in md.f90
 # unless stated otherwise; see scripts/reference/constraint_cases.py.
 DEV_BRANCH = "dev"
@@ -44,12 +44,12 @@ QGPU_CONSTRAINTS_REVISION = "0d616a7c2518b85b4e52c53b64eb9b8e08bfc0c8"
 
 # Nonlinear soft-core (Gapsys/Beutler), per-state Born term and foreign-work
 # output: Q branch `feature/softcore-charge-changing`, pinned here
-# (docs/softcore-nonlinear.md). Used only by scripts/reference/softcore_cases.py.
+# (specifications/softcore-nonlinear.md). Used only by scripts/reference/softcore_cases.py.
 SOFTCORE_BRANCH = "feature/softcore-charge-changing"
 SOFTCORE_REVISION = "998f7498a4a0c4848b244ac68a5e763c48fdbd1b"
 
 # FIRE minimiser and the removal of `excluded_thermostat frozen`
-# (docs/fire-minimiser.md, branch feat/fire-minimiser): Q branch `dev`,
+# (specifications/fire-minimiser.md, branch feat/fire-minimiser): Q branch `dev`,
 # pinned here (Q dev has moved on since; the pin is deliberate). Only the
 # FIRE code path, the SHAKE solver it calls and the frozen-option removal
 # are taken from this revision.

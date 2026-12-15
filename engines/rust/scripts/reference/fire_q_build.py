@@ -1,4 +1,4 @@
-"""Builds the Q binaries of the FIRE analysis (docs/fire-minimiser.md) from
+"""Builds the Q binaries of the FIRE analysis (specifications/fire-minimiser.md) from
 `git archive` (the Q checkout is not touched), with the reference flags of
 qdyn_reference.py:
 

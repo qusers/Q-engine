@@ -1,5 +1,5 @@
 """Nonlinear soft-core together with Q dev constraint rules
-(docs/softcore-constraints.md; not Q fixtures).
+(specifications/softcore-constraints.md; not Q fixtures).
 
 Reference: Q branch `feature/softcore-charge-changing` at SOFTCORE_REVISION,
 which contains Q `dev` DEV_REVISION (checked here: ancestry, and the
