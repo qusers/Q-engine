@@ -8,7 +8,7 @@ exclude = ["crates/rustfep-py"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.0"
-license = "GPL-3.0-only"
+license = "LGPL-2.1-or-later"
 publish = false
 
 [workspace.lints.rust]

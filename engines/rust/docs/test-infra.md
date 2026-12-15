@@ -162,8 +162,8 @@ target directory.
 
 ### I4d: regenerating fixtures in CI
 
-Q (`qusers/Q`) is public and GPL-3.0, so a clone needs no secret, and
-rustFEP is GPL-3.0 as well. Even so, it is not added:
+Q (`qusers/Q`) is public and open-source, so a clone needs no secret, and
+rustFEP is LGPL-2.1-or-later. Even so, it is not added:
 
 - the fixtures come from a patched serial qdyn built from several pinned
   revisions (`q_revision.py`) with gfortran. The local fixtures used

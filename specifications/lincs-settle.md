@@ -159,7 +159,7 @@ C1–C2 bond) and `7 10 4.30 4.40` (adds an H–H constraint), the frozen fixtur
 
 Evaluated 2026-11-21 on the M4 laptop (Low Power Mode on; no timing claims
 are made). Fixtures: `python3 scripts/reference/constraint_cases.py
-/Users/davidararipe/projects/Q` (Q dev `74f4739c`, `1ba96fe8` reverted;
+$Q_REPO` (Q dev `74f4739c`, `1ba96fe8` reverted;
 revision, revert-patch hash, compiler and flags in
 `reference/system/constraints/cases.json`; 84 hashes added to
 `reference/fixtures.sha256`, `verify_fixtures.py` passes).

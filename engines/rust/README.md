@@ -164,7 +164,7 @@ Q reference fixtures (needs GNU Fortran, Python 3 with NumPy, and the Q
 checkout; provenance in [reference/PROVENANCE.md](reference/PROVENANCE.md)):
 
 ```sh
-Q=/Users/davidararipe/projects/Q
+Q="${Q_REPO:-<path-to-Q>}"
 python3 scripts/reference/qdyn_reference.py $Q            # vacuum, FEP, windows (~20 s)
 python3 scripts/reference/qdyn_reference.py $Q thrombin   # solvated thrombin (~4 min)
 python3 scripts/reference/qdyn_reference.py $Q relaxed    # relaxed runs (~16 min; run twice on a fresh tree)
@@ -218,10 +218,10 @@ print(rustfep.qfep("qfep.inp", {"md_0500_0500.en": r, "md_0600_0400.en": r2}))
 
 ## License
 
-GPL-3.0, as Q (see [LICENSE](LICENSE), copied from Q `c783d270`).
+LGPL-2.1-or-later (see [LICENSE](LICENSE)).
 
 ## Related
 
-- Q: `/Users/davidararipe/projects/Q` (reference: `main` `ebb00769`; see `scripts/reference/q_revision.py`).
+- Q: `$Q_REPO` (upstream `qusers/Q`, reference: `main` `ebb00769`; see `scripts/reference/q_revision.py`).
 - Q's numerical conventions and the validation method:
-  [docs/q-conventions.md](docs/q-conventions.md).
+  [specifications/q-conventions.md](../../specifications/q-conventions.md).

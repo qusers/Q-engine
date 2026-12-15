@@ -34,5 +34,6 @@ Do not edit files under `fep/`; any compatibility adaptation belongs in
 
 ## License
 
-These files are part of Q and are distributed under the GNU General Public
-License, version 3 (GPL-3.0; see `reference/q6/LICENSE` in this repository).
+These files are part of Q and are distributed under the GNU Lesser General
+Public License, version 2.1 or later (LGPL-2.1-or-later; see
+`engines/rust/LICENSE`).

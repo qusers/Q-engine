@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT / "scripts/reference"))
 import q_restart  # noqa: E402
 import q_topology  # noqa: E402
 
-SETUP = Path("/Users/davidararipe/projects/tools/rustFEP/build/audit/sample/setup")
+SETUP = Path(os.environ.get("FIRE_ANALYSIS_SETUP", ROOT / "build/audit/sample/setup"))
 LEGS = {"water": SETUP / "1.water/FEP_1a_1c/inputfiles", "protein": SETUP / "2.protein/FEP_1a_1c/inputfiles"}
 OUT = Path(os.environ.get("FIRE_ANALYSIS_OUT", ROOT / "build/fire/analysis"))
 BIN = ROOT / "build/fire"

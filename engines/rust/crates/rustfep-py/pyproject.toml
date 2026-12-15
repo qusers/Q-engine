@@ -3,16 +3,19 @@ requires = ["maturin==1.16.0"]
 build-backend = "maturin"
 
 [project]
-name = "rustfep"
+name = "q-engine-rust"
 version = "0.1.0"
 description = "Q-equivalent FEP molecular dynamics (rustFEP) driven from Python"
 requires-python = ">=3.10"
-license = { text = "GPL-3.0-only" }
+license = { text = "LGPL-2.1-or-later" }
 dependencies = ["numpy>=1.24"]
 
 [project.optional-dependencies]
 pandas = ["pandas>=2.0"]
 test = ["pytest>=8"]
+
+[project.entry-points."q_engine.backends"]
+rust = "rustfep._q_engine_backend:get_backends"
 
 [tool.maturin]
 module-name = "rustfep._native"

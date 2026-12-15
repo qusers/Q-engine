@@ -12,7 +12,7 @@ they are evaluated. Results are recorded under each item.
 
 ## References
 
-All the code lives in the clone at `/root/projects/Q-qfep-csv-fix` (remote
+All the code lives in a checkout of `$Q_REPO` (remote
 `qusers/Q`). The QGPU core is in `src/core`, and its Python package is in
 `src/core/python/src/qgpu`.
 
@@ -510,10 +510,10 @@ G1 amendment 2; it should be reported upstream).
 
 ## Process
 
-- **Workspace.** Each item has its own worktree, `/root/tp-wt/<item>`, on
+- **Workspace.** Each item has its own worktree, `$WORKTREE_ROOT/<item>`, on
   branch `feat/qgpu-<item>` from `feat/qgpu-features`. Neon (Antigravity,
   `gemini-4-neon-high`) implements it from a brief in
-  `/root/tp-wt/briefs/qgpu/`.
+  `$WORKTREE_ROOT/briefs/qgpu/`.
 - **Builds.** Nothing is built or tested on the VPS. The coordinator builds
   and tests on Hábrók with `scripts/hpc/qgpu_check_job.sh`: fmt, clippy,
   the fixture-free roster, named tests and Python checks. It sends the
