@@ -17,7 +17,7 @@ Keep every pull request scoped to the directories it owns:
 - `engines/rust/` — Rust CPU & macOS Metal engine (`q-engine-rust`).
 - `engines/qgpu/` — C++17 / CUDA engine (`q-engine-cuda12`). CUDA today; HIP is on branch `feature/qgpu_support_hip`, not yet merged.
 - `python/` — Pure-Python unified frontend, adapters, workflows, and analysis re-exports (`q-engine`).
-- `specifications/` — Engine-independent physics, file-format, and protocol contracts. Changes require agreement across engine and Python owners.
+- `specifications/` — Engine-independent physics, file-format, and protocol contracts. Changes need review from both `@qusers/core` and `@qusers/qgpu` (see `.github/CODEOWNERS`).
 - `validation/` — Shared, backend-parametrized conformance tests and lightweight synthetic fixtures.
 - `legacy/qprep/` — Temporary minimal Fortran `qprep` build only (removal tracked in [issue #1](https://github.com/qusers/Q-engine/issues/1)). Do not add features here.
 
