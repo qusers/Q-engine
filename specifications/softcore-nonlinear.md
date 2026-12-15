@@ -60,7 +60,7 @@ Taken (commits `ebb00769..998f7498`, `src/q6`):
   `-1/sin φ` gradient differs (by up to 1e-6 kcal/mol/Å). rustFEP applies
   it **only with the nonlinear methods** (`BondedTerms::qgpu_singularity`,
   `QBonded::qgpu_singularity`) in this historical comparison.
-  **Later correction:** [#49](q-planar-derivatives.md) uses regular
+  **Later correction:** [#49](../engines/rust/docs/q-planar-derivatives.md) uses regular
   Cartesian derivatives for planar Q torsions and impropers in both
   modes. The ordinary terms and angle clamps aren't part of that change.
 
@@ -221,7 +221,7 @@ singularity mode (`QBonded::qgpu_singularity`) have no fixture (the FEP
 files define no Q bonded terms); CHARMM Urey–Bradley with nonlinear
 soft-core untested; the "explicit solvent" Born refusal has no test.
 
-## Proposed goal.md rows
+## Validation status
 
 | Area | Status |
 | --- | --- |

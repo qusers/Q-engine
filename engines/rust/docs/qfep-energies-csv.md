@@ -84,6 +84,6 @@ Not covered by a Q oracle: the BAR iteration cap (no fixture fails to
 converge; before this change rustFEP returned an error after 100,000
 iterations) and non-finite energies in the CSV.
 
-## Proposed goal.md row
+## Validation status
 
 | qfep `energies.csv` (Q dev `c1ae0c6f`) | done | `qfep_dev_oracle`, `qfep_csv_cases.py` |

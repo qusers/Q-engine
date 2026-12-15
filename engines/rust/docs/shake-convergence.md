@@ -33,7 +33,7 @@ intact.
   legacy input keys. Check default solver selection for implicit
   solvent, explicit main, legacy switches and dev algorithms.
 - Against the Q dev strict-SHAKE reference (`74f4739c`, unrelated
-  bonded rounding reverted as in [C1–C8](lincs-settle.md)), run
+  bonded rounding reverted as in [C1–C8](../../../specifications/lincs-settle.md)), run
   the FEP override/addition at both endpoints and the midpoint
   with the **original legacy keys**. Require byte-identical energy,
   trajectory and final restart files as for explicit dev rules.
@@ -143,8 +143,7 @@ ran on the GPU with no rollback. In the C1 isolated and integrated
 single-step tests, including all solute bonds, the largest CPU–Metal
 position difference was below 4.6e-13 Å. C1 batch invariance,
 rollback, NVE and coverage passed. The old CPU-relative trajectory
-diagnostic is still marked as failed and ignored; see
-[the original record](metal-12x.md). The new test checks the
+diagnostic is still marked as failed and ignored. The new test checks the
 physical bound independently on each trajectory.
 
 The CPU bonded and Q-pair oracles, fast small cases at one and
@@ -154,7 +153,7 @@ the f64 CPU calculation at GPU coordinates bit for bit. No batch
 rolled back. **This doesn't establish restart continuity.** The
 1,000 + 1,000 split changed linear work by 0.5318 kcal/mol on CPU
 fast and 0.5735 on Metal. These differ from the
-[pre-#51 values](metal-main-integration.md), as expected for
+pre-#51 values, as expected for
 different SHAKE trajectories. The Gapsys differences were unchanged
 at 3.933 and 3.038 kcal/mol respectively.
 

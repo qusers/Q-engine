@@ -177,7 +177,7 @@ rustFEP is LGPL-2.1-or-later. Even so, it is not added:
 A follow-up could cache a small fixture subset built once with the pinned
 compiler. That was not measured here.
 
-## Proposed goal.md checklist rows
+## Validation status
 
 - [ ] `scripts/check.sh` passes before every PR (fmt, clippy for both
   crates, fixtures, debug and release passes with `--include-ignored`,

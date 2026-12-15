@@ -9,7 +9,8 @@ need to copy. Kernels and numerical results must not change.
 
 For linear FEP with foreign targets, the table uses `softcore_method=none`.
 If the source or any target has a nonunit REST2 scale, use the
-[REST2 table layout and analysis guidance](qgpu-rest-output.md). These
+[REST2 table layout and analysis guidance](../engines/rust/docs/qgpu-rest-output.md)
+(Rust implementation note). These
 rows include the source and target scales, use `rest_W_k` instead of `W_k`,
 and are unsuitable for `rustfep bar` or qfep.
 

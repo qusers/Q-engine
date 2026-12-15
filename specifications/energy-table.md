@@ -9,7 +9,8 @@ temperatures; compatible with Q PR #139 (`feature/qgpu_support_python_api`
 (`feat/python-api`) returns the same records in memory and appends with the
 same writer. This complements, and does not replace, the binary `.en` file
 (qfep's input) and Q dev's qfep `energies.csv`
-([qfep-energies-csv.md](qfep-energies-csv.md)).
+(Rust implementation note:
+[qfep-energies-csv.md](../engines/rust/docs/qfep-energies-csv.md)).
 
 ## Design (coordinator decision)
 
@@ -120,6 +121,6 @@ values without `[lambda_scaling]`), `crates/rustfep-py/tests/test_neq.py`
 (Engine arrays against the log, Q's REAL schedule, CLI table byte-identical
 to `append_csv`, refusal of a plain run).
 
-## Proposed goal.md row
+## Validation status
 
 | Energy table (`--energy-table`, user request 2026-11-21) | done | `energy_table` test |

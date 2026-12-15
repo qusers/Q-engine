@@ -280,7 +280,7 @@ merge to note: `rustfep.qfep()` follows the command's new default (Q dev's
 qfep, writing `energies.csv` into `workdir`); `energies_csv=False` gives Q
 main's report, as `rustfep qfep --no-energies-csv`.
 
-## Proposed rows for docs/goal.md
+## Validation status
 
 | Feature | Status |
 |---|---|

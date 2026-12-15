@@ -18,8 +18,8 @@ steepest descent), `344d17cc` (frozen option removed).
 
 ## Part 1: analysis criteria (written and committed before any measurement)
 
-Inputs: the T11 thrombin 1a→1c QligFEP inputs (`setupFEP` output, see
-docs/overnight-plan.md T11; copied read-only from the main checkout's
+Inputs: the T11 thrombin 1a→1c QligFEP inputs (`setupFEP` output of
+campaign T11; copied read-only from the main checkout's
 `build/audit/sample/setup/{1.water,2.protein}/FEP_1a_1c/inputfiles`),
 eq1 as generated (25 Å sphere, `shake_solvent on`, `shake_hydrogens off`,
 sequence and distance restraints, λ = 0.5/0.5, 1,000 iterations per
@@ -82,8 +82,7 @@ port). Mixed outcomes are stated as such; the conservative reading
 (no port) applies to a criterion that is not met.
 
 Command: `python3 scripts/reference/fire_analysis.py run` then
-`python3 scripts/reference/fire_analysis.py report` (results in
-`docs/results/fire-analysis.md`).
+`python3 scripts/reference/fire_analysis.py report`.
 
 ## Part 2a: removal of `excluded_thermostat frozen` (criteria, written before the change)
 
@@ -234,11 +233,11 @@ flagged in the code and the log documentation.
 
 ### A2–A4: measurements
 
-Full tables: [results/fire-analysis.md](results/fire-analysis.md)
-(`FIRE_ANALYSIS_OUT=build/fire/analysis2 python3
+Full tables were produced with
+`FIRE_ANALYSIS_OUT=build/fire/analysis2 python3
 scripts/reference/fire_analysis.py run --skip-done --no-lock --jobs 4`
-under `scripts/bench/locked.py`, then `… report`; 42 runs, protocol as
-committed). T is converted from the printed kinetic energy with the
+under `scripts/bench/locked.py`, then `… report` (42 runs, protocol as
+committed); the report file was not imported into this repository. T is converted from the printed kinetic energy with the
 `sd_main_reset` run's Temp/Ukin ratio (for `protein_clash` that run
 failed, so the `protein_s2924` ratio is used, same system).
 
@@ -323,8 +322,8 @@ Not merging is the conservative choice taken here.
 
 *Update (branch `fix/fire`, issue #12):* the port is present again on
 `fix/fire`, with the corrected FIRE (`fire_corrected on`) that fixes D1–D3
-and meets A1–A4; root cause of the A4 failure and the evidence are in
-[fire-fix.md](fire-fix.md). The text below describes `feat/fire-minimiser`.
+and meets A1–A4; the criteria of the corrected FIRE are tested in
+`engines/rust/crates/rustfep/tests/fire_fix.rs`. The text below describes `feat/fire-minimiser`.
 
 Not applied on this branch (verdict negative). The port was implemented
 and evaluated before the verdict was known; it is kept on
@@ -361,7 +360,7 @@ both thread counts (`build/fire/suite/`, run through
 `scripts/bench/locked.py`); `cargo fmt --all --check` and `cargo clippy
 --workspace --all-targets -- -D warnings` clean.
 
-## Proposed rows for docs/goal.md
+## Validation status
 
 - [x] FIRE (Q dev `74f4739c2a`) assessed against Q main's steepest
   descent on QligFEP thrombin sphere inputs (this document):

@@ -318,7 +318,7 @@ hash, binary hashes, compiler and flags in
 - The Metal path with minimisation under dev rules.
 - Free energies after minimisation with LINCS/SETTLE.
 
-## Proposed rows for docs/goal.md
+## Validation status
 
 - [x] FIRE and steepest descent under Q dev's constraint rules (LINCS,
   SETTLE, strict SHAKE): bit-identical to Q dev `74f4739c` + the local FIRE

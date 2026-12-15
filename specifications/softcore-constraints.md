@@ -203,9 +203,9 @@ nonlinear methods). The Metal path. Q-state bonded terms and LINCS failures
 under soft-core. Long-run ΔG statistics against independent Q replicas: the
 50-step windows check reproducibility only, not convergence.
 
-## Proposed goal.md rows
+## Validation status
 
 | Area | Status |
 | --- | --- |
 | Nonlinear soft-core with Q dev constraints (strict SHAKE, LINCS, SETTLE, LINCS+SETTLE), Q 998f7498 (contains dev 74f4739c) | done: energies, forces, `.en`/`.fhe`/`.dcd`/`.re` and BAR bit-identical, restarts with polarisation offsets, 1/4 threads; this document |
-| Nonlinear soft-core input read with Q main constraint rules | refused when constraints are active (needs `constraint_rules dev`); [#51](shake-convergence.md) changes convergence, not this solver-selection requirement |
+| Nonlinear soft-core input read with Q main constraint rules | refused when constraints are active (needs `constraint_rules dev`); [#51](../engines/rust/docs/shake-convergence.md) changes convergence, not this solver-selection requirement |

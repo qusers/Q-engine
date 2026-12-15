@@ -13,7 +13,7 @@ mass centre (mode 2). Then
 Q instead uses `m_i / 12.010` and `1` for the last weight. With unequal
 masses these gradients can even violate equality of cross derivatives.
 Matching Q or matching the CPU on Metal alone cannot detect this defect.
-See the [thrombin audit, item 2](results/audit_thrombin_campaign.md).
+It was found by the audit of the thrombin campaign (item 2).
 This is a correction to both CPU modes and Metal, not a speed change.
 Mode 0 remains one spring per selected atom.
 
@@ -41,7 +41,7 @@ based on `perf/metal-12x` at `c85f155`.
    bounds. Born binary fixtures must keep their hashes. Also run the
    original thrombin mode-0 check in `restraints_oracle` against Q
    without the repair.
-3. **Metal.** Keep the C2 bounds in [metal-12x.md](metal-12x.md).
+3. **Metal.** Keep the existing Metal C2 bounds.
    The isolated centre terms in both modes and the full gradient must
    each have relative L2 error ≤1e-5 against CPU on the same positions.
    Run `metal_gate`'s `metal_c2_*` checks, including the 500-step
@@ -184,7 +184,7 @@ All selected replicas in both arms yielded finite results. Every
 production window ran 5,000 of 5,000 steps in GPU batches. Neither
 equilibration nor production had rollbacks. Each replica had one or
 two poor-overlap windows. None was omitted or replaced. The corrected
-[table](results/sequence_centre_water.csv) records the inputs and
+results table (not imported into this repository) recorded the inputs and
 module digest per replica. Its module came from `7103da1`, not the
 later integration candidate.
 
