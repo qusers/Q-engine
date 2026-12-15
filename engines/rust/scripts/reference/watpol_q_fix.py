@@ -18,6 +18,9 @@ byte with rustFEP's:
                 (t13_watpol_pole.py's construction)
   sd            eq1 of that edge with its steepest descent, 300 MD steps
                 (two polarisation updates)
+
+The Q patches under reference/q6/ are not in this repository; see
+reference/PROVENANCE.md.
 """
 import os
 from pathlib import Path

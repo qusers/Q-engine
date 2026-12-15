@@ -22,6 +22,9 @@ Writes reference/system/softcore-constraints/:
 
 Usage: python3 scripts/reference/softcore_constraint_cases.py /absolute/path/to/Q
 Run directories under build/softcons-runs are overwritten, never removed.
+
+The Q patches under reference/q6/ are not in this repository; see
+reference/PROVENANCE.md.
 """
 import hashlib
 import json

@@ -34,6 +34,9 @@ Writes reference/system/softcore/:
                 Q main (REVISION): the Q-solute offset indexing fix.
 
 Usage: python3 scripts/reference/softcore_cases.py /absolute/path/to/Q
+
+The Q patches under reference/q6/ and scripts/reference/softcore_grid.f90
+are not in this repository; see reference/PROVENANCE.md.
 """
 import io
 import json

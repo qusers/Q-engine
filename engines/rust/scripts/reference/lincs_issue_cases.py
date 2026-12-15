@@ -20,6 +20,9 @@ message, the LINCS echo, and the last energy summary step. Writes
 reference/system/constraints-issues/lincs_hh.json.
 
 Usage: python3 scripts/reference/lincs_issue_cases.py /absolute/path/to/Q
+
+The Q patches under reference/q6/ are not in this repository; see
+reference/PROVENANCE.md.
 """
 import hashlib
 import io

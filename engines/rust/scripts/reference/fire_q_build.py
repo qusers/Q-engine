@@ -32,6 +32,9 @@ the simulation.
   build/fire-fix/qfix/src/q6/qdyn       FIRE_REVISION + FIRE_FIX_PATCH (thrombin runs)
   build/fire-fix/qfix_ref/src/q6/qdyn   the same with 1ba96fe8 reverted and the DUMP
                                         hook (fixtures of fire_fix/)
+
+The Q patches under reference/q6/ are not in this repository; see
+reference/PROVENANCE.md.
 """
 import io
 import platform

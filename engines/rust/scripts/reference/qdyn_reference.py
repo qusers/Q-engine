@@ -13,6 +13,9 @@ Usage:
   python3 scripts/reference/qdyn_reference.py /absolute/path/to/Q            # all but thrombin
   python3 scripts/reference/qdyn_reference.py /absolute/path/to/Q thrombin   # thrombin only
 Tests never regenerate fixtures.
+
+The Q patches under reference/q6/ are not in this repository; see
+reference/PROVENANCE.md.
 """
 import hashlib
 import io
