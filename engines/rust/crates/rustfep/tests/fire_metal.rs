@@ -1,5 +1,5 @@
 //! Metal verification of the FIRE phase-2 overlap guard and FIRE->MD handoff
-//! (issue #55, docs/fire-phase2.md criteria M1-M3).
+//! (issue #55).
 //!
 //!   cargo test --release --features metal -p rustfep --test fire_metal -- --nocapture
 #![cfg(all(feature = "metal", target_os = "macos"))]

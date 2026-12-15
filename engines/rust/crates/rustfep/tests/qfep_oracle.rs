@@ -1,7 +1,7 @@
-//! Criterion T7.4 (docs/overnight-plan.md): fed each window fixture's
-//! `*.qfep.inp`, rustFEP's qfep report is byte-identical to Q's
-//! `*.qfep.out` from the first prompt on (the banner names the compiler),
-//! also for the extra qfep cases in `reference/system/qfep/`.
+//! Fed each window fixture's `*.qfep.inp`, rustFEP's qfep report is
+//! byte-identical to Q's `*.qfep.out` from the first prompt on (the banner
+//! names the compiler), also for the extra qfep cases in
+//! `reference/system/qfep/`.
 
 use rustfep::qfep;
 use rustfep::reference::fixture;

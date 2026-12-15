@@ -1,6 +1,5 @@
-//! Criterion T2.1 (docs/overnight-plan.md): ordinary bonded energies and
-//! gradients agree with Q's dumped components within policy A. They are
-//! asserted bit-exact here, which is stronger.
+//! Ordinary bonded energies and gradients agree with Q's dumped components
+//! within policy A. They are asserted bit-exact here, which is stronger.
 
 use rustfep::bonded::BondedTerms;
 use rustfep::reference::fixture;

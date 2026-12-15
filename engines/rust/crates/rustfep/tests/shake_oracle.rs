@@ -1,6 +1,6 @@
-//! Criterion T5.2 (docs/overnight-plan.md): SHAKE setup and iteration agree
-//! with Q (constraint and degree-of-freedom counts, iteration counts exact,
-//! positions within policy A) on Q's own thrombin SHAKE kernel steps.
+//! SHAKE setup and iteration agree with Q (constraint and degree-of-freedom
+//! counts, iteration counts exact, positions within policy A) on Q's own
+//! thrombin SHAKE kernel steps.
 
 #![allow(clippy::needless_range_loop)]
 

@@ -1,10 +1,10 @@
-//! Criteria T8.2–T8.3 (docs/overnight-plan.md), spherical boundary,
-//! against Q main (scripts/reference/sphere_cases.py): `exclude_bonded` on
-//! thrombin, FEP `[shake_constraints]` and `implicit_rstr_from_file` on the
-//! Na⁺–benzene–water sphere. Every dumped frame: list sizes and energy
-//! components equal Q's, total gradient within policy A (bit-identical
-//! expected on the small system); the trajectory criterion from Q's frame
-//! 0; the driver's `run.en` and `final.re` byte-identical.
+//! Spherical boundary, against Q main (scripts/reference/sphere_cases.py):
+//! `exclude_bonded` on thrombin, FEP `[shake_constraints]` and
+//! `implicit_rstr_from_file` on the Na⁺–benzene–water sphere. Every dumped
+//! frame: list sizes and energy components equal Q's, total gradient within
+//! policy A (bit-identical expected on the small system); the trajectory
+//! criterion from Q's frame 0; the driver's `run.en` and `final.re`
+//! byte-identical.
 
 #[path = "support/q_main_shake.rs"]
 mod q_main_shake;

@@ -1,8 +1,7 @@
-//! Review criterion W4 (docs/post-pr23-review.md): the CPU fast mode with
-//! LRF builds its compact lists directly and leaves the legacy pair lists
-//! unbuilt. Every reader of the legacy lists must still find them: the
-//! read-only accessors, the serial nonbonded gradient, and a force call
-//! after the mode is switched between two list builds.
+//! The CPU fast mode with LRF builds its compact lists directly and leaves the
+//! legacy pair lists unbuilt. Every reader of the legacy lists must still find
+//! them: the read-only accessors, the serial nonbonded gradient, and a force
+//! call after the mode is switched between two list builds.
 
 use rustfep::md::System;
 use rustfep::reference::fixture;
