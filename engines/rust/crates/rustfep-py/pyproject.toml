@@ -1,0 +1,24 @@
+[build-system]
+requires = ["maturin==1.16.0"]
+build-backend = "maturin"
+
+[project]
+name = "rustfep"
+version = "0.1.0"
+description = "Q-equivalent FEP molecular dynamics (rustFEP) driven from Python"
+requires-python = ">=3.10"
+license = { text = "GPL-3.0-only" }
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+pandas = ["pandas>=2.0"]
+test = ["pytest>=8"]
+
+[tool.maturin]
+module-name = "rustfep._native"
+python-source = "python"
+features = ["pyo3/extension-module"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["slow: solvated thrombin runs (tens of seconds each)"]

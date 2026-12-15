@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = ["crates/rustfep", "crates/rustfep-cli"]
+# The Python package builds with maturin (docs/python-api.md).
+exclude = ["crates/rustfep-py"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "GPL-3.0-only"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+
+# `cargo test` without --release: optimised, but keeps the checks the release
+# pass lacks (docs/test-profile.md). Floating-point results do not depend on
+# the opt-level: Rust never contracts or reassociates f64 operations.
+[profile.test]
+opt-level = 3
+debug-assertions = true
+overflow-checks = true

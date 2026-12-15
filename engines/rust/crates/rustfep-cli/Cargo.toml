@@ -1,0 +1,22 @@
+[package]
+name = "rustfep-cli"
+description = "Command-line front end for rustFEP"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rustfep"
+path = "src/main.rs"
+
+[dependencies]
+rustfep = { path = "../rustfep" }
+
+[features]
+# The opt-in Metal GPU path (macOS; docs/metal.md).
+metal = ["rustfep/metal"]
+
+[lints]
+workspace = true

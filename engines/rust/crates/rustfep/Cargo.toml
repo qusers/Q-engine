@@ -1,0 +1,52 @@
+[package]
+name = "rustfep"
+description = "Q-equivalent free energy perturbation molecular dynamics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+sha2 = "0.11.1"
+
+[dependencies]
+core_affinity = "0.8.3"
+rayon = "1.12"
+
+# The opt-in Metal GPU path (docs/metal.md): macOS only, and only with the
+# `metal` feature, so the default build and Linux builds compile none of it.
+#
+# `sealed-t15` compiles two harness-only tests (`md::exterior_tests` and
+# `md::qw_replay_tests`, `sealed_t15_matches_scalar`) that read a sealed T15
+# restart passed in by the Hábrók job; no code outside tests depends on it.
+[features]
+sealed-t15 = []
+metal = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6.2", optional = true }
+objc2-foundation = { version = "0.3.2", optional = true, default-features = false, features = [
+    "std",
+    "NSError",
+    "NSString",
+] }
+objc2-metal = { version = "0.3.2", optional = true, default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "MTLAllocation",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLComputeCommandEncoder",
+    "MTLComputePipeline",
+    "MTLDevice",
+    "MTLLibrary",
+    "MTLResource",
+    "MTLTypes",
+] }
