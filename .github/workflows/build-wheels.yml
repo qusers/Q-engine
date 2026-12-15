@@ -1,0 +1,145 @@
+name: Build Release Wheels
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      build_cuda:
+        description: 'Also build the experimental q-engine-cuda12 wheel (CUDA 12.6 multi-arch)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  q-engine-pure:
+    name: Build q-engine pure-Python sdist & wheel
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Build q-engine sdist and wheel
+        shell: bash
+        run: |
+          uv build python/ --out-dir dist/
+          ls -lh dist/
+
+      - name: Upload q-engine distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-q-engine
+          path: dist/*
+
+  q-engine-rust:
+    name: Build q-engine-rust abi3-py310 wheel (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64-metal
+            os: macos-15
+            target: aarch64-apple-darwin
+            args: --release --manifest-path engines/rust/crates/rustfep-py/Cargo.toml --out dist --features metal
+            manylinux: ''
+          - name: linux-x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            args: --release --manifest-path engines/rust/crates/rustfep-py/Cargo.toml --out dist
+            manylinux: auto
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read Rust toolchain version
+        id: toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' engines/rust/rust-toolchain.toml)
+          if [ -z "$channel" ]; then
+            echo "Failed to parse channel from engines/rust/rust-toolchain.toml" >&2
+            exit 1
+          fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - name: Build q-engine-rust wheel via maturin-action
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: ${{ matrix.args }}
+          manylinux: ${{ matrix.manylinux }}
+          sccache: 'false'
+
+      - name: Upload q-engine-rust wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-q-engine-rust-${{ matrix.name }}
+          path: dist/*.whl
+
+  # Documented manual/release template for building multi-arch CUDA 12 wheels.
+  # Trigger via `workflow_dispatch` with `build_cuda=true` or on `v*` release tags.
+  # For PyPI manylinux compliance, repair the resulting wheel in a manylinux_2_28 container
+  # using `auditwheel repair --exclude libcudart.so.12` so users supply the CUDA 12 runtime.
+  q-engine-cuda12:
+    name: Build q-engine-cuda12 wheel (CUDA 12.6, Linux x86_64)
+    runs-on: ubuntu-24.04
+    if: ${{ github.event_name == 'push' || inputs.build_cuda == true }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install CMake, Ninja, and Python dev headers
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            ninja-build \
+            python3-dev \
+            pybind11-dev \
+            python3-pybind11
+
+      - name: Install CUDA Toolkit 12.6
+        uses: Jimver/cuda-toolkit@v0.2.23
+        with:
+          cuda: '12.6.0'
+          sub-packages: '["nvcc", "cudart"]'
+
+      - name: Set up uv and build environment
+        uses: astral-sh/setup-uv@v5
+
+      - name: Build multi-arch q-engine-cuda12 wheel
+        shell: bash
+        env:
+          QGPU_RELEASE_WHEEL: '1'
+          QGPU_CUDA_ARCH: '70;75;80;86;89;90'
+          CMAKE_BUILD_PARALLEL_LEVEL: '4'
+        run: |
+          uv python install 3.12
+          uv venv --python 3.12 .venv-cuda
+          uv pip install --python .venv-cuda/bin/python build setuptools wheel cmake pybind11 numpy
+          .venv-cuda/bin/python -m build --wheel --no-isolation --outdir dist/ engines/qgpu/python
+          ls -lh dist/
+
+      - name: Upload q-engine-cuda12 wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-q-engine-cuda12-linux-x86_64
+          path: dist/*.whl
