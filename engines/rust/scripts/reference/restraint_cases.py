@@ -26,7 +26,7 @@ after the dump patch (docs/sequence-centre.md). No other terms change.
 
 Usage: python3 scripts/reference/restraint_cases.py /absolute/path/to/Q
 
-The Q patches under reference/q6/ are not in this repository; see
+The provenance of the Q patches under reference/q6/ is recorded in
 reference/PROVENANCE.md.
 """
 import json

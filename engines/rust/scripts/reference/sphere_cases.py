@@ -30,7 +30,7 @@ reference/system/sphere/<case>.{json,f64,top,fep} and
 
 Usage: python3 scripts/reference/sphere_cases.py /absolute/path/to/Q
 
-The Q patches under reference/q6/ are not in this repository; see
+The provenance of the Q patches under reference/q6/ is recorded in
 reference/PROVENANCE.md.
 """
 import json

@@ -6,7 +6,7 @@ first), so the only difference from build/qdyn is the patch under test.
 
   python3 scripts/reference/watpol_q_patch.py /path/to/Q
 
-The Q patches under reference/q6/ are not in this repository; see
+The provenance of the Q patches under reference/q6/ is recorded in
 reference/PROVENANCE.md.
 """
 import io

@@ -2,7 +2,7 @@
 
 Builds the reference qdyn from `git archive` of the pinned Q revision with
 bendFEP's reference/q6/qdyn.patch (unchanged) and then
-reference/q6/rustfep-input.patch (neither patch is in this repository; see
+reference/q6/rustfep-input.patch (provenance in
 reference/PROVENANCE.md), into build/qdyn-input. With
 RUSTFEP_INPUT_DUMP set, that qdyn runs Q's own `initialize`, writes the
 resulting settings and stops (see the patch). For every tracked `*.inp` file

@@ -20,7 +20,7 @@ Q's restart and trajectory are compared byte for byte with rustFEP's; Q's
 energy file and its .fhe sidecar with rustFEP's energy table, which replaces
 both (energy_table_vs_q.py, specifications/foreign-work-table.md).
 
-The Q patches under reference/q6/ are not in this repository; see
+The provenance of the Q patches under reference/q6/ is recorded in
 reference/PROVENANCE.md.
 """
 import io

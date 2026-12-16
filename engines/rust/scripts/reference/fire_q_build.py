@@ -33,7 +33,7 @@ the simulation.
   build/fire-fix/qfix_ref/src/q6/qdyn   the same with 1ba96fe8 reverted and the DUMP
                                         hook (fixtures of fire_fix/)
 
-The Q patches under reference/q6/ are not in this repository; see
+The provenance of the Q patches under reference/q6/ is recorded in
 reference/PROVENANCE.md.
 """
 import io

@@ -19,7 +19,7 @@ byte with rustFEP's:
   sd            eq1 of that edge with its steepest descent, 300 MD steps
                 (two polarisation updates)
 
-The Q patches under reference/q6/ are not in this repository; see
+The provenance of the Q patches under reference/q6/ is recorded in
 reference/PROVENANCE.md.
 """
 import os

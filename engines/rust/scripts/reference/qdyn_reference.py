@@ -14,7 +14,7 @@ Usage:
   python3 scripts/reference/qdyn_reference.py /absolute/path/to/Q thrombin   # thrombin only
 Tests never regenerate fixtures.
 
-The Q patches under reference/q6/ are not in this repository; see
+The provenance of the Q patches under reference/q6/ is recorded in
 reference/PROVENANCE.md.
 """
 import hashlib
@@ -1297,7 +1297,6 @@ def main():
     # rewrite every fixture's metadata.
     (REFERENCE / "manifest.json").write_text(json.dumps(
         {"q_revision": REVISION, "build": compiler, "patch_sha256": sha(PATCH)}, indent=1) + "\n")
-    (ROOT / "reference/q6/LICENSE").write_text(git(q, "show", f"{REVISION}:LICENSE"))
 
 
 if __name__ == "__main__":
