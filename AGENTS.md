@@ -34,6 +34,8 @@ This repository maintains a strict SPDX licensing split:
 - **`LGPL-2.1-or-later`** (`LICENSES/LGPL-2.1-or-later.txt`): `engines/rust/`, `engines/qgpu/`, and `legacy/qprep/`.
 - **`MIT`** (`LICENSES/MIT.txt`): `python/` (`q-engine` communicates with native engines strictly via Python entry points).
 
+The Q-derived Fortran patches in `engines/rust/reference/q6/` (and the Fortran helpers `engines/rust/scripts/reference/reader_dump.f90` and `softcore_grid.f90`) were relicensed from GPLv3 to `LGPL-2.1-or-later` with the agreement of Q's original author.
+
 Never copy LGPL source code into `python/`, and never commit files under incompatible copyleft licenses.
 
 ## 5. Team Workflow & Hygiene
