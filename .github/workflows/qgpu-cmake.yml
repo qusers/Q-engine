@@ -44,7 +44,9 @@ jobs:
         uses: Jimver/cuda-toolkit@v0.2.23
         with:
           cuda: '12.6.0'
-          sub-packages: '["nvcc", "cudart"]'
+          # Sub-packages need the network installer on Linux.
+          method: network
+          sub-packages: '["nvcc", "cudart", "cudart-dev"]'
 
       - name: Configure QGPU with CMake
         shell: bash
