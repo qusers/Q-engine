@@ -1,10 +1,10 @@
-//! Criteria T8.2–T8.3 (docs/overnight-plan.md), spherical boundary,
-//! against Q main (scripts/reference/sphere_cases.py): `exclude_bonded` on
-//! thrombin, FEP `[shake_constraints]` and `implicit_rstr_from_file` on the
-//! Na⁺–benzene–water sphere. Every dumped frame: list sizes and energy
-//! components equal Q's, total gradient within policy A (bit-identical
-//! expected on the small system); the trajectory criterion from Q's frame
-//! 0; the driver's `run.en` and `final.re` byte-identical.
+//! Spherical boundary, against Q main (scripts/reference/sphere_cases.py):
+//! `exclude_bonded` on thrombin, FEP `[shake_constraints]` and
+//! `implicit_rstr_from_file` on the Na⁺–benzene–water sphere. Every dumped
+//! frame: list sizes and energy components equal Q's, total gradient within
+//! policy A (bit-identical expected on the small system); the trajectory
+//! criterion from Q's frame 0; the driver's `run.en` and `final.re`
+//! byte-identical.
 
 #[path = "support/q_main_shake.rs"]
 mod q_main_shake;
@@ -436,7 +436,7 @@ fn sphere_static_terms_match_q() {
 
 /// `Summary::neq_work` is the work of the run's own final NEQ log line,
 /// and absent without `[lambda_scaling]`. The energy table's NEQ columns
-/// (docs/energy-table.md) at every frame equal the log's NEQ line at the
+/// (specifications/energy-table.md) at every frame equal the log's NEQ line at the
 /// same step (work and dU/dλ), the last frame's work included, and the λ
 /// is the schedule's at that step; without NEQ the frames carry none.
 /// Platform-independent (the Q bit-identity tests above hold only on the

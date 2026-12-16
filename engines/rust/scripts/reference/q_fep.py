@@ -221,7 +221,7 @@ def qw_pairs(top, fep):
 
 
 def softcore_lookup(top, fep):
-    """Q's sc_lookup for this FEP file (scripts/q_softcore.py, bitwise Q)."""
+    """Q's sc_lookup for this FEP file (scripts/reference/q_softcore.py, bitwise Q)."""
     import q_softcore
     return q_softcore.build_lookup(top, fep, q_softcore.read_softcore(fep.path, len(fep.atoms), fep.nstates))
 

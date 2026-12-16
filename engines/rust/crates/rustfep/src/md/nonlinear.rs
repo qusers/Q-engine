@@ -2,7 +2,7 @@
 //! (`998f7498a4`): the `get_fep` checks of the nonlinear soft-core
 //! methods, the per-state exterior Born term (`wat_sphere`,
 //! `init_perstate_born`) and the foreign-Hamiltonian work
-//! (`write_foreign_hamiltonians`). See `docs/softcore-nonlinear.md`.
+//! (`write_foreign_hamiltonians`). See `specifications/softcore-nonlinear.md`.
 
 use super::*;
 use crate::input::ForeignMode;
@@ -258,7 +258,7 @@ pub(super) fn check(top: &Topology, fep: Option<&Fep>, inp: &QdynInput) -> Resul
     // rules are dev's. An input that rustFEP reads with Q main's rules
     // (legacy `shake_*` keys or no constraint key) would run SHAKE, or the
     // excluded-atom thermostat, differently from the branch: refused
-    // (docs/softcore-constraints.md, SC9).
+    // (specifications/softcore-constraints.md, SC9).
     if inp.constraint_rules == crate::input::ConstraintRules::Main
         && (inp.shake_solvent
             || inp.shake_solute

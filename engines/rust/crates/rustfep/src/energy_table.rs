@@ -1,13 +1,13 @@
-//! An appendable CSV table of energy frames (docs/energy-table.md).
+//! An appendable CSV table of energy frames (specifications/energy-table.md).
 //!
 //! One row per energy frame (the `.en` steps), identified by a run label,
 //! the step and the λ vector, with the system terms of QGPU's run log, Q's
 //! temperatures and every per-state Q-atom term unweighted as in the `.en`
 //! file. Runs with `[foreign_lambdas]` add the foreign targets and works
-//! (docs/foreign-work-table.md). REST2 runs identify the source and target
+//! (specifications/foreign-work-table.md). REST2 runs identify the source and target
 //! scales and use separate work names (docs/qgpu-rest-output.md). Runs
 //! with `[lambda_scaling]` (NEQ switching) add the switched λ, dU/dλ and
-//! the accumulated work (docs/energy-table.md). Many runs append to one
+//! the accumulated work (specifications/energy-table.md). Many runs append to one
 //! file; reals use Rust's shortest round-trip form, so each value reads
 //! back exactly.
 
@@ -422,7 +422,7 @@ impl Layout {
 }
 
 /// An energy table opened for one run: header and label checked, rows
-/// written and flushed one call at a time (docs/foreign-work-table.md).
+/// written and flushed one call at a time (specifications/foreign-work-table.md).
 #[derive(Debug)]
 pub struct Writer {
     file: std::fs::File,
@@ -489,7 +489,7 @@ impl Writer {
             Err(e) => return Err(io_err(path, e)),
         };
         // The table's foreign target columns: those of its header, widened
-        // to this run's if it has more (docs/foreign-work-table.md,
+        // to this run's if it has more (specifications/foreign-work-table.md,
         // amendment 1).
         let first = text.split_inclusive('\n').next().unwrap_or("");
         let names = || first.trim_end_matches(['\n', '\r']).split(',');

@@ -7,12 +7,14 @@ on:
       - 'python/**'
       - 'validation/**'
       - 'engines/rust/**'
+      - 'pyproject.toml'
       - '.github/workflows/python-conformance.yml'
   pull_request:
     paths:
       - 'python/**'
       - 'validation/**'
       - 'engines/rust/**'
+      - 'pyproject.toml'
       - '.github/workflows/python-conformance.yml'
   workflow_dispatch:
 

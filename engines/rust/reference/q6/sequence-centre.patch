@@ -1,0 +1,19 @@
+--- a/src/q6/md.f90
++++ b/src/q6/md.f90
+@@ -14626,6 +14626,6 @@
+         ! apply same force to all atoms
+         do i = rstseq(ir)%i, rstseq(ir)%j
+           if ( heavy(i) .or. rstseq(ir)%ih .eq. 1 ) then
+-            d(i*3-2:i*3) = d(i*3-2:i*3) + fk*dr(:)*iaclib(iac(i))%mass/12.010
++            d(i*3-2:i*3) = d(i*3-2:i*3) + fk*dr(:)*(1.0_8/n_ctr)
+           end if
+         end do
+@@ -14657,6 +14657,6 @@
+-        ! apply same force to all atoms
++        ! distribute the centre force by mass fraction
+         do i = rstseq(ir)%i, rstseq(ir)%j
+           if ( heavy(i) .or. rstseq(ir)%ih .eq. 1 ) then
+-            d(i*3-2:i*3) = d(i*3-2:i*3) + fk*dr(:)
++            d(i*3-2:i*3) = d(i*3-2:i*3) + fk*dr(:)*(iaclib(iac(i))%mass/totmass)
+           end if
+         end do

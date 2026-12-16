@@ -1,7 +1,8 @@
 //! Minimisers under Q dev's constraint rules (docs/minimise-constraints.md)
 //! against `scripts/reference/minconstr_cases.py`'s fixtures
 //! (`reference/system/minconstr/`: Q dev `74f4739c` plus
-//! `reference/q6/fire-constraint-projection.patch`, `1ba96fe8` reverted).
+//! `reference/q6/fire-constraint-projection.patch`, `1ba96fe8` reverted;
+//! see reference/PROVENANCE.md).
 //!
 //! - M1/M2/M9: run.en and final.re byte-identical, FIRE log block identical
 //!   (`na_*` and `thr_*` cases, including the restarts). One Na⁺ FIRE case

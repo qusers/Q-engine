@@ -4,7 +4,7 @@
 //! `softcore_init_nonlinear`; `md.f90`: the nonlinear branch of
 //! `nonbon2_qq`, `nonbon2_qp_nonlinear`, `nonbon2_qw_softcore`,
 //! `foreign_shape_qq/qp/qw`, `evaluate_foreign_correction_work`). See
-//! `docs/softcore-nonlinear.md`.
+//! `specifications/softcore-nonlinear.md`.
 //!
 //! Q-specific behaviour reproduced exactly:
 //! - **State convention.** Each state's soft length uses its own

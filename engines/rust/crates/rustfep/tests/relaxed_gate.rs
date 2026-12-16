@@ -1,6 +1,6 @@
-//! Criterion T5.4, relaxed gate (docs/overnight-plan.md, refined before
-//! evaluation): 5,000 relaxed thrombin steps against the 17 Q runs of
-//! `thrombin_relaxed.json` (Q `ebb00769`, the exchangeability rule of docs/q-conventions.md).
+//! Relaxed gate: 5,000 relaxed thrombin steps against the 17 Q runs of
+//! `thrombin_relaxed.json` (Q `ebb00769`, the exchangeability rule of
+//! specifications/q-conventions.md).
 
 use rustfep::energy_file::q_state_energies;
 use rustfep::md::System;

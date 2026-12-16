@@ -1,0 +1,23 @@
+diff -ru a/src/q6/md.f90 b/src/q6/md.f90
+--- a/src/q6/md.f90
++++ b/src/q6/md.f90
+@@ -4694,6 +4694,8 @@
+       if (istep >= 2 .and. istep <= nsteps-2) then
+         work_accumulated = work_accumulated + dU_dlambda * dlambda
+       end if
++      ! rustFEP NEQ record: the accumulated work after this step's update.
++      write(*,'(a,i10,1x,z16.16)') 'RUSTFEP_NEQW', istep, transfer(work_accumulated,1_8)
+     end if
+ 
+     if(nodeid .eq. 0) then
+@@ -15150,6 +15152,10 @@
+          (EQ(2)%qx%vdw     - EQ(1)%qx%vdw)     + &
+          (EQ(2)%restraint  - EQ(1)%restraint)
+     dU_dlambda = -dU
++    ! rustFEP NEQ record (not part of upstream Q): bit patterns of the
++    ! switched lambdas, dlambda and dU/dlambda of this pot_energy call.
++    write(*,'(a,i10,4(1x,z16.16))') 'RUSTFEP_NEQ', istep, transfer(EQ(1)%lambda,1_8), &
++      transfer(EQ(2)%lambda,1_8), transfer(dlambda,1_8), transfer(dU_dlambda,1_8)
+     EQ(1:2)%lambda = old_lambda(:)
+   end if
+   if (nodeid .eq. 0) call bendfep_dump

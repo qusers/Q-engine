@@ -1,4 +1,4 @@
-"""Build the reader-oracle corpus from Q's own readers (docs/readers.md).
+"""Build the reader-oracle corpus from Q's own readers (specifications/readers.md).
 
 Exports the unmodified Q sources and every tracked topology from the pinned
 revision with `git archive` (the Q checkout is never modified), compiles

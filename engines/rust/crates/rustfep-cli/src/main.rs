@@ -170,7 +170,7 @@ fn qdyn(args: &[String]) -> ExitCode {
 }
 
 /// `rustfep bar TABLE... [-T K] [--skip N] [--stride N] [-o PREFIX]`: QligFEP's
-/// `analyze_fhe` on energy tables (docs/foreign-work-table.md).
+/// `analyze_fhe` on energy tables (specifications/foreign-work-table.md).
 fn bar(args: &[String]) -> ExitCode {
     let (mut paths, mut temperature, mut skip, mut stride) = (
         Vec::new(),

@@ -1,5 +1,5 @@
 """Compare a rustFEP energy table with the Q soft-core branch's run.en and
-run.en.fhe (docs/foreign-work-table.md, F2 and F3), for scripts that run Q
+run.en.fhe (specifications/foreign-work-table.md, F2 and F3), for scripts that run Q
 and rustFEP side by side.
 
 The table's per-state columns are packed into Q's energy-file records

@@ -6,7 +6,9 @@ from a patched Q). Without them they must fail loudly. This script runs
 
   cargo test --workspace --no-fail-fast -- --include-ignored
 
-in a tree without reference/system and exits 0 only if
+in a tree without reference/system, with RUSTFEP_REFERENCE and
+Q_FIXTURES_DIR removed from its environment (rustfep::reference looks for
+fixtures there first), and exits 0 only if
 
   - the tests that pass are exactly those in fixture_free_tests.txt (a test
     outside the list that passes would be a vacuous pass; one inside that
@@ -16,13 +18,14 @@ in a tree without reference/system and exits 0 only if
 
 A roster line `[x86_64] name` lists a test that exists on that machine
 architecture only (tests of `cfg(target_arch)` modules); CI runs on arm64,
-the Habrok gate on x86_64.
+and the list was also checked on an x86-64 Linux cluster.
 
 Usage:
   python3 scripts/ci/fixture_free.py            # check (CI)
   python3 scripts/ci/fixture_free.py --write    # rewrite the list after
                                                 # inspecting every new entry
 """
+import os
 import platform
 import re
 import subprocess
@@ -38,6 +41,7 @@ def parse(log):
     """Map `target::test` to (status, failure text)."""
     results, target, current = {}, None, None
     failures = {}
+    log = re.sub(r"\x1b\[[0-9;]*m", "", log)
     for line in log.splitlines():
         m = re.match(r"\s*Running (.+?) \(([^)]*)\)", line)
         if m:
@@ -71,8 +75,12 @@ def main():
     if system.exists():
         sys.exit(f"{system} exists: run this in a tree without fixtures (CI, or a "
                  "`git archive HEAD` export); with fixtures every test should pass")
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("RUSTFEP_REFERENCE", "Q_FIXTURES_DIR")}
+    # CI toolchain actions set CARGO_TERM_COLOR=always; the parser needs plain text.
+    env["CARGO_TERM_COLOR"] = "never"
     run = subprocess.run(["cargo", "test", "--workspace", "--no-fail-fast", "--",
-                          "--include-ignored"], cwd=ROOT, text=True,
+                          "--include-ignored"], cwd=ROOT, env=env, text=True,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     print(run.stdout[-4000:])
     results, failures = parse(run.stdout)

@@ -1,5 +1,5 @@
-//! Follow-up evidence for the constraint issues #9, #10 and #11
-//! (docs/constraints-issues.md). Criteria and tolerances are fixed there.
+//! Follow-up evidence for the constraint issues #9, #10 and #11 (fixtures
+//! from `scripts/reference/constraint_issues_cases.py`).
 
 use rustfep::reference::fixture;
 use rustfep::settle::Settle;

@@ -1,5 +1,5 @@
-"""Criterion T10 (c2) (docs/metal.md) and I1.e (docs/metal-12x.md):
-determinism of the Metal GPU path on this machine.
+"""Criterion T10 (c2) (docs/metal.md): determinism of the Metal GPU path on
+this machine.
 
 Linear (`--system linear`, default): thrombin benchmark input with `energy 5`,
 STEPS steps (default 600), checking final.re, run.en and the log without timing

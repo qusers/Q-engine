@@ -256,7 +256,7 @@ fn static_check(name: &str) {
     assert_eq!(bits(&repeat.gpu), bits(&check.gpu));
     assert_eq!(bits(&repeat.gpu_energies), bits(&check.gpu_energies));
     // The pass without energy sums (steps whose energies nothing reads)
-    // gives the same gradient in bits (docs/metal-12x.md, increment 2).
+    // gives the same gradient in bits.
     assert_eq!(
         bits(&check.gpu_gradient_only),
         bits(&check.gpu),
@@ -471,7 +471,7 @@ fn metal_enabled_between_rebuilds_and_after_a_parameter_change() {
 /// GPU result is not finite, and the step uses Q's f64 kernels on the
 /// same lists instead, as the CPU fast mode would. Review of the metal
 /// branch, finding 4.
-/// Review W4 (docs/post-pr23-review.md): leaving the Metal path between
+/// Leaving the Metal path between
 /// two list builds gives the CPU fast mode its compact lists.
 #[test]
 fn metal_left_between_rebuilds() {
@@ -1137,7 +1137,7 @@ fn temp_bits(t: &rustfep::md::Temperatures) -> [u64; 9] {
     .map(f64::to_bits)
 }
 
-/// I5.a (3) (preserving I2.b, `docs/metal-12x.md`): with GPU Q-pairs and GPU
+/// Observed and unobserved steps agree: with GPU Q-pairs and GPU
 /// solute bonded switched off (`set_metal_q(false)`, `set_metal_bonded(false)`),
 /// G and L over 60 steps (list rebuilds at 0, 25, 50), once with every step
 /// observed and once with the driver's pattern (`qdyn.rs` ~663–680): final
@@ -1236,7 +1236,7 @@ fn metal_unobserved_steps_match_observed_in_bits() {
     }
 }
 
-/// I5.a (3) (`docs/metal-12x.md`): with defaults on (`metal_q && metal_bonded`)
+/// Observed and unobserved steps agree: with defaults on (`metal_q && metal_bonded`)
 /// on G, compare all-observed vs driver's mix of observed and unobserved steps
 /// over 60 steps. At every observed step, ordinary pairs, Gapsys Q-pairs, and
 /// solute bonded gradients satisfy their P3 bounds; production report confirms
@@ -1360,7 +1360,7 @@ fn metal_unobserved_steps_with_gpu_offload_within_policy() {
     );
 }
 
-/// I2.c (`docs/metal-12x.md`, P7): a nonfinite GPU gradient on an unobserved
+/// Nonfinite fallback: a nonfinite GPU gradient on an unobserved
 /// step (gradient-only kernel) is detected and recomputed in f64 on the CPU.
 #[test]
 fn metal_unobserved_close_contact_falls_back_to_f64() {
@@ -1437,7 +1437,7 @@ fn metal_unobserved_close_contact_falls_back_to_f64() {
 }
 
 // ---------------------------------------------------------------------------
-// Increment 5 (docs/metal-12x.md): Gapsys Q-pair & solute bonded forces on GPU
+// Gapsys Q-pair & solute bonded forces on GPU
 
 /// Transforms `thrombin_mid.fep` as `scripts/bench/metal_systems.py` does
 /// for `GAPSYS` or `BEUTLER`.
@@ -1551,7 +1551,7 @@ fn report_line<'a>(report: &'a str, prefix: &str) -> &'a str {
         .unwrap_or_else(|| panic!("missing `{prefix}` in Metal report:\n{report}"))
 }
 
-/// Criterion I5.a(1) / I1.a (`docs/metal-12x.md`): GPU Gapsys Q-pair gradient
+/// GPU Gapsys Q-pair gradient
 /// against the f64 CPU kernels on the same positions and lists.
 /// Returns `(worst_ratio, worst_abs, rel_rms, max_net_component)`.
 fn within_q_policy(label: &str, check: &MetalCheck) -> (f64, f64, f64, f64) {
@@ -1602,7 +1602,7 @@ fn within_q_policy(label: &str, check: &MetalCheck) -> (f64, f64, f64, f64) {
     (worst, worst_abs, rel_rms, net)
 }
 
-/// Amended I4.a / I5.a(2) bound (`docs/metal-12x.md`, 1c1df9c):
+/// Bound on the GPU solute bonded gradient:
 /// `|Δg_k| ≤ 400·u·Σ_ba |t| + 8·u·Σ_ba fk·|v|·|∂v/∂x| + 2000·u·Σ_di |t|`,
 /// and net GPU bonded gradient `|Σ_i g_i| ≤ 1e-6` per Cartesian component.
 fn check_bonded_policy(label: &str, c: &MetalBondedCheck) -> (f64, f64, f64) {
@@ -2201,7 +2201,7 @@ fn metal_gapsys_trajectory_and_p2() {
     assert_eq!(metal_rows, 2);
 }
 
-/// I5.a(2) (`docs/metal-12x.md`, P3): GPU solute bonded gradient against CPU f64
+/// GPU solute bonded gradient against CPU f64
 /// fast-mode bonded kernels on G and L, statically and at steps 0, 1, 24, 25,
 /// 26, 50, 59 of a 60-step trajectory. On G, production unobserved steps run
 /// GPU solute bonded and GPU Gapsys Q pairs; on L, production leaves both on
@@ -2289,7 +2289,7 @@ fn metal_bonded_terms_within_policy() {
     }
 }
 
-/// I5.b (`docs/metal-12x.md`, P2): on every observed step of 60-step G and L
+/// CPU energies on observed steps: on every observed step of 60-step G and L
 /// trajectories, every CPU energy and foreign work equals the CPU fast mode's
 /// at the same positions in bits.
 #[test]
@@ -2696,7 +2696,7 @@ fn metal_gapsys_fallback_and_coverage() {
     );
 }
 
-/// I5.e (`docs/metal-12x.md`, P7): a nonfinite GPU solute bonded gradient
+/// Nonfinite fallback: a nonfinite GPU solute bonded gradient
 /// (`1e-23` A bond underflow) on an unobserved step of G is detected and
 /// recomputed in f64 on the CPU while ordinary pairs and Gapsys Q-pairs stay
 /// finite on the GPU, and an unsupported `ff_type = 99` leaves bonded terms on
@@ -2847,7 +2847,7 @@ fn metal_unobserved_bonded_nonfinite_falls_back_to_f64() {
 }
 
 // ---------------------------------------------------------------------------
-// Increment 6 (docs/metal-12x.md): Complete Per-Step GPU Forces (`f_tot`)
+// Complete Per-Step GPU Forces (`f_tot`)
 
 fn rel_rms(got: &[f64], want: &[f64]) -> f64 {
     let diff: Vec<f64> = got.iter().zip(want).map(|(a, b)| a - b).collect();
@@ -3576,7 +3576,7 @@ fn metal_inc6_full_force_fallbacks_and_coverage() {
 }
 
 // ---------------------------------------------------------------------------
-// Increment 7 (docs/metal-12x.md): GPU-Resident hi+lo Integrator/Constraints
+// GPU-Resident hi+lo Integrator/Constraints
 // and Multi-Step Command Buffers
 
 /// I7.a(1): single-step GPU-resident `leap_frog + LINCS + SETTLE + temperature`
@@ -6751,7 +6751,7 @@ fn metal_c1_legacy_shake_converges_every_step() {
 /// the CPU's within `1e-6` relative, and the largest value over 500 steps is at
 /// most `1.05` times the CPU's.
 #[test]
-#[ignore = "diagnostic: criterion not met, see docs/metal-12x.md"]
+#[ignore = "diagnostic: criterion not met"]
 fn metal_c1_shake_deviation_equals_cpu() {
     const STEPS: usize = 500;
     const MATCH_STEPS: usize = 40;
@@ -7700,7 +7700,7 @@ fn r3b_shell_bits(shells: &[rustfep::restraints::Shell]) -> Vec<(u32, u32, u32, 
         .collect()
 }
 
-/// R3b (`docs/metal-12x.md`, "R3 result"): deterministic mid-batch rollback when
+/// Deterministic mid-batch rollback when
 /// the batch error flag is first raised at a step `k >= 30` inside a `>= 50`-step
 /// batch spanning a GPU list rebuild, for Gapsys (G), Beutler (B), and Linear (L).
 /// Verifies bit-identical replay vs single-step execution across `x`, `v`,
@@ -12715,9 +12715,8 @@ fn metal_pl_lrf_30_checkpoint_energy_parity() {
     );
 }
 
-/// RC.3 / RC.5 (docs/metal-restart-continuity.md, Metal follow-up M2 + M4):
-/// With per-step software binary64 round-trip canonicalisation (`canon_pos_ds`
-/// and `canon_vel_ds` in `vel_and_ekin`) and on-GPU `thermo_state[0]` startup
+/// Restart continuity on Metal: with per-step software binary64 round-trip
+/// canonicalisation (`canon_pos_ds` and `canon_vel_ds` in `vel_and_ekin`) and on-GPU `thermo_state[0]` startup
 /// initialisation (`init_ekin` + `temp_update` before step 0 when `!thermo_resident`),
 /// Metal `25 + restart + k` is strictly byte-identical in `final.re` to one
 /// uninterrupted `25 + k` run for `k in {0, 1, 2, 5, 25}` on `gapsys`, `beutler`,

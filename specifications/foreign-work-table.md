@@ -9,7 +9,8 @@ need to copy. Kernels and numerical results must not change.
 
 For linear FEP with foreign targets, the table uses `softcore_method=none`.
 If the source or any target has a nonunit REST2 scale, use the
-[REST2 table layout and analysis guidance](qgpu-rest-output.md). These
+[REST2 table layout and analysis guidance](../engines/rust/docs/qgpu-rest-output.md)
+(Rust implementation note). These
 rows include the source and target scales, use `rest_W_k` instead of `W_k`,
 and are unsuitable for `rustfep bar` or qfep.
 
@@ -185,8 +186,7 @@ How labels and parts work (for users and agents):
 
 ## Amendment 1: windows with different numbers of foreign targets (2026-11-24)
 
-**Defect** (found by the S6 rerun of docs/perf-softcore.md on habrok, array
-34866773): QligFEP gives the end-point windows two foreign targets
+**Defect** (found in a QligFEP soft-core campaign): QligFEP gives the end-point windows two foreign targets
 (`md_1000_0000`: 0.000, 0.001) and the inner windows three. All windows of
 a replicate append to one `energy_table.csv`, and the table refuses a run
 whose target count differs from its header (decision 1), so every
@@ -215,6 +215,6 @@ still do not mix in one table, nor do runs with other state counts.
   and `W_k` are not both empty or both filled is refused; BAR on a mixed
   table equals BAR on the same runs written to separate tables.
 - E4 Full suite (`scripts/check.sh fmt clippy debug release python`).
-- E5 On habrok: a QligFEP soft-core replicate tree (edge 6e→1b, both
+- E5 On a cluster: a QligFEP soft-core replicate tree (edge 6e→1b, both
   legs) runs all 106 windows into one table and `rustfep bar` gives a ΔG
-  (the S6 rerun of docs/perf-softcore.md, with this fix merged).
+  (with this fix merged).

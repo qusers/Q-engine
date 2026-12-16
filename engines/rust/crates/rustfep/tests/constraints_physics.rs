@@ -1,5 +1,5 @@
 //! Q `dev` constraint solvers: constraint satisfaction (C7) and energy
-//! conservation (C8) of docs/lincs-settle.md, on the Na+–benzene–water
+//! conservation (C8) of specifications/lincs-settle.md, on the Na+–benzene–water
 //! sphere (Q test data, frozen fixture `sphere/na_water_shake_constraints.top`)
 //! without an FEP file. Criteria and tolerances are fixed in the doc.
 //!
@@ -157,7 +157,7 @@ fn drift(e: &[f64]) -> (f64, f64) {
     (slope * 1000.0, var.sqrt())
 }
 
-// C8' (docs/constraints-issues.md, replacing C8 of docs/lincs-settle.md).
+// Energy conservation, replacing criterion C8 of specifications/lincs-settle.md.
 // Q reads `polarization` only; the old C8 input wrote `polarisation off`,
 // which left the non-conservative water-polarisation restraint on.
 #[test]
@@ -186,7 +186,7 @@ fn energy_conservation_matches_shake() {
         println!("{name}: slope {slope:.4} kcal/mol/ps, detrended sd {sd:.4} kcal/mol");
         results.push((name, slope, sd));
     }
-    // C8' (docs/constraints-issues.md): polarisation restraint off.
+    // Polarisation restraint off.
     let (_, s0, sd0) = results[0];
     for &(name, s, sd) in &results {
         assert!(s.abs() <= 15.0, "{name}: drift {s}");

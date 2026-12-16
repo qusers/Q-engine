@@ -1,5 +1,5 @@
-//! Criterion T4.3 (docs/overnight-plan.md): fix/shell, solvent radial and
-//! water polarisation restraints on thrombin agree with Q.
+//! Fix/shell, solvent radial and water polarisation restraints on thrombin
+//! agree with Q.
 
 use rustfep::nonbonded::SolutePairs;
 use rustfep::reference::fixture;

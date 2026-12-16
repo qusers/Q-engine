@@ -1,7 +1,7 @@
-"""Criterion C11 of docs/softcore-nonlinear.md, fast mode: the six soft-core
+"""Criterion C11 of specifications/softcore-nonlinear.md, fast mode: the six soft-core
 driver runs (reference/system/softcore/drv_*) with the release CLI in its
 default fast mode write the same energy table (energy_table.csv, which holds
-the energies and foreign works; docs/foreign-work-table.md) on 1 and 4
+the energies and foreign works; specifications/foreign-work-table.md) on 1 and 4
 threads, and write no .en or .fhe file. (The exact mode is covered by the
 softcore_oracle tests, which match Q at RUSTFEP_THREADS=1 and 4.)
 

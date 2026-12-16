@@ -103,7 +103,6 @@ Tests (criteria P2–P10; builds the release CLI and extension first):
 python3 scripts/bench/locked.py scripts/python/test.sh              # all but the slow tests
 python3 scripts/bench/locked.py scripts/python/test.sh -m slow      # solvated thrombin
 RUSTFEP_THREADS=4 python3 scripts/bench/locked.py scripts/python/test.sh
-scripts/python/cli_identity.sh                                      # P1: CLI unchanged vs 82738c6
 ```
 
 ## Usage
@@ -152,7 +151,7 @@ API summary:
 | `read_energy_file(path_or_bytes, n_states, n_offdiag=0)` | the `.en` records as arrays |
 | `RunResult.append_csv(path, run, if_exists="error")` | append to the energy table; a label already there is refused, or added as the next part (`"continue"`), or replaced (`"replace"`) |
 | `RunResult.softcore_method`, `softcore_parameters` | nonlinear soft-core runs: `"gapsys"`/`"beutler"` and its parameters (table columns `softcore_method`, `softcore_param_k`) |
-| `RunResult.foreign_lambdas`, `foreign_work`, `final_foreign_work` | nonlinear soft-core runs: target state-2 weights (M,), per-frame works H(target) − H(source) (n_frames, M), and final-state works (M,); `None` for linear runs. Nonlinear runs write no `.en`/`.fhe` file (docs/foreign-work-table.md) |
+| `RunResult.foreign_lambdas`, `foreign_work`, `final_foreign_work` | nonlinear soft-core runs: target state-2 weights (M,), per-frame works H(target) − H(source) (n_frames, M), and final-state works (M,); `None` for linear runs. Nonlinear runs write no `.en`/`.fhe` file ([specifications/foreign-work-table.md](../../../specifications/foreign-work-table.md)) |
 | `foreign_bar(tables, temperature=298.0, skip=100, stride=1)` | `rustfep bar`: QligFEP's foreign-work BAR on energy tables → dict (the keys of `PREFIX.json`) |
 | `set_threads`, `threads`, `set_fast`, `fast` | process-wide settings (environment variables take precedence) |
 
@@ -161,7 +160,7 @@ Units: Q's. Energies kcal/mol, coordinates Å, velocities Å per Q time unit
 
 ## Energy table
 
-The table is `rustfep::energy_table` (docs/energy-table.md, PR #3), the
+The table is `rustfep::energy_table` ([specifications/energy-table.md](../../../specifications/energy-table.md), PR #3), the
 writer of `rustfep qdyn input.inp --energy-table FILE [--run LABEL]`.
 A run collects its frames through `qdyn::table_frame`, the constructor the
 CLI path uses, at the `.en` steps; `RunResult`'s per-frame arrays are those
@@ -266,9 +265,9 @@ float64 values, compared as bits where NaN could occur).
   `get_state`/`set_state`, `RunResult.q_energy`), and `examples/fep_windows.py`
   shows a window sequence.
 - Untested: the Metal build of the package (`--features metal`), Linux,
-  Python versions other than 3.14 (abi3 targets ≥ 3.10), NEQ
-  (`lambda_scaling`) and minimisation through the engine (they run the same
-  code as the CLI, but no Python test covers them), EVB off-diagonal
+  Python versions other than 3.14 (abi3 targets ≥ 3.10), minimisation
+  through the engine (it runs the same code as the CLI, but no Python test
+  covers it), EVB off-diagonal
   energy files from memory (qfep fixtures with off-diagonals were not used).
 
 ## Open questions (for the coordinator)
@@ -280,7 +279,7 @@ merge to note: `rustfep.qfep()` follows the command's new default (Q dev's
 qfep, writing `energies.csv` into `workdir`); `energies_csv=False` gives Q
 main's report, as `rustfep qfep --no-energies-csv`.
 
-## Proposed rows for docs/goal.md
+## Validation status
 
 | Feature | Status |
 |---|---|
@@ -306,7 +305,7 @@ Evidence commands are in Install; logs were kept outside git
 
 | Criterion | Status | Evidence |
 |---|---|---|
-| P1 CLI unchanged | met | `scripts/python/cli_identity.sh 82738c6 fb6611a`: `.en`, `.dcd`, restart files and logs (timing line removed) identical for vacuum seed, vacuum restart, thrombin (100 steps, polarisation, restraints) and the periodic NPT driver; `cargo test --release --workspace` green (75 passed, 15 ignored as before). The `--ignored` long oracles were not rerun; the thrombin and periodic CLI outputs are covered by the byte comparison. |
+| P1 CLI unchanged | met | a CLI identity script (not imported; its base revision is not in this history): `.en`, `.dcd`, restart files and logs (timing line removed) identical for vacuum seed, vacuum restart, thrombin (100 steps, polarisation, restraints) and the periodic NPT driver; `cargo test --release --workspace` green (75 passed, 15 ignored as before). The `--ignored` long oracles were not rerun; the thrombin and periodic CLI outputs are covered by the byte comparison. |
 | P2 One run | met | `test_single_run_matches_cli` (vacuum seed/restart, pbc NPT, thrombin): files and run log identical |
 | P3 Continuation | met | `test_continuation_matches_cli_chain` (vacuum, pbc NPT with MC volume moves carrying the box, thrombin carrying `theta_corr`): 3 runs with lambda and step changes = 3 chained CLI runs, all files identical |
 | P4 Energies in memory | met | `test_energies_equal_energy_file`, `test_energies_in_memory_without_file` |
@@ -315,7 +314,7 @@ Evidence commands are in Install; logs were kept outside git
 | P7 State access | met | `test_state_from_restart_file`, `test_state_round_trip_and_errors` |
 | P8 Current frame | met | `test_compute_equals_final_and_finite_differences` (bit-equal to `final_*`; 30 force components within the declared tolerance) |
 | P9 Threads | met | `test_thread_counts[fast, exact]`, `test_set_threads_errors`; the whole Python suite passes with `RUSTFEP_THREADS=1` (21 passed) and `=4` (21 passed) |
-| P10 Energy table (revised) | met | `test_energy_table_equals_cli`: two appended runs through `rustfep qdyn --energy-table` and through `append_csv` give byte-identical files; `test_energy_table`: only the `.en` frames, columns as docs/energy-table.md (written out in the test), per-state columns = `.en` records bit for bit, exact reals, refusal of another header; `test_run_result_fields` |
+| P10 Energy table (revised) | met | `test_energy_table_equals_cli`: two appended runs through `rustfep qdyn --energy-table` and through `append_csv` give byte-identical files; `test_energy_table`: only the `.en` frames, columns as [specifications/energy-table.md](../../../specifications/energy-table.md) (written out in the test), per-state columns = `.en` records bit for bit, exact reals, refusal of another header; `test_run_result_fields` |
 | P11 Hygiene | met | `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` clean for the workspace and `crates/rustfep-py`; Rust suite green at `RUSTFEP_THREADS=1` and `=4`; Python suite green at both |
 
 A first Python run at 4 threads failed `test_example` only: the example
@@ -326,7 +325,7 @@ variable (`45390ac`).
 After merging PR #3 (`cb2a4b5`) and moving the table onto
 `rustfep::energy_table` (`5dd44d9`), everything was rerun on `5dd44d9`:
 `cargo test --release --workspace` 85 passed, 15 ignored at
-`RUSTFEP_THREADS=1` and `=4`; `scripts/python/cli_identity.sh 82738c6 HEAD`
+`RUSTFEP_THREADS=1` and `=4`; the CLI identity comparison against `82738c6`
 all 28 files identical; Python suite 22 passed at `RUSTFEP_THREADS=1` and
 `=4` (slow thrombin tests included); fmt and clippy `-D warnings` clean on
 both crates. P5 now also checks Q dev mode: `rustfep.qfep()` equals

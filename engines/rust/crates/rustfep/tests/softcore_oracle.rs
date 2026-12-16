@@ -1,6 +1,6 @@
 //! Nonlinear soft-core (Gapsys, Beutler) against Q branch
 //! `feature/softcore-charge-changing` at `998f7498a4` (criteria C1–C11 of
-//! docs/softcore-nonlinear.md; fixtures from
+//! specifications/softcore-nonlinear.md; fixtures from
 //! scripts/reference/softcore_cases.py in reference/system/softcore/).
 
 use rustfep::md::System;

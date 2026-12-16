@@ -1,5 +1,5 @@
 //! BAR on the foreign-Hamiltonian works of the energy table
-//! (docs/foreign-work-table.md).
+//! (specifications/foreign-work-table.md).
 //!
 //! A port of QligFEP's `analyze_fhe.py` (Q branch
 //! `feature/softcore-charge-changing`, `998f7498a4`, which reads the Q
@@ -130,7 +130,7 @@ pub fn read_table(text: &str, name: &str) -> Result<Vec<RunSamples>, String> {
             .collect::<Result<Vec<_>, _>>()?;
         let src = [real(r, l1, line)?, real(r, l2, line)?];
         // A run with fewer targets than the table leaves the surplus
-        // columns empty (docs/foreign-work-table.md, amendment 1).
+        // columns empty (specifications/foreign-work-table.md, amendment 1).
         let (mut targets, mut w) = (Vec::new(), Vec::new());
         for (&cl, &cw) in lam.iter().zip(&work) {
             match (r[cl].is_empty(), r[cw].is_empty()) {

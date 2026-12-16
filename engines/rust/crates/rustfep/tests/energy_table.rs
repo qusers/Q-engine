@@ -1,4 +1,4 @@
-//! The appendable energy table (docs/energy-table.md, criteria T1–T5) on
+//! The appendable energy table (specifications/energy-table.md, criteria T1–T5) on
 //! Q's vacuum FEP run (`qdyn/vacuum_seed`: 2,500 steps, energy every 5,
 //! a log block every step).
 

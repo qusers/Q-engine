@@ -551,7 +551,7 @@ pub struct Energies {
     /// (empty when off), in `EQ%total` and λ-weighted in `E%potential`.
     pub born: Vec<f64>,
     /// Q branch foreign-Hamiltonian work of an energy step (energy-table
-    /// columns `W_k`, docs/foreign-work-table.md).
+    /// columns `W_k`, specifications/foreign-work-table.md).
     pub foreign: Option<ForeignRow>,
     /// Unscaled energy of topology torsions whose four atoms are all Q atoms
     /// (REST2, QGPU PR #144). Included in `torsion` scaled by `rest_scale.full`.
@@ -865,7 +865,7 @@ pub struct MetalBondedCheck {
     pub di_abs: Vec<f64>,
     /// Per gradient component: `Σ fk·|v|·|∂v/∂x|` over solute bonds, angles
     /// (and Urey-Bradley), with v the bond length or angle: the scale of the
-    /// f32 rounding of `v` in `fk·(v − v0)` (I4.a amendment, 1c1df9c).
+    /// f32 rounding of `v` in `fk·(v − v0)`.
     pub ba_eq: Vec<f64>,
     /// Whether the GPU solute bonded kernels ran (`false` if P7 left them on the CPU).
     pub gpu_ran: bool,

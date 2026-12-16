@@ -1,6 +1,5 @@
-//! Criterion T6.2 (docs/overnight-plan.md): every input restraint section
-//! and the Born-corrected water polarisation against Q main
-//! with the centre gradients repaired (docs/sequence-centre.md).
+//! Every input restraint section and the Born-corrected water polarisation
+//! against Q main with the centre gradients repaired (docs/sequence-centre.md).
 
 use rustfep::md::System;
 use rustfep::prestrain::InputRestraints;

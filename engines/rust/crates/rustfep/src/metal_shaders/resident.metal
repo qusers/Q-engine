@@ -1759,7 +1759,8 @@ kernel void settle_waters(device Atom *atoms [[buffer(0)]],
 // `Ds` positions (relative to `origin`) and velocities are canonicalized at the
 // end of each step to fixed points of `final.re` write + restart upload
 // (`download_positions_from_atoms` -> `upload_positions` and
-// `download_velocities` -> `upload_velocities`; docs/metal-restart-continuity.md).
+// `download_velocities` -> `upload_velocities`), so a run continued from its
+// restart file matches an uninterrupted run.
 static inline ulong sw_f32_to_f64(float f) {
     uint u = as_type<uint>(f);
     ulong sign = ulong(u & 0x80000000u) << 32ul;

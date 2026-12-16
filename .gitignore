@@ -25,3 +25,6 @@ wheelhouse/
 engines/rust/reference/system/
 .DS_Store
 **/.DS_Store
+
+# QGPU benchmark output
+engines/qgpu/benchmarks/results/

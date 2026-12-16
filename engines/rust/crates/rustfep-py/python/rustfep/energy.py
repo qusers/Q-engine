@@ -2,7 +2,7 @@
 
 RunResult has the fields of QGPU's `qgpu.energy.RunResult` (Q branch
 feature/qgpu_support_python_api @ cd41722fde) with the same names, shapes and
-meanings, plus the extras of the energy table (docs/energy-table.md,
+meanings, plus the extras of the energy table (specifications/energy-table.md,
 rustfep::energy_table).
 All energies in kcal/mol, temperatures in K.
 """

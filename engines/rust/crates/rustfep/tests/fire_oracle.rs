@@ -1,6 +1,6 @@
 //! The FIRE minimiser against patched Q dev (Q dev `74f4739c2a` plus
-//! `reference/q6/fire-constraint-projection.patch`; docs/fire-fix.md,
-//! Part 2, R2) on the Na⁺–benzene–SPC water sphere. Fixtures:
+//! `reference/q6/fire-constraint-projection.patch`; see
+//! reference/PROVENANCE.md) on the Na⁺–benzene–SPC water sphere. Fixtures:
 //! `scripts/reference/fire_fixtures.py fix` (`reference/system/fire_fix/`).
 //!
 //! - `na_water_fire`: FIRE (200 steps per phase, phase 2 SHAKEs every

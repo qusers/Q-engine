@@ -1,15 +1,15 @@
 # Nonlinear soft-core with Q dev constraint rules
 
 > **2026-11-24:** rustFEP no longer writes `.en` or `.fhe` files for nonlinear
-> soft-core runs; the energy table holds both (docs/foreign-work-table.md).
+> soft-core runs; the energy table holds both ([foreign-work-table.md](foreign-work-table.md)).
 > The byte comparisons with Q's `run.en`/`run.en.fhe` below are now made on
 > the table (`tests/support/foreign_table.rs`), and the foreign-work BAR is
 > `rustfep bar`. Results below are as recorded at the time.
 
 Branch `test/softcore-constraints`. PR #8 ported Gapsys/Beutler soft-core
 and foreign work from Q `feature/softcore-charge-changing`
-(`SOFTCORE_REVISION`, docs/softcore-nonlinear.md). PR #5 ported LINCS, SETTLE
-and strict SHAKE from Q `dev` (`DEV_REVISION`, docs/lincs-settle.md). Each was
+(`SOFTCORE_REVISION`, [softcore-nonlinear.md](softcore-nonlinear.md)). PR #5 ported LINCS, SETTLE
+and strict SHAKE from Q `dev` (`DEV_REVISION`, [lincs-settle.md](lincs-settle.md)). Each was
 validated alone. This document covers the two together, including the merge
 points that were resolved by hand in `md/mod.rs` and `qdyn.rs`.
 
@@ -203,9 +203,9 @@ nonlinear methods). The Metal path. Q-state bonded terms and LINCS failures
 under soft-core. Long-run ΔG statistics against independent Q replicas: the
 50-step windows check reproducibility only, not convergence.
 
-## Proposed goal.md rows
+## Validation status
 
 | Area | Status |
 | --- | --- |
-| Nonlinear soft-core with Q dev constraints (strict SHAKE, LINCS, SETTLE, LINCS+SETTLE), Q 998f7498 (contains dev 74f4739c) | done: energies, forces, `.en`/`.fhe`/`.dcd`/`.re` and BAR bit-identical, restarts with polarisation offsets, 1/4 threads; `docs/softcore-constraints.md` |
-| Nonlinear soft-core input read with Q main constraint rules | refused when constraints are active (needs `constraint_rules dev`); [#51](shake-convergence.md) changes convergence, not this solver-selection requirement |
+| Nonlinear soft-core with Q dev constraints (strict SHAKE, LINCS, SETTLE, LINCS+SETTLE), Q 998f7498 (contains dev 74f4739c) | done: energies, forces, `.en`/`.fhe`/`.dcd`/`.re` and BAR bit-identical, restarts with polarisation offsets, 1/4 threads; this document |
+| Nonlinear soft-core input read with Q main constraint rules | refused when constraints are active (needs `constraint_rules dev`); [#51](../engines/rust/docs/shake-convergence.md) changes convergence, not this solver-selection requirement |

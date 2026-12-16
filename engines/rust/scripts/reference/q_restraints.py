@@ -4,7 +4,7 @@ Follows Q c783d270 md.f90: make_shell/make_shell2 (shell flags), temperature
 (Tfree), fix_shell, p_restrain (sequence mode 0 and distance branches) and
 restrain_solvent, with qdyn's kinds: binary64 coordinates, masses and
 parameters, default-REAL literals (boltz, wat_sphere constants). Atom indices
-are one-based as in Q. See docs/thrombin-gate.md (restraint extension).
+are one-based as in Q.
 """
 import math
 
@@ -189,7 +189,7 @@ def radial_parameters(rwat, k, depth=-1.0, width=-1.0):
 
 def watpol_plan(top, x, step, fkwpol, born=False, qcharge=0.0, state=None):
     """Q watpol shell membership, ranks and targets for one force call (via
-    scripts/q_watpol.py, Q arithmetic). Water model from the last topology
+    scripts/reference/q_watpol.py, Q arithmetic). Water model from the last topology
     bond/angle codes and the first solvent atom's charge, as wat_shells does.
     `state` gives the pre-call per-shell theta_corr/avtheta/avn_insh (zero
     after setup without restart). Returns the q_watpol plan and the waters."""

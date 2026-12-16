@@ -1,5 +1,4 @@
-//! Criterion T3.2 (docs/overnight-plan.md): Q–Q and Q–ordinary pairs with
-//! λ weighting and soft-core agree with Q.
+//! Q–Q and Q–ordinary pairs with λ weighting and soft-core agree with Q.
 
 use rustfep::nonbonded::SolutePairs;
 use rustfep::qnonbonded::{QEnergies, QPairs};

@@ -1,6 +1,6 @@
 """Work item 1 of docs/neq.md: NEQ ([lambda_scaling]) runs carry the switched lambda,
 dU/dlambda and accumulated work per energy frame, in RunResult and in the energy table
-(columns neq_lambda, neq_dUdl, neq_work; docs/energy-table.md).
+(columns neq_lambda, neq_dUdl, neq_work; specifications/energy-table.md).
 
 Uses the Na+-water sphere NEQ driver input of the sphere fixtures (Q main ebb00769,
 scripts/reference/sphere_cases.py): 50 steps, energy every 5 steps, log every step.

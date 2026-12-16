@@ -1,6 +1,6 @@
 //! Replay one rendered T16 protein eq1 input from stdin without writing
 //! MD files. Use --fire-only for the angle at the end of minimisation,
-//! not the end of MD. See docs/fire-phase2.md for the D6 matrix.
+//! not the end of MD.
 use rustfep::{input, par, qdyn};
 use std::path::Path;
 

@@ -2,7 +2,8 @@
 
 rustFEP evaluates the per-water energy/gradient. This explicit production-precision
 reference constructs shells, ranks waters and advances Q's F32 correction state.
-It is not wired into the system assembler. Q license: reference/q6/LICENSE.
+It is not wired into the system assembler. Q provenance and licensing:
+reference/PROVENANCE.md.
 """
 import copy
 import math

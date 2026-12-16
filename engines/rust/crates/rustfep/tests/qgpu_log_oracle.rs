@@ -1,8 +1,8 @@
-//! Criterion T7.8 (docs/overnight-plan.md): `rustfep qdyn`'s log has QGPU's
-//! layout line for line (numbers masked), and from a shared restart file
-//! its step-0 values agree with QGPU's within 1e-5·(1+|v|) (later steps
-//! within 1e-3, as QGPU drifts from Q by its own arithmetic), with the first
-//! `Tscale` line identical. Oracle: scripts/reference/qgpu_cases.py.
+//! `rustfep qdyn`'s log has QGPU's layout line for line (numbers masked), and
+//! from a shared restart file its step-0 values agree with QGPU's within
+//! 1e-5·(1+|v|) (later steps within 1e-3, as QGPU drifts from Q by its own
+//! arithmetic), with the first `Tscale` line identical. Oracle:
+//! scripts/reference/qgpu_cases.py.
 //!
 //! Hot-atom warnings are left out of the layout comparison: Q main zeroes a
 //! hot atom's velocity (so it warns once), QGPU does not (it warns every

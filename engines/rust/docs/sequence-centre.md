@@ -13,7 +13,7 @@ mass centre (mode 2). Then
 Q instead uses `m_i / 12.010` and `1` for the last weight. With unequal
 masses these gradients can even violate equality of cross derivatives.
 Matching Q or matching the CPU on Metal alone cannot detect this defect.
-See the [thrombin audit, item 2](results/audit_thrombin_campaign.md).
+It was found by the audit of the thrombin campaign (item 2).
 This is a correction to both CPU modes and Metal, not a speed change.
 Mode 0 remains one spring per selected atom.
 
@@ -41,7 +41,7 @@ based on `perf/metal-12x` at `c85f155`.
    bounds. Born binary fixtures must keep their hashes. Also run the
    original thrombin mode-0 check in `restraints_oracle` against Q
    without the repair.
-3. **Metal.** Keep the C2 bounds in [metal-12x.md](metal-12x.md).
+3. **Metal.** Keep the existing Metal C2 bounds.
    The isolated centre terms in both modes and the full gradient must
    each have relative L2 error ≤1e-5 against CPU on the same positions.
    Run `metal_gate`'s `metal_c2_*` checks, including the 500-step
@@ -144,22 +144,9 @@ are reported, not exclusions. T16 counts all steps in a batch even
 if the CPU replayed that batch. The step count establishes GPU-only
 production only if the production rollback count is also zero.
 
-To reproduce the corrected arm, use a separate checkout at `7103da1`
-and a private Metal Python build as in `scripts/bench/t16_setup.sh`.
-Use the original `build/t15/setup_sc2/1.water` inputs (including the
-stage scripts) in that checkout. Start with a new table. Each
-invocation holds the machine lock for one replica.
-
-```sh
-export RUSTFEP_METAL=1 RUSTFEP_THREADS=4 RUSTFEP_FAST=1
-for rep in 1 2 3 4 5; do
-  for edge in FEP_1a_1c FEP_6a_6e; do
-    python3 scripts/bench/locked.py build/t15/venv/bin/python \
-      scripts/bench/t16_metal_campaign.py run --table build/t15/centre_water.csv \
-      --only 1.water "$edge" "$rep"
-  done
-done
-```
+The corrected arm was run from a separate checkout with a private Metal
+Python build; the campaign driver scripts were not imported into this
+repository.
 
 ### Water-leg results
 
@@ -184,18 +171,10 @@ All selected replicas in both arms yielded finite results. Every
 production window ran 5,000 of 5,000 steps in GPU batches. Neither
 equilibration nor production had rollbacks. Each replica had one or
 two poor-overlap windows. None was omitted or replaced. The corrected
-[table](results/sequence_centre_water.csv) records the inputs and
+results table (not imported into this repository) recorded the inputs and
 module digest per replica. Its module came from `7103da1`, not the
 later integration candidate.
 
-To reproduce the analysis from the integration checkout, read the
-control from `2ae13a6` on the Metal branch. The command prints every
-replica, overlap count and rollback count in both arms.
-
-```sh
-python3 -m unittest scripts.bench.test_sequence_centre_eval
-mkdir -p build
-git show 2ae13a6:docs/results/thrombin_t16_metal.csv > build/centre_control.csv
-python3 scripts/bench/sequence_centre_eval.py \
-  build/centre_control.csv docs/results/sequence_centre_water.csv
-```
+The analysis script and its inputs (the control table and the corrected
+table) were not imported into this repository, so the analysis cannot be
+rerun from this tree.

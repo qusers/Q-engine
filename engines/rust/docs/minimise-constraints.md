@@ -2,7 +2,7 @@
 
 Branch `fix/minimise-constraints`, from main `9064df9`. Task: the FIRE
 minimiser (`md/fire.rs`) and steepest descent (`md/minimize.rs`) under Q
-dev's constraint rules (LINCS, SETTLE, strict SHAKE; docs/lincs-settle.md),
+dev's constraint rules (LINCS, SETTLE, strict SHAKE; [specifications/lincs-settle.md](../../../specifications/lincs-settle.md)),
 and the duplicate strict SHAKE of PRs #5 and #14.
 
 ## References
@@ -10,9 +10,10 @@ and the duplicate strict SHAKE of PRs #5 and #14.
 - Q `dev` `74f4739c2acb502dab698df8d50c74b91452438d` (`DEV_REVISION` =
   `FIRE_REVISION`), `src/q6/md.f90`. Line numbers below are of that file
   (`git show 74f4739c:src/q6/md.f90`).
-- The FIRE oracle, as decided in docs/fire-fix.md Part 2: Q dev
-  `74f4739c` + `reference/q6/fire-constraint-projection.patch` (local
-  commit `3932ff16`, not upstream), `1ba96fe8` reverted, inert
+- The FIRE oracle, as decided for the FIRE fix (issue #12): Q dev
+  `74f4739c` +
+  [`reference/q6/fire-constraint-projection.patch`](../reference/q6/fire-constraint-projection.patch)
+  (local commit `3932ff16`, not upstream), `1ba96fe8` reverted, inert
   `Q_FIRE_DUMP` hook: `build/fire-fix/qfix_ref`, built from `git archive`
   by `python3 scripts/reference/fire_q_build.py <Q> fix`. The patch
   changes only FIRE routines and stores the LINCS pairs in `init_lincs`
@@ -51,7 +52,7 @@ any solver. Consequences:
   force at all. The MD that follows then starts LINCS/SHAKE from a
   reference that violates its constraints (`apply_dynamics_constraints`
   3230–3265, `xx` = the minimised x). This is unsound (Q main has the
-  same defect with SHAKE, docs/fire-fix.md I2).
+  same defect with SHAKE, I2 of the FIRE fix).
 
 **FIRE** (`minimize_method FIRE`, Q dev's default; `fire_minimize`
 5028–5108, `fire_descend` 5152–5371). Every atom moves. At the start of
@@ -67,7 +68,7 @@ either (`init_shake` sets `cod = −1` too, 2806). So **Q dev's FIRE does hold
 LINCS and SETTLE constraints**, with the same solvers as MD. Its gradient
 projection (`fire_project_gradient` 5112–5148) pushes a virtual step of
 ≤ 1e-4 Å through `apply_constraints` (LINCS, SETTLE and SHAKE); with
-LINCS/SETTLE this is defect D1 of docs/fire-fix.md in a different form:
+LINCS/SETTLE this is defect D1 of [specifications/fire-minimiser.md](../../../specifications/fire-minimiser.md) in a different form:
 LINCS (relative tolerance 1e-6, failure above 1e-4) and SETTLE (exact)
 do act on a tiny step, but LINCS's error and the rounding of SETTLE's
 closed form, divided by a step of ~1e-7 Å, still put noise into the
@@ -131,11 +132,11 @@ SHAKE`, `lincs` = `LINCS SHAKE` (LINCS solute, SHAKE the rest), `settle`
 Systems: **Na** = the Na⁺–benzene–SPC sphere
 (`sphere/na_water_shake_constraints.top`), λ = 0.5/0.5; FIRE cases use
 its FEP file with the C1–C2 `[shake_constraints]` only (the H7–H10 one
-makes Q dev's LINCS fail, docs/lincs-settle.md deviation 2), SD cases
+makes Q dev's LINCS fail, [specifications/lincs-settle.md](../../../specifications/lincs-settle.md) deviation 2), SD cases
 `sphere/na_water_minimize.fep` (no FEP constraints). **Thrombin** =
 `solvated/thrombin.top` + `thrombin_mid.fep` from
 `qdyn/thrombin_seed/final.re`, new velocities, as `thrombin_lincs` of
-docs/lincs-settle.md.
+[specifications/lincs-settle.md](../../../specifications/lincs-settle.md).
 
 - **M1 FIRE = patched Q dev, bit-identical.** Na: the 8 FIRE cases
   (200 steps per phase, then 30 MD steps of 0.5 fs): run.en and final.re
@@ -286,7 +287,7 @@ hash, binary hashes, compiler and flags in
   atoms it is unsound (M3 numbers above). rustFEP refuses those inputs.
 - Q dev's FIRE (unpatched and patched) holds LINCS and SETTLE with the
   same solvers as MD. Its uncorrected projection is defect D1 of
-  docs/fire-fix.md; on Na with constraints on bonds to hydrogen, unpatched Q
+  [specifications/fire-minimiser.md](../../../specifications/fire-minimiser.md); on Na with constraints on bonds to hydrogen, unpatched Q
   dev's FIRE completes but phase 2 ends at a "projected" RMS force of 18.3
   (SHAKE, LINCS solute) or 0.87 (SETTLE) kcal/mol/Å (records in
   `cases.json`). It is not reproduced.
@@ -306,7 +307,7 @@ hash, binary hashes, compiler and flags in
 - Without `minimize_method`, dev rules run FIRE (Q dev's default) and main
   rules keep Q main's steepest descent (unchanged).
 - Q main's steepest descent under main rules keeps its `shake_hydrogens`
-  defect (docs/fire-fix.md I2): existing oracles stay bit-identical.
+  defect (I2 of the FIRE fix): existing oracles stay bit-identical.
 
 ### Untested
 
@@ -318,7 +319,7 @@ hash, binary hashes, compiler and flags in
 - The Metal path with minimisation under dev rules.
 - Free energies after minimisation with LINCS/SETTLE.
 
-## Proposed rows for docs/goal.md
+## Validation status
 
 - [x] FIRE and steepest descent under Q dev's constraint rules (LINCS,
   SETTLE, strict SHAKE): bit-identical to Q dev `74f4739c` + the local FIRE

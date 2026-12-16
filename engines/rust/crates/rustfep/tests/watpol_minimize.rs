@@ -1,9 +1,8 @@
-//! Criterion T12.3 (docs/overnight-plan.md): Q's water-polarisation
-//! running averages collect the minimiser's force calls. rustFEP clears
-//! them after the minimisation by default (docs/watpol-minimize.md);
-//! `[MD] minimize_reset_polarisation off` reproduces Q's defect for
-//! comparisons with unpatched Q.
-//! Fixture: Na⁺–benzene–SPC water with minimisation (Q `ebb00769`).
+//! Q's water-polarisation running averages collect the minimiser's force calls.
+//! rustFEP clears them after the minimisation by default
+//! (docs/watpol-minimize.md); `[MD] minimize_reset_polarisation off` reproduces
+//! Q's defect for comparisons with unpatched Q. Fixture: Na⁺–benzene–SPC water
+//! with minimisation (Q `ebb00769`).
 
 use rustfep::md::{Minimize, System};
 use rustfep::reference::fixture;

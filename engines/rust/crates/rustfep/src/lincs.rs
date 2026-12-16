@@ -34,8 +34,8 @@ pub const FATAL_ERROR: f64 = 1.0e-4;
 /// Constraints from which the threaded path is used (with threads > 1).
 const PARALLEL_MIN: usize = 512;
 
-/// Independent component solvers per LINCS call with more than one thread
-/// (docs/perf-8threads.md): each part is a serial solver over whole
+/// Independent component solvers per LINCS call with more than one thread:
+/// each part is a serial solver over whole
 /// connected components; the parts run as one task each. Scheduling only.
 const PARTS: usize = 8;
 
@@ -444,7 +444,7 @@ impl Lincs {
     fn par(&self) -> bool {
         // The per-constraint loops of one solver run serially by default:
         // forking them per item cost more than the work at every thread count
-        // measured (docs/perf-throughput.md T2.2, T2.7). Parallelism comes from
+        // measured. Parallelism comes from
         // the independent parts instead. `Some(true)` keeps the threaded loops
         // for the identity tests.
         self.parallel.unwrap_or(false)

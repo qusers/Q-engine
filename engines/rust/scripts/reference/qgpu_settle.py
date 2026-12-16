@@ -1,5 +1,5 @@
 """QGPU's SETTLE kernel on the host, as an oracle for rustFEP's SETTLE
-(docs/constraints-issues.md, criterion I9.4).
+(constraint issue #9).
 
 QGPU has SETTLE only as a CUDA kernel (src/core/cuda/src/cuda_settle.cu at
 QGPU_CONSTRAINTS_REVISION). This script takes that file from `git archive`,

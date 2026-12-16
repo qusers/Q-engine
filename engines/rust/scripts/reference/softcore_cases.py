@@ -1,4 +1,4 @@
-"""Fixtures for the nonlinear soft-core port (docs/softcore-nonlinear.md).
+"""Fixtures for the nonlinear soft-core port (specifications/softcore-nonlinear.md).
 
 Reference: Q branch `feature/softcore-charge-changing` at SOFTCORE_REVISION
 (scripts/reference/q_revision.py), exported with `git archive` into
@@ -34,6 +34,9 @@ Writes reference/system/softcore/:
                 Q main (REVISION): the Q-solute offset indexing fix.
 
 Usage: python3 scripts/reference/softcore_cases.py /absolute/path/to/Q
+
+The provenance of the Q patches under reference/q6/ and of
+scripts/reference/softcore_grid.f90 is recorded in reference/PROVENANCE.md.
 """
 import io
 import json

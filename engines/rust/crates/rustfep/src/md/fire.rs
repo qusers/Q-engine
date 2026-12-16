@@ -1,9 +1,11 @@
 //! FIRE minimiser: Q dev's `fire_minimize` (`md.f90` at `74f4739c2a`;
 //! commits `1cddd95c`, `6e508556`, `e47d5f17`) with the constraint
 //! correction of `reference/q6/fire-constraint-projection.patch` (not
-//! upstream). Reject a bonded-only endpoint that creates a severe solute
-//! overlap (docs/fire-phase2.md). See docs/fire-fix.md for the projection
-//! correction and docs/fire-minimiser.md for the original analysis.
+//! upstream; see reference/PROVENANCE.md).
+//! Reject a bonded-only endpoint that creates a severe solute overlap. See
+//! specifications/fire-minimiser.md for the analysis of Q dev's FIRE
+//! (defects D1-D3) and docs/minimise-constraints.md for the corrected
+//! projection.
 //!
 //! Two phases of at most `max_steps` `pot_energy` calls each: bonded terms
 //! plus the SCAAS `fix_shell` restraint, then the full force field with
@@ -213,7 +215,7 @@ impl System {
 
     /// `fire_descend` of patched Q dev: Q dev's FIRE parameters, step
     /// order, step cap, pair-list rule, SHAKE and log, with the three
-    /// corrections of docs/fire-fix.md:
+    /// corrections of defects D1-D3 of specifications/fire-minimiser.md:
     /// - D1: the gradient is projected exactly onto the constraint tangent
     ///   space ([`ConstraintProjector::project_gradient`]), so the printed
     ///   and tested force is the constrained gradient;
@@ -551,7 +553,7 @@ impl System {
 }
 
 /// Exact constraint projections of FIRE (patched Q dev's
-/// `fire_project_gradient`, `fire_project_velocity`, docs/fire-fix.md). For bond constraints with unit bond
+/// `fire_project_gradient`, `fire_project_velocity`). For bond constraints with unit bond
 /// vectors u_k at `x` (Jacobian rows J_k: +u_k on atom i, −u_k on atom j)
 /// and inverse masses W, solves (J W Jᵀ) λ = b by Jacobi-preconditioned
 /// conjugate gradients (serial, fixed order: thread-count independent).

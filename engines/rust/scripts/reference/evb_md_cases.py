@@ -20,6 +20,9 @@ to correct the flag-1 Morse gradient (docs/q-bonded-gradients.md),
 then applies the same planar patch as the T2.2 bonded cases (#49).
 
 Usage: python3 scripts/reference/evb_md_cases.py /absolute/path/to/Q
+
+The provenance of the Q patches under reference/q6/ is recorded in
+reference/PROVENANCE.md.
 """
 import json
 from pathlib import Path

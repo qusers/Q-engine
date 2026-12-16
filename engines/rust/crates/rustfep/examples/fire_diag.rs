@@ -1,4 +1,4 @@
-//! Diagnostics for docs/fire-fix.md (I1, I2): runs the minimiser of a qdyn
+//! Diagnostics for the FIRE minimiser: runs the minimiser of a qdyn
 //! input (FIRE or steepest descent), then reports the constrained-bond
 //! lengths, the energy terms, the largest gradients and their nearest
 //! contacts at the minimised structure, and runs MD steps until a failure.
@@ -6,8 +6,8 @@
 //!   cargo run --release --example fire_diag -- <dir> <input> [md_steps] [dump.f64]
 //!
 //! Not part of the validated API: a research tool, exact mode only
-//! (`RUSTFEP_FAST=0`). The ablation switches used for docs/fire-fix.md
-//! (I1, I2) were removed with the uncorrected FIRE.
+//! (`RUSTFEP_FAST=0`). The ablation switches used to diagnose the
+//! uncorrected FIRE were removed with it.
 
 use rustfep::md::{Energies, Fire, Minimize, System};
 use rustfep::restart::Restart;

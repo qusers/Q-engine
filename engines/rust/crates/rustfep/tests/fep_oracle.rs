@@ -1,4 +1,4 @@
-//! Criterion 3b (docs/readers.md): rustFEP's FEP loader reproduces Q's own
+//! Criterion 3b (specifications/readers.md): rustFEP's FEP loader reproduces Q's own
 //! loader exactly on every corpus pairing, and rejects what Q rejects.
 
 use rustfep::reference::fixture;

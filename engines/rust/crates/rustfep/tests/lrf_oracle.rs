@@ -1,5 +1,5 @@
-//! Criterion T4.2 (docs/overnight-plan.md): LRF energies and gradients on
-//! the thrombin LRF frames agree with Q (and the cut-off lists are Q's).
+//! LRF energies and gradients on the thrombin LRF frames agree with Q (and the
+//! cut-off lists are Q's).
 
 use rustfep::lrf::Lrf;
 use rustfep::nonbonded::SolutePairs;

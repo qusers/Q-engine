@@ -1,5 +1,5 @@
-//! Criterion T4.1 (docs/overnight-plan.md): charge-group cut-offs and the
-//! solvent kernels (arithmetic rule, thrombin) agree with Q.
+//! Charge-group cut-offs and the solvent kernels (arithmetic rule, thrombin)
+//! agree with Q.
 
 use rustfep::nonbonded::SolutePairs;
 use rustfep::qnonbonded::QPairs;

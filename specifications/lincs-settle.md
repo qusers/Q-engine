@@ -32,7 +32,7 @@ and combinations with SHAKE, and `dev`'s stricter SHAKE convergence rule.
 ## Semantics in rustFEP
 
 **Which rules apply.** rustFEP uses Q `main`'s key interpretation unless
-an input asks for Q `dev`'s constraint rules. [#51](shake-convergence.md)
+an input asks for Q `dev`'s constraint rules. [#51](../engines/rust/docs/shake-convergence.md)
 corrects SHAKE convergence under both interpretations:
 
 - `[MD] constraint_rules dev|main` (rustFEP key; Q ignores it) selects them
@@ -243,7 +243,7 @@ starting from unequilibrated topology coordinates. Open question below.
   `polarization`); Q main drifts identically. C8 is replaced by C8′ with
   the restraint off; see `docs/constraints-issues.md` (issue #11).
 
-## Proposed goal.md rows
+## Validation status
 
 - [x] **Constraints (Q dev `74f4739c`)**: LINCS, SETTLE, strict SHAKE and
   their input keys; run.en/run.dcd/final.re bit-identical to Q dev

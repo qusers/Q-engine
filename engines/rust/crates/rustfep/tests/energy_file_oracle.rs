@@ -1,6 +1,6 @@
-//! Criterion T7.3a (docs/overnight-plan.md): the energy file written by a
-//! rustFEP run from the topology coordinates and the input seed is
-//! byte-identical to Q's for every sampled window fixture (4,000 steps).
+//! The energy file written by a rustFEP run from the topology coordinates and
+//! the input seed is byte-identical to Q's for every sampled window fixture
+//! (4,000 steps).
 
 use rustfep::energy_file::{put_ene, q_state_energies, read_frames};
 use rustfep::md::System;

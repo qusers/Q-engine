@@ -1,5 +1,5 @@
-"""Criterion T12.3 (c), (d) (docs/overnight-plan.md): the water-polarisation
-shell averages and the minimiser, on a QligFEP input.
+"""The water-polarisation shell averages and the minimiser, on a QligFEP
+input.
 
 For each leg directory given (a setupFEP `inputfiles` directory with
 dualtop.top, FEP1.fep, eq1.inp, eq2.inp), runs eq1 (minimisation with its

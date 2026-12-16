@@ -1,4 +1,4 @@
-"""Criterion F (docs/t13-kernel-check.md): does a shell water whose dipole is
+"""Does a shell water whose dipole is
 within `angle` rad of radial make SETTLE fail through watpol's 1e-12 clamp?
 
 Takes a restart (qdev-rev's eq1 final state of edge 6e->1b water, seed

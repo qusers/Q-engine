@@ -16,9 +16,9 @@
 //! **Legacy positional inputs** (`old_initialize`) are rejected. The
 //! reference calls `prm_get_int_real8` after closing the keyword file, so
 //! every such input stops with "Wrong input format" (verified with the
-//! reference build; reported in docs/startup-handoff.md).
+//! reference build; see specifications/readers.md).
 //!
-//! **Q `dev`'s constraint keys** (docs/lincs-settle.md): with `[MD]
+//! **Q `dev`'s constraint keys** (specifications/lincs-settle.md): with `[MD]
 //! constraint_rules dev`, or without that key when any of
 //! `constrain_solvent`, `constrain_solute`, `constrain_hydrogens` or
 //! `constraint_algorithm` is present, the constraint keys are read as Q `dev`
@@ -26,7 +26,8 @@
 //! the same fields); otherwise as Q main.
 //!
 //! Values that Q leaves unset are `None`. The canonical dump writes them
-//! as the oracle's sentinels (see `reference/q6/rustfep-input.patch`).
+//! as the oracle's sentinels (see `reference/q6/rustfep-input.patch` and
+//! reference/PROVENANCE.md).
 
 use crate::fortran::{self, Records};
 use crate::prmfile::{PrmFile, first_int, first_real8, fstr};
@@ -93,7 +94,7 @@ pub struct WallRestraint {
     pub ih: i32,
 }
 
-/// Whose constraint semantics apply (docs/lincs-settle.md).
+/// Whose constraint semantics apply (specifications/lincs-settle.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConstraintRules {
     /// Q main `ebb00769`: SHAKE only.
@@ -165,7 +166,7 @@ pub struct QdynInput {
     pub separate_scaling: bool,
     /// Q's `excluded_thermostat` (lower case): `separate` (default),
     /// `none` or `legacy`. Q main also accepted `frozen`; Q dev `344d17cc`
-    /// removed it and rejects it, as rustFEP does (docs/fire-minimiser.md).
+    /// removed it and rejects it, as rustFEP does (specifications/fire-minimiser.md).
     pub excluded_thermostat: String,
     pub iseed: i32,
     pub tmaxw: f64,
@@ -237,7 +238,7 @@ pub struct QdynInput {
     /// unpatched Q.
     pub min_reset_wpol: bool,
     /// rustFEP's `[MD] lincs_reproject_restart` (default **off**; a deliberate
-    /// deviation from Q `dev`, docs/metal-restart-continuity.md): re-run
+    /// deviation from Q `dev`): re-run
     /// `initialize_lincs_positions` (`1e-12` Gauss–Seidel projection) on a
     /// continuation restart even when the restart coordinates already satisfy
     /// LINCS's step tolerance (`1e-6`). `on` reproduces Q `dev`'s restart
@@ -249,7 +250,7 @@ pub struct QdynInput {
     /// Q dev's `[MD] minimize_method` (`FIRE`, `SD` or `STEEPEST_DESCENT`,
     /// any case; read only with `minimize on`). When absent: FIRE under Q
     /// dev's constraint rules (Q dev's default), `None` under Q main's rules,
-    /// where rustFEP runs Q main's steepest descent (docs/fire-minimiser.md,
+    /// where rustFEP runs Q main's steepest descent (specifications/fire-minimiser.md,
     /// docs/minimise-constraints.md).
     pub min_method: Option<MinMethod>,
     /// Q dev's `minimize_freeze_qatoms` (default off).
@@ -544,13 +545,14 @@ pub fn parse(text: &str) -> R<QdynInput> {
     q.minimize = flag(&mut prm, "minimize", false, false)?;
     q.min_reset_wpol = flag(&mut prm, "minimize_reset_polarisation", true, true)?;
     q.lincs_reproject_restart = flag(&mut prm, "lincs_reproject_restart", false, true)?;
-    // The opt-in `fire_corrected` of an unmerged rustFEP branch: FIRE is now
-    // always corrected, so the key is rejected rather than silently ignored
-    // (docs/fire-fix.md, Part 2).
+    // `fire_corrected` was an opt-in key of an unmerged rustFEP branch. FIRE
+    // now always uses the corrected projection (defects D1-D3 of
+    // specifications/fire-minimiser.md), so the key is rejected rather than
+    // silently ignored.
     if prm.string_by_key("fire_corrected", 80).is_some() {
         return err(
             "fire_corrected was removed: minimize_method FIRE always uses exact \
-             constraint projection (docs/fire-fix.md)",
+             constraint projection",
         );
     }
     if q.minimize {

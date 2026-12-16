@@ -34,6 +34,9 @@ Writes reference/system/pbc/<case>.{json,f64,top,fep} (frames: x, v, d,
 dpw, dww per dumped frame) and <case>_driver.{inp,en,re}.
 
 Usage: python3 scripts/reference/pbc_cases.py /absolute/path/to/Q
+
+The provenance of the Q patches under reference/q6/ is recorded in
+reference/PROVENANCE.md.
 """
 import json
 import os

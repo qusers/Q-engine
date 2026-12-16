@@ -2,7 +2,9 @@
 
 The `rustfep` command these tests compare against: $RUSTFEP_BIN, default
 <repo>/target/release/rustfep (build it from the same sources as the package).
-Fixtures: $RUSTFEP_REFERENCE, default <repo>/reference/system (Q main ebb00769).
+Fixtures (Q main ebb00769): $RUSTFEP_REFERENCE, then $Q_FIXTURES_DIR, then
+<repo>/reference/system, the order of rustfep::reference::fixtures_root (empty
+variables are skipped).
 """
 
 import os
@@ -14,7 +16,17 @@ import subprocess
 import pytest
 
 REPO = Path(__file__).resolve().parents[3]
-REFERENCE = Path(os.environ.get("RUSTFEP_REFERENCE", REPO / "reference" / "system"))
+FIXTURE_VARS = ("RUSTFEP_REFERENCE", "Q_FIXTURES_DIR")
+
+
+def _fixtures_root():
+    for var in FIXTURE_VARS:
+        if os.environ.get(var):
+            return Path(os.environ[var])
+    return REPO / "reference" / "system"
+
+
+REFERENCE = _fixtures_root()
 BIN = Path(os.environ.get("RUSTFEP_BIN", REPO / "target" / "release" / "rustfep")).resolve()
 
 # name -> (input, topology, FEP file, restart file or None)
@@ -34,7 +46,8 @@ def pytest_configure(config):
     if not BIN.is_file():
         raise pytest.UsageError(f"rustfep command not found at {BIN} (set RUSTFEP_BIN)")
     if not REFERENCE.is_dir():
-        raise pytest.UsageError(f"fixtures not found at {REFERENCE} (set RUSTFEP_REFERENCE)")
+        raise pytest.UsageError(f"fixtures not found at {REFERENCE} "
+                               "(set RUSTFEP_REFERENCE or Q_FIXTURES_DIR)")
 
 
 def setup_case(directory, case, inp_text=None):
