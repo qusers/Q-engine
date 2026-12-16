@@ -37,8 +37,12 @@ jobs:
             cmake \
             ninja-build \
             python3-dev \
-            pybind11-dev \
-            python3-pybind11
+            python3-venv
+          # bindings.cpp needs pybind11 >= 2.12 (py::set_error), as does
+          # python/pyproject.toml; Ubuntu 24.04 packages 2.11.
+          python3 -m venv "$RUNNER_TEMP/pybind11"
+          "$RUNNER_TEMP/pybind11/bin/pip" install --quiet "pybind11>=2.12"
+          echo "pybind11_DIR=$("$RUNNER_TEMP/pybind11/bin/python" -m pybind11 --cmakedir)" >> "$GITHUB_ENV"
 
       - name: Install CUDA Toolkit 12.6
         uses: Jimver/cuda-toolkit@v0.2.23
@@ -55,7 +59,8 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DQGPU_BUILD_PYTHON=ON \
             -DQDYN_BUILD_TESTS=ON \
-            -DCMAKE_CUDA_ARCHITECTURES=89
+            -DCMAKE_CUDA_ARCHITECTURES=89 \
+            -Dpybind11_DIR="$pybind11_DIR"
 
       - name: Build QGPU targets
         shell: bash
