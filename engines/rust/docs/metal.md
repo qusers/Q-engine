@@ -88,8 +88,12 @@ pair kernels run on the GPU, and everything else uses the CPU fast mode.
 
 - periodic boxes;
 - hydrogen mass repartitioning (HMR);
-- REST2 scaling;
-- linear foreign work.
+- REST2 scaling.
+
+Linear FEP foreign work is supported: it is the algebraic recombination of
+the f64 state energies of each observed step, and
+`linear_foreign_work_on_metal_matches_cpu` (`tests/rest_scale.rs`) checks it
+against the CPU.
 
 `can_gpu_batch` leaves a system on the step-by-step path when, among other
 conditions, the force field type is not GROMOS, AMBER or CHARMM; a soft-core

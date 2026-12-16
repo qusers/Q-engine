@@ -926,7 +926,6 @@ fn r2_reject_metal_before_device_setup() {
     for (mode, source, target, msg) in [
         (Mode::Gapsys, 0.5, 1., "REST2"),
         (Mode::Beutler, 1., 0.5, "REST2"),
-        (Mode::Linear, 1., 1., "linear foreign"),
     ] {
         let (_, mut sys) = make_system(
             mode,
@@ -1254,7 +1253,6 @@ fn unsupported_metal_options_fail_before_device_setup() {
     for (f, options, targets, scales) in [
         (&linear, "hmr on", &[][..], &[][..]),
         (&linear, "rest_scale 0.8", &[], &[]),
-        (&linear, "", &[0.4, 0.6], &[]),
         (&gapsys, "", &[0.4, 0.6], &[1.0, 0.8]),
     ] {
         let text = build_input([0.6, 0.4], None, targets, scales, "correction")
@@ -1264,5 +1262,57 @@ fn unsupported_metal_options_fail_before_device_setup() {
         let err = sys.set_metal(true).unwrap_err();
         assert!(err.contains("Metal") && err.contains("CPU"), "{err}");
         assert!(!sys.metal());
+    }
+}
+
+/// Linear FEP foreign work on Metal: the rows are the algebraic
+/// recombination of the f64 state energies, so they must agree with the CPU
+/// fast mode on the first step (same positions) and stay self-consistent
+/// (correction equals direct probe in Validate mode) along a short run.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn linear_foreign_work_on_metal_matches_cpu() {
+    let targets = [0.0, 0.4, 0.7, 1.0];
+    for geometric in [false, true] {
+        for foreign_mode in ["correction", "validate"] {
+            let make = || {
+                make_system(
+                    Mode::Linear,
+                    geometric,
+                    [0.6, 0.4],
+                    None,
+                    &targets,
+                    &[],
+                    foreign_mode,
+                    true,
+                )
+            };
+            let (top, mut cpu) = make();
+            let (_, mut gpu) = make();
+            gpu.set_metal(true).unwrap();
+            assert!(gpu.metal());
+            let (mut xc, mut vc) = (top.xtop.clone(), vec![0.0; top.xtop.len()]);
+            let (mut xg, mut vg) = (top.xtop.clone(), vec![0.0; top.xtop.len()]);
+            for istep in 1..=20 {
+                let (ec, _) = cpu.step(istep, &mut xc, &mut vc).unwrap();
+                let (eg, _) = gpu.step(istep, &mut xg, &mut vg).unwrap();
+                let rg = eg.foreign.as_ref().expect("Metal foreign row");
+                let label = format!("geometric={geometric} mode={foreign_mode} step={istep}");
+                assert_eq!(rg.work.len(), targets.len(), "{label}");
+                assert!(rg.work.iter().all(|w| w.is_finite()), "{label}");
+                if let Some(d) = rg.max_difference {
+                    assert!(d < 1.0e-8, "{label}: validate max_difference {d:e}");
+                }
+                if istep == 1 {
+                    let rc = ec.foreign.as_ref().expect("CPU foreign row");
+                    for (k, (a, b)) in rc.work.iter().zip(&rg.work).enumerate() {
+                        assert!(
+                            (a - b).abs() <= 1.0e-6 * (1.0 + a.abs()),
+                            "{label} target {k}: CPU {a:e} vs Metal {b:e}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

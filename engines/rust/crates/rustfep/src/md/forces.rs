@@ -4016,9 +4016,6 @@ impl System {
         if self.rest_scale.is_scaled() || self.has_foreign_rest() {
             return Err("the Metal path does not support REST2; use the CPU".into());
         }
-        if self.linear_foreign() {
-            return Err("the Metal path does not support linear foreign work; use the CPU".into());
-        }
         if self.pbc.is_some() {
             return Err("the Metal path covers sphere runs only".into());
         }
