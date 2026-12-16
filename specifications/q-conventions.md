@@ -10,8 +10,9 @@ earlier, abandoned port of Q (bendFEP). Its traces remain only as names
 (`BENDFEP_DUMP*` environment variables and `bendfep_dump` in
 `reference/q6/*.patch`, "bendFEP synthetic perturbation" comments in
 generated FEP files). These names are frozen because the fixture hashes
-depend on them. The `reference/q6/` patches were not imported into this
-repository; fixtures are regenerated outside it (see PROVENANCE).
+depend on them. The patches are in
+[`engines/rust/reference/q6/`](../engines/rust/reference/q6/); see
+[PROVENANCE](../engines/rust/reference/PROVENANCE.md).
 
 ## Q numerical conventions that change results
 

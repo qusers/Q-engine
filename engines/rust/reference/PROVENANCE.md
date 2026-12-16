@@ -1,14 +1,27 @@
 # Reference pipeline provenance
 
-> **Not in this repository:** the Q patches under `reference/q6/`
-> (`qdyn.patch`, `rustfep-input.patch`, `sequence-centre.patch`,
-> `q-planar.patch`, `qimproper-sign.patch`, `rustfep-mcvolume.patch`,
-> `rustfep-neq.patch` and the others the generators name) and the copy of
-> Q's license were not imported with the engine. The generators in
-> `scripts/reference/` expect them, so fixtures are regenerated outside this
-> repository. The revisions, patch hashes and procedures below remain the
-> record of how the fixtures were made; the hashes they must match are in
-> [fixtures.sha256](fixtures.sha256).
+The Q patches the generators apply are in [`q6/`](q6/) (for example
+[`qdyn.patch`](q6/qdyn.patch), [`rustfep-input.patch`](q6/rustfep-input.patch),
+[`sequence-centre.patch`](q6/sequence-centre.patch),
+[`q-planar.patch`](q6/q-planar.patch),
+[`qimproper-sign.patch`](q6/qimproper-sign.patch),
+[`rustfep-mcvolume.patch`](q6/rustfep-mcvolume.patch) and
+[`rustfep-neq.patch`](q6/rustfep-neq.patch)), and the Fortran drivers
+[`reader_dump.f90`](../scripts/reference/reader_dump.f90) and
+[`softcore_grid.f90`](../scripts/reference/softcore_grid.f90) are in
+`scripts/reference/`. The revisions, patch hashes and procedures below are the
+record of how the fixtures were made; the hashes they must match are in
+[fixtures.sha256](fixtures.sha256). Some patch headers cite historical
+development notes (for example `docs/fire-fix.md`) that are not in this
+repository; the patch bytes are kept unchanged because fixture manifests
+record their hashes.
+
+**Licensing.** The patches under `q6/` and the Fortran helpers
+`reader_dump.f90` and `softcore_grid.f90` derive from Q, which was originally
+distributed under GPLv3. They are distributed here under `LGPL-2.1-or-later`,
+like the rest of `engines/rust/` (see [LICENSE](../LICENSE)), with the
+agreement of Q's original author. Q's own licence text is not kept in this
+repository.
 
 - **Q reference (since 2026-11-18):** Q `main`
   `ebb00769cc91e6c1cb1c9eccf4be4adb97ce743a` for `src/q6`; test data
@@ -16,10 +29,9 @@
   `c783d27062f47e256edf3b82ba8d842290e5240e`, because `main` lacks part of it
   (every file present in both is byte-identical). Both pinned in
   `scripts/reference/q_revision.py`, exported with `git archive`; the Q
-  checkout is never modified. Q's license was kept as `q6/LICENSE` (not
-  imported).
+  checkout is never modified.
   Before 2026-11-18 the reference was `c783d270` (`feature/qgpu`) for both.
-- **Patch:** `q6/qdyn.patch` (not imported), sha256
+- **Patch:** [`q6/qdyn.patch`](q6/qdyn.patch), sha256
   `67f0414e05078a64584f5349fe2da3f11e28273f3aeb9b59a7668a8467eb6a24`: the base dump patch, ported to `main`
   (the dump call moved after `pot_energy`'s new NEQ block). It types the
   no-op signal stub for modern gfortran and adds an opt-in full-precision
@@ -32,12 +44,13 @@
   (`feature/qgpu_support_python_api`), CPU path built without CUDA by
   `scripts/reference/qgpu_cases.py` with the stand-ins in
   `scripts/reference/qgpu_cpu/` (QGPU source unchanged).
-- **Originally imported from bendFEP `fad2408`** (historical; now maintained here): the patch and license, and
+- **Originally imported from bendFEP `fad2408`** (historical; now maintained here): the patch, a copy of Q's license (since dropped), and
   `scripts/reference/`: `qdyn_reference.py`, `q_topology.py`, `q_fep.py`,
   `q_lrf.py`, `q_restart.py`, `q_restraints.py`, `q_shake.py`,
   `q_softcore.py`, `q_watpol.py`, `fep_estimators.py`. Changes: the repository
   root and patch path, `sys.path` to `scripts/reference`, the license output
-  path, and `f32`/vector helpers moved to `q_num.py` (copied from bendFEP's
+  path (that output has since been removed), and `f32`/vector helpers moved
+  to `q_num.py` (copied from bendFEP's
   `bonded_support.py`/`split_inputs.py`). Generated text (including the
   "bendFEP synthetic perturbation" comments) is unchanged, because fixture
   hashes depend on it.
@@ -48,7 +61,7 @@
 ## Reader oracle
 
 `scripts/reference/reader_corpus.py` (rustFEP's own)
-compiles `scripts/reference/reader_dump.f90` (not imported with the engine)
+compiles [`scripts/reference/reader_dump.f90`](../scripts/reference/reader_dump.f90)
 against Q's unmodified `topo.f90`
 from the same `git archive`, using the same flags. It dumps every topology
 tracked in Q at the reference revision and the test-data revision, plus synthetic variants of

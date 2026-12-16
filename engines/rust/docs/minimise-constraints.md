@@ -11,9 +11,9 @@ and the duplicate strict SHAKE of PRs #5 and #14.
   `FIRE_REVISION`), `src/q6/md.f90`. Line numbers below are of that file
   (`git show 74f4739c:src/q6/md.f90`).
 - The FIRE oracle, as decided for the FIRE fix (issue #12): Q dev
-  `74f4739c` + `reference/q6/fire-constraint-projection.patch` (not
-  imported into this repository; local
-  commit `3932ff16`, not upstream), `1ba96fe8` reverted, inert
+  `74f4739c` +
+  [`reference/q6/fire-constraint-projection.patch`](../reference/q6/fire-constraint-projection.patch)
+  (local commit `3932ff16`, not upstream), `1ba96fe8` reverted, inert
   `Q_FIRE_DUMP` hook: `build/fire-fix/qfix_ref`, built from `git archive`
   by `python3 scripts/reference/fire_q_build.py <Q> fix`. The patch
   changes only FIRE routines and stores the LINCS pairs in `init_lincs`

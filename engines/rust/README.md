@@ -81,9 +81,8 @@ python3 scripts/reference/verify_fixtures.py   # checks reference/system/
 ```
 
 The fixtures are produced by the generators in `scripts/reference/` from a
-Q checkout (`$Q_REPO`) patched with the `reference/q6/` patches. Those
-patches were not imported into this repository, so fixtures are
-regenerated outside it; [reference/PROVENANCE.md](reference/PROVENANCE.md)
+Q checkout (`$Q_REPO`) patched with the patches in
+[`reference/q6/`](reference/q6/). [reference/PROVENANCE.md](reference/PROVENANCE.md)
 records the Q revisions and patch hashes they come from.
 
 Single oracles:

@@ -26,8 +26,8 @@
 //! the same fields); otherwise as Q main.
 //!
 //! Values that Q leaves unset are `None`. The canonical dump writes them
-//! as the oracle's sentinels (see `reference/q6/rustfep-input.patch`, not in
-//! this repository; reference/PROVENANCE.md).
+//! as the oracle's sentinels (see `reference/q6/rustfep-input.patch` and
+//! reference/PROVENANCE.md).
 
 use crate::fortran::{self, Records};
 use crate::prmfile::{PrmFile, first_int, first_real8, fstr};
