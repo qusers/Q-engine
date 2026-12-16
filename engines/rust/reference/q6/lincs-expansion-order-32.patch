@@ -1,0 +1,18 @@
+--- a/src/q6/md.f90	2026-11-21 22:03:16
++++ b/src/q6/md.f90	2026-11-21 22:03:16
+@@ -3061,13 +3061,13 @@
+     ! Two corrections are normally sufficient. Difficult but valid steps can
+     ! refine to 1e-6 relative error with at most eight bounded corrections.
+     call setup_lincs(atom_i(1:count), atom_j(1:count), target_length(1:count), &
+-                     inverse_mass, 8, 2, 1.0d-6, 8)
++                     inverse_mass, 32, 2, 1.0d-6, 8)
+   end if
+   lincs_constraints = count
+ 
+   write(*,100) lincs_solute_constraints, lincs_solvent_constraints
+ 100 format(/,'LINCS constraints: solute = ',i8,', solvent = ',i8, &
+-           ', expansion order = 8, rotations = 2..8, tolerance = 1e-6')
++           ', expansion order = 32, rotations = 2..8, tolerance = 1e-6')
+   deallocate(atom_i, atom_j, target_length, inverse_mass)
+ end subroutine init_lincs
+ 

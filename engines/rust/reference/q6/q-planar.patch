@@ -1,0 +1,95 @@
+--- a/src/q6/md.f90
++++ b/src/q6/md.f90
+@@ -16141,2 +16141,5 @@ subroutine qimproper (istate)
+   real(8)                                         ::      rki(3),rlj(3),dp(12),di(3),dl(3)
++  logical :: planar
++  real(8) :: axis2, scale, ci, cl, gi(3), gl(3), h(3)
++  real(8), parameter :: turn = 2.d0 * acos(-1.d0)
+
+@@ -16194,3 +16197,2 @@ subroutine qimproper (istate)
+       if ( scp .lt. -1.0 ) scp = -1.0
+-      phi = acos ( scp )
+       sgn =  rjk(1)*(rnj(2)*rnk(3)-rnj(3)*rnk(2)) &
+@@ -16198,3 +16200,10 @@ subroutine qimproper (istate)
+         +rjk(3)*(rnj(1)*rnk(2)-rnj(2)*rnk(1))
+-      if ( sgn .lt. 0 ) phi = -phi
++      planar = 1.d0 - abs(scp) <= 1.d-8
++      if (planar) then
++        axis2 = dot_product(rjk,rjk)
++        phi = atan2(sgn/(sqrt(axis2)*bj*bk), scp)
++      else
++        phi = acos ( scp )
++        if ( sgn .lt. 0 ) phi = -phi
++      end if
+
+@@ -16202,3 +16211,7 @@ subroutine qimproper (istate)
+       arg = phi - qimp0(ic)
+-      arg = arg - 2.*pi*nint(arg/(2.*pi))
++      ! Wrap the geometric angle, not the input conversion constant.
++      if (abs(arg) >= turn/2) then
++        arg = arg - turn*anint(arg/turn)
++        if (arg == turn/2) arg = -arg
++      end if
+       dv  = qfkimp(ic)*arg
+@@ -16210,2 +16223,15 @@ subroutine qimproper (istate)
+
++      if (planar) then
++        ! Direct angular gradient, including nonzero dU/dphi at a plane.
++        scale = dv * sqrt(axis2)
++        ci = dot_product(rji,rjk) / axis2
++        cl = dot_product(rkl,rjk) / axis2
++        gi = (scale / (bj*bj)) * rnj
++        gl = -(scale / (bk*bk)) * rnk
++        h = ci*gi + cl*gl
++        d(i3+1:i3+3) = d(i3+1:i3+3) + gi
++        d(j3+1:j3+3) = d(j3+1:j3+3) + (h - gi)
++        d(k3+1:k3+3) = d(k3+1:k3+3) - (h + gl)
++        d(l3+1:l3+3) = d(l3+1:l3+3) + gl
++      else
+       f1 = sin ( phi )
+@@ -16254,2 +16280,3 @@ subroutine qimproper (istate)
+       d(l3+3) = d(l3+3) + dv*dp(12)
++      end if
+
+@@ -16286,2 +16313,4 @@ subroutine qtorsion (istate)
+   real(8)                                         ::      rki(3),rlj(3),dp(12),di(3),dl(3)
++  logical :: planar
++  real(8) :: axis2, scale, ci, cl, gi(3), gl(3), h(3)
+
+@@ -16335,3 +16364,2 @@ subroutine qtorsion (istate)
+       if ( scp .lt. -1.0 ) scp = -1.0
+-      phi = acos ( scp )
+       sgn =  rjk(1)*(rnj(2)*rnk(3)-rnj(3)*rnk(2)) &
+@@ -16341,3 +16369,10 @@ subroutine qtorsion (istate)
+         +rjk(3)*(rnj(1)*rnk(2)-rnj(2)*rnk(1))
+-      if ( sgn .lt. 0 ) phi = -phi
++      planar = 1.d0 - abs(scp) <= 1.d-8
++      if (planar) then
++        axis2 = dot_product(rjk,rjk)
++        phi = atan2(sgn/(sqrt(axis2)*bj*bk), scp)
++      else
++        phi = acos ( scp )
++        if ( sgn .lt. 0 ) phi = -phi
++      end if
+
+@@ -16353,2 +16388,15 @@ subroutine qtorsion (istate)
+       ! ---       forces
++      if (planar) then
++        ! Direct angular gradient, including nonzero dU/dphi at a plane.
++        scale = dv * sqrt(axis2)
++        ci = dot_product(rji,rjk) / axis2
++        cl = dot_product(rkl,rjk) / axis2
++        gi = (scale / (bj*bj)) * rnj
++        gl = -(scale / (bk*bk)) * rnk
++        h = ci*gi + cl*gl
++        d(i3+1:i3+3) = d(i3+1:i3+3) + gi
++        d(j3+1:j3+3) = d(j3+1:j3+3) + (h - gi)
++        d(k3+1:k3+3) = d(k3+1:k3+3) - (h + gl)
++        d(l3+1:l3+3) = d(l3+1:l3+3) + gl
++      else
+       f1 = sin ( phi )
+@@ -16397,3 +16445,4 @@ subroutine qtorsion (istate)
+       d(l3+3) = d(l3+3) + dv*dp(12)
++      end if
+
+       if ( icoupl .ne. 0 ) then

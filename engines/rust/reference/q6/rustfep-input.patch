@@ -1,0 +1,170 @@
+diff -ru a/src/q6/md.f90 b/src/q6/md.f90
+--- a/src/q6/md.f90
++++ b/src/q6/md.f90
+@@ -18132,4 +18132,152 @@
+ end function get_atom_from_resnum_atnum
+ 
+ 
++!-------------------------------------------------------------------------------
++! rustFEP input oracle (reference/q6/rustfep-input.patch). With the environment
++! variable RUSTFEP_INPUT_DUMP set to a file name, every variable initialize()
++! may set is first filled with a sentinel, initialize() runs unchanged, and its
++! resulting state is written canonically and qdyn stops. Without the variable
++! both routines do nothing.
++!-------------------------------------------------------------------------------
++subroutine rustfep_input_sentinels
++  character(len=4096) :: path
++  integer :: plen
++  real(8) :: r8s
++  integer, parameter :: is = -1234567891
++  call get_environment_variable('RUSTFEP_INPUT_DUMP', path, plen)
++  if (plen == 0) return
++  r8s = transfer(int(z'7FF0DEAD0000BEEF', 8), 1.0_8)
++  max_vol_displ = r8s; pressure = r8s; new_boxl(:) = r8s
++  dt = r8s; Temp0 = r8s; tau_T = r8s; Tmaxw = r8s
++  rcpp = r8s; rcww = r8s; rcpw = r8s; rcq = r8s; rcLRF = r8s
++  fk_pshell = r8s; rexcl_i = r8s; rwat_in = r8s; fk_wsphere = r8s
++  Dwmz = r8s; awmz = r8s; fkwpol = r8s
++  pressure_seed = is; nsteps = is; iseed = is; NBcycle = is
++  iout_cycle = is; itemp_cycle = is; iene_cycle = is; itrj_cycle = is
++  ivolume_cycle = is; implicit_rstr_from_file = is
++  max_min_steps = is; min_tol = r8s; min_step = r8s; L_sigmoid = r8s
++  scaling_parameter = '<unset>'
++  nrstr_seq = is; nrstr_pos = is; nrstr_dist = is; nrstr_angl = is; nrstr_wall = is
++  nstates = is
++  top_file = '<unset>'; restart_file = '<unset>'; xfin_file = '<unset>'
++  trj_file = '<unset>'; ene_file = '<unset>'; fep_file = '<unset>'
++  exrstr_file = '<unset>'
++  mask_row(:) = '<unset>'
++end subroutine rustfep_input_sentinels
++
++subroutine rustfep_input_dump
++  character(len=4096) :: path
++  integer :: plen, u, i, k
++  call get_environment_variable('RUSTFEP_INPUT_DUMP', path, plen)
++  if (plen == 0) return
++  u = freefile()
++  open(u, file=path(1:plen), status='replace', action='write')
++  write(u, '(a)') 'status ok'
++  call l('box', box); call l('rigid_box_center', rigid_box_center)
++  call l('constant_pressure', constant_pressure); call r('max_vol_displ', max_vol_displ)
++  call n('pressure_seed', pressure_seed); call r('pressure', pressure)
++  call l('control_box', control_box)
++  do k = 1, 3
++    call r('new_boxl', new_boxl(k))
++  end do
++  call l('put_solvent_back_in_box', put_solvent_back_in_box)
++  call l('put_solute_back_in_box', put_solute_back_in_box)
++  call n('nsteps', nsteps); call r('dt', dt); call r('Temp0', Temp0); call r('tau_T', tau_T)
++  call l('separate_scaling', separate_scaling); call n('iseed', iseed); call r('Tmaxw', Tmaxw)
++  call s('excluded_thermostat', excluded_thermostat)
++  call l('shake_solvent', shake_solvent); call l('shake_solute', shake_solute)
++  call l('shake_hydrogens', shake_hydrogens); call l('use_LRF', use_LRF)
++  call l('force_rms', force_rms)
++  call r('rcpp', rcpp); call r('rcww', rcww); call r('rcpw', rcpw); call r('rcq', rcq)
++  call r('rcLRF', rcLRF)
++  call r('fk_pshell', fk_pshell); call r('rexcl_i', rexcl_i); call l('exclude_bonded', exclude_bonded)
++  call r('rwat_in', rwat_in); call r('fk_wsphere', fk_wsphere); call r('Dwmz', Dwmz)
++  call r('awmz', awmz); call l('wpol_restr', wpol_restr); call l('wpol_born', wpol_born)
++  call r('fkwpol', fkwpol)
++  call n('NBcycle', NBcycle); call n('iout_cycle', iout_cycle); call n('itemp_cycle', itemp_cycle)
++  call n('iene_cycle', iene_cycle); call n('itrj_cycle', itrj_cycle)
++  call n('ivolume_cycle', ivolume_cycle)
++  call l('do_minimize', do_minimize); call n('max_min_steps', max_min_steps)
++  call r('min_tol', min_tol); call r('min_step', min_step)
++  call l('equilibrium_simulation', equilibrium_simulation)
++  call s('scaling_parameter', scaling_parameter); call r('L_sigmoid', L_sigmoid)
++  do k = 1, size(mask_row)
++    write(u, '(a,a,a,a)') 'mask_row ', '|', trim(mask_row(k)), '|'
++  end do
++  call s('top_file', top_file); call l('restart', restart); call s('restart_file', restart_file)
++  call s('xfin_file', xfin_file); call s('trj_file', trj_file); call s('ene_file', ene_file)
++  call s('fep_file', fep_file); call n('implicit_rstr_from_file', implicit_rstr_from_file)
++  call s('exrstr_file', exrstr_file)
++  call n('nstates', nstates)
++  if (allocated(EQ)) then
++    do i = 1, size(EQ)
++      call r('lambda', EQ(i)%lambda)
++    end do
++  end if
++  call n('nrstr_seq', nrstr_seq)
++  if (allocated(rstseq)) then
++    do i = 1, size(rstseq)
++      write(u, '(a,2(1x,i0),1x,z16.16,2(1x,i0))') 'rstseq', rstseq(i)%i, rstseq(i)%j, &
++        transfer(rstseq(i)%fk, 0_8), rstseq(i)%ih, rstseq(i)%to_center
++    end do
++  end if
++  call n('nrstr_pos', nrstr_pos)
++  if (allocated(rstpos)) then
++    do i = 1, size(rstpos)
++      write(u, '(a,2(1x,i0),6(1x,z16.16))') 'rstpos', rstpos(i)%i, rstpos(i)%ipsi, &
++        (transfer(rstpos(i)%x(k), 0_8), k = 1, 3), (transfer(rstpos(i)%fk(k), 0_8), k = 1, 3)
++    end do
++  end if
++  call n('nrstr_dist', nrstr_dist)
++  if (allocated(rstdis)) then
++    do i = 1, size(rstdis)
++      if (rstdis(i)%itext == 'nil') then
++        write(u, '(a,3(1x,i0),3(1x,z16.16))') 'rstdis', rstdis(i)%i, rstdis(i)%j, rstdis(i)%ipsi, &
++          transfer(rstdis(i)%d1, 0_8), transfer(rstdis(i)%d2, 0_8), transfer(rstdis(i)%fk, 0_8)
++      else
++        write(u, '(a,1x,a,a,a,1x,a,a,a,1x,i0,3(1x,z16.16))') 'rstdis_text', '|', trim(rstdis(i)%itext), '|', &
++          '|', trim(rstdis(i)%jtext), '|', rstdis(i)%ipsi, &
++          transfer(rstdis(i)%d1, 0_8), transfer(rstdis(i)%d2, 0_8), transfer(rstdis(i)%fk, 0_8)
++      end if
++    end do
++  end if
++  call n('nrstr_angl', nrstr_angl)
++  if (allocated(rstang)) then
++    do i = 1, size(rstang)
++      write(u, '(a,4(1x,i0),2(1x,z16.16))') 'rstang', rstang(i)%i, rstang(i)%j, rstang(i)%k, &
++        rstang(i)%ipsi, transfer(rstang(i)%ang, 0_8), transfer(rstang(i)%fk, 0_8)
++    end do
++  end if
++  call n('nrstr_wall', nrstr_wall)
++  if (allocated(rstwal)) then
++    do i = 1, size(rstwal)
++      write(u, '(a,2(1x,i0),4(1x,z16.16),1x,i0)') 'rstwal', rstwal(i)%i, rstwal(i)%j, &
++        transfer(rstwal(i)%d, 0_8), transfer(rstwal(i)%fk, 0_8), transfer(rstwal(i)%aMorse, 0_8), &
++        transfer(rstwal(i)%dMorse, 0_8), rstwal(i)%ih
++    end do
++  end if
++  close(u)
++  stop
++contains
++  subroutine l(name, v)
++    character(*), intent(in) :: name
++    logical, intent(in) :: v
++    write(u, '(a,1x,a)') name, merge('T', 'F', v)
++  end subroutine l
++  subroutine n(name, v)
++    character(*), intent(in) :: name
++    integer, intent(in) :: v
++    write(u, '(a,1x,i0)') name, v
++  end subroutine n
++  subroutine r(name, v)
++    character(*), intent(in) :: name
++    real(8), intent(in) :: v
++    write(u, '(a,1x,z16.16)') name, transfer(v, 0_8)
++  end subroutine r
++  subroutine s(name, v)
++    character(*), intent(in) :: name, v
++    write(u, '(a,1x,a,a,a)') name, '|', trim(v), '|'
++  end subroutine s
++end subroutine rustfep_input_dump
++
+ end module md
+Only in b/src/q6: md.f90.orig
+diff -ru a/src/q6/qdyn.f90 b/src/q6/qdyn.f90
+--- a/src/q6/qdyn.f90
++++ b/src/q6/qdyn.f90
+@@ -84,7 +84,9 @@
+ 
+   if (nodeid .eq. 0) then
+     ! master node: read input and initialize
++    call rustfep_input_sentinels ! rustFEP: opt-in input oracle (RUSTFEP_INPUT_DUMP)
+     if(.not. initialize()) call die('Invalid data in input file') ! read input data
++    call rustfep_input_dump
+     call open_files ! open necessary files
+     call topology ! read topology
+     call prep_coord ! read coords, solvates etc
