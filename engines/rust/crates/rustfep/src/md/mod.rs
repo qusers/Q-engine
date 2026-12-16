@@ -2516,13 +2516,6 @@ impl System {
             if inp.uses_rest2() {
                 return Err("the Metal path does not support REST2; use the CPU".into());
             }
-            if !inp.foreign_lambdas.is_empty()
-                && fep.is_some_and(|f| !f.softcore_method.nonlinear())
-            {
-                return Err(
-                    "the Metal path does not support linear foreign work; use the CPU".into(),
-                );
-            }
         }
         let (masses, _) = crate::hmr::atom_masses(top, fep, inp)?;
         InputRestraints::validate(top, inp)?;

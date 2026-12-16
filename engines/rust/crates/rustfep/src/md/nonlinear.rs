@@ -391,9 +391,6 @@ impl System {
         }
         let has_rest = self.rest_scale.is_scaled() || self.has_foreign_rest();
         self.check_probe(x, has_rest, fw.mode != ForeignMode::Correction)?;
-        if self.metal() && self.linear_foreign() {
-            return Err("the Metal path does not support linear foreign work; use the CPU".into());
-        }
         let source = [self.lambdas[0], self.lambdas[1]];
         if !source.iter().all(|v| (0.0..=1.0).contains(v))
             || (source[0] + source[1] - 1.0).abs() > 1e-12
