@@ -1,7 +1,7 @@
 //! FIRE minimiser: Q dev's `fire_minimize` (`md.f90` at `74f4739c2a`;
 //! commits `1cddd95c`, `6e508556`, `e47d5f17`) with the constraint
 //! correction of `reference/q6/fire-constraint-projection.patch` (not
-//! upstream, and not in this repository; see reference/PROVENANCE.md).
+//! upstream; see reference/PROVENANCE.md).
 //! Reject a bonded-only endpoint that creates a severe solute overlap. See
 //! specifications/fire-minimiser.md for the analysis of Q dev's FIRE
 //! (defects D1-D3) and docs/minimise-constraints.md for the corrected

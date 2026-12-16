@@ -6,8 +6,8 @@
 //! `pressure_seed` seeds Q's generator), `control_box` (22 Å) and a restart box
 //! of 22 Å (both keep the topology's `inv_boxl`, as Q): every volume move's
 //! box, potentials, ΔW and decision bit-identical to Q's
-//! (`RUSTFEP_MCV` records from reference/q6/rustfep-mcvolume.patch, which
-//! is not in this repository; see reference/PROVENANCE.md).
+//! (`RUSTFEP_MCV` records from reference/q6/rustfep-mcvolume.patch; see
+//! reference/PROVENANCE.md).
 
 use rustfep::md::System;
 use rustfep::reference::fixture;

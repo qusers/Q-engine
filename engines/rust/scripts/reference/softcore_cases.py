@@ -35,8 +35,8 @@ Writes reference/system/softcore/:
 
 Usage: python3 scripts/reference/softcore_cases.py /absolute/path/to/Q
 
-The Q patches under reference/q6/ and scripts/reference/softcore_grid.f90
-are not in this repository; see reference/PROVENANCE.md.
+The provenance of the Q patches under reference/q6/ and of
+scripts/reference/softcore_grid.f90 is recorded in reference/PROVENANCE.md.
 """
 import io
 import json

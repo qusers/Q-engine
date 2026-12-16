@@ -1,0 +1,41 @@
+--- a/src/q6/md.f90	2026-11-20 18:29:54
++++ b/src/q6/md.f90	2026-11-20 18:29:54
+@@ -112,6 +112,11 @@
+   real(8)                   :: min_tol = 0.1      ! kcal/mol/Å convergence tolerance
+   real(8)                   :: min_step = 0.001   ! step size in Å
+   logical                   :: min_bonded_only = .false.  ! Flag to skip nonbonded during minimization
++  ! Clear the water polarisation running averages after the minimization.
++  ! watpol adds to wshell%avtheta/avn_insh at every pot_energy call and
++  ! divides by itdis_update at every itdis_update-th MD step; without the
++  ! reset the phase-2 minimizer calls are counted into the first average.
++  logical                   :: min_reset_wpol = .false.
+ 
+   ! --- Non-bonded strategy
+   logical                   :: use_LRF
+@@ -3118,6 +3123,10 @@
+ 
+     ! --- Energy minimization
+     yes = prm_get_logical_by_key('minimize', do_minimize, .false.)
++    if(.not. prm_get_logical_by_key('minimize_reset_polarisation', min_reset_wpol, .false.)) then
++      write(*,'(a)') '>>> Error: minimize_reset_polarisation must be on or off.'
++      initialize = .false.
++    end if
+     if(do_minimize) then
+       write(*,'(a)') 'Energy minimization enabled before MD.'
+       if(.not. prm_get_integer_by_key('max_minimize_steps', max_min_steps)) then
+@@ -4610,6 +4619,15 @@
+       write(*,'(a,es14.4)') 'Phase 2 final total energy:  ', E%potential
+       write(*,*)
+     end if
++
++    ! watpol runs on the master only, so the averages live there.
++    if (nodeid .eq. 0 .and. min_reset_wpol) then
++      if (allocated(wshell)) then
++        wshell(:)%avtheta = 0.0
++        wshell(:)%avn_insh = 0.0
++      end if
++      write(*,'(a)') 'Water polarisation averages reset after the minimization.'
++    end if
+   end if
+ 
+   work_accumulated = 0.0_8

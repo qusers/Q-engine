@@ -35,7 +35,7 @@ dpw, dww per dumped frame) and <case>_driver.{inp,en,re}.
 
 Usage: python3 scripts/reference/pbc_cases.py /absolute/path/to/Q
 
-The Q patches under reference/q6/ are not in this repository; see
+The provenance of the Q patches under reference/q6/ is recorded in
 reference/PROVENANCE.md.
 """
 import json

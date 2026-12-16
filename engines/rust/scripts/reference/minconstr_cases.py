@@ -37,7 +37,7 @@ FIRE on the Na `_h` sets.
 
   python3 scripts/bench/locked.py python3 scripts/reference/minconstr_cases.py
 
-The Q patches under reference/q6/ are not in this repository; see
+The provenance of the Q patches under reference/q6/ is recorded in
 reference/PROVENANCE.md.
 """
 import hashlib

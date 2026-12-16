@@ -21,7 +21,7 @@ then applies the same planar patch as the T2.2 bonded cases (#49).
 
 Usage: python3 scripts/reference/evb_md_cases.py /absolute/path/to/Q
 
-The Q patches under reference/q6/ are not in this repository; see
+The provenance of the Q patches under reference/q6/ is recorded in
 reference/PROVENANCE.md.
 """
 import json

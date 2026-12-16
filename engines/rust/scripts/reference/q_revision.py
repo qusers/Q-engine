@@ -58,7 +58,7 @@ FIRE_REVISION = "74f4739c2acb502dab698df8d50c74b91452438d"
 
 # The corrected FIRE (fixes defects D1-D3 of specifications/fire-minimiser.md):
 # Q dev FIRE_REVISION plus reference/q6/fire-constraint-projection.patch
-# (exact constraint projection; not in this repository, see reference/PROVENANCE.md).
+# (exact constraint projection; provenance in reference/PROVENANCE.md).
 # The patch is not upstream: it equals local commit 3932ff16 on branch
 # fix/fire-constraint-projection of the developer's Q checkout, which was not
 # pushed. rustFEP's FIRE is bit-identical to Q dev + this patch (with 1ba96fe8

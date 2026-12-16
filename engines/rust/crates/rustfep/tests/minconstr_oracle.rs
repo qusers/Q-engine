@@ -2,7 +2,7 @@
 //! against `scripts/reference/minconstr_cases.py`'s fixtures
 //! (`reference/system/minconstr/`: Q dev `74f4739c` plus
 //! `reference/q6/fire-constraint-projection.patch`, `1ba96fe8` reverted;
-//! the patch is not in this repository; see reference/PROVENANCE.md).
+//! see reference/PROVENANCE.md).
 //!
 //! - M1/M2/M9: run.en and final.re byte-identical, FIRE log block identical
 //!   (`na_*` and `thr_*` cases, including the restarts). One Na⁺ FIRE case

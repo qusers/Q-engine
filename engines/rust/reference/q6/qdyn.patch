@@ -1,0 +1,352 @@
+diff -ruN -x * a/src/q6/md.f90 b/src/q6/md.f90
+--- a/src/q6/md.f90	2026-11-12 16:52:11
++++ b/src/q6/md.f90	2026-11-18 12:19:41
+@@ -371,6 +371,10 @@
+   end type shake_mol_type
+ 
+   integer                           :: shake_constraints, shake_molecules
++  ! bendFEP dump: total SHAKE iterations (before Q's per-molecule average) of
++  ! the last call and of the two initial_shaking calls.
++  integer                           :: bendfep_shake_calls = 0, bendfep_shake_last = 0
++  integer                           :: bendfep_shake_first(2) = 0
+   type(shake_mol_type), allocatable :: shake_mol(:)
+ 
+   !-----------------------------------------------------------------------
+@@ -15148,8 +15152,302 @@
+     dU_dlambda = -dU
+     EQ(1:2)%lambda = old_lambda(:)
+   end if
++  if (nodeid .eq. 0) call bendfep_dump
+ end subroutine pot_energy
++!-----------------------------------------------------------------------
++! bendFEP reference dump (not part of upstream Q). Active only when the
++! BENDFEP_DUMP environment variable names an output file. Writes full
++! precision energy components, coordinates, velocities, the total
++! gradient d and per-component gradients recomputed with Q's own routines.
++!-----------------------------------------------------------------------
++subroutine bendfep_dump
++  character(len=4096), save :: path = ''
++  logical, save :: checked = .false., active = .false., listed = .false.
++  integer, parameter :: u = 97
++  type(energies) :: saved
++  type(q_energies), allocatable :: savedq(:)
++  real(8), allocatable :: dsave(:)
++  real(8) :: term
++  integer :: k, length, status, is, iq
++  integer, save :: stride = 1
++  logical, save :: minimal = .false., state = .false.
++  integer, save :: light = 0
++  logical :: full
++  type(shell_type), allocatable :: wsave(:)
++  character(len=32) :: word
++  if (.not. checked) then
++    checked = .true.
++    call get_environment_variable('BENDFEP_DUMP', path, length, status)
++    active = status == 0 .and. length > 0
++    if (active) open(u, file=trim(path), status='replace', action='write')
++    call get_environment_variable('BENDFEP_DUMP_STRIDE', word, length, status)
++    if (status == 0 .and. length > 0) read(word, *) stride
++    call get_environment_variable('BENDFEP_DUMP_MINIMAL', word, length, status)
++    minimal = status == 0 .and. length > 0
++    call get_environment_variable('BENDFEP_DUMP_STATE', word, length, status)
++    state = status == 0 .and. length > 0
++    ! Light mode (with minimal and state): energies, temperatures and shell
++    ! state every step, coordinates only every `light` steps.
++    call get_environment_variable('BENDFEP_DUMP_LIGHT', word, length, status)
++    if (status == 0 .and. length > 0) read(word, *) light
++  end if
++  if (.not. active) return
++  if (.not. listed) then
++    listed = .true.
++    write(u, '(a,1x,i0,1x,i0,1x,i0)') 'NATOM', natom, nat_solute, ivdw_rule
++    write(u, '(a,1x,i0,1x,i0,1x,i0)') 'MODE', stride, merge(1, 0, minimal), merge(1, 0, natom > nat_solute)
++    write(u, '(a,1x,i0)') 'EXCL', count(excl(1:natom))
++    do k = 1, natom
++      if (excl(k)) write(u, '(i0)') k
++    end do
++    write(u, '(a,1x,i0)') 'NBPP', nbpp_pair
++    do k = 1, nbpp_pair
++      write(u, '(i0,1x,i0,1x,i0)') nbpp(k)%i, nbpp(k)%j, nbpp(k)%LJcod
++    end do
++    if (nqat > 0) then
++      write(u, '(a,1x,i0,1x,i0)') 'NQAT', nqat, nstates
++      write(u, '(*(i0,1x))') iqseq(1:nqat)
++      write(u, '(a,*(1x,es25.17e3))') 'LAMBDA', EQ(1:nstates)%lambda
++      do is = 1, nstates
++        write(u, '(a,1x,i0,1x,i0)') 'NBQQ', is, nbqq_pair(is)
++        do k = 1, nbqq_pair(is)
++          write(u, '(i0,1x,i0,1x,i0,1x,i0,1x,es25.17e3)') nbqq(k,is)%iq, nbqq(k,is)%j, &
++            nbqq(k,is)%jq, nbqq(k,is)%LJcod, nbqq(k,is)%el_scale
++        end do
++      end do
++      write(u, '(a,1x,i0)') 'NBQP', nbqp_pair
++      do k = 1, nbqp_pair
++        write(u, '(i0,1x,i0,1x,i0,1x,i0)') nbqp(k)%i, nbqp(k)%j, nbqp(k)%LJcod, nbqp(k)%qLJcod
++      end do
++      ! Nonzero softcore lookup entries (iq, column, state, alpha).
++      write(u, '(a,1x,i0,1x,i0,1x,i0)') 'SCLOOKUP', nqat, natyps, nstates
++      if (allocated(sc_lookup)) then
++        do is = 1, nstates
++          do k = 1, natyps + nqat
++            do iq = 1, nqat
++              if (sc_lookup(iq, k, is) /= 0.) write(u, '(i0,1x,i0,1x,i0,1x,es25.17e3)') iq, k, is, &
++                sc_lookup(iq, k, is)
++            end do
++          end do
++        end do
++      end if
++      write(u, '(a)') 'END'
++    end if
++  end if
++  if (mod(istep, stride) /= 0) return
++  write(u, '(a,1x,i0)') 'STEP', istep
++  write(u, '(a,10(1x,es25.17e3))') 'E', E%pp%el, E%pp%vdw, E%p%bond, E%p%angle, &
++    E%p%torsion, E%p%improper, E%restraint%total, E%LRF, E%potential, E%qx%el+E%qx%vdw
++  write(u, '(a,13(1x,es25.17e3),6(1x,i0))') 'E2', E%pw%el, E%pw%vdw, E%ww%el, E%ww%vdw, &
++    E%w%bond, E%w%angle, E%w%torsion, E%w%improper, E%restraint%fix, E%restraint%shell, &
++    E%restraint%protein, E%restraint%solvent_radial, E%restraint%water_pol, &
++    nbpp_pair, nbpw_pair, nbww_pair, nbww_true_pair, nbqp_pair, nbqw_pair
++  if (minimal) then
++    full = .true.
++    if (light > 0) then
++      ! Temperatures of the last temperature() call: the velocities entering
++      ! this step.
++      full = mod(istep, light) == 0
++      write(u, '(a,1x,i0,3(1x,es25.17e3))') 'T', merge(1, 0, full), Tfree, Tfree_solute, Tfree_solvent
++    end if
++    if (full) then
++      write(u, '(a)') 'X'
++      write(u, '(3(es25.17e3,1x))') x(1:3*natom)
++    end if
++    if (state) then
++      ! Trajectory state: half-step velocities entering this step, the total
++      ! gradient and the water polarisation shell state after this force call.
++      if (full) then
++        write(u, '(a)') 'V'
++        write(u, '(3(es25.17e3,1x))') v(1:3*natom)
++        write(u, '(a)') 'D'
++        write(u, '(3(es25.17e3,1x))') d(1:3*natom)
++      end if
++      if (wpol_restr .and. allocated(wshell)) then
++        write(u, '(a,1x,i0)') 'WSHELL', nwpolr_shell
++        do is = 1, nwpolr_shell
++          write(u, '(i0,6(1x,es25.17e3))') wshell(is)%n_insh, wshell(is)%rout, wshell(is)%dr, &
++            wshell(is)%cstb, wshell(is)%theta_corr, wshell(is)%avtheta, wshell(is)%avn_insh
++        end do
++      else
++        write(u, '(a,1x,i0)') 'WSHELL', 0
++      end if
++      ! SHAKE (only with constraints): counts, degrees of freedom, the total
++      ! iterations of the call that produced these coordinates and of the two
++      ! initial_shaking calls.
++      if (shake_constraints > 0) write(u, '(a,7(1x,i0))') 'SHAKE', shake_constraints, shake_molecules, &
++        Ndegf, Ndegfree, bendfep_shake_last, bendfep_shake_first
++    end if
++    do is = 1, nstates
++      write(u, '(a,1x,i0,13(1x,es25.17e3))') 'EQ', is, EQ(is)%lambda, EQ(is)%total, &
++        EQ(is)%q%bond, EQ(is)%q%angle, EQ(is)%q%torsion, EQ(is)%q%improper, &
++        EQ(is)%qq%el, EQ(is)%qq%vdw, EQ(is)%qp%el, EQ(is)%qp%vdw, EQ(is)%qw%el, &
++        EQ(is)%qw%vdw, EQ(is)%restraint
++    end do
++    flush(u)
++    return
++  end if
++  write(u, '(a)') 'X'
++  write(u, '(3(es25.17e3,1x))') x(1:3*natom)
++  write(u, '(a)') 'V'
++  write(u, '(3(es25.17e3,1x))') v(1:3*natom)
++  write(u, '(a)') 'D'
++  write(u, '(3(es25.17e3,1x))') d(1:3*natom)
++  saved = E
++  allocate(dsave(size(d)))
++  dsave = d
++  ! Save Q-atom energies before any recomputation: pot_energy_nonbonds also
++  ! runs the Q-ordinary routines, which add into EQ(:)%qp.
++  if (nqat > 0) then
++    allocate(savedq(nstates))
++    savedq = EQ(1:nstates)
++  end if
++  d(:) = 0.
++  E%pp%el = 0.
++  E%pp%vdw = 0.
++  call pot_energy_nonbonds
++  write(u, '(a,2(1x,es25.17e3))') 'DNB', E%pp%el, E%pp%vdw
++  write(u, '(3(es25.17e3,1x))') d(1:3*natom)
++  d(:) = 0.
++  term = bond(1, nbonds_solute)
++  write(u, '(a,1x,es25.17e3)') 'DBOND', term
++  write(u, '(3(es25.17e3,1x))') d(1:3*natom)
++  d(:) = 0.
++  term = angle(1, nangles_solute)
++  write(u, '(a,1x,es25.17e3)') 'DANGLE', term
++  write(u, '(3(es25.17e3,1x))') d(1:3*natom)
++  d(:) = 0.
++  term = torsion(1, ntors_solute)
++  write(u, '(a,1x,es25.17e3)') 'DTORSION', term
++  write(u, '(3(es25.17e3,1x))') d(1:3*natom)
++  d(:) = 0.
++  if (ff_type == FF_AMBER) then
++    term = improper2(1, nimps_solute)
++  else
++    term = improper(1, nimps_solute)
++  end if
++  write(u, '(a,1x,es25.17e3)') 'DIMPROPER', term
++  write(u, '(3(es25.17e3,1x))') d(1:3*natom)
++  if (use_LRF) then
++    ! Local reaction field alone (also part of DNB): frozen fields, current x.
++    E%LRF = 0.
++    d(:) = 0.
++    call lrf_taylor
++    write(u, '(a,1x,es25.17e3)') 'DLRF', E%LRF
++    write(u, '(3(es25.17e3,1x))') d(1:3*natom)
++  end if
++  if (natom > nat_solute) then
++    ! Solvated systems: each nonbonded/restraint routine on its own.
++    E%pw%el = 0.
++    E%pw%vdw = 0.
++    d(:) = 0.
++    if (ivdw_rule .eq. 2) then
++      call nonbon2_pw
++    else
++      call nonbond_pw
++    end if
++    write(u, '(a,2(1x,es25.17e3))') 'DPW', E%pw%el, E%pw%vdw
++    write(u, '(3(es25.17e3,1x))') d(1:3*natom)
++    E%ww%el = 0.
++    E%ww%vdw = 0.
++    d(:) = 0.
++    if (ivdw_rule .eq. 2) then
++      call nonbon2_ww
++    else if (solvent_type == SOLVENT_SPC) then
++      call nonbond_ww_spc
++    else
++      call nonbond_3atomsolvent
++    end if
++    write(u, '(a,2(1x,es25.17e3))') 'DWW', E%ww%el, E%ww%vdw
++    write(u, '(3(es25.17e3,1x))') d(1:3*natom)
++    E%w%bond = 0.
++    d(:) = 0.
++    term = bond(nbonds_solute+1, nbonds) + angle(nangles_solute+1, nangles)
++    write(u, '(a,1x,es25.17e3)') 'DWBONDED', term
++    write(u, '(3(es25.17e3,1x))') d(1:3*natom)
++    E%restraint%fix = 0.
++    E%restraint%shell = 0.
++    d(:) = 0.
++    call fix_shell
++    write(u, '(a,2(1x,es25.17e3))') 'DFIXSHELL', E%restraint%fix, E%restraint%shell
++    write(u, '(3(es25.17e3,1x))') d(1:3*natom)
++    E%restraint%solvent_radial = 0.
++    d(:) = 0.
++    call restrain_solvent
++    write(u, '(a,1x,es25.17e3)') 'DRADIAL', E%restraint%solvent_radial
++    write(u, '(3(es25.17e3,1x))') d(1:3*natom)
++    E%restraint%water_pol = 0.
++    d(:) = 0.
++    ! watpol advances its shell averages on every call: restore them. (At a
++    ! correction update step, istep > 0 and mod(istep,100) == 0, this re-call
++    ! would update theta_corr a second time; DWATPOL is not Q's term there.)
++    if (wpol_restr) then
++      allocate(wsave(size(wshell)))
++      wsave = wshell
++      call watpol
++      wshell = wsave
++      deallocate(wsave)
++    end if
++    write(u, '(a,1x,es25.17e3)') 'DWATPOL', E%restraint%water_pol
++    write(u, '(3(es25.17e3,1x))') d(1:3*natom)
++  end if
++  if (nqat > 0) then
++    do is = 1, nstates
++      write(u, '(a,1x,i0,13(1x,es25.17e3))') 'EQ', is, savedq(is)%lambda, savedq(is)%total, &
++        savedq(is)%q%bond, savedq(is)%q%angle, savedq(is)%q%torsion, savedq(is)%q%improper, &
++        savedq(is)%qq%el, savedq(is)%qq%vdw, savedq(is)%qp%el, savedq(is)%qp%vdw, savedq(is)%qw%el, &
++        savedq(is)%qw%vdw, savedq(is)%restraint
++    end do
++    ! Unweighted per-state Q-Q and Q-ordinary gradients: Q's own routines
++    ! with the state weights temporarily set to the unit vector of `is`.
++    do is = 1, nstates
++      EQ(1:nstates)%lambda = 0.
++      EQ(is)%lambda = 1.
++      do k = 1, nstates
++        EQ(k)%qq%el = 0.
++        EQ(k)%qq%vdw = 0.
++        EQ(k)%qp%el = 0.
++        EQ(k)%qp%vdw = 0.
++      end do
++      d(:) = 0.
++      if (.not. qq_use_library_charges) then
++        if (ivdw_rule .eq. 1) then
++          call nonbond_qq
++        else
++          call nonbon2_qq
++        end if
++      else
++        if (ivdw_rule .eq. 1) then
++          call nonbond_qq_lib_charges
++        else
++          call nonbon2_qq_lib_charges
++        end if
++      end if
++      write(u, '(a,1x,i0,2(1x,es25.17e3))') 'DQQ', is, EQ(is)%qq%el, EQ(is)%qq%vdw
++      write(u, '(3(es25.17e3,1x))') d(1:3*natom)
++      d(:) = 0.
++      if (ivdw_rule .eq. 1) then
++        if (qvdw_flag) then
++          call nonbond_qp_qvdw
++        else
++          call nonbond_qp
++        end if
++      else
++        call nonbon2_qp
++      end if
++      write(u, '(a,1x,i0,2(1x,es25.17e3))') 'DQP', is, EQ(is)%qp%el, EQ(is)%qp%vdw
++      write(u, '(3(es25.17e3,1x))') d(1:3*natom)
++    end do
++    EQ(1:nstates) = savedq
++    deallocate(savedq)
++  end if
++  d = dsave
++  E = saved
++  deallocate(dsave)
++  flush(u)
++end subroutine bendfep_dump
+ 
++
+ !-----------------------------------------------------------------------
+ ! Sigmoidal rescaling for fast-switching, normalised so u=0 -> 0 and u=1 -> 1.
+ real function sigmoid_rescale(u, L)
+@@ -16280,6 +16578,9 @@
+   end do
+ 
+   ! set niter to the average number of iterations per molecule
++  bendfep_shake_calls = bendfep_shake_calls + 1
++  bendfep_shake_last = shake
++  if (bendfep_shake_calls <= 2) bendfep_shake_first(bendfep_shake_calls) = shake
+   shake=shake/nmol
+ #if defined (PROFILING)
+   profile(7)%time = profile(7)%time + rtime() - start_loop_time
+diff -ruN -x * a/src/q6/qdyn.f90 b/src/q6/qdyn.f90
+--- a/src/q6/qdyn.f90	2026-11-12 16:52:11
++++ b/src/q6/qdyn.f90	2026-11-18 12:19:22
+@@ -57,9 +57,9 @@
+   integer(4), parameter :: SIGABRT = 6 ! kill/CTRL-BREAK signal
+ #endif
+ 
+-  external sigint_handler
+-  external sigkill_handler
+-  external sigabrt_handler
++  integer(4), external :: sigint_handler
++  integer(4), external :: sigkill_handler
++  integer(4), external :: sigabrt_handler
+ 
+ #if defined (USE_MPI)
+   ! initialize MPI
+@@ -242,7 +242,7 @@
+   integer(4) function signal( signum, proc, flag )
+     implicit none
+     integer(4) :: signum, flag
+-    external proc
++    integer(4), external :: proc
+     signal = 1
+   end function signal
+ #endif

@@ -38,8 +38,9 @@ with unpatched Q. Until then the key was opt-in (default off).
 
 - rustFEP: `SphereRestraints::reset_polarisation_history`, called in
   `qdyn.rs` after `System::minimize`.
-- Q: `reference/q6/minimize-reset-polarisation.patch` (not imported into
-  this repository; see [PROVENANCE.md](../reference/PROVENANCE.md)) (same key, same log line; 18 added lines in `md.f90`). **Unpatched Q
+- Q:
+  [`reference/q6/minimize-reset-polarisation.patch`](../reference/q6/minimize-reset-polarisation.patch)
+  (see [PROVENANCE.md](../reference/PROVENANCE.md)) (same key, same log line; 18 added lines in `md.f90`). **Unpatched Q
   ignores the key silently and keeps its old behaviour without any
   message, so an input with the key is only safe with a patched Q.**
 

@@ -76,7 +76,7 @@ not reload a file it last opened.
 ## 3c. qdyn input (criterion T1.2)
 
 The criterion (T1.2) was written before evaluation. The oracle is
-`reference/q6/rustfep-input.patch` (not imported into this repository), applied
+[`reference/q6/rustfep-input.patch`](../engines/rust/reference/q6/rustfep-input.patch), applied
 after the unchanged base `qdyn.patch`. It fills every variable `initialize` may set
 with a sentinel, runs `initialize` unchanged, then dumps the state and stops.
 `scripts/reference/input_corpus.py` builds the corpus:

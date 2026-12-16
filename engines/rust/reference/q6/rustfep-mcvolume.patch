@@ -1,0 +1,18 @@
+diff -ruN a/src/q6/md.f90 b/src/q6/md.f90
+--- a/src/q6/md.f90	2026-11-18 17:09:18
++++ b/src/q6/md.f90	2026-11-18 17:09:24
+@@ -17834,6 +17834,14 @@
+     end if
+ 
+     volume_try = volume_try + 1
++    ! rustFEP MC_volume record (not part of upstream Q): bit patterns of the
++    ! tried box, the potentials, deltaW and the decision, on stdout.
++    write(*,'(a,i10,1x,l1,13(1x,z16.16))') 'RUSTFEP_MCV', istep, acc, &
++      transfer(old_boxl(1),1_8), transfer(old_boxl(2),1_8), transfer(old_boxl(3),1_8), &
++      transfer(boxlength(1),1_8), transfer(boxlength(2),1_8), transfer(boxlength(3),1_8), &
++      transfer(old_E%potential,1_8), transfer(E%potential,1_8), transfer(deltaV,1_8), &
++      transfer(deltaW,1_8), transfer(boxcenter(1),1_8), transfer(boxcenter(2),1_8), &
++      transfer(boxcenter(3),1_8)
+     write(*,'(a)') '---------- After move' 
+     if( acc ) then
+       write(*,'(a)') 'Volume change accepted'

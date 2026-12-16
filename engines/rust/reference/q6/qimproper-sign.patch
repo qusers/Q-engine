@@ -1,0 +1,12 @@
+--- a/src/q6/md.f90
++++ b/src/q6/md.f90
+@@ -16259,7 +16259,8 @@ subroutine qimproper (istate)
+         j  = qbnd(ib)%j
+         i3 = 3*i-3
+         j3 = 3*j-3
+-
++        ! For gamma = 1 - EMorseD, only the dMorse term changes sign.
++        if ( iimp_coupl(3,icoupl) .eq. 1 ) pe = -pe
+         d(i3+1) = d(i3+1) + dMorse_i(1,ib)*pe
+         d(i3+2) = d(i3+2) + dMorse_i(2,ib)*pe
+         d(i3+3) = d(i3+3) + dMorse_i(3,ib)*pe

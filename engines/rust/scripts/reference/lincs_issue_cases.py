@@ -21,7 +21,7 @@ reference/system/constraints-issues/lincs_hh.json.
 
 Usage: python3 scripts/reference/lincs_issue_cases.py /absolute/path/to/Q
 
-The Q patches under reference/q6/ are not in this repository; see
+The provenance of the Q patches under reference/q6/ is recorded in
 reference/PROVENANCE.md.
 """
 import hashlib
