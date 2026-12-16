@@ -41,6 +41,7 @@ def parse(log):
     """Map `target::test` to (status, failure text)."""
     results, target, current = {}, None, None
     failures = {}
+    log = re.sub(r"\x1b\[[0-9;]*m", "", log)
     for line in log.splitlines():
         m = re.match(r"\s*Running (.+?) \(([^)]*)\)", line)
         if m:
@@ -76,6 +77,8 @@ def main():
                  "`git archive HEAD` export); with fixtures every test should pass")
     env = {k: v for k, v in os.environ.items()
            if k not in ("RUSTFEP_REFERENCE", "Q_FIXTURES_DIR")}
+    # CI toolchain actions set CARGO_TERM_COLOR=always; the parser needs plain text.
+    env["CARGO_TERM_COLOR"] = "never"
     run = subprocess.run(["cargo", "test", "--workspace", "--no-fail-fast", "--",
                           "--include-ignored"], cwd=ROOT, env=env, text=True,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
